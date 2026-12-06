@@ -3,6 +3,7 @@
 //! Audio, video and image share one owner because they compete for the same
 //! output device and the same "what is playing right now" slot.
 
+use super::notices::Tone;
 use super::*;
 use gpui::AppContext as _;
 
@@ -955,7 +956,14 @@ impl WhatsAppApp {
                 cx.notify();
             });
             if user_initiated && let Some(reason) = failed {
-                say_if_document_current(&entity, cx, generation, &account, reason);
+                notify_if_download_current(
+                    &entity,
+                    cx,
+                    generation,
+                    &account,
+                    reason,
+                    Tone::Problem,
+                );
             }
         })
         .detach();
@@ -1131,12 +1139,13 @@ impl WhatsAppApp {
                             }
                             Err(e) => {
                                 warn!("Failed to save document {message_id}: {e}");
-                                say_if_document_current(
+                                notify_if_download_current(
                                     &entity,
                                     cx,
                                     expected_generation,
                                     &expected_scope.0,
                                     e,
+                                    Tone::Problem,
                                 );
                             }
                         }
@@ -1144,12 +1153,13 @@ impl WhatsAppApp {
                 }
                 Err(e) => {
                     error!("Failed to download document {}: {}", message_id, e);
-                    say_if_document_current(
+                    notify_if_download_current(
                         &entity,
                         cx,
                         expected_generation,
                         &expected_scope.0,
                         what_went_wrong(crate::tr!(CouldNotDownloadThatFile), &e),
+                        Tone::Problem,
                     );
                 }
             }
@@ -1256,6 +1266,8 @@ impl WhatsAppApp {
             .unwrap_or_else(|| default_media_name(message_id, &media.mime_type));
         let data = Arc::clone(&media.data);
         let id = message_id.to_string();
+        let expected_account = self.account_scope();
+        let expected_generation = self.document_state_generation;
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             match hand_to_user(cx, file_name.clone(), data).await {
@@ -1263,13 +1275,25 @@ impl WhatsAppApp {
                     info!("Media {id} handed off: {outcome:?}");
                     let text =
                         media_save_notice(&outcome, &file_name, crate::i18n::Language::current());
-                    let _ = entity.update(cx, |app, cx| {
-                        app.notify_user(text, crate::app::notices::Tone::Info, cx);
-                    });
+                    notify_if_download_current(
+                        &entity,
+                        cx,
+                        expected_generation,
+                        &expected_account,
+                        text,
+                        Tone::Info,
+                    );
                 }
                 Err(e) => {
                     warn!("Failed to save {id}: {e}");
-                    say(&entity, cx, e);
+                    notify_if_download_current(
+                        &entity,
+                        cx,
+                        expected_generation,
+                        &expected_account,
+                        e,
+                        Tone::Problem,
+                    );
                 }
             }
         })
@@ -1812,13 +1836,14 @@ async fn handoff_if_current<T>(
     }
 }
 
-/// Show a document error only to the account session that initiated the operation.
-fn say_if_document_current(
+/// Show the download result only to the account session that initiated it.
+fn notify_if_download_current(
     entity: &WeakEntity<WhatsAppApp>,
     cx: &mut gpui::AsyncApp,
     expected_generation: u64,
     expected_account: &str,
     text: String,
+    tone: Tone,
 ) {
     let _ = entity.update(cx, |app, cx| {
         if document_state_matches(
@@ -1827,7 +1852,7 @@ fn say_if_document_current(
             expected_generation,
             expected_account,
         ) {
-            app.notify_user(text, crate::app::notices::Tone::Problem, cx);
+            app.notify_user(text, tone, cx);
         }
     });
 }
