@@ -915,11 +915,8 @@ impl WhatsAppApp {
         let account = self.account_scope();
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let result = download_with_timeout(download_rx).await;
-            // Carried out of the update rather than said inside it, because
-            // `say` needs the same handle this closure is borrowing.
-            let mut failed = None;
             let _ = entity.update(cx, |app, cx| {
-                if !document_state_matches(
+                if !media_account_scope_matches(
                     app.document_state_generation,
                     &app.account_scope(),
                     generation,
@@ -948,16 +945,19 @@ impl WhatsAppApp {
                             cx,
                         );
                     }
-                    Err(e) => {
-                        error!("Failed to download image: {}", e);
-                        failed = Some(what_went_wrong(crate::tr!(CouldNotDownloadThatImage), &e));
+                    Err(error) => {
+                        error!("Failed to download image: {error}");
+                        if user_initiated {
+                            app.notify_user(
+                                what_went_wrong(crate::tr!(CouldNotDownloadThatImage), &error),
+                                Tone::Problem,
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
             });
-            if user_initiated && let Some(reason) = failed {
-                say_if_document_current(&entity, cx, generation, &account, reason);
-            }
         })
         .detach();
     }
@@ -1275,7 +1275,7 @@ impl WhatsAppApp {
                 }
             };
             let _ = entity.update(cx, |app, cx| {
-                if media_save_scope_matches(
+                if media_account_scope_matches(
                     app.document_state_generation,
                     &app.account_scope(),
                     expected_generation,
@@ -1856,7 +1856,7 @@ fn document_state_matches(
 }
 
 /// Identity fields can arrive during the same epoch. A known field must still match.
-fn media_save_scope_matches(
+fn media_account_scope_matches(
     current_generation: u64,
     current_account: &str,
     expected_generation: u64,
@@ -2301,39 +2301,39 @@ mod tests {
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, handoff_if_current, media_save_scope_matches};
+    use super::{document_scope_key, handoff_if_current, media_account_scope_matches};
 
     #[test]
-    fn media_save_notice_survives_account_identity_enrichment() {
+    fn image_downloads_and_viewer_saves_allow_identity_enrichment() {
         let complete = "1@s.whatsapp.net|2@lid";
-        assert!(media_save_scope_matches(
+        assert!(media_account_scope_matches(
             4,
             complete,
             4,
             "1@s.whatsapp.net|"
         ));
-        assert!(media_save_scope_matches(4, complete, 4, "|2@lid"));
-        assert!(media_save_scope_matches(4, complete, 4, "|"));
-        assert!(!media_save_scope_matches(
+        assert!(media_account_scope_matches(4, complete, 4, "|2@lid"));
+        assert!(media_account_scope_matches(4, complete, 4, "|"));
+        assert!(!media_account_scope_matches(
             4,
             complete,
             4,
             "3@s.whatsapp.net|"
         ));
-        assert!(!media_save_scope_matches(4, complete, 4, "|3@lid"));
-        assert!(!media_save_scope_matches(
+        assert!(!media_account_scope_matches(4, complete, 4, "|3@lid"));
+        assert!(!media_account_scope_matches(
             4,
             complete,
             4,
             "1@s.whatsapp.net|3@lid"
         ));
-        assert!(!media_save_scope_matches(
+        assert!(!media_account_scope_matches(
             4,
             "1@s.whatsapp.net|",
             4,
             complete
         ));
-        assert!(!media_save_scope_matches(
+        assert!(!media_account_scope_matches(
             5,
             complete,
             4,
