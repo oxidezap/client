@@ -27,6 +27,8 @@ formatted_catalog! {
     plugin_not_attached(id) => ("{id} cannot be removed while this window is not attached.", "Não é possível remover {id} enquanto esta janela estiver desconectada.");
     plugin_removed(id) => ("{id} removed. Stopping it…", "{id} removido. Encerrando…");
     plugin_remove_failed(id, e) => ("{id} could not be removed: {e}", "Não foi possível remover {id}: {e}");
+    media_saved(path) => ("Saved to {path}", "Salvo em {path}");
+    media_download_requested(file_name) => ("Download requested for {file_name}. Check your browser downloads.", "Download solicitado para {file_name}. Confira os downloads do navegador.");
     save_failed(err) => ("could not save: {err}", "não foi possível salvar: {err}");
     audio_start_failed(error) => ("Could not start that audio: {error}", "Não foi possível iniciar o áudio: {error}");
     audio_prepare_failed(error) => ("Could not prepare that audio: {error}", "Não foi possível preparar o áudio: {error}");

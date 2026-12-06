@@ -1258,13 +1258,15 @@ impl WhatsAppApp {
         let id = message_id.to_string();
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match hand_to_user(cx, file_name, data).await {
-                Ok(crate::platform::download::DownloadOutcome::NativeFile(path)) => {
-                    info!("Saved {id} to {}", path.display())
+            match hand_to_user(cx, file_name.clone(), data).await {
+                Ok(outcome) => {
+                    info!("Media {id} handed off: {outcome:?}");
+                    let text =
+                        media_save_notice(&outcome, &file_name, crate::i18n::Language::current());
+                    let _ = entity.update(cx, |app, cx| {
+                        app.notify_user(text, crate::app::notices::Tone::Info, cx);
+                    });
                 }
-                Ok(crate::platform::download::DownloadOutcome::BrowserDownloadRequested(
-                    description,
-                )) => info!("Saved {id} to {description}"),
                 Err(e) => {
                     warn!("Failed to save {id}: {e}");
                     say(&entity, cx, e);
@@ -1841,6 +1843,21 @@ fn document_state_matches(
         && (current_account == expected_account || expected_account == "|")
 }
 
+fn media_save_notice(
+    outcome: &crate::platform::download::DownloadOutcome,
+    file_name: &str,
+    language: crate::i18n::Language,
+) -> String {
+    match outcome {
+        crate::platform::download::DownloadOutcome::NativeFile(path) => {
+            language.media_saved(path.display())
+        }
+        crate::platform::download::DownloadOutcome::BrowserDownloadRequested(_) => {
+            language.media_download_requested(file_name)
+        }
+    }
+}
+
 /// Put a failure in front of the person who asked for it.
 ///
 /// These paths ran to `warn!` and stopped, which on a desktop is a save that
@@ -1875,6 +1892,31 @@ async fn hand_to_user(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_notice_reports_actual_native_path_and_browser_request() {
+        use crate::i18n::Language;
+        use crate::platform::download::DownloadOutcome;
+
+        let native = DownloadOutcome::NativeFile("/downloads/photo (1).jpg".into());
+        assert_eq!(
+            media_save_notice(&native, "photo.jpg", Language::English),
+            "Saved to /downloads/photo (1).jpg"
+        );
+        assert_eq!(
+            media_save_notice(&native, "photo.jpg", Language::Portuguese),
+            "Salvo em /downloads/photo (1).jpg"
+        );
+        let browser = DownloadOutcome::BrowserDownloadRequested("browser downloads".into());
+        assert_eq!(
+            media_save_notice(&browser, "photo.jpg", Language::English),
+            "Download requested for photo.jpg. Check your browser downloads."
+        );
+        assert_eq!(
+            media_save_notice(&browser, "photo.jpg", Language::Portuguese),
+            "Download solicitado para photo.jpg. Confira os downloads do navegador."
+        );
+    }
 
     #[test]
     fn audio_receipt_identity_refuses_own_or_cross_chat_id_collisions() {
