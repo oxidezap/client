@@ -956,14 +956,7 @@ impl WhatsAppApp {
                 cx.notify();
             });
             if user_initiated && let Some(reason) = failed {
-                notify_if_download_current(
-                    &entity,
-                    cx,
-                    generation,
-                    &account,
-                    reason,
-                    Tone::Problem,
-                );
+                say_if_document_current(&entity, cx, generation, &account, reason);
             }
         })
         .detach();
@@ -1139,13 +1132,12 @@ impl WhatsAppApp {
                             }
                             Err(e) => {
                                 warn!("Failed to save document {message_id}: {e}");
-                                notify_if_download_current(
+                                say_if_document_current(
                                     &entity,
                                     cx,
                                     expected_generation,
                                     &expected_scope.0,
                                     e,
-                                    Tone::Problem,
                                 );
                             }
                         }
@@ -1153,13 +1145,12 @@ impl WhatsAppApp {
                 }
                 Err(e) => {
                     error!("Failed to download document {}: {}", message_id, e);
-                    notify_if_download_current(
+                    say_if_document_current(
                         &entity,
                         cx,
                         expected_generation,
                         &expected_scope.0,
                         what_went_wrong(crate::tr!(CouldNotDownloadThatFile), &e),
-                        Tone::Problem,
                     );
                 }
             }
@@ -1270,32 +1261,29 @@ impl WhatsAppApp {
         let expected_generation = self.document_state_generation;
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match hand_to_user(cx, file_name.clone(), data).await {
+            let (text, tone) = match hand_to_user(cx, file_name.clone(), data).await {
                 Ok(outcome) => {
                     info!("Media {id} handed off: {outcome:?}");
-                    let text =
-                        media_save_notice(&outcome, &file_name, crate::i18n::Language::current());
-                    notify_if_download_current(
-                        &entity,
-                        cx,
-                        expected_generation,
-                        &expected_account,
-                        text,
+                    (
+                        media_save_notice(&outcome, &file_name, crate::i18n::Language::current()),
                         Tone::Info,
-                    );
+                    )
                 }
-                Err(e) => {
-                    warn!("Failed to save {id}: {e}");
-                    notify_if_download_current(
-                        &entity,
-                        cx,
-                        expected_generation,
-                        &expected_account,
-                        e,
-                        Tone::Problem,
-                    );
+                Err(error) => {
+                    warn!("Failed to save {id}: {error}");
+                    (error, Tone::Problem)
                 }
-            }
+            };
+            let _ = entity.update(cx, |app, cx| {
+                if media_save_scope_matches(
+                    app.document_state_generation,
+                    &app.account_scope(),
+                    expected_generation,
+                    &expected_account,
+                ) {
+                    app.notify_user(text, tone, cx);
+                }
+            });
         })
         .detach();
     }
@@ -1836,14 +1824,13 @@ async fn handoff_if_current<T>(
     }
 }
 
-/// Show the download result only to the account session that initiated it.
-fn notify_if_download_current(
+/// Show a document error only to the account session that initiated the operation.
+fn say_if_document_current(
     entity: &WeakEntity<WhatsAppApp>,
     cx: &mut gpui::AsyncApp,
     expected_generation: u64,
     expected_account: &str,
     text: String,
-    tone: Tone,
 ) {
     let _ = entity.update(cx, |app, cx| {
         if document_state_matches(
@@ -1852,13 +1839,24 @@ fn notify_if_download_current(
             expected_generation,
             expected_account,
         ) {
-            app.notify_user(text, tone, cx);
+            app.notify_user(text, crate::app::notices::Tone::Problem, cx);
         }
     });
 }
 
-/// Identity fields can arrive during the same epoch. A known field must still match.
+/// Compare the epoch and known account identity; an unset identity may hydrate within its epoch.
 fn document_state_matches(
+    current_generation: u64,
+    current_account: &str,
+    expected_generation: u64,
+    expected_account: &str,
+) -> bool {
+    current_generation == expected_generation
+        && (current_account == expected_account || expected_account == "|")
+}
+
+/// Identity fields can arrive during the same epoch. A known field must still match.
+fn media_save_scope_matches(
     current_generation: u64,
     current_account: &str,
     expected_generation: u64,
@@ -2303,24 +2301,56 @@ mod tests {
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, document_state_matches, handoff_if_current};
+    use super::{document_scope_key, handoff_if_current, media_save_scope_matches};
 
     #[test]
-    fn download_can_finish_after_its_account_identity_is_enriched() {
+    fn media_save_notice_survives_account_identity_enrichment() {
         let complete = "1@s.whatsapp.net|2@lid";
-        assert!(document_state_matches(4, complete, 4, "1@s.whatsapp.net|"));
-        assert!(document_state_matches(4, complete, 4, "|2@lid"));
-        assert!(document_state_matches(4, complete, 4, "|"));
-        assert!(!document_state_matches(4, complete, 4, "3@s.whatsapp.net|"));
-        assert!(!document_state_matches(4, complete, 4, "|3@lid"));
-        assert!(!document_state_matches(
+        assert!(media_save_scope_matches(
+            4,
+            complete,
+            4,
+            "1@s.whatsapp.net|"
+        ));
+        assert!(media_save_scope_matches(4, complete, 4, "|2@lid"));
+        assert!(media_save_scope_matches(4, complete, 4, "|"));
+        assert!(!media_save_scope_matches(
+            4,
+            complete,
+            4,
+            "3@s.whatsapp.net|"
+        ));
+        assert!(!media_save_scope_matches(4, complete, 4, "|3@lid"));
+        assert!(!media_save_scope_matches(
             4,
             complete,
             4,
             "1@s.whatsapp.net|3@lid"
         ));
-        assert!(!document_state_matches(4, "1@s.whatsapp.net|", 4, complete));
-        assert!(!document_state_matches(5, complete, 4, "1@s.whatsapp.net|"));
+        assert!(!media_save_scope_matches(
+            4,
+            "1@s.whatsapp.net|",
+            4,
+            complete
+        ));
+        assert!(!media_save_scope_matches(
+            5,
+            complete,
+            4,
+            "1@s.whatsapp.net|"
+        ));
+    }
+
+    #[test]
+    fn document_handoff_requires_the_original_identity_scope() {
+        let handoff = handoff_if_current(
+            4,
+            "1@s.whatsapp.net|2@lid",
+            4,
+            "1@s.whatsapp.net|",
+            std::future::ready(()),
+        );
+        assert!(futures_lite::future::block_on(handoff).is_none());
     }
 
     #[test]
@@ -2383,7 +2413,7 @@ mod document_scope_tests {
             // The daemon can publish Connected before account metadata. Let
             // that same session's initial identity hydrate without dropping
             // its download; saved paths are keyed under the current identity.
-            let hydrated_account = handoff_if_current(4, "account-a|", 4, "|", async {
+            let hydrated_account = handoff_if_current(4, "account-a", 4, "|", async {
                 std::path::PathBuf::from("hydrated-session.pdf")
             })
             .await;
