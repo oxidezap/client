@@ -991,8 +991,9 @@ pub struct WhatsAppApp {
     /// Native document destinations, scoped to the account, chat and message
     /// that initiated the save. Browser handoffs never enter this map.
     saved_documents: HashMap<(String, String, String), std::path::PathBuf>,
-    /// Document saves use the same account/chat/message identity as results.
-    document_downloads_in_flight: std::collections::HashSet<(String, String, String)>,
+    /// An account slot stays stable when its JID or LID arrives mid-download.
+    document_downloads_in_flight:
+        std::collections::HashSet<(oxidezap_core::AccountId, String, String)>,
     /// Invalidates detached saves when the active account/session is reset.
     document_state_generation: u64,
     /// What call is happening, where this window draws it, and what it has

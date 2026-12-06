@@ -6,6 +6,9 @@
 use super::notices::Tone;
 use super::*;
 use gpui::AppContext as _;
+use oxidezap_core::AccountId;
+
+use crate::platform::download::DownloadOutcome;
 
 /// A voice note whose expensive preparation is running off the UI executor.
 ///
@@ -911,17 +914,11 @@ impl WhatsAppApp {
         };
 
         self.image_downloads_in_flight.insert(message_id.clone());
-        let generation = self.document_state_generation;
-        let account = self.account_scope();
+        let account = MediaAccount::capture(self);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let result = download_with_timeout(download_rx).await;
             let _ = entity.update(cx, |app, cx| {
-                if !media_account_scope_matches(
-                    app.document_state_generation,
-                    &app.account_scope(),
-                    generation,
-                    &account,
-                ) {
+                if !account.is_current(app) {
                     return;
                 }
                 app.image_downloads_in_flight.remove(&message_id);
@@ -1062,106 +1059,74 @@ impl WhatsAppApp {
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
-        if self.client.is_none() {
+        let Some(client) = &self.client else {
             warn!("Cannot download document: client is unavailable");
             return;
-        }
-        // Deduplicate within this account/chat/message, without blocking a
-        // different conversation that happens to reuse the same message id.
-        let Some(scope) = self.document_scope(&message_id) else {
+        };
+        let Some(scope) = self.pending_document_scope(&message_id) else {
             return;
         };
         if !self.document_downloads_in_flight.insert(scope.clone()) {
             return;
         }
         cx.notify();
-        let Some(client) = &self.client else {
-            self.document_downloads_in_flight.remove(&scope);
-            return;
-        };
         let download_rx = client.download_downloadable_media(downloadable);
-        let expected_scope = scope.clone();
-        let expected_generation = self.document_state_generation;
+        let account = MediaAccount::capture(self);
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            match download_with_timeout(download_rx).await {
+            let result = match download_with_timeout(download_rx).await {
                 Ok(data) => {
-                    // The download can outlive its account. Check on the app
-                    // thread immediately before starting any native or browser
-                    // handoff; a stale completion must not write to Downloads.
-                    let current_state = entity
-                        .update(cx, |app, _| {
-                            (app.document_state_generation, app.account_scope())
-                        })
-                        .ok();
-                    if let Some((current_generation, current_account)) = current_state
-                        && let Some(result) = handoff_if_current(
-                            current_generation,
-                            &current_account,
-                            expected_generation,
-                            &expected_scope.0,
-                            hand_to_user(cx, file_name, data),
-                        )
-                        .await
-                    {
-                        match result {
-                            Ok(crate::platform::download::DownloadOutcome::NativeFile(path)) => {
-                                let display = path.display().to_string();
-                                let _ = entity.update(cx, |app, cx| {
-                                    if document_state_matches(
-                                        app.document_state_generation,
-                                        &app.account_scope(),
-                                        expected_generation,
-                                        &expected_scope.0,
-                                    ) {
-                                        let scope = (
-                                            app.account_scope(),
-                                            expected_scope.1.clone(),
-                                            expected_scope.2.clone(),
-                                        );
-                                        app.saved_documents.insert(scope, path);
-                                        cx.notify();
-                                    }
-                                });
-                                info!("Document {message_id} saved to {display}");
-                            }
-                            Ok(crate::platform::download::DownloadOutcome::BrowserDownloadRequested(
-                                where_it_went,
-                            )) => {
-                                info!("Document {message_id} handed to {where_it_went}");
-                            }
-                            Err(e) => {
-                                warn!("Failed to save document {message_id}: {e}");
-                                say_if_document_current(
-                                    &entity,
-                                    cx,
-                                    expected_generation,
-                                    &expected_scope.0,
-                                    e,
-                                );
-                            }
-                        }
+                    let current = entity
+                        .update(cx, |app, _| account.is_current(app))
+                        .unwrap_or(false);
+                    if current {
+                        Some(hand_to_user(cx, file_name, data).await)
+                    } else {
+                        None
                     }
                 }
-                Err(e) => {
-                    error!("Failed to download document {}: {}", message_id, e);
-                    say_if_document_current(
-                        &entity,
-                        cx,
-                        expected_generation,
-                        &expected_scope.0,
-                        what_went_wrong(crate::tr!(CouldNotDownloadThatFile), &e),
-                    );
-                }
+                Err(error) => Some(Err(what_went_wrong(
+                    crate::tr!(CouldNotDownloadThatFile),
+                    &error,
+                ))),
+            };
+            if let Some(Err(error)) = &result {
+                warn!("Document {message_id}: {error}");
             }
             let _ = entity.update(cx, |app, cx| {
-                if app.document_state_generation == expected_generation {
-                    app.document_downloads_in_flight.remove(&scope);
-                }
-                cx.notify();
+                app.finish_document_download(&scope, &account, result, cx);
             });
         })
         .detach();
+    }
+
+    fn finish_document_download(
+        &mut self,
+        scope: &(AccountId, String, String),
+        account: &MediaAccount,
+        result: Option<Result<DownloadOutcome, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.document_state_generation != account.generation {
+            return;
+        }
+        self.document_downloads_in_flight.remove(scope);
+        if account.is_current(self)
+            && let Some(result) = result
+        {
+            match result {
+                Ok(DownloadOutcome::NativeFile(path)) => {
+                    info!("Document {} saved to {}", scope.2, path.display());
+                    let key = document_scope_key(&self.account_scope(), &scope.1, &scope.2);
+                    self.saved_documents.insert(key, path);
+                }
+                Ok(DownloadOutcome::BrowserDownloadRequested(destination)) => {
+                    info!("Document {} handed to {destination}", scope.2);
+                }
+                Err(error) => self.notify_user(error, Tone::Problem, cx),
+            }
+        }
+        cx.notify();
     }
     /// Identity tuple for a document operation; a message id alone is not
     /// unique across accounts or conversations.
@@ -1181,9 +1146,17 @@ impl WhatsAppApp {
         ))
     }
 
+    fn pending_document_scope(&self, message_id: &str) -> Option<(AccountId, String, String)> {
+        Some((
+            self.account_selection.active,
+            self.selected_chat.clone()?,
+            message_id.to_owned(),
+        ))
+    }
+
     /// Whether this document is being saved in the current account/chat.
     pub fn is_document_downloading(&self, message_id: &str) -> bool {
-        self.document_scope(message_id)
+        self.pending_document_scope(message_id)
             .is_some_and(|scope| self.document_downloads_in_flight.contains(&scope))
     }
 
@@ -1257,8 +1230,7 @@ impl WhatsAppApp {
             .unwrap_or_else(|| default_media_name(message_id, &media.mime_type));
         let data = Arc::clone(&media.data);
         let id = message_id.to_string();
-        let expected_account = self.account_scope();
-        let expected_generation = self.document_state_generation;
+        let account = MediaAccount::capture(self);
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let (text, tone) = match hand_to_user(cx, file_name.clone(), data).await {
@@ -1275,12 +1247,7 @@ impl WhatsAppApp {
                 }
             };
             let _ = entity.update(cx, |app, cx| {
-                if media_account_scope_matches(
-                    app.document_state_generation,
-                    &app.account_scope(),
-                    expected_generation,
-                    &expected_account,
-                ) {
+                if account.is_current(app) {
                     app.notify_user(text, tone, cx);
                 }
             });
@@ -1804,55 +1771,30 @@ fn document_scope_key(account: &str, chat: &str, message_id: &str) -> (String, S
     (account.to_owned(), chat.to_owned(), message_id.to_owned())
 }
 
-/// Await a platform handoff only while the download still belongs to this session.
-async fn handoff_if_current<T>(
-    current_generation: u64,
-    current_account: &str,
-    expected_generation: u64,
-    expected_account: &str,
-    handoff: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    if document_state_matches(
-        current_generation,
-        current_account,
-        expected_generation,
-        expected_account,
-    ) {
-        Some(handoff.await)
-    } else {
-        None
-    }
+struct MediaAccount {
+    id: AccountId,
+    generation: u64,
+    identity: String,
 }
 
-/// Show a document error only to the account session that initiated the operation.
-fn say_if_document_current(
-    entity: &WeakEntity<WhatsAppApp>,
-    cx: &mut gpui::AsyncApp,
-    expected_generation: u64,
-    expected_account: &str,
-    text: String,
-) {
-    let _ = entity.update(cx, |app, cx| {
-        if document_state_matches(
-            app.document_state_generation,
-            &app.account_scope(),
-            expected_generation,
-            expected_account,
-        ) {
-            app.notify_user(text, crate::app::notices::Tone::Problem, cx);
+impl MediaAccount {
+    fn capture(app: &WhatsAppApp) -> Self {
+        Self {
+            id: app.account_selection.active,
+            generation: app.document_state_generation,
+            identity: app.account_scope(),
         }
-    });
-}
+    }
 
-/// Compare the epoch and known account identity; an unset identity may hydrate within its epoch.
-fn document_state_matches(
-    current_generation: u64,
-    current_account: &str,
-    expected_generation: u64,
-    expected_account: &str,
-) -> bool {
-    current_generation == expected_generation
-        && (current_account == expected_account || expected_account == "|")
+    fn is_current(&self, app: &WhatsAppApp) -> bool {
+        self.id == app.account_selection.active
+            && media_account_scope_matches(
+                app.document_state_generation,
+                &app.account_scope(),
+                self.generation,
+                &self.identity,
+            )
+    }
 }
 
 /// Identity fields can arrive during the same epoch. A known field must still match.
@@ -2141,6 +2083,72 @@ mod tests {
     }
 
     #[gpui::test]
+    fn document_pending_slot_survives_account_identity_enrichment(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        app.update(cx, |app, cx| {
+            app.selected_chat = Some("10@s.whatsapp.net".into());
+            app.account_jid = Some("1@s.whatsapp.net".into());
+            let account = MediaAccount::capture(app);
+            let scope = app.pending_document_scope("document").unwrap();
+            assert!(app.document_downloads_in_flight.insert(scope.clone()));
+
+            app.handle_event(
+                UiEvent::AccountUpdated {
+                    name: None,
+                    jid: Some("1@s.whatsapp.net".into()),
+                    lid: Some("2@lid".into()),
+                },
+                cx,
+            );
+
+            assert!(account.is_current(app));
+            assert!(app.is_document_downloading("document"));
+            assert!(
+                !app.document_downloads_in_flight
+                    .insert(app.pending_document_scope("document").unwrap())
+            );
+            assert_eq!(app.pending_document_scope("document").unwrap(), scope);
+
+            app.selected_chat = Some("11@s.whatsapp.net".into());
+            assert!(!app.is_document_downloading("document"));
+            let path = std::path::PathBuf::from("document.pdf");
+            app.finish_document_download(
+                &scope,
+                &account,
+                Some(Ok(DownloadOutcome::NativeFile(path.clone()))),
+                cx,
+            );
+            assert!(app.saved_document_path("document").is_none());
+
+            app.selected_chat = Some("10@s.whatsapp.net".into());
+            assert!(!app.is_document_downloading("document"));
+            assert_eq!(app.saved_document_path("document"), Some(path));
+            assert!(app.document_downloads_in_flight.insert(scope.clone()));
+
+            app.account_selection.active = AccountId::new(2).unwrap();
+            assert!(!account.is_current(app));
+            assert!(!app.is_document_downloading("document"));
+
+            app.account_selection.active = account.id;
+            app.invalidate_document_downloads();
+            assert!(!account.is_current(app));
+            assert!(app.document_downloads_in_flight.insert(scope.clone()));
+            app.finish_document_download(
+                &scope,
+                &account,
+                Some(Ok(DownloadOutcome::NativeFile("stale.pdf".into()))),
+                cx,
+            );
+            assert!(app.is_document_downloading("document"));
+            assert!(app.saved_document_path("document").is_none());
+        });
+    }
+
+    #[gpui::test]
     fn logout_releases_image_slots_before_rejecting_late_completions(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -2155,18 +2163,12 @@ mod tests {
             app.image_downloads_in_flight.insert("image".into());
             app.channel_preview_attempts
                 .insert(("channel@newsletter".into(), "image".into()), false);
-            let generation = app.document_state_generation;
-            let account = app.account_scope();
+            let account = MediaAccount::capture(app);
             app.invalidate_document_downloads();
             assert!(!app.is_downloading("image"));
             assert!(app.is_downloading("audio"));
             assert!(app.channel_preview_attempts.is_empty());
-            assert!(!document_state_matches(
-                app.document_state_generation,
-                &app.account_scope(),
-                generation,
-                &account
-            ));
+            assert!(!account.is_current(app));
         });
     }
 
@@ -2301,7 +2303,7 @@ mod tests {
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, handoff_if_current, media_account_scope_matches};
+    use super::{document_scope_key, media_account_scope_matches};
 
     #[test]
     fn image_downloads_and_viewer_saves_allow_identity_enrichment() {
@@ -2342,18 +2344,6 @@ mod document_scope_tests {
     }
 
     #[test]
-    fn document_handoff_requires_the_original_identity_scope() {
-        let handoff = handoff_if_current(
-            4,
-            "1@s.whatsapp.net|2@lid",
-            4,
-            "1@s.whatsapp.net|",
-            std::future::ready(()),
-        );
-        assert!(futures_lite::future::block_on(handoff).is_none());
-    }
-
-    #[test]
     fn regression_193_same_message_id_isolated_by_account_and_chat() {
         let first = document_scope_key("account-a", "chat-a", "message-1");
         assert_ne!(
@@ -2368,82 +2358,5 @@ mod document_scope_tests {
             first,
             document_scope_key("account-a", "chat-a", "message-1")
         );
-    }
-
-    #[test]
-    fn regression_193_delayed_old_account_download_is_not_handed_off_or_recorded() {
-        futures_lite::future::block_on(async {
-            let expected_generation = 4_u64;
-            let expected_account = "account-a";
-            let scope = document_scope_key(expected_account, "chat-a", "message-1");
-            let current_generation = std::future::poll_fn(|_| {
-                std::task::Poll::Ready(expected_generation.wrapping_add(1))
-            })
-            .await;
-            let current_account = expected_account;
-            let mut handed_off = false;
-            let mut saved_documents = std::collections::HashMap::new();
-
-            // The delayed completion crosses an async boundary after logout
-            // invalidates the generation; identity remains unchanged.
-            let completion = handoff_if_current(
-                current_generation,
-                current_account,
-                expected_generation,
-                expected_account,
-                async {
-                    handed_off = true;
-                    std::path::PathBuf::from("old-session.pdf")
-                },
-            )
-            .await;
-            if let Some(path) = completion {
-                saved_documents.insert(scope.clone(), path);
-            }
-
-            assert!(!handed_off);
-            assert!(!saved_documents.contains_key(&scope));
-            // Account switching without a generation change must also fail.
-            let switched_account = handoff_if_current(4, "account-b", 4, "account-a", async {
-                panic!("stale account must not reach platform handoff");
-            })
-            .await;
-            assert!(switched_account.is_none());
-
-            // The daemon can publish Connected before account metadata. Let
-            // that same session's initial identity hydrate without dropping
-            // its download; saved paths are keyed under the current identity.
-            let hydrated_account = handoff_if_current(4, "account-a", 4, "|", async {
-                std::path::PathBuf::from("hydrated-session.pdf")
-            })
-            .await;
-            assert_eq!(
-                hydrated_account,
-                Some(std::path::PathBuf::from("hydrated-session.pdf"))
-            );
-        });
-    }
-
-    #[test]
-    fn regression_193_current_session_download_is_handed_off_and_recorded() {
-        futures_lite::future::block_on(async {
-            let scope = document_scope_key("account-a", "chat-a", "message-1");
-            let mut handed_off = false;
-            let mut saved_documents = std::collections::HashMap::new();
-            let completion = handoff_if_current(4, "account-a", 4, "account-a", async {
-                handed_off = true;
-                std::path::PathBuf::from("document.pdf")
-            })
-            .await;
-            if let Some(path) = completion {
-                saved_documents.insert(scope.clone(), path);
-            }
-
-            assert!(handed_off);
-            assert_eq!(
-                saved_documents.get(&scope),
-                Some(&std::path::PathBuf::from("document.pdf"))
-            );
-        });
     }
 }
