@@ -57,7 +57,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::{debug, warn};
@@ -69,7 +69,8 @@ use whatsapp_rust::wacore::voip::rtp::{
     RTP_PAYLOAD_TYPE_H264, is_whatsapp_opus_rtp_payload, parse_whatsapp_media_frame_info,
 };
 use whatsapp_rust::wacore::voip::transport::{
-    RelayDisconnectReason, RelayTransport, RelayTransportEvent, RelayTransportFactory,
+    RelayDisconnectReason, RelayResult, RelayTransport, RelayTransportError, RelayTransportEvent,
+    RelayTransportFactory,
 };
 
 use super::synthetic_answer;
@@ -131,9 +132,11 @@ impl whatsapp_rust::wacore::voip::RelayTransportProvider for BrowserRelay {
     async fn factory(
         &self,
         relay: &RelayEndpointParams,
-    ) -> Result<std::sync::Arc<dyn RelayTransportFactory>> {
+    ) -> RelayResult<std::sync::Arc<dyn RelayTransportFactory>> {
         if !has_peer_connection() {
-            bail!("this browser has no RTCPeerConnection, so it cannot carry a call's media");
+            return Err(RelayTransportError::adapter(std::io::Error::other(
+                "this browser has no RTCPeerConnection, so it cannot carry a call's media",
+            )));
         }
         Ok(std::sync::Arc::new(BrowserRelayFactory {
             params: relay.clone(),
@@ -166,18 +169,20 @@ struct BrowserRelayFactory {
 impl RelayTransportFactory for BrowserRelayFactory {
     async fn connect(
         &self,
-    ) -> Result<(
+    ) -> RelayResult<(
         std::sync::Arc<dyn RelayTransport>,
         async_channel::Receiver<RelayTransportEvent>,
     )> {
         let dial = connect_peer_connection(&self.params);
         match crate::exec::with_timeout(dial, CONNECT_TIMEOUT).await {
-            Some(result) => result,
-            None => Err(anyhow!(
-                "relay connect timed out after {CONNECT_TIMEOUT:?} (DTLS/SCTP did not complete) \
-                 for {}",
-                self.params.addr
-            )),
+            Some(result) => result
+                .map_err(|error| RelayTransportError::from_boxed(error.into_boxed_dyn_error())),
+            None => Err(RelayTransportError::adapter(std::io::Error::other(
+                format!(
+                    "relay connect timed out after {CONNECT_TIMEOUT:?} (DTLS/SCTP did not complete) for {}",
+                    self.params.addr
+                ),
+            ))),
         }
     }
 }
@@ -749,7 +754,7 @@ impl BrowserRelayChannel {
 
 #[async_trait(?Send)]
 impl RelayTransport for BrowserRelayChannel {
-    async fn send(&self, data: Bytes) -> Result<()> {
+    async fn send(&self, data: Bytes) -> RelayResult<()> {
         // `send` copies into the channel's own buffer and returns: it is not
         // backpressure, and a channel configured
         // `maxRetransmits: 0` still queues locally when SCTP cannot get the
@@ -815,10 +820,9 @@ impl RelayTransport for BrowserRelayChannel {
                 _ => 4,
             };
             self.note_send(&data, buffered, SendOutcome::NotOpen(index));
-            return Err(anyhow!(
-                "the relay channel is not open ({:?}); this packet was not sent",
-                state
-            ));
+            return Err(RelayTransportError::adapter(std::io::Error::other(
+                format!("the relay channel is not open ({state:?}); this packet was not sent"),
+            )));
         }
         // Copied out of linear memory, not viewed into it — the same rule
         // `net/web.rs` states for the socket, and for the same reason. This
@@ -845,7 +849,12 @@ impl RelayTransport for BrowserRelayChannel {
                     describe(e),
                 );
             })
-            .map_err(|e| anyhow!("relay channel send failed: {}", describe(&e)))?;
+            .map_err(|e| {
+                RelayTransportError::adapter(std::io::Error::other(format!(
+                    "relay channel send failed: {}",
+                    describe(&e)
+                )))
+            })?;
         if matches!(classify_relay_packet(&data), RelayPacketKind::Rtp) {
             self.inbound.outbound_types.note(&data);
         }

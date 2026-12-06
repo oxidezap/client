@@ -5,7 +5,7 @@
 //! device, or by the LID side of a mapping, has to file against the message
 //! the chat actually holds and against one participant rather than several.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

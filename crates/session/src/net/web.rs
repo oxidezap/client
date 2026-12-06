@@ -28,8 +28,8 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen_futures::JsFuture;
 use whatsapp_rust::wacore::net::{
-    DisconnectReason, HttpClient, HttpRequest, HttpResponse, Transport, TransportEvent,
-    TransportFactory,
+    DisconnectReason, HttpClient, HttpError, HttpRequest, HttpResponse, Transport, TransportError,
+    TransportEvent, TransportFactory,
 };
 use whatsapp_rust::wacore::runtime::{AbortHandle, Runtime};
 
@@ -142,50 +142,57 @@ pub struct BrowserHttpClient;
 
 #[async_trait(?Send)]
 impl HttpClient for BrowserHttpClient {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse> {
-        let window = web_sys::window().ok_or_else(|| anyhow!("no window to fetch from"))?;
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let result: anyhow::Result<HttpResponse> = async {
+            let window = web_sys::window().ok_or_else(|| anyhow!("no window to fetch from"))?;
 
-        let options = web_sys::RequestInit::new();
-        options.set_method(&request.method);
-        if let Some(body) = &request.body {
-            // Copied into a JS array: handing `fetch` a view over wasm memory
-            // would let a later allocation move the bytes out from under it.
-            let bytes = js_sys::Uint8Array::from(body.as_ref());
-            options.set_body(&bytes);
-        }
+            let options = web_sys::RequestInit::new();
+            options.set_method(&request.method);
+            options.set_redirect(web_sys::RequestRedirect::Error);
+            if let Some(body) = &request.body {
+                // Copied into a JS array: handing `fetch` a view over wasm memory
+                // would let a later allocation move the bytes out from under it.
+                let bytes = js_sys::Uint8Array::from(body.as_ref());
+                options.set_body(&bytes);
+            }
 
-        let headers = web_sys::Headers::new()
-            .map_err(|e| anyhow!("the browser refused a header set: {e:?}"))?;
-        for (name, value) in &request.headers {
-            headers
-                .append(name, value)
-                .map_err(|e| anyhow!("the browser refused the header {name}: {e:?}"))?;
-        }
-        options.set_headers(&headers);
+            let headers = web_sys::Headers::new()
+                .map_err(|e| anyhow!("the browser refused a header set: {e:?}"))?;
+            for (name, value) in &request.headers {
+                headers
+                    .append(name, value)
+                    .map_err(|e| anyhow!("the browser refused the header {name}: {e:?}"))?;
+            }
+            options.set_headers(&headers);
 
-        let response = JsFuture::from(window.fetch_with_str_and_init(&request.url, &options))
+            let response = JsFuture::from(window.fetch_with_str_and_init(&request.url, &options))
+                .await
+                .map_err(|e| anyhow!("could not reach {}: {e:?}", request.url))?
+                .dyn_into::<web_sys::Response>()
+                .map_err(|_| {
+                    anyhow!("the browser answered with something that is not a response")
+                })?;
+
+            // The status is read rather than turned into an error, because the
+            // library reads it: a 401 or 403 means a stale media-auth token and a
+            // 404 or 410 an expired URL, and both need a different retry from a
+            // host-level failure. A client that hides them behind one error makes
+            // every one of those retries repeat the same dead token.
+            let status_code = response.status();
+
+            let buffer = JsFuture::from(
+                response
+                    .array_buffer()
+                    .map_err(|e| anyhow!("no body to read: {e:?}"))?,
+            )
             .await
-            .map_err(|e| anyhow!("could not reach {}: {e:?}", request.url))?
-            .dyn_into::<web_sys::Response>()
-            .map_err(|_| anyhow!("the browser answered with something that is not a response"))?;
+            .map_err(|e| anyhow!("could not read the body: {e:?}"))?;
+            let body = js_sys::Uint8Array::new(&buffer).to_vec();
 
-        // The status is read rather than turned into an error, because the
-        // library reads it: a 401 or 403 means a stale media-auth token and a
-        // 404 or 410 an expired URL, and both need a different retry from a
-        // host-level failure. A client that hides them behind one error makes
-        // every one of those retries repeat the same dead token.
-        let status_code = response.status();
-
-        let buffer = JsFuture::from(
-            response
-                .array_buffer()
-                .map_err(|e| anyhow!("no body to read: {e:?}"))?,
-        )
-        .await
-        .map_err(|e| anyhow!("could not read the body: {e:?}"))?;
-        let body = js_sys::Uint8Array::new(&buffer).to_vec();
-
-        Ok(HttpResponse::new(status_code, body))
+            Ok(HttpResponse::new(status_code, body))
+        }
+        .await;
+        result.map_err(|error| HttpError::from_boxed(error.into_boxed_dyn_error()))
     }
 }
 
@@ -217,11 +224,11 @@ enum Outbound {
 
 #[async_trait(?Send)]
 impl Transport for BrowserTransport {
-    async fn send(&self, data: Bytes) -> Result<(), anyhow::Error> {
+    async fn send(&self, data: Bytes) -> Result<(), TransportError> {
         self.outbound
             .send(Outbound::Send(data))
             .await
-            .map_err(|_| anyhow!("the socket to WhatsApp is closed"))
+            .map_err(|_| anyhow!("the socket to WhatsApp is closed").into_boxed_dyn_error())
     }
 
     async fn disconnect(&self) {
@@ -263,10 +270,10 @@ impl TransportFactory for BrowserTransportFactory {
             std::sync::Arc<dyn Transport>,
             async_channel::Receiver<TransportEvent>,
         ),
-        anyhow::Error,
+        TransportError,
     > {
         let socket = web_sys::WebSocket::new(&self.url)
-            .map_err(|e| anyhow!("could not open {}: {e:?}", self.url))?;
+            .map_err(|e| anyhow!("could not open {}: {e:?}", self.url).into_boxed_dyn_error())?;
         socket.set_binary_type(web_sys::BinaryType::Arraybuffer);
 
         // Unbounded, because the alternative is dropping frames the protocol

@@ -31,7 +31,7 @@ pub(super) struct RangeBound {
 }
 
 pub(super) fn range_bound(
-    range: &buffa::MessageField<wa::sync_action_value::SyncActionMessageRange>,
+    range: &waproto::protobuf::MessageField<wa::sync_action_value::SyncActionMessageRange>,
 ) -> Option<RangeBound> {
     let range = range.as_option()?;
     let ts_secs = range.last_message_timestamp.filter(|&ts| ts > 0)?;

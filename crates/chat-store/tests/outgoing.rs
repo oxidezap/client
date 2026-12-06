@@ -2,7 +2,7 @@
 //! and nack do to its status, its timestamp and its place in the thread —
 //! including an ack that arrives before the row it acknowledges.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -16,12 +16,12 @@ async fn wrapped_and_new_poll_kinds_are_classified_on_outgoing_write() {
     for (id, message) in [
         ("OUT-V4", {
             let mut constructed: wa::Message = Default::default();
-            constructed.poll_creation_message_v4 = buffa::MessageField::some({
+            constructed.poll_creation_message_v4 = waproto::protobuf::MessageField::some({
                 let mut constructed: wa::message::FutureProofMessage = Default::default();
-                constructed.message = buffa::MessageField::some({
+                constructed.message = waproto::protobuf::MessageField::some({
                     let mut constructed: wa::Message = Default::default();
                     constructed.poll_creation_message_v3 =
-                        buffa::MessageField::some(Default::default());
+                        waproto::protobuf::MessageField::some(Default::default());
                     constructed
                 });
                 constructed
@@ -30,12 +30,14 @@ async fn wrapped_and_new_poll_kinds_are_classified_on_outgoing_write() {
         }),
         ("OUT-V5", {
             let mut constructed: wa::Message = Default::default();
-            constructed.poll_creation_message_v5 = buffa::MessageField::some(Default::default());
+            constructed.poll_creation_message_v5 =
+                waproto::protobuf::MessageField::some(Default::default());
             constructed
         }),
         ("OUT-V6", {
             let mut constructed: wa::Message = Default::default();
-            constructed.poll_creation_message_v6 = buffa::MessageField::some(Default::default());
+            constructed.poll_creation_message_v6 =
+                waproto::protobuf::MessageField::some(Default::default());
             constructed
         }),
     ] {
@@ -56,7 +58,8 @@ async fn prepare_repairs_recoverable_unknown_kind_idempotently() {
     let chat = jid(PEER);
     let poll = {
         let mut constructed: wa::Message = Default::default();
-        constructed.poll_creation_message_v5 = buffa::MessageField::some(Default::default());
+        constructed.poll_creation_message_v5 =
+            waproto::protobuf::MessageField::some(Default::default());
         constructed
     };
     chat_store
@@ -892,7 +895,7 @@ async fn a_late_receipt_does_not_revive_a_failed_send() {
 async fn recent_stickers_only_include_own_messages_across_chats() {
     let (_store, chat_store) = test_store().await;
     let mut sticker = wa::Message::default();
-    sticker.sticker_message = buffa::MessageField::some(Default::default());
+    sticker.sticker_message = waproto::protobuf::MessageField::some(Default::default());
     chat_store
         .record_outgoing(&jid(PEER), "OWN-OLDER", &sticker, ts(1_700_000_100))
         .unwrap();

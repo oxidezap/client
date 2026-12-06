@@ -194,7 +194,7 @@ fn split_name(value: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buffa::MessageField;
+    use waproto::protobuf::MessageField;
 
     #[test]
     fn quoted_printable_names_decode_utf8_soft_breaks_and_legacy_charsets() {

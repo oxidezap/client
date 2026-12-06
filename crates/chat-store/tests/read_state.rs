@@ -6,7 +6,7 @@
 //! range predates messages that arrived since — which must not reinflate a
 //! badge nor clear one it does not cover.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

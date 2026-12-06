@@ -493,7 +493,7 @@ impl WhatsAppClient {
             };
             let message = {
                 let mut constructed: wa::Message = Default::default();
-                constructed.location_message = whatsapp_rust::buffa::MessageField::some({
+                constructed.location_message = whatsapp_rust::protobuf::MessageField::some({
                     let mut constructed: wa::message::LocationMessage = Default::default();
                     constructed.degrees_latitude = Some(latitude);
                     constructed.degrees_longitude = Some(longitude);
@@ -558,7 +558,7 @@ impl WhatsAppClient {
             body.text = Some(text.to_owned());
             body.background_argb = Some(0xFF1E_6E4F);
             body.font = Some(wa::message::extended_text_message::FontType::System);
-            message.extended_text_message = whatsapp_rust::buffa::MessageField::some(body);
+            message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(body);
             let result = live
                 .client
                 .status()

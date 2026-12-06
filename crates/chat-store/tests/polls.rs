@@ -1,7 +1,7 @@
 //! The poll-secret fallback: rows compacted before votes existed carry no
 //! secret in their proto, so the vote reads the library's own secret index.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
@@ -18,12 +18,14 @@ async fn poll_pages_continue_past_unsupported_variants() {
     let chat = jid(PEER);
     let supported = {
         let mut constructed: wa::Message = Default::default();
-        constructed.poll_creation_message_v3 = buffa::MessageField::some(Default::default());
+        constructed.poll_creation_message_v3 =
+            waproto::protobuf::MessageField::some(Default::default());
         constructed
     };
     let unsupported = {
         let mut constructed: wa::Message = Default::default();
-        constructed.poll_creation_message_v5 = buffa::MessageField::some(Default::default());
+        constructed.poll_creation_message_v5 =
+            waproto::protobuf::MessageField::some(Default::default());
         constructed
     };
     chat_store

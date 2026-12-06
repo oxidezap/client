@@ -4,7 +4,7 @@
 //! what happens when the amendment and its target arrive in the wrong order:
 //! a revoke before the content it takes back, an edit after it.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

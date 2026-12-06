@@ -198,7 +198,7 @@ fn store_status(status: oxidezap_chat_store::MessageStatus) -> MessageStatus {
 /// and those are exact.
 pub(super) fn quote_context(quoted: &oxidezap_core::QuotedMessage) -> wa::ContextInfo {
     use oxidezap_core::QuotedKind;
-    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::protobuf::MessageField;
 
     let caption = (!quoted.preview.is_empty()).then(|| quoted.preview.clone());
     // The body's *kind*, not a sentence about it. Rebuilding every quote as
@@ -276,7 +276,7 @@ pub(super) fn account_event(client: &Arc<Client>) -> UiEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::protobuf::MessageField;
 
     #[test]
     fn channel_pack_live_projection_and_legacy_reload_agree_and_revocation_erases_it() {
@@ -586,7 +586,7 @@ mod tests {
 #[cfg(test)]
 mod business_tests {
     use super::*;
-    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::protobuf::MessageField;
     #[test]
     fn older_template_rows_without_denormalized_text_reload_from_the_proto() {
         let mut body = wa::message::interactive_message::Body::default();

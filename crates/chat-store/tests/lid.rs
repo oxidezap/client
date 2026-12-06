@@ -6,7 +6,7 @@
 //! message, the newer edit, the earlier instant for a state both sides
 //! recorded, and a withdrawal over the reaction it withdraws.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

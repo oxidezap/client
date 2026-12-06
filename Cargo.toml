@@ -55,7 +55,6 @@ print_stderr = "deny"
 # deliberately avoids.
 anyhow = "1.0.104"
 async-trait = "0.1.92"
-buffa = { version = "0.9.2", default-features = false, features = ["json"] }
 # `wasmbind` reads the clock from the browser's `Date` instead of
 # `SystemTime`, which on `wasm32-unknown-unknown` is the std function that
 # panics with "time not implemented on this platform" — and `Utc::now()` is
@@ -438,8 +437,6 @@ opt-level = "z"
 # this.
 [profile.release.package.waproto]
 opt-level = "z"
-[profile.release.package.buffa]
-opt-level = "z"
 
 # The client above the wire format, for the same reason and one notch less
 # far. `whatsapp-rust` is 2.4 MiB of the daemon's `.text` — the stanza
@@ -641,9 +638,7 @@ opt-level = 3
 # anything in a loop. The desktop keeps them at "3": there the module is paid
 # for once at build time.
 #
-# `waproto` and `buffa` are *not* in this list any more, and that is the
-# change rather than an omission: the desktop sweep now takes them to "z" as
-# well, so naming them here would be repeating it.
+# `waproto` inherits the release profile's "z" setting.
 #
 # The ciphers are deliberately absent too. `aes`, `sha2`, `hmac` and
 # `curve25519-dalek` are separate crates and are left alone — a ratchet step

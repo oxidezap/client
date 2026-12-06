@@ -469,9 +469,9 @@ pub fn business_media(message: &wa::Message) -> Option<BusinessMedia<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buffa::MessageField;
     use wa::message::template_message::hydrated_four_row_template::Title;
     use wa::message::template_message::{Format, HydratedFourRowTemplate};
+    use waproto::protobuf::MessageField;
 
     fn hydrated() -> wa::Message {
         let mut template = HydratedFourRowTemplate::default();
@@ -620,7 +620,7 @@ mod tests {
 #[cfg(test)]
 mod related_tests {
     use super::*;
-    use buffa::MessageField;
+    use waproto::protobuf::MessageField;
 
     #[test]
     fn list_choices_keep_display_text_and_descriptions_without_ids() {

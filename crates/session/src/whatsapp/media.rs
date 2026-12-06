@@ -445,7 +445,7 @@ pub(super) async fn media_now(
 mod tests {
     use super::*;
     use oxidezap_core::MediaType;
-    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::protobuf::MessageField;
 
     #[test]
     fn channel_hq_preview_keeps_its_own_identity_and_original_metadata() {
@@ -862,7 +862,7 @@ mod tests {
 #[cfg(test)]
 mod business_tests {
     use super::*;
-    use whatsapp_rust::buffa::MessageField;
+    use whatsapp_rust::protobuf::MessageField;
     #[test]
     fn interactive_header_thumbnail_is_local_and_has_no_fetch_capability() {
         let mut header = wa::message::interactive_message::Header::default();

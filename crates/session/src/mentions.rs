@@ -326,16 +326,16 @@ fn peel(message: &wa::Message) -> &wa::Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use whatsapp_rust::waproto::buffa;
+    use whatsapp_rust::waproto::protobuf;
     use whatsapp_rust::waproto::whatsapp::message;
 
     fn text_message(text: &str, mentioned: &[&str]) -> wa::Message {
         {
             let mut constructed: wa::Message = Default::default();
-            constructed.extended_text_message = buffa::MessageField::some({
+            constructed.extended_text_message = protobuf::MessageField::some({
                 let mut constructed: message::ExtendedTextMessage = Default::default();
                 constructed.text = Some(text.to_string());
-                constructed.context_info = buffa::MessageField::some({
+                constructed.context_info = protobuf::MessageField::some({
                     let mut constructed: wa::ContextInfo = Default::default();
                     constructed.mentioned_jid = mentioned.iter().map(ToString::to_string).collect();
                     constructed
@@ -398,10 +398,10 @@ mod tests {
     fn a_caption_mention_lists_its_jids() {
         let message = {
             let mut constructed: wa::Message = Default::default();
-            constructed.image_message = buffa::MessageField::some({
+            constructed.image_message = protobuf::MessageField::some({
                 let mut constructed: message::ImageMessage = Default::default();
                 constructed.caption = Some("olha @559900000002".to_string());
-                constructed.context_info = buffa::MessageField::some({
+                constructed.context_info = protobuf::MessageField::some({
                     let mut constructed: wa::ContextInfo = Default::default();
                     constructed.mentioned_jid = vec!["559900000002@s.whatsapp.net".to_string()];
                     constructed
@@ -440,9 +440,9 @@ mod tests {
         let inner = text_message("oi @559900000002", &["559900000002@s.whatsapp.net"]);
         let message = {
             let mut constructed: wa::Message = Default::default();
-            constructed.group_mentioned_message = buffa::MessageField::some({
+            constructed.group_mentioned_message = protobuf::MessageField::some({
                 let mut constructed: message::FutureProofMessage = Default::default();
-                constructed.message = buffa::MessageField::some(inner);
+                constructed.message = protobuf::MessageField::some(inner);
                 constructed
             });
             constructed

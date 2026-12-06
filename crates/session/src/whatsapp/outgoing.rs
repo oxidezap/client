@@ -38,7 +38,7 @@
 
 use log::{debug, info, warn};
 use oxidezap_core::{OutgoingMedia, QuotedMessage};
-use whatsapp_rust::buffa::MessageField;
+use whatsapp_rust::protobuf::MessageField;
 use whatsapp_rust::upload::UploadResponse;
 use whatsapp_rust::wacore::download::MediaType as DownloadMediaType;
 use whatsapp_rust::waproto::whatsapp as wa;

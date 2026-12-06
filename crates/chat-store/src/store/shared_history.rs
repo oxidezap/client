@@ -410,8 +410,9 @@ fn preflight(mut bytes: &[u8]) -> std::result::Result<(), String> {
         if fields > MAX_MESSAGES {
             return Err("record count limit".into());
         }
-        let tag = buffa::encoding::Tag::decode(&mut bytes).map_err(|e| e.to_string())?;
-        buffa::encoding::skip_field(tag, &mut bytes).map_err(|e| e.to_string())?;
+        let tag =
+            waproto::protobuf::encoding::Tag::decode(&mut bytes).map_err(|e| e.to_string())?;
+        waproto::protobuf::encoding::skip_field(tag, &mut bytes).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
