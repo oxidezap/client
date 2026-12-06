@@ -218,8 +218,8 @@ async fn drain_pending(
 }
 
 /// Bounded retries of rolled-back transactions. A post-commit failure never
-/// replays the SQL. The queue holds each payload and its admission permit until
-/// commit, so retention cannot grow beyond the write admission budget.
+/// replays the SQL. Queued writes retain their admission permits until commit.
+/// App-state events can also wait here because the SDK cannot replay them.
 async fn attempt_batch(
     db: &SharedSqlite,
     device_id: i32,

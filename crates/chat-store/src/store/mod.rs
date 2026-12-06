@@ -87,6 +87,19 @@ struct WriterSender {
 }
 
 impl WriterSender {
+    fn send_app_state(&self, event: Arc<Event>) -> std::result::Result<(), &'static str> {
+        // The SDK dispatches an entire app-state page synchronously after
+        // advancing its cursor. Stage it in the writer's FIFO without using
+        // the permits reserved for other writes.
+        self.tx
+            .send(QueuedWrite {
+                message: WriterMsg::Event(event),
+                write_loss: false,
+                _permit: None,
+            })
+            .map_err(|_| "writer stopped")
+    }
+
     fn send(&self, message: WriterMsg) -> std::result::Result<(), &'static str> {
         let permit = match Arc::clone(&self.capacity).try_acquire_owned() {
             Ok(permit) => Some(permit),
@@ -341,9 +354,20 @@ impl EventHandler for ChatStoreHandler {
         {
             return;
         }
-        // This synchronous engine callback cannot await admission or return an error.
-        // A rejection is logged and also reported by the next flush/close.
-        if let Err(error) = self.tx.send(WriterMsg::Event(event)) {
+        let admitted = match event.kind() {
+            EventKind::ContactUpdate
+            | EventKind::ContactRemoved
+            | EventKind::PinUpdate
+            | EventKind::MuteUpdate
+            | EventKind::ArchiveUpdate
+            | EventKind::StarUpdate
+            | EventKind::MarkChatAsReadUpdate
+            | EventKind::DeleteChatUpdate
+            | EventKind::ClearChatUpdate
+            | EventKind::DeleteMessageForMeUpdate => self.tx.send_app_state(event),
+            _ => self.tx.send(WriterMsg::Event(event)),
+        };
+        if let Err(error) = admitted {
             log::error!("chat-store: event not accepted: {error}");
         }
     }
