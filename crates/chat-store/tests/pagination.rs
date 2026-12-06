@@ -6,7 +6,7 @@
 //! messages sharing one wire second, where the timestamp alone cannot decide
 //! the order.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

@@ -61,13 +61,15 @@ impl WhatsAppClient {
                 }
                 {
                     let mut constructed: wa::Message = Default::default();
-                    constructed.extended_text_message = whatsapp_rust::buffa::MessageField::some({
-                        let mut constructed: wa::message::ExtendedTextMessage = Default::default();
-                        constructed.text = Some(text.clone());
-                        constructed.context_info =
-                            whatsapp_rust::buffa::MessageField::some(context);
-                        constructed
-                    });
+                    constructed.extended_text_message =
+                        whatsapp_rust::protobuf::MessageField::some({
+                            let mut constructed: wa::message::ExtendedTextMessage =
+                                Default::default();
+                            constructed.text = Some(text.clone());
+                            constructed.context_info =
+                                whatsapp_rust::protobuf::MessageField::some(context);
+                            constructed
+                        });
                     constructed
                 }
             } else {
@@ -228,7 +230,7 @@ impl WhatsAppClient {
             };
             let message = {
                 let mut constructed: wa::Message = Default::default();
-                constructed.audio_message = whatsapp_rust::buffa::MessageField::some({
+                constructed.audio_message = whatsapp_rust::protobuf::MessageField::some({
                     let mut constructed: wa::message::AudioMessage = Default::default();
                     constructed.url = Some(upload.url);
                     constructed.direct_path = Some(upload.direct_path);
@@ -302,7 +304,7 @@ impl WhatsAppClient {
             };
             let message = {
                 let mut constructed: wa::Message = Default::default();
-                constructed.sticker_message = whatsapp_rust::buffa::MessageField::some({
+                constructed.sticker_message = whatsapp_rust::protobuf::MessageField::some({
                     let mut constructed: wa::message::StickerMessage = Default::default();
                     constructed.url = Some(upload.url);
                     constructed.direct_path = Some(upload.direct_path);

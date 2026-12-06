@@ -62,7 +62,7 @@ fn historical(id: &str, author: Option<&str>, from_me: bool, time: i64) -> wa::W
     }
 }
 fn compressed(messages: Vec<wa::WebMessageInfo>) -> Vec<u8> {
-    use buffa::Message;
+    use waproto::protobuf::Message;
     let history = {
         let mut fixture: wa::GroupHistory = Default::default();
         fixture.messages = messages;

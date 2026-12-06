@@ -12,6 +12,7 @@ repository.workspace = true
 test-support = ["whatsapp-rust/test-support"]
 
 [dependencies]
+anyhow = { workspace = true }
 # `buffer_unordered`, for resolving a status audience a few lookups at a time.
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 base64 = "0.22.1"
@@ -109,7 +110,6 @@ whatsapp-rust-sqlite-storage = { workspace = true, default-features = false }
 # The browser, bound from Rust: the WebSocket, `fetch` and `setTimeout` that
 # stand in for the transport, the HTTP client and the runtime the defaults
 # would have supplied.
-anyhow = { workspace = true }
 bytes = "1.12.1"
 futures-channel = "0.3.34"
 # `or`, for racing a future against its own cancellation.
@@ -130,6 +130,7 @@ web-sys = { version = "0.3.106", features = [
     "Navigator",
     "Request",
     "RequestInit",
+    "RequestRedirect",
     "Response",
     # The relay media channel: an `RTCPeerConnection` is the DTLS, SCTP and
     # DataChannel stack the native transport builds by hand, and the only one a
@@ -166,7 +167,6 @@ wasm-bindgen-test = "0.3.79"
 # runs on the host, where `cargo test` already is. Only the test needs these
 # here; the page's build gets them from the wasm section above.
 [dev-dependencies]
-anyhow = { workspace = true }
 diesel = { workspace = true }
 futures-channel = "0.3.34"
 futures-lite = "2.6.1"

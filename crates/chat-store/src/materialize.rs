@@ -355,7 +355,7 @@ fn has_any_content(base: &wa::Message) -> bool {
     probe.fast_ratchet_key_sender_key_distribution_message = Default::default();
     probe.message_context_info = Default::default();
     // Encoded emptiness, not PartialEq: presence of an empty submessage still
-    // costs wire bytes, while buffa's equality folds it into "absent".
+    // costs wire bytes, while protobuf's equality folds it into "absent".
     waproto::codec::message_encoded_len(&probe) > 0
 }
 
@@ -373,8 +373,8 @@ pub fn is_control_only(msg: &wa::Message) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buffa::MessageField;
     use wacore::proto_helpers::MessageBuilderExt;
+    use waproto::protobuf::MessageField;
 
     fn key_for(id: &str) -> MessageField<wa::MessageKey> {
         MessageField::some({

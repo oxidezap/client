@@ -4,7 +4,7 @@
 //! index: a default-features run compiles this file to nothing rather than
 //! silently passing.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 // Gated with the tests themselves: without the feature this file is empty,

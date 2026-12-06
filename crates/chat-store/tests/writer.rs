@@ -4,7 +4,7 @@
 //! The queue is ordered on purpose, so these are about the boundary of a
 //! batch rather than about what any single write materializes.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

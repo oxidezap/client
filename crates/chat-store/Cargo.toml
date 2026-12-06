@@ -19,7 +19,6 @@ default = []
 search = []
 
 [dependencies]
-buffa = { workspace = true }
 # Selective proto compression (zlib-rs backend: pure Rust, same code on wasm).
 flate2 = { workspace = true }
 # `now` implies `std` and skips the local-timezone backends; only `Utc` is used.

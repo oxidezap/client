@@ -23,10 +23,10 @@ impl InboundDurabilityHook for ChatStoreDurabilityHook {
         &self,
         _client: Arc<Client>,
         batch: &[InboundMessage],
-    ) -> whatsapp_rust::anyhow::Result<()> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.chat_store
             .commit_inbound_batch(batch)
             .await
-            .map_err(|error| whatsapp_rust::anyhow::Error::msg(error.to_string()))
+            .map_err(|error| error.into())
     }
 }

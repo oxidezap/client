@@ -42,7 +42,7 @@ pub(crate) fn install(client: &std::sync::Arc<whatsapp_rust::Client>) {
 /// not. The same reason `net::abort_requested` lives where it does.
 #[cfg(any(target_family = "wasm", test))]
 mod sdp {
-    use whatsapp_rust::anyhow::{Result, bail};
+    use anyhow::{Result, bail};
     use whatsapp_rust::voip::RelayEndpointParams;
 
     /// The SHA-256 fingerprint of the certificate a WhatsApp relay presents,

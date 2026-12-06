@@ -13,7 +13,7 @@ use whatsapp_rust::{
         download::MediaType,
         types::events::{Event, EventHandler, EventInterest, EventKind},
     },
-    waproto::{buffa::MessageField, whatsapp as wa},
+    waproto::{protobuf::MessageField, whatsapp as wa},
 };
 
 use whatsapp_rust::wacore_binary::JidExt as _;

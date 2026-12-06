@@ -1,7 +1,7 @@
 //! Bulk arrivals: a history sync payload, a batch a hook has already
 //! committed, and what hydrating a large history costs.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

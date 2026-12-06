@@ -215,7 +215,7 @@ mod tests {
         let mut audio = wa::message::AudioMessage::default();
         audio.ptt = Some(ptt);
         let mut proto = wa::Message::default();
-        proto.audio_message = whatsapp_rust::buffa::MessageField::some(audio);
+        proto.audio_message = whatsapp_rust::protobuf::MessageField::some(audio);
         let info = MessageInfo {
             source: MessageSource {
                 chat: chat.clone(),
@@ -377,8 +377,8 @@ mod tests {
         audio.view_once = None;
         let mut context = wa::ContextInfo::default();
         context.forwarded_newsletter_message_info =
-            whatsapp_rust::buffa::MessageField::some(Default::default());
-        audio.context_info = whatsapp_rust::buffa::MessageField::some(context);
+            whatsapp_rust::protobuf::MessageField::some(Default::default());
+        audio.context_info = whatsapp_rust::protobuf::MessageField::some(context);
         message.message = Some(proto);
         assert!(eligible(&message));
         message.from_me = true;
@@ -424,7 +424,8 @@ mod wire_tests {
     use whatsapp_rust::client::NodeFilter;
     use whatsapp_rust::store::persistence_manager::PersistenceManager;
     use whatsapp_rust::wacore::net::{
-        HttpClient, HttpRequest, HttpResponse, Transport, TransportEvent, TransportFactory,
+        HttpClient, HttpError, HttpRequest, HttpResponse, Transport, TransportError,
+        TransportEvent, TransportFactory,
     };
 
     struct NoNetwork;
@@ -432,13 +433,14 @@ mod wire_tests {
     impl TransportFactory for NoNetwork {
         async fn create_transport(
             &self,
-        ) -> anyhow::Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>)> {
+        ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), TransportError>
+        {
             panic!("a played receipt probe must never connect")
         }
     }
     #[async_trait::async_trait]
     impl HttpClient for NoNetwork {
-        async fn execute(&self, _: HttpRequest) -> anyhow::Result<HttpResponse> {
+        async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
             panic!("a played receipt probe must never use HTTP")
         }
     }

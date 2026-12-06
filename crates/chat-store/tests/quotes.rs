@@ -7,7 +7,7 @@
 //! (what is actually on disk) separately from the read model (what the UI
 //! sees), because the whole point is that the two differ.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

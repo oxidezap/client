@@ -17,7 +17,6 @@
 
 pub use std::sync::Arc;
 
-pub use buffa::MessageField;
 pub use chrono::{DateTime, Datelike, TimeZone, Utc};
 pub use diesel::RunQueryDsl;
 pub use oxidezap_chat_store::{
@@ -31,6 +30,7 @@ pub use wacore::types::events::{
 pub use wacore::types::message::{MessageInfo, MessageSource};
 pub use wacore::types::presence::ReceiptType;
 pub use wacore_binary::Jid;
+pub use waproto::protobuf::MessageField;
 pub use waproto::whatsapp as wa;
 pub use whatsapp_rust_sqlite_storage::SqliteStore;
 
@@ -127,12 +127,12 @@ pub async fn feed(chat_store: &ChatStore, events: impl IntoIterator<Item = Event
 }
 
 // The pinned waproto codec only centralizes `Message` encoding; history sync
-// fixtures have no corresponding helper and must use buffa's encoder directly.
+// fixtures have no corresponding helper and must use protobuf's encoder directly.
 #[allow(clippy::disallowed_methods)]
 pub fn history_sync_event(history: wa::HistorySync) -> Event {
-    use buffa::Message as _;
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
+    use waproto::protobuf::Message as _;
 
     let raw = history.encode_to_vec();
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());

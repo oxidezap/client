@@ -65,7 +65,7 @@ pub fn message_fallback(kind: &MessageKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buffa::MessageField;
+    use waproto::protobuf::MessageField;
 
     #[test]
     fn pack_metadata_is_bounded_and_does_not_expose_archive_names_or_ids() {

@@ -1,7 +1,7 @@
 //! Reactions: adding, replacing and withdrawing one, from the peer and from
 //! this client, and which of two racing writes about the same emoji wins.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

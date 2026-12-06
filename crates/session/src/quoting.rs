@@ -124,24 +124,24 @@ mod tests {
     use super::*;
     // Re-exported by waproto because its types permeate the generated API;
     // depending on it directly would mean version-matching that crate exactly.
-    use whatsapp_rust::waproto::buffa;
+    use whatsapp_rust::waproto::protobuf;
     use whatsapp_rust::waproto::whatsapp::message;
 
     fn text_reply(context: wa::ContextInfo) -> wa::Message {
         {
             let mut constructed: wa::Message = Default::default();
-            constructed.extended_text_message = buffa::MessageField::some({
+            constructed.extended_text_message = protobuf::MessageField::some({
                 let mut constructed: message::ExtendedTextMessage = Default::default();
                 constructed.text = Some("e o áudio?".to_string());
-                constructed.context_info = buffa::MessageField::some(context);
+                constructed.context_info = protobuf::MessageField::some(context);
                 constructed
             });
             constructed
         }
     }
 
-    fn quoted_text(text: &str) -> buffa::MessageField<wa::Message> {
-        buffa::MessageField::some({
+    fn quoted_text(text: &str) -> protobuf::MessageField<wa::Message> {
+        protobuf::MessageField::some({
             let mut constructed: wa::Message = Default::default();
             constructed.conversation = Some(text.to_string());
             constructed
@@ -192,9 +192,9 @@ mod tests {
     fn reads_a_reply_sent_as_a_video_note() {
         let message = {
             let mut constructed: wa::Message = Default::default();
-            constructed.ptv_message = buffa::MessageField::some({
+            constructed.ptv_message = protobuf::MessageField::some({
                 let mut constructed: message::VideoMessage = Default::default();
-                constructed.context_info = buffa::MessageField::some({
+                constructed.context_info = protobuf::MessageField::some({
                     let mut constructed: wa::ContextInfo = Default::default();
                     constructed.stanza_id = Some("ORIGINAL".to_string());
                     constructed.participant = Some("a@s.whatsapp.net".to_string());
@@ -233,10 +233,10 @@ mod tests {
             let mut constructed: wa::ContextInfo = Default::default();
             constructed.stanza_id = Some("ORIGINAL".to_string());
             constructed.participant = Some("a@s.whatsapp.net".to_string());
-            constructed.quoted_message = buffa::MessageField::some({
+            constructed.quoted_message = protobuf::MessageField::some({
                 let mut constructed: wa::Message = Default::default();
                 constructed.image_message =
-                    buffa::MessageField::some(message::ImageMessage::default());
+                    protobuf::MessageField::some(message::ImageMessage::default());
                 constructed
             });
             constructed

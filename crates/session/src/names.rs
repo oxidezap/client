@@ -27,12 +27,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use anyhow::Result;
 use log::warn;
 use oxidezap_chat_store::ChatStore;
 use oxidezap_core::fallback_chat_name;
-// The library's own error type, named through the library: `anyhow` is a
-// direct dependency of this crate on the browser target only.
-use whatsapp_rust::anyhow::Result;
 use whatsapp_rust::client::Client;
 use whatsapp_rust::lid_pn_cache::LidPnEntry;
 use whatsapp_rust::wacore_binary::jid::{Jid, JidExt};
@@ -57,11 +55,8 @@ pub(crate) trait LidPnSource {
 }
 
 impl LidPnSource for Client {
-    fn lid_pn_entry(
-        &self,
-        jid: &Jid,
-    ) -> impl Future<Output = Result<Option<LidPnEntry>>> + MaybeSend {
-        self.get_lid_pn_entry(jid)
+    async fn lid_pn_entry(&self, jid: &Jid) -> Result<Option<LidPnEntry>> {
+        self.get_lid_pn_entry(jid).await.map_err(Into::into)
     }
 }
 
@@ -569,9 +564,7 @@ mod tests {
         ) -> impl Future<Output = Result<Option<LidPnEntry>>> + MaybeSend {
             self.reads.fetch_add(1, Ordering::Relaxed);
             let answer = if self.failing.load(Ordering::Relaxed) {
-                Err(whatsapp_rust::anyhow::Error::msg(
-                    "the mapping store is busy",
-                ))
+                Err(anyhow::Error::msg("the mapping store is busy"))
             } else {
                 Ok(self.entry.clone())
             };

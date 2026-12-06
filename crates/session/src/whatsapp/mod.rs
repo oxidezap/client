@@ -2710,12 +2710,14 @@ impl WhatsAppClient {
                     Some(quoted) => {
                         let mut constructed: wa::Message = Default::default();
                         constructed.extended_text_message =
-                            whatsapp_rust::buffa::MessageField::some({
+                            whatsapp_rust::protobuf::MessageField::some({
                                 let mut constructed: wa::message::ExtendedTextMessage =
                                     Default::default();
                                 constructed.text = Some(content.clone());
                                 constructed.context_info =
-                                    whatsapp_rust::buffa::MessageField::some(quote_context(quoted));
+                                    whatsapp_rust::protobuf::MessageField::some(quote_context(
+                                        quoted,
+                                    ));
                                 constructed
                             });
                         constructed
@@ -2896,10 +2898,10 @@ impl WhatsAppClient {
                 let message = match &quoted {
                     Some(quoted) => {
                         let mut constructed: wa::Message = Default::default();
-                        constructed.audio_message = whatsapp_rust::buffa::MessageField::some({
+                        constructed.audio_message = whatsapp_rust::protobuf::MessageField::some({
                             let mut constructed: wa::message::AudioMessage = audio_message;
                             constructed.context_info =
-                                whatsapp_rust::buffa::MessageField::some(quote_context(quoted));
+                                whatsapp_rust::protobuf::MessageField::some(quote_context(quoted));
                             constructed
                         });
                         constructed
@@ -2907,7 +2909,7 @@ impl WhatsAppClient {
                     None => {
                         let mut constructed: wa::Message = Default::default();
                         constructed.audio_message =
-                            whatsapp_rust::buffa::MessageField::some(audio_message);
+                            whatsapp_rust::protobuf::MessageField::some(audio_message);
                         constructed
                     }
                 };

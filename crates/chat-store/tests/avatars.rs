@@ -6,7 +6,7 @@
 //! so the process drew initials over bytes it still had. These tests are about
 //! that pointer, and about it never naming bytes that are not there.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;

@@ -4,7 +4,7 @@
 //! and what a row carries instead of a read state is whether the reader has
 //! watched it — a mark that survives a reopen and never regresses.
 
-// Tests exercise the raw buffa API.
+// Tests exercise the raw protobuf API.
 #![allow(clippy::disallowed_methods)]
 
 mod common;
