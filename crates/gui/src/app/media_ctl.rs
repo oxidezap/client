@@ -1063,7 +1063,7 @@ impl WhatsAppApp {
             warn!("Cannot download document: client is unavailable");
             return;
         };
-        let Some(scope) = self.pending_document_scope(&message_id) else {
+        let Some(scope) = self.document_scope(&message_id) else {
             return;
         };
         if !self.document_downloads_in_flight.insert(scope.clone()) {
@@ -1094,7 +1094,7 @@ impl WhatsAppApp {
                 warn!("Document {message_id}: {error}");
             }
             let _ = entity.update(cx, |app, cx| {
-                app.finish_document_download(&scope, &account, result, cx);
+                app.finish_document_download(scope, &account, result, cx);
             });
         })
         .detach();
@@ -1102,7 +1102,7 @@ impl WhatsAppApp {
 
     fn finish_document_download(
         &mut self,
-        scope: &(AccountId, String, String),
+        scope: DocumentScope,
         account: &MediaAccount,
         result: Option<Result<DownloadOutcome, String>>,
         cx: &mut Context<Self>,
@@ -1110,26 +1110,23 @@ impl WhatsAppApp {
         if self.document_state_generation != account.generation {
             return;
         }
-        self.document_downloads_in_flight.remove(scope);
+        self.document_downloads_in_flight.remove(&scope);
         if account.is_current(self)
             && let Some(result) = result
         {
             match result {
                 Ok(DownloadOutcome::NativeFile(path)) => {
-                    info!("Document {} saved to {}", scope.2, path.display());
-                    let key = document_scope_key(&self.account_scope(), &scope.1, &scope.2);
-                    self.saved_documents.insert(key, path);
+                    info!("Document {} saved to {}", scope.message_id, path.display());
+                    self.saved_documents.insert(scope, path);
                 }
                 Ok(DownloadOutcome::BrowserDownloadRequested(destination)) => {
-                    info!("Document {} handed to {destination}", scope.2);
+                    info!("Document {} handed to {destination}", scope.message_id);
                 }
                 Err(error) => self.notify_user(error, Tone::Problem, cx),
             }
         }
         cx.notify();
     }
-    /// Identity tuple for a document operation; a message id alone is not
-    /// unique across accounts or conversations.
     fn account_scope(&self) -> String {
         format!(
             "{}|{}",
@@ -1138,25 +1135,17 @@ impl WhatsAppApp {
         )
     }
 
-    fn document_scope(&self, message_id: &str) -> Option<(String, String, String)> {
-        Some(document_scope_key(
-            &self.account_scope(),
-            self.selected_chat.as_deref()?,
-            message_id,
-        ))
-    }
-
-    fn pending_document_scope(&self, message_id: &str) -> Option<(AccountId, String, String)> {
-        Some((
-            self.account_selection.active,
-            self.selected_chat.clone()?,
-            message_id.to_owned(),
-        ))
+    fn document_scope(&self, message_id: &str) -> Option<DocumentScope> {
+        Some(DocumentScope {
+            account: self.account_selection.active,
+            chat: self.selected_chat.clone()?,
+            message_id: message_id.to_owned(),
+        })
     }
 
     /// Whether this document is being saved in the current account/chat.
     pub fn is_document_downloading(&self, message_id: &str) -> bool {
-        self.pending_document_scope(message_id)
+        self.document_scope(message_id)
             .is_some_and(|scope| self.document_downloads_in_flight.contains(&scope))
     }
 
@@ -1767,8 +1756,11 @@ impl WhatsAppApp {
     }
 }
 
-fn document_scope_key(account: &str, chat: &str, message_id: &str) -> (String, String, String) {
-    (account.to_owned(), chat.to_owned(), message_id.to_owned())
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct DocumentScope {
+    account: AccountId,
+    chat: String,
+    message_id: String,
 }
 
 struct MediaAccount {
@@ -2083,6 +2075,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn saved_document_path_survives_account_identity_enrichment(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+        });
+        let app = cx.update(|cx| cx.new(WhatsAppApp::new));
+        app.update(cx, |app, cx| {
+            app.selected_chat = Some("10@s.whatsapp.net".into());
+            app.account_jid = Some("1@s.whatsapp.net".into());
+            let account = MediaAccount::capture(app);
+            let scope = app.document_scope("document").unwrap();
+            let path = std::path::PathBuf::from("document (1).pdf");
+            app.finish_document_download(
+                scope.clone(),
+                &account,
+                Some(Ok(DownloadOutcome::NativeFile(path.clone()))),
+                cx,
+            );
+            assert_eq!(app.saved_document_path("document"), Some(path.clone()));
+
+            app.handle_event(
+                UiEvent::AccountUpdated {
+                    name: None,
+                    jid: Some("1@s.whatsapp.net".into()),
+                    lid: Some("2@lid".into()),
+                },
+                cx,
+            );
+
+            assert_eq!(app.saved_document_path("document"), Some(path));
+            app.account_selection.active = AccountId::new(2).unwrap();
+            assert!(app.saved_document_path("document").is_none());
+        });
+    }
+
+    #[gpui::test]
     fn document_pending_slot_survives_account_identity_enrichment(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
@@ -2093,7 +2121,7 @@ mod tests {
             app.selected_chat = Some("10@s.whatsapp.net".into());
             app.account_jid = Some("1@s.whatsapp.net".into());
             let account = MediaAccount::capture(app);
-            let scope = app.pending_document_scope("document").unwrap();
+            let scope = app.document_scope("document").unwrap();
             assert!(app.document_downloads_in_flight.insert(scope.clone()));
 
             app.handle_event(
@@ -2109,15 +2137,15 @@ mod tests {
             assert!(app.is_document_downloading("document"));
             assert!(
                 !app.document_downloads_in_flight
-                    .insert(app.pending_document_scope("document").unwrap())
+                    .insert(app.document_scope("document").unwrap())
             );
-            assert_eq!(app.pending_document_scope("document").unwrap(), scope);
+            assert_eq!(app.document_scope("document").unwrap(), scope);
 
             app.selected_chat = Some("11@s.whatsapp.net".into());
             assert!(!app.is_document_downloading("document"));
             let path = std::path::PathBuf::from("document.pdf");
             app.finish_document_download(
-                &scope,
+                scope.clone(),
                 &account,
                 Some(Ok(DownloadOutcome::NativeFile(path.clone()))),
                 cx,
@@ -2138,7 +2166,7 @@ mod tests {
             assert!(!account.is_current(app));
             assert!(app.document_downloads_in_flight.insert(scope.clone()));
             app.finish_document_download(
-                &scope,
+                scope.clone(),
                 &account,
                 Some(Ok(DownloadOutcome::NativeFile("stale.pdf".into()))),
                 cx,
@@ -2303,7 +2331,7 @@ mod tests {
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, media_account_scope_matches};
+    use super::media_account_scope_matches;
 
     #[test]
     fn image_downloads_and_viewer_saves_allow_identity_enrichment() {
@@ -2341,22 +2369,5 @@ mod document_scope_tests {
             4,
             "1@s.whatsapp.net|"
         ));
-    }
-
-    #[test]
-    fn regression_193_same_message_id_isolated_by_account_and_chat() {
-        let first = document_scope_key("account-a", "chat-a", "message-1");
-        assert_ne!(
-            first,
-            document_scope_key("account-b", "chat-a", "message-1")
-        );
-        assert_ne!(
-            first,
-            document_scope_key("account-a", "chat-b", "message-1")
-        );
-        assert_eq!(
-            first,
-            document_scope_key("account-a", "chat-a", "message-1")
-        );
     }
 }
