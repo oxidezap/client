@@ -1857,15 +1857,28 @@ fn notify_if_download_current(
     });
 }
 
-/// Compare the epoch and known account identity; an unset identity may hydrate within its epoch.
+/// Identity fields can arrive during the same epoch. A known field must still match.
 fn document_state_matches(
     current_generation: u64,
     current_account: &str,
     expected_generation: u64,
     expected_account: &str,
 ) -> bool {
-    current_generation == expected_generation
-        && (current_account == expected_account || expected_account == "|")
+    if current_generation != expected_generation {
+        return false;
+    }
+    if current_account == expected_account {
+        return true;
+    }
+
+    let (Some((current_jid, current_lid)), Some((expected_jid, expected_lid))) = (
+        current_account.split_once('|'),
+        expected_account.split_once('|'),
+    ) else {
+        return false;
+    };
+    (expected_jid.is_empty() || expected_jid == current_jid)
+        && (expected_lid.is_empty() || expected_lid == current_lid)
 }
 
 fn media_save_notice(
@@ -2290,7 +2303,25 @@ mod tests {
 
 #[cfg(test)]
 mod document_scope_tests {
-    use super::{document_scope_key, handoff_if_current};
+    use super::{document_scope_key, document_state_matches, handoff_if_current};
+
+    #[test]
+    fn download_can_finish_after_its_account_identity_is_enriched() {
+        let complete = "1@s.whatsapp.net|2@lid";
+        assert!(document_state_matches(4, complete, 4, "1@s.whatsapp.net|"));
+        assert!(document_state_matches(4, complete, 4, "|2@lid"));
+        assert!(document_state_matches(4, complete, 4, "|"));
+        assert!(!document_state_matches(4, complete, 4, "3@s.whatsapp.net|"));
+        assert!(!document_state_matches(4, complete, 4, "|3@lid"));
+        assert!(!document_state_matches(
+            4,
+            complete,
+            4,
+            "1@s.whatsapp.net|3@lid"
+        ));
+        assert!(!document_state_matches(4, "1@s.whatsapp.net|", 4, complete));
+        assert!(!document_state_matches(5, complete, 4, "1@s.whatsapp.net|"));
+    }
 
     #[test]
     fn regression_193_same_message_id_isolated_by_account_and_chat() {
@@ -2352,7 +2383,7 @@ mod document_scope_tests {
             // The daemon can publish Connected before account metadata. Let
             // that same session's initial identity hydrate without dropping
             // its download; saved paths are keyed under the current identity.
-            let hydrated_account = handoff_if_current(4, "account-a", 4, "|", async {
+            let hydrated_account = handoff_if_current(4, "account-a|", 4, "|", async {
                 std::path::PathBuf::from("hydrated-session.pdf")
             })
             .await;
