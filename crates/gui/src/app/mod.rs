@@ -988,11 +988,9 @@ pub struct WhatsAppApp {
     /// Automatic attempts: false while pending/failed, true after success.
     channel_preview_attempts: std::collections::HashMap<(String, String), bool>,
     image_downloads_in_flight: std::collections::HashSet<String>,
-    /// Native document destinations, scoped to the account, chat and message
-    /// that initiated the save. Browser handoffs never enter this map.
-    saved_documents: HashMap<(String, String, String), std::path::PathBuf>,
-    /// Document saves use the same account/chat/message identity as results.
-    document_downloads_in_flight: std::collections::HashSet<(String, String, String)>,
+    /// Native destinations use the same scope as pending downloads.
+    saved_documents: HashMap<media_ctl::DocumentScope, std::path::PathBuf>,
+    document_downloads_in_flight: std::collections::HashSet<media_ctl::DocumentScope>,
     /// Invalidates detached saves when the active account/session is reset.
     document_state_generation: u64,
     /// What call is happening, where this window draws it, and what it has

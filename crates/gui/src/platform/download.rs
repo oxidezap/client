@@ -17,7 +17,7 @@
 pub enum DownloadOutcome {
     NativeFile(std::path::PathBuf),
     #[cfg_attr(
-        not(target_family = "wasm"),
+        not(any(target_family = "wasm", test)),
         expect(dead_code, reason = "constructed by the browser implementation")
     )]
     BrowserDownloadRequested(String),
