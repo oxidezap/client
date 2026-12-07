@@ -75,7 +75,7 @@ tokio = { workspace = true, features = ["macros", "sync", "time"] }
 oxidezap-wire = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 # The workspace names no defaults, so the host half lists the full set it
-# used to get implicitly: the six upstream defaults plus `voip`.
+# used to get implicitly: the seven upstream defaults plus `voip`.
 whatsapp-rust = { workspace = true, features = [
     "voip",
     "sqlite-storage",
@@ -84,6 +84,11 @@ whatsapp-rust = { workspace = true, features = [
     "ureq-client",
     "tokio-native",
     "signal",
+    # The rustls crypto provider for the Tokio transport and the ureq client,
+    # a default since the library made it a feature. Without it neither
+    # installs one and every connection fails with "No rustls crypto provider
+    # configured" — the nightly built from #349 never got past connecting.
+    "ring",
 ] }
 
 # A MOV is converted in a private temporary directory before being uploaded
