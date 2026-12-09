@@ -195,11 +195,25 @@ impl WhatsAppApp {
                 };
                 self.drafts.insert(jid.clone(), combined);
             }
+            // Before selecting, not after: `select_chat` restores the draft
+            // only into an input that already exists, and a fresh window
+            // started by this very link has none yet. Creating it here is
+            // what lets the restore land; creating it afterwards (as the
+            // ToCompose focus does) would leave the draft stranded in the
+            // map behind a blank composer.
+            self.ensure_input_area(window, cx);
             self.select_chat(jid, ChatOpen::ToCompose, window, cx);
             return;
         }
         self.select_chat(jid, ChatOpen::ToCompose, window, cx);
         if let Some(text) = text {
+            // The composer may be holding an edit of an old message rather
+            // than a draft for a new one: `select_chat` leaves edit mode
+            // only when switching chats, so on a reselect the edit is still
+            // live and appending here would make the next send rewrite that
+            // message. Leaving edit mode first restores the unsent draft
+            // the edit displaced, and the link text appends to that.
+            self.leave_message_edit(window, cx);
             self.ensure_input_area(window, cx);
             if let Some(input_area) = self.input_area.clone() {
                 input_area.update(cx, |view, cx| {
@@ -298,6 +312,95 @@ mod tests {
                 let input = app.input_area.clone().expect("composer exists");
                 input.update(cx, |view, cx| {
                     assert_eq!(view.swap_text("", window, cx), "hi there");
+                });
+            });
+        });
+    }
+
+    /// On a fresh window there is no composer yet when the link that started
+    /// it is acted on. The draft restore inside `select_chat` only runs into
+    /// an existing input, so the input must be created before selecting or
+    /// the link text stays stranded in the drafts map behind a blank
+    /// composer.
+    #[gpui::test]
+    fn launch_text_lands_when_no_composer_exists_yet(cx: &mut gpui::TestAppContext) {
+        let (window, app) = setup(cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let jid = "12025550123@s.whatsapp.net";
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            app.update(cx, |app, cx| {
+                app.set_modal_window(window.window_handle());
+                app.input_area = None;
+                app.chats.push(Arc::new(Chat::new(jid.into())));
+                app.queue_open_chat(intent("12025550123", Some("from the link")));
+                app.retry_pending_open_chat(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert_eq!(app.read(cx).selected_chat.as_deref(), Some(jid));
+        });
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let input = app.input_area.clone().expect("composer exists");
+                input.update(cx, |view, cx| {
+                    assert_eq!(view.swap_text("", window, cx), "from the link");
+                });
+            });
+        });
+    }
+
+    /// A link for the chat being read, while its composer holds an edit of an
+    /// old message, must not append to that edit: send would rewrite the old
+    /// message. The edit is left first, restoring the draft it displaced, and
+    /// the link text lands after that draft as an ordinary new message.
+    #[gpui::test]
+    fn link_text_never_appends_to_an_active_edit(cx: &mut gpui::TestAppContext) {
+        let (window, app) = setup(cx);
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+        let jid = "12025550123@s.whatsapp.net";
+
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            app.update(cx, |app, cx| {
+                app.set_modal_window(window.window_handle());
+                app.chats.push(Arc::new(Chat::new(jid.into())));
+                app.selected_chat = Some(jid.into());
+                app.ensure_input_area(window, cx);
+                let input = app.input_area.clone().expect("composer exists");
+                input.update(cx, |view, cx| {
+                    view.swap_text("edited old message", window, cx);
+                });
+                app.edit_draft = Some(crate::app::editing::EditDraft {
+                    jid: jid.into(),
+                    id: "m1".into(),
+                    revision: 1,
+                    previous_text: "unsent draft".into(),
+                });
+                app.queue_open_chat(intent("12025550123", Some("link line")));
+                app.retry_pending_open_chat(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(
+                app.edit_draft.is_none(),
+                "the edit was left, not appended to"
+            );
+            assert_eq!(app.selected_chat.as_deref(), Some(jid));
+        });
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                let input = app.input_area.clone().expect("composer exists");
+                input.update(cx, |view, cx| {
+                    assert_eq!(view.swap_text("", window, cx), "unsent draft\nlink line");
                 });
             });
         });

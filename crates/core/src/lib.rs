@@ -82,8 +82,9 @@ pub use rich_text::{
     plain_text as plain_message_text,
 };
 pub use scheme_link::{
-    CheckedNumber, OpenChatChoice, SendIntent, existing_chat_for_phone, open_chat_choice, pn_jid,
-    send_intent_from_args, send_intent_from_link,
+    CheckedNumber, MAX_PHONE_DIGITS, MIN_PHONE_DIGITS, OpenChatChoice, SendIntent,
+    existing_chat_for_phone, open_chat_choice, pn_jid, send_intent_from_args,
+    send_intent_from_link,
 };
 pub use status::{StatusAuthor, StatusFeed};
 pub use system_notice::{CallOutcome, CallRecord, SystemNotice, format_duration};

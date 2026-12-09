@@ -169,12 +169,23 @@ fn hex(byte: u8) -> Option<u8> {
     }
 }
 
+/// The fewest digits a click-to-chat number may carry.
+///
+/// One bound for every side that accepts an international number: the link
+/// parser here, `format_phone_jid`, and the session's registration lookup
+/// all hold a PN address to the same 7-to-15 digit shape, so a number one
+/// side accepts never fails at another for its length alone.
+pub const MIN_PHONE_DIGITS: usize = 7;
+
+/// The most digits a click-to-chat number may carry. See [`MIN_PHONE_DIGITS`].
+pub const MAX_PHONE_DIGITS: usize = 15;
+
 /// Digits only, or nothing: separators a human wrote (`+55 11 …`, dashes,
 /// parentheses) come out, letters refuse the whole number rather than being
 /// silently dropped out of it. The bounds are the ones `format_phone_jid`
-/// already holds a PN JID to — 7 to 15 digits, never a leading zero — which
-/// is the difference between an international number and a national one
-/// missing its trunk prefix.
+/// already holds a PN JID to — never a leading zero, which is the difference
+/// between an international number and a national one missing its trunk
+/// prefix.
 fn normalize_phone(raw: &str) -> Option<String> {
     let mut digits = String::new();
     let mut saw_plus = false;
@@ -186,7 +197,7 @@ fn normalize_phone(raw: &str) -> Option<String> {
             _ => return None,
         }
     }
-    if !(7..=15).contains(&digits.len()) || digits.starts_with('0') {
+    if !(MIN_PHONE_DIGITS..=MAX_PHONE_DIGITS).contains(&digits.len()) || digits.starts_with('0') {
         return None;
     }
     Some(digits)
@@ -210,12 +221,15 @@ fn is_phone_address(jid: &str, phone: &str) -> bool {
 
 /// The chat this window already holds for `phone`, if it holds one.
 ///
-/// Keyed by JID alone — the window's own rule — plus the two places a
-/// phone-number chat can hide behind a LID key: a sender address in its
-/// history and a participant key. An empty LID chat with neither matches
-/// nothing, which is the window's existing blind spot for LID-keyed rows
-/// rather than one this link introduces; the lookup that follows still
-/// answers with a PN address the history load merges by JID.
+/// The exact PN address first, over every chat. Only then the two places a
+/// private phone-number chat can hide behind a LID key — a sender address in
+/// its history and a participant key — and only in a private LID chat: in a
+/// group, a channel or the status broadcast a matching sender names somebody
+/// in the room, not the conversation with that person, and opening the room
+/// would put the link's text in front of all of them. An empty LID chat with
+/// neither matches nothing, which is the window's existing blind spot for
+/// LID-keyed rows rather than one this link introduces; the lookup that
+/// follows still answers with a PN address the history load merges by JID.
 #[must_use]
 pub fn existing_chat_for_phone<C: std::borrow::Borrow<Chat>>(
     chats: &[C],
@@ -231,10 +245,16 @@ pub fn existing_chat_for_phone<C: std::borrow::Borrow<Chat>>(
                 .keys()
                 .any(|sender| is_phone_address(sender, phone))
     };
+    let is_private_lid = |jid: &str| jid.parse::<Jid>().is_ok_and(|parsed| parsed.is_lid());
+    let chats: Vec<&Chat> = chats.iter().map(std::borrow::Borrow::borrow).collect();
     chats
         .iter()
-        .map(std::borrow::Borrow::borrow)
-        .find(|chat| chat.jid == pn || has_sender(chat))
+        .find(|chat| chat.jid == pn)
+        .or_else(|| {
+            chats
+                .iter()
+                .find(|chat| is_private_lid(&chat.jid) && has_sender(chat))
+        })
         .map(|chat| chat.jid.clone())
 }
 
@@ -418,6 +438,18 @@ mod tests {
         }
     }
 
+    /// Seven digits is the floor every side shares: the registration lookup
+    /// asks about the same shape, so the shortest accepted number must not
+    /// fail there for its length (pinned on the session side too).
+    #[test]
+    fn a_seven_digit_number_parses() {
+        assert_eq!(
+            send_intent_from_link("whatsapp://send?phone=1234567&text=hi"),
+            Some(intent("1234567", Some("hi")))
+        );
+        assert_eq!(send_intent_from_link("whatsapp://send?phone=123456"), None);
+    }
+
     #[test]
     fn malformed_links_do_not_parse() {
         for link in [
@@ -492,6 +524,32 @@ mod tests {
         assert_eq!(
             open_chat_choice(&chats, "12025550123", None),
             OpenChatChoice::Existing("111000011112222@lid".into())
+        );
+    }
+
+    /// A group the contact has spoken in is not the conversation with them:
+    /// the private chat wins even when the group sits first in the list, and
+    /// the link text must never land in a group composer.
+    #[test]
+    fn a_group_with_the_contact_is_not_their_private_chat() {
+        let group = chat_with_sender("120363000000000001@g.us", "12025550123@s.whatsapp.net");
+        let private = Chat::new("12025550123@s.whatsapp.net".into());
+        let chats = vec![group, private];
+        assert_eq!(
+            open_chat_choice(&chats, "12025550123", None),
+            OpenChatChoice::Existing("12025550123@s.whatsapp.net".into())
+        );
+    }
+
+    #[test]
+    fn a_group_alone_does_not_count_as_an_existing_chat() {
+        let mut group = Chat::new("120363000000000001@g.us".into());
+        group
+            .participants
+            .insert("12025550123@s.whatsapp.net".into(), "Ana".into());
+        assert_eq!(
+            open_chat_choice(&[group], "12025550123", None),
+            OpenChatChoice::NeedsLookup
         );
     }
 
