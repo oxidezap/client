@@ -219,6 +219,53 @@ async fn cancel_retires_the_pending_envelope_and_reveal_cannot_resurrect_it() {
 }
 
 #[tokio::test]
+async fn cancel_retires_an_undecryptable_placeholder_without_resurrecting_it() {
+    let (_store, chat_store) = test_store().await;
+    // The envelope's first delivery fails to decrypt: a counted
+    // undecryptable placeholder with no proto.
+    feed(
+        &chat_store,
+        [Event::UndecryptableMessage(
+            wacore::types::events::UndecryptableMessage::builder()
+                .info(Arc::new(incoming_info(PEER, PEER, "SCHED1", T0)))
+                .is_unavailable(false)
+                .unavailable_type(wacore::types::events::UnavailableType::Unknown)
+                .decrypt_fail_mode(wacore::types::events::DecryptFailMode::Show)
+                .build(),
+        )],
+    )
+    .await;
+    assert_eq!(unread(&chat_store).await, 1);
+
+    feed(
+        &chat_store,
+        [message_event(
+            unschedule("SCHED1"),
+            incoming_info(PEER, PEER, "CANCEL1", T0 + 10),
+        )],
+    )
+    .await;
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked, "cancelled placeholder is tombstoned: {row:?}");
+    assert_eq!(unread(&chat_store).await, 0);
+
+    // Neither a redelivery of the envelope nor its reveal resurrects it.
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked);
+    assert!(row.text.is_none());
+    assert_eq!(unread(&chat_store).await, 0);
+}
+
+#[tokio::test]
 async fn cancel_after_reveal_leaves_the_posted_message_alone() {
     let (_store, chat_store) = test_store().await;
     feed(

@@ -204,21 +204,48 @@ pub(super) fn apply_unschedule(
         sender,
         changes,
     )? {
-        let kind: String = dsl::messages
+        let (kind, proto_is_null, from_me, ts_ms, local_tombstone, shared, parent): (
+            String,
+            bool,
+            bool,
+            i64,
+            bool,
+            bool,
+            Option<String>,
+        ) = dsl::messages
             .filter(dsl::id.eq(target.id))
-            .select(dsl::kind)
+            .select((
+                dsl::kind,
+                dsl::proto.is_null(),
+                dsl::from_me,
+                dsl::timestamp_ms,
+                dsl::local_revoke_placeholder,
+                dsl::received_as_shared_history,
+                dsl::rendition_parent_id,
+            ))
             .first(conn)?;
-        if kind != KIND_SCHEDULED_MESSAGE {
+        // An undecryptable placeholder with no proto is the same sealed
+        // envelope before its first successful decryption: retiring it
+        // here is what stops a later redelivery (and reveal) from
+        // resurrecting a cancelled message.
+        let cancellable = kind == KIND_SCHEDULED_MESSAGE
+            || (kind == crate::materialize::KIND_UNDECRYPTABLE && proto_is_null);
+        if !cancellable {
             return Ok(false);
         }
         let updated = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(target.id))
                 .filter(dsl::revoked.eq(false))
-                .filter(dsl::kind.eq(KIND_SCHEDULED_MESSAGE)),
+                .filter(
+                    dsl::kind
+                        .eq(KIND_SCHEDULED_MESSAGE)
+                        .or(dsl::kind.eq(crate::materialize::KIND_UNDECRYPTABLE)),
+                ),
         )
         .set((
             dsl::revoked.eq(true),
+            dsl::kind.eq(KIND_SCHEDULED_MESSAGE),
             dsl::text_content.eq(None::<String>),
             dsl::proto.eq(None::<Vec<u8>>),
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
@@ -226,6 +253,22 @@ pub(super) fn apply_unschedule(
         .execute(conn)?;
         if updated == 0 {
             return Ok(false);
+        }
+        if kind == crate::materialize::KIND_UNDECRYPTABLE {
+            // The placeholder counted as unread on arrival; retiring it
+            // must hand that count back in the same transaction.
+            super::read_state::remove_unread_contribution(
+                conn,
+                device_id,
+                chat,
+                &kind,
+                from_me,
+                ts_ms,
+                target_id,
+                local_tombstone,
+                shared,
+                parent.is_some(),
+            )?;
         }
         // The envelope never badged and may have been the preview head:
         // re-derive the preview from whatever row precedes it now.
