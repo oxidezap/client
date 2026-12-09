@@ -3,7 +3,7 @@ Type=Application
 Name=OxideZap
 GenericName=WhatsApp client
 Comment=Unofficial WhatsApp client
-Exec=oxidezap
+Exec=oxidezap %u
 TryExec=oxidezap
 Icon=org.oxidezap.client.local
 # The window's app id (APP_ID in crates/gui/src/platform/window_identity.rs) is this file's
@@ -12,6 +12,7 @@ StartupWMClass=org.oxidezap.client.local
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
 Keywords=WhatsApp;Chat;Messenger;
+MimeType=x-scheme-handler/whatsapp;
 StartupNotify=true
 # AppRun registers the desktop entry and icons itself; tell external AppImage
 # integrators (AppImageLauncher, appimaged) not to add a duplicate.

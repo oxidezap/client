@@ -524,6 +524,40 @@ pub(super) async fn handle_request(
             crate::window::show(hub);
             acted(Ok(()))
         }
+        // The link relay on one account, with the same answer the control
+        // plane gives: accepted only when a window was attached to hear it,
+        // refused so a sender holding the link can still become that window.
+        // Published through the same door as the tray's Open, so "open this
+        // chat" means the same thing however it was asked.
+        ClientRequest::OpenChat { phone, text } => {
+            if crate::window::open_chat(hub, &phone, text.as_deref()) {
+                acted(Ok(()))
+            } else {
+                acted(Err(ProtocolError::Refused {
+                    detail: "no window is attached to open the chat in".to_string(),
+                }))
+            }
+        }
+        // Asked for rather than pushed, like a page: the answer decides
+        // whether one window opens an empty conversation or shows a notice,
+        // and no other window has use for it.
+        ClientRequest::CheckContact { phone } => {
+            let id = match addressed(id, "a contact check needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::CheckContact {
+                    id,
+                    phone,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
         // Not dispatched to the session: a plugin action touches the account
         // only if the plugin decides it should, and what it decides is its
         // own business. Handing it over is the whole of the daemon's part,

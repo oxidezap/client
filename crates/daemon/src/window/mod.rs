@@ -68,6 +68,48 @@ pub fn hide(hub: &StateHub) {
     hub.signal(&DaemonMessage::HideWindow);
 }
 
+/// Ask every attached front end to open one conversation, and say whether any
+/// of them owns a window.
+///
+/// The `whatsapp://send` link's path: a process handed the link has no window
+/// of its own, so it sends the intent here and the daemon relays it on the
+/// signal channel — the path [`show`] takes — for the window that already
+/// exists. Signalled regardless of the answer, like [`hide`]: publishing to
+/// nobody is harmless, and the caller needs the truth about attached windows
+/// rather than a promise that somebody heard. `false` is that truth, and the
+/// caller acts on it by opening its own window and the chat with it, so the
+/// launch half [`show`] has is deliberately not this one's: the process
+/// holding the link is already a front end that can open one.
+pub fn open_chat(hub: &StateHub, phone: &str, text: Option<&str>) -> bool {
+    let attached = hub.windows_attached();
+    hub.signal(&DaemonMessage::OpenChat {
+        phone: phone.to_owned(),
+        text: text.map(str::to_owned),
+    });
+    attached
+}
+
+/// [`open_chat`] across every account, for a control-plane request whose
+/// sender named no account. Every attached front end is asked, and only an
+/// attached window anywhere makes the relay a delivery rather than a signal
+/// published to nobody — the same decision [`show_every`] makes for a plain
+/// raise.
+pub fn open_chat_every(
+    hubs: impl IntoIterator<Item = std::sync::Arc<StateHub>>,
+    phone: &str,
+    text: Option<&str>,
+) -> bool {
+    let hubs: Vec<_> = hubs.into_iter().collect();
+    let attached = hubs.iter().any(|hub| hub.windows_attached());
+    for hub in &hubs {
+        hub.signal(&DaemonMessage::OpenChat {
+            phone: phone.to_owned(),
+            text: text.map(str::to_owned),
+        });
+    }
+    attached
+}
+
 /// How long after one click the next is still the same gesture.
 ///
 /// A double click reaches the tray as two activations — the protocol has no
@@ -175,6 +217,49 @@ mod tests {
         Toggle::default().click(&hub);
 
         assert_eq!(next_signal(&mut signals), DaemonMessage::HideWindow);
+    }
+
+    /// A link relayed to an attached window reaches it as a signal, and the
+    /// answer says a window was there to receive it — the pair of facts the
+    /// sending process exits on.
+    #[tokio::test]
+    async fn an_open_chat_reaches_the_attached_window() {
+        let hub = StateHub::new();
+        let mut signals = hub.subscribe_signals();
+        let _window = hub.attach_window();
+
+        assert!(open_chat(&hub, "12025550123", Some("hi")));
+
+        assert_eq!(
+            next_signal(&mut signals),
+            DaemonMessage::OpenChat {
+                phone: "12025550123".into(),
+                text: Some("hi".into()),
+            }
+        );
+    }
+
+    /// With nobody attached the signal is still published — harmless, like a
+    /// hide — but the answer is the other one, so the process holding the
+    /// link knows to become the window rather than exit having told nobody.
+    #[tokio::test]
+    async fn an_open_chat_without_a_window_says_so() {
+        let hub = StateHub::new();
+        let mut signals = hub.subscribe_signals();
+        let _watcher = hub.subscribe_signals();
+
+        assert!(!open_chat(&hub, "12025550123", None));
+        assert_eq!(
+            next_signal(&mut signals),
+            DaemonMessage::OpenChat {
+                phone: "12025550123".into(),
+                text: None,
+            }
+        );
+        assert!(
+            !open_chat_every([hub.clone()], "12025550123", None),
+            "no hub grew a window by being signalled"
+        );
     }
 
     /// And clicked with nothing up, it is Open — the same request the menu

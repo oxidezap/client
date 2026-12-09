@@ -126,6 +126,37 @@ impl Bridge {
                 });
                 None
             }
+            Action::CheckContact {
+                id,
+                phone,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.check_contact(phone);
+                // Accepted now, answered later, like the status mutes beside
+                // it: the answer waits on the server, and the connection that
+                // asked is held in `handle_request` until this reply, so
+                // waiting for it stopped that window's events and later
+                // requests.
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(checked)) => Ok(DaemonMessage::ContactCheck {
+                            id,
+                            phone: checked.phone,
+                            is_registered: checked.is_registered,
+                            jid: checked.jid,
+                        }),
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
             Action::StatusMutes { id, answer_to } => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
@@ -1614,6 +1645,7 @@ impl Bridge {
             | Action::ForwardMessages { .. }
             | Action::PublishStatus { .. }
             | Action::PublishStatusMedia { .. }
+            | Action::CheckContact { .. }
             | Action::StatusMutes { .. }
             | Action::SyncedStickers { .. }
             | Action::ReuseComposerMedia { .. } => {

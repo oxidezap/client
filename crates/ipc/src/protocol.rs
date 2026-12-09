@@ -566,6 +566,33 @@ pub enum DaemonMessage {
     /// does, and the daemon keeps the account exactly as it does then. A
     /// client with nothing on screen ignores it, as it does the other.
     HideWindow,
+    /// Somebody clicked a `whatsapp://send` link and a window is already up.
+    ///
+    /// The mirror of [`ClientRequest::OpenChat`], on the same signal path as
+    /// [`DaemonMessage::ShowWindow`] and versionless for the same reason: it
+    /// changes no daemon state, so no snapshot could carry it. The window
+    /// that receives it raises itself and opens the conversation — an
+    /// existing one, or an empty one once
+    /// [`ClientRequest::CheckContact`] says the number is on WhatsApp —
+    /// with `text` in the composer as a draft, never sent. A front end with
+    /// no window ignores it, as it does [`DaemonMessage::ShowWindow`].
+    OpenChat {
+        phone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Whether a phone number is on WhatsApp, answering
+    /// [`ClientRequest::CheckContact`].
+    ///
+    /// Addressed to the client that asked, like a page of history: the
+    /// number is usually one window's question about one link, and another
+    /// window has no use for its answer.
+    ContactCheck {
+        id: RequestId,
+        phone: String,
+        is_registered: bool,
+        jid: Option<String>,
+    },
     /// A message the daemon accepted could not be delivered.
     ///
     /// Also versionless, and for the same reason: nothing about the daemon's
@@ -657,6 +684,7 @@ impl ClientRequest {
                 | Self::RemoveAccount { .. }
                 | Self::SetLogLevel { .. }
                 | Self::ShowWindow
+                | Self::OpenChat { .. }
                 | Self::ReloadPlugins
                 | Self::InstallPlugin(_)
                 | Self::RemovePlugin { .. }
@@ -1226,6 +1254,34 @@ pub enum ClientRequest {
     /// connected client as [`DaemonMessage::ShowWindow`] rather than acting on
     /// it: whoever owns a window is the only one that can raise it.
     ShowWindow,
+    /// Hand a click-to-chat link's intent to whichever window is already up.
+    ///
+    /// Sent by a front-end process that was given a `whatsapp://send` link
+    /// and has not opened a window of its own: the daemon relays it as
+    /// [`DaemonMessage::OpenChat`] on the [`DaemonMessage::ShowWindow`]
+    /// path, and answers `Accepted` only when a window was attached to
+    /// receive it. Refused when none is, which is the answer the sender
+    /// acts on by starting as usual and opening the chat itself — the
+    /// decision lives here because only the daemon counts attached
+    /// windows. `text` is a composer draft in the receiving window, never
+    /// a message: nothing is sent on the link's behalf.
+    OpenChat {
+        phone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    /// Whether a phone number is on WhatsApp, answered by
+    /// [`DaemonMessage::ContactCheck`] under this request's id.
+    ///
+    /// The lookup behind opening an empty conversation for a number with
+    /// no chat yet: the window holds the chats and the choice between an
+    /// existing conversation, a new one and a notice, but whether the
+    /// number is registered is a fact only the session can ask. The same
+    /// question the wire protocol's `CheckContact` asks, on the protocol
+    /// the window speaks.
+    CheckContact {
+        phone: String,
+    },
     /// Somebody used a widget a plugin published.
     ///
     /// Named rather than addressed: the daemon routes it to the plugin by id,
@@ -1978,6 +2034,61 @@ mod tests {
         }
     }
 
+    /// The link relay and its lookup answer, both directions of the wire:
+    /// a relay a client cannot parse is a click that raises nothing.
+    #[test]
+    fn open_chat_and_contact_check_survive_the_wire() {
+        for (frame, bytes) in [
+            (
+                DaemonMessage::OpenChat {
+                    phone: "12025550123".into(),
+                    text: Some("hi".into()),
+                },
+                r#"{"type":"open_chat","phone":"12025550123","text":"hi"}"#,
+            ),
+            (
+                DaemonMessage::OpenChat {
+                    phone: "12025550123".into(),
+                    text: None,
+                },
+                r#"{"type":"open_chat","phone":"12025550123"}"#,
+            ),
+            (
+                DaemonMessage::ContactCheck {
+                    id: 7,
+                    phone: "12025550123".into(),
+                    is_registered: true,
+                    jid: Some("12025550123@s.whatsapp.net".into()),
+                },
+                r#"{"type":"contact_check","id":7,"phone":"12025550123","is_registered":true,"jid":"12025550123@s.whatsapp.net"}"#,
+            ),
+            (
+                DaemonMessage::ContactCheck {
+                    id: 7,
+                    phone: "12025550123".into(),
+                    is_registered: false,
+                    jid: None,
+                },
+                r#"{"type":"contact_check","id":7,"phone":"12025550123","is_registered":false,"jid":null}"#,
+            ),
+        ] {
+            let line = serde_json::to_string(&frame).unwrap();
+            assert_eq!(line, bytes);
+            assert_eq!(serde_json::from_str::<DaemonMessage>(&line).unwrap(), frame);
+        }
+        let ask = ClientRequest::OpenChat {
+            phone: "12025550123".into(),
+            text: None,
+        };
+        assert!(ask.is_control_request());
+        assert!(!ask.is_account_request());
+        let lookup = ClientRequest::CheckContact {
+            phone: "12025550123".into(),
+        };
+        assert!(!lookup.is_control_request());
+        assert!(lookup.is_account_request());
+    }
+
     #[test]
     fn subgroup_summary_wire_preserves_typed_parent_identity() {
         let hierarchy = GroupHierarchy::Subgroup {
@@ -2284,6 +2395,26 @@ mod tests {
             (
                 ClientRequest::ReloadHistory,
                 r#"{"request":"reload_history"}"#.to_string(),
+            ),
+            (
+                ClientRequest::OpenChat {
+                    phone: "12025550123".into(),
+                    text: Some("hi".into()),
+                },
+                r#"{"request":"open_chat","phone":"12025550123","text":"hi"}"#.to_string(),
+            ),
+            (
+                ClientRequest::OpenChat {
+                    phone: "12025550123".into(),
+                    text: None,
+                },
+                r#"{"request":"open_chat","phone":"12025550123"}"#.to_string(),
+            ),
+            (
+                ClientRequest::CheckContact {
+                    phone: "12025550123".into(),
+                },
+                r#"{"request":"check_contact","phone":"12025550123"}"#.to_string(),
             ),
             (
                 ClientRequest::ForgetSession,

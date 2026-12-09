@@ -297,7 +297,14 @@ use std::path::PathBuf;
 /// 45 adds `StatusMutes`, which an older daemon would refuse as malformed.
 /// 46 adds `ForwardMessages`, which an older daemon would refuse as malformed.
 /// 47 returns delivered-prefix progress after a partial `ForwardMessages`.
-pub const PROTOCOL_VERSION: u32 = 47;
+/// 48 adds `ClientRequest::OpenChat`, relayed as `DaemonMessage::OpenChat` on
+/// the `ShowWindow` path, and `ClientRequest::CheckContact`, answered by
+/// `DaemonMessage::ContactCheck`. A `whatsapp://send` link reaches an already
+/// open window through the first and decides the empty conversation behind it
+/// through the second. A v47 daemon refuses both as malformed — the process
+/// holding the link then starts its window as usual, which is the pre-link
+/// behaviour — and a v47 client drops the relayed frame as unparsable.
+pub const PROTOCOL_VERSION: u32 = 48;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

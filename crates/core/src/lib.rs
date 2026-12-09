@@ -39,6 +39,7 @@ mod plugin;
 mod presence;
 mod quoted;
 mod rich_text;
+mod scheme_link;
 mod status;
 mod status_key;
 pub use status_key::StatusPostKey;
@@ -79,6 +80,10 @@ pub use quoted::{QuotedKind, QuotedMessage};
 pub use rich_text::{
     Emphasis, RichText, Span as TextSpan, parse as parse_rich_text,
     plain_text as plain_message_text,
+};
+pub use scheme_link::{
+    CheckedNumber, OpenChatChoice, SendIntent, existing_chat_for_phone, open_chat_choice, pn_jid,
+    send_intent_from_args, send_intent_from_link,
 };
 pub use status::{StatusAuthor, StatusFeed};
 pub use system_notice::{CallOutcome, CallRecord, SystemNotice, format_duration};

@@ -34,7 +34,7 @@ pub(crate) use media::{clear_image_sources, get_avatar_image};
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use native::terminate_started_daemon;
+pub(crate) use native::{relay_open_chat, terminate_started_daemon};
 /// A page owns no daemon process to stop.
 #[cfg(target_family = "wasm")]
 pub(crate) fn terminate_started_daemon() {}
@@ -89,7 +89,8 @@ use std::sync::{Arc, Mutex};
 
 use log::error;
 use oxidezap_core::{
-    AccountId, CallState, Chat, ChatMessage, DownloadableMedia, QuotedMessage, UiEvent,
+    AccountId, CallState, Chat, ChatMessage, CheckedNumber, DownloadableMedia, QuotedMessage,
+    UiEvent,
 };
 use oxidezap_ipc::{CallAction, ClientRequest, Link, PageCursor, Request, RequestId};
 // The payload structs the protocol declares, named rather than glob-imported
@@ -166,6 +167,10 @@ pub enum FromDaemon {
     Plugins(Vec<oxidezap_core::PluginSurface>),
     /// Somebody asked for a front end to come forward.
     ShowWindow,
+    /// Somebody clicked a `whatsapp://send` link while a window is up: open
+    /// that conversation, with `text` as a composer draft. Never a send —
+    /// the link proposes, the person disposes.
+    OpenChat { phone: String, text: Option<String> },
     /// Somebody asked for the front end to go away — the tray's Hide, or
     /// its icon clicked while this window is up.
     HideWindow,
@@ -325,6 +330,9 @@ type SyncedStickers = Vec<oxidezap_core::PickerSticker>;
 enum Awaiting {
     SyncedStickers(oneshot::Sender<Result<SyncedStickers, Failure>>),
     StatusMutes(oneshot::Sender<Result<Vec<String>, Failure>>),
+    /// Whether a click-to-chat number is on WhatsApp, for the window to
+    /// choose between an empty conversation and a notice.
+    ContactCheck(oneshot::Sender<Result<CheckedNumber, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
@@ -412,6 +420,7 @@ impl Awaiting {
             Self::StagedMutation { tx, .. } => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
             Self::StatusMutes(tx) => tx.is_closed(),
+            Self::ContactCheck(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
@@ -455,6 +464,9 @@ impl Awaiting {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::StatusMutes(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::ContactCheck(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Mutation(tx) => {
@@ -1171,6 +1183,20 @@ impl SessionHandle {
         self.ask(
             ClientRequest::SyncedStickers { favorites },
             Awaiting::SyncedStickers(tx),
+        );
+        rx
+    }
+
+    /// Whether `phone` is registered on WhatsApp, and the address it
+    /// resolved to when the daemon was told.
+    pub fn check_contact(
+        &self,
+        phone: String,
+    ) -> oneshot::Receiver<Result<CheckedNumber, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CheckContact { phone },
+            Awaiting::ContactCheck(tx),
         );
         rx
     }
