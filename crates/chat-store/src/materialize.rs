@@ -1087,6 +1087,75 @@ mod tests {
         assert_eq!(message_kind(&sticker), "sticker");
     }
 
+    /// When several wrappers are present on one message, the engine picks
+    /// the first in its order: `device_sent_message`, then the classified
+    /// set, then `edited_message` last. Each case below carries different
+    /// content under each wrapper, so a wrong order selects different
+    /// content and fails. In particular the `edited_message` cases fail if
+    /// `edited_message` moves back ahead of the classified wrappers, which
+    /// is where it sat before this list matched the engine.
+    #[test]
+    fn competing_wrappers_follow_engine_order() {
+        fn assert_engine_winner(msg: &wa::Message, case: &str, winner_caption: &str) {
+            assert!(
+                std::ptr::eq(normalized_message(msg), msg.get_base_message()),
+                "{case} disagrees with the engine unwrap"
+            );
+            assert_eq!(
+                store_result(msg),
+                ("image", Some(winner_caption.to_owned())),
+                "{case}"
+            );
+        }
+
+        // device_sent_message beats the classified set.
+        let mut msg: wa::Message = Default::default();
+        msg.device_sent_message = MessageField::some({
+            let mut constructed: wa::message::DeviceSentMessage = Default::default();
+            constructed.message = MessageField::some(image_with_caption("device-sent wins"));
+            constructed
+        });
+        msg.ephemeral_message = MessageField::some(fp_wrap(image_with_caption("ephemeral loses")));
+        assert_engine_winner(&msg, "device_sent over ephemeral", "device-sent wins");
+
+        // Within the classified set, the earlier wrapper wins.
+        let mut msg: wa::Message = Default::default();
+        msg.ephemeral_message = MessageField::some(fp_wrap(image_with_caption("ephemeral wins")));
+        msg.group_mentioned_message =
+            MessageField::some(fp_wrap(image_with_caption("group-mentioned loses")));
+        assert_engine_winner(&msg, "ephemeral over group_mentioned", "ephemeral wins");
+
+        // edited_message is last, behind every classified wrapper.
+        let mut msg: wa::Message = Default::default();
+        msg.group_mentioned_message =
+            MessageField::some(fp_wrap(image_with_caption("group-mentioned wins")));
+        msg.edited_message = MessageField::some(fp_wrap(image_with_caption("edited loses")));
+        assert_engine_winner(&msg, "group_mentioned over edited", "group-mentioned wins");
+
+        let mut msg: wa::Message = Default::default();
+        msg.bot_forwarded_message =
+            MessageField::some(fp_wrap(image_with_caption("bot-forwarded wins")));
+        msg.edited_message = MessageField::some(fp_wrap(image_with_caption("edited loses")));
+        assert_engine_winner(&msg, "bot_forwarded over edited", "bot-forwarded wins");
+
+        // A competing outer wrapper beats an edited chain: the outer
+        // ephemeral is checked before edited_message is opened at all.
+        let mut msg: wa::Message = Default::default();
+        msg.ephemeral_message =
+            MessageField::some(fp_wrap(image_with_caption("outer ephemeral wins")));
+        msg.edited_message = MessageField::some(fp_wrap({
+            let mut inner: wa::Message = Default::default();
+            inner.ephemeral_message =
+                MessageField::some(fp_wrap(image_with_caption("edited chain loses")));
+            inner
+        }));
+        assert_engine_winner(
+            &msg,
+            "outer ephemeral over edited chain",
+            "outer ephemeral wins",
+        );
+    }
+
     /// The mention wrappers carry a `protocolMessage`, not renderable
     /// content. Peeling them lands on the same handling a bare protocol
     /// message gets (bookkeeping, no bubble) rather than a kind of their
