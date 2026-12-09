@@ -26,6 +26,7 @@ mod media_materialization;
 mod message_actions;
 mod messages;
 pub mod notices;
+mod open_chat;
 mod paging;
 mod plugins_ctl;
 mod recording;
@@ -810,6 +811,18 @@ pub struct WhatsAppApp {
     /// Keep them in click order so a burst of responses is retried one by one;
     /// the newest click is consequently the final selection when both arrive.
     pending_notification_tags: VecDeque<String>,
+    /// A click-to-chat intent this window has not acted on yet: queued at
+    /// launch by the link that started the process, or relayed by the daemon
+    /// when a second process handed the link over. Held until the chat list
+    /// has hydrated, so "no such chat" is never answered against an empty
+    /// list. See [`open_chat`].
+    pending_open_chat: Option<open_chat::PendingOpenChat>,
+    /// Whether the first history load has landed in this window.
+    ///
+    /// The point from which absence from `chats` means anything: before it,
+    /// the rows are still in flight and a missing number may simply not
+    /// have arrived. Dropped with the account like the rows themselves.
+    chat_list_hydrated: bool,
     /// The most recent click wins focus. Older queued tags are still retried,
     /// but resolving one after a newer click must never navigate backward.
     latest_notification_tag: Option<String>,
@@ -1323,6 +1336,9 @@ impl WhatsAppApp {
                         // point without coupling the paging module to window
                         // handles.
                         app.retry_pending_notification(cx);
+                        // A link intent queued before this load may be
+                        // answerable by it, for the same reason a click is.
+                        app.retry_pending_open_chat(cx);
                         if bearing {
                             app.sweep_retained_media(cx);
                         }
@@ -1436,6 +1452,19 @@ impl WhatsAppApp {
                     FromDaemon::Ended(fault) => entity.update(cx, |app, cx| {
                         app.connection_ended(fault, cx);
                     }),
+                    // A link clicked while this window is up, relayed by the
+                    // daemon from the process the desktop started for it.
+                    // Raise this window and queue the intent; acting on it
+                    // is deferred to the window handle, like a click.
+                    FromDaemon::OpenChat { phone, text } => entity.update(cx, |app, cx| {
+                        app.queue_open_chat(oxidezap_core::SendIntent { phone, text });
+                        if let Some(window) = app.modal_window {
+                            let _ = window.update(cx, |_, window, _| {
+                                window.activate_window();
+                            });
+                        }
+                        app.retry_pending_open_chat(cx);
+                    }),
                     FromDaemon::ShowWindow => {
                         cx.update(|cx| {
                             // Every window on its own: one that closed
@@ -1504,6 +1533,8 @@ impl WhatsAppApp {
             account_window: None,
             modal_window: None,
             pending_notification_tags: VecDeque::new(),
+            pending_open_chat: None,
+            chat_list_hydrated: false,
             latest_notification_tag: None,
             notification_retry_task: None,
             notification_retry_backoff: NOTIFICATION_PAGE_RETRY_DELAY,
@@ -2390,6 +2421,8 @@ impl WhatsAppApp {
         self.notified_messages.clear();
         crate::platform::clear_notifications();
         self.pending_notification_tags.clear();
+        self.pending_open_chat = None;
+        self.chat_list_hydrated = false;
         self.latest_notification_tag = None;
         self.notification_retry_task = None;
         self.notification_retry_backoff = NOTIFICATION_PAGE_RETRY_DELAY;

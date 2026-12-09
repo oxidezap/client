@@ -64,6 +64,19 @@ pub struct ContactView {
     pub tags: Vec<String>,
 }
 
+/// The digits a registration lookup asks about, or why they are not a number.
+///
+/// The floor is core's `MIN_PHONE_DIGITS`, the same bound the click-to-chat
+/// parser accepts: a number a link can carry must not fail this lookup for
+/// length alone before WhatsApp is ever asked.
+fn contact_check_digits(phone: &str) -> Result<String, String> {
+    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < oxidezap_core::MIN_PHONE_DIGITS {
+        return Err(format!("not a phone number: {phone}"));
+    }
+    Ok(digits)
+}
+
 /// An address-book row as the plain view the daemon maps onto its DTO.
 fn contact_view_of(entry: oxidezap_chat_store::ContactEntry) -> ContactView {
     let jid = entry.jid.to_string();
@@ -752,10 +765,7 @@ impl WhatsAppClient {
     pub fn check_contact(&self, phone: String) -> Task<Result<ContactCheckView, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
-            let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() < 8 {
-                return Err(format!("not a phone number: {phone}"));
-            }
+            let digits = contact_check_digits(&phone)?;
             let jid = Jid::pn(&digits);
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
@@ -1534,6 +1544,21 @@ mod status_exclusion_tests {
         .await
         .unwrap();
         assert_eq!(audience, vec![allowed]);
+    }
+
+    /// The lookup floor is the parser's floor: seven digits reach WhatsApp,
+    /// six are not a number. A click-to-chat link carrying the shortest
+    /// accepted number must not fail here for the length the parser let by.
+    #[test]
+    fn the_lookup_floor_matches_the_link_parser_floor() {
+        assert_eq!(contact_check_digits("+1 234-567").unwrap(), "1234567");
+        assert!(contact_check_digits("123456").is_err());
+        assert!(contact_check_digits("").is_err());
+        assert_eq!(
+            oxidezap_core::MIN_PHONE_DIGITS,
+            7,
+            "pinned where both sides read it"
+        );
     }
 
     #[tokio::test]

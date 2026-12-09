@@ -42,12 +42,14 @@ out="$("$APPDIR/AppRun" open file.png)" || fail "AppRun exited non-zero"
 DESKTOP="$XDG_DATA_HOME/applications/$APP_ID.desktop"
 [[ -f "$DESKTOP" ]] || fail "desktop entry not installed"
 
-# 2. Exec rewritten to the AppImage (quoted, spaces intact), TryExec dropped,
+# 2. Exec rewritten to the AppImage (quoted, spaces intact), its arguments
+#    (`%u`, the scheme handler's field code) preserved, TryExec dropped,
 #    everything else preserved from the packaged entry.
-expected_exec="Exec=\"$(readlink -f "$APPIMAGE")\""
+expected_exec="Exec=\"$(readlink -f "$APPIMAGE")\" %u"
 grep -Fxq "$expected_exec" "$DESKTOP" || fail "Exec not rewritten: $(grep '^Exec=' "$DESKTOP")"
 grep -q '^TryExec=' "$DESKTOP" && fail "TryExec kept, the entry would be hidden"
 grep -Fxq "Icon=$APP_ID" "$DESKTOP" || fail "Icon line lost"
+grep -Fxq 'MimeType=x-scheme-handler/whatsapp;' "$DESKTOP" || fail "scheme handler claim lost"
 grep -Fxq "X-AppImage-Integrate=false" "$DESKTOP" || fail "X-AppImage-Integrate=false missing"
 grep -Fxq 'Categories=Network;InstantMessaging;Chat;' "$DESKTOP" || fail "metadata lines lost"
 if command -v desktop-file-validate >/dev/null; then
@@ -70,7 +72,7 @@ after="$(stat -c %i "$DESKTOP")"
 mv "$APPIMAGE" "$TMP/moved.AppImage"
 export APPIMAGE="$TMP/moved.AppImage"
 "$APPDIR/AppRun" >/dev/null || fail "launch after move exited non-zero"
-grep -Fxq "Exec=\"$(readlink -f "$APPIMAGE")\"" "$DESKTOP" || fail "Exec not refreshed after move"
+grep -Fxq "Exec=\"$(readlink -f "$APPIMAGE")\" %u" "$DESKTOP" || fail "Exec not refreshed after move"
 
 # Customized launch options and metadata survive launches and relocation .
 old_path="$(readlink -f "$APPIMAGE")"
@@ -214,7 +216,7 @@ rm -f "$ext_desktop"
 rm -rf "$XDG_DATA_HOME"
 DESKTOPINTEGRATION=AppImageLauncher "$APPDIR/AppRun" >/dev/null || fail "DESKTOPINTEGRATION launch exited non-zero"
 [[ -f "$DESKTOP" ]] || fail "DESKTOPINTEGRATION suppressed the desktop entry"
-grep -Fxq "Exec=\"$(readlink -f "$APPIMAGE")\"" "$DESKTOP" || fail "Exec missing under DESKTOPINTEGRATION"
+grep -Fxq "Exec=\"$(readlink -f "$APPIMAGE")\" %u" "$DESKTOP" || fail "Exec missing under DESKTOPINTEGRATION"
 grep -Fxq "X-AppImage-Integrate=false" "$DESKTOP" || fail "X-AppImage-Integrate=false missing under DESKTOPINTEGRATION"
 [[ -f "$XDG_DATA_HOME/icons/hicolor/256x256/apps/$APP_ID.png" ]] || fail "icons not installed under DESKTOPINTEGRATION"
 before="$(stat -c %i "$DESKTOP")"
@@ -285,9 +287,10 @@ mkdir -p "$archive"
 cp "$HERE/install-desktop.sh" "$HERE/$APP_ID.png" "$archive/"
 for binary in oxidezap oxidezapd oxidezap-cli; do install -m755 /dev/null "$archive/$binary"; done
 "$archive/install-desktop.sh" >/dev/null || fail "install-desktop.sh failed"
-grep -Fxq "Exec=\"$archive/oxidezap\"" "$DESKTOP" || fail "install-desktop.sh wrote an unexpected Exec"
+grep -Fxq "Exec=\"$archive/oxidezap\" %u" "$DESKTOP" || fail "install-desktop.sh wrote an unexpected Exec"
+grep -Fxq 'MimeType=x-scheme-handler/whatsapp;' "$DESKTOP" || fail "install-desktop.sh lost the scheme handler claim"
 "$APPDIR/AppRun" >/dev/null || fail "launch beside an archive install exited non-zero"
-grep -Fxq "Exec=\"$archive/oxidezap\"" "$DESKTOP" || fail "archive install's Exec replaced: $(grep '^Exec=' "$DESKTOP")"
+grep -Fxq "Exec=\"$archive/oxidezap\" %u" "$DESKTOP" || fail "archive install's Exec replaced: $(grep '^Exec=' "$DESKTOP")"
 [[ -f "$XDG_DATA_HOME/icons/hicolor/256x256/apps/$APP_ID.png" ]] || fail "icons missing beside an archive install"
 
 echo "AppRun desktop integration ok"

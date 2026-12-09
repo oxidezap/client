@@ -871,6 +871,27 @@ where
                             );
                             Some(answer_acted(id))
                         }
+                        // The link's relay, decided here because only the
+                        // daemon counts attached windows: accepted means a
+                        // window was asked and the sender exits, refused
+                        // means it starts as usual and opens the chat itself.
+                        ClientRequest::OpenChat { phone, text } => {
+                            if crate::window::open_chat_every(
+                                registry.runtimes().into_iter().map(|runtime| runtime.hub()),
+                                &phone,
+                                text.as_deref(),
+                            ) {
+                                Some(answer_acted(id))
+                            } else {
+                                Some(error_frame(
+                                    id,
+                                    ProtocolError::Refused {
+                                        detail: "no window is attached to open the chat in"
+                                            .to_string(),
+                                    },
+                                )?)
+                            }
+                        }
                         // Reload is per account: the catalogue is global, but
                         // what runs and what state it keeps are the account's,
                         // so each runtime reloads its own.

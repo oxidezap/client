@@ -46,6 +46,10 @@ impl WhatsAppApp {
                     "Loaded {} chats from durable history (complete: {complete})",
                     chats.len()
                 );
+                // The store answered: from here on a number missing from
+                // the list is missing, which is what a queued link intent
+                // waits a load for before it asks anything.
+                self.chat_list_hydrated = true;
                 // Prune only against a COMPLETE load: there absence means the
                 // chat was archived/deleted (possibly on another device), so
                 // it must leave the UI too. A truncated load can't distinguish

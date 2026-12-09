@@ -1211,6 +1211,73 @@ async fn a_window_request_is_published_rather_than_acted_on() {
     );
 }
 
+/// A link intent is a relay like `ShowWindow`, with the answer carrying the
+/// one fact the sender cannot know itself: a window was attached to hear it.
+#[tokio::test]
+async fn an_open_chat_is_relayed_when_a_window_is_attached() {
+    let hub = StateHub::new();
+    let (commands, taken) = bridge(CommandOutcome::Accepted);
+    let mut signals = hub.subscribe_signals();
+    let _window = hub.attach_window();
+
+    let request = bare(ClientRequest::OpenChat {
+        phone: "12025550123".into(),
+        text: Some("hi".into()),
+    });
+    let answer = handle_request(request, &hub, &no_plugins(), &commands, &outbox()).await;
+    assert!(matches!(
+        parse(answer.frame),
+        DaemonMessage::Accepted { .. }
+    ));
+
+    let frame: DaemonMessage = serde_json::from_str(&signals.recv().await.unwrap()).unwrap();
+    assert_eq!(
+        frame,
+        DaemonMessage::OpenChat {
+            phone: "12025550123".into(),
+            text: Some("hi".into()),
+        }
+    );
+
+    drop(commands);
+    assert!(
+        taken.await.unwrap().is_none(),
+        "the session has no part in opening a chat"
+    );
+}
+
+/// With no window attached the relay is refused — and still published, which
+/// is harmless — so the process holding the link starts its own window
+/// instead of exiting on the faith that somebody heard it.
+#[tokio::test]
+async fn an_open_chat_without_a_window_is_refused() {
+    let hub = StateHub::new();
+    let (commands, _taken) = bridge(CommandOutcome::Accepted);
+    let mut signals = hub.subscribe_signals();
+
+    let request = bare(ClientRequest::OpenChat {
+        phone: "12025550123".into(),
+        text: None,
+    });
+    let answer = handle_request(request, &hub, &no_plugins(), &commands, &outbox()).await;
+    assert!(matches!(
+        parse(answer.frame),
+        DaemonMessage::Error {
+            error: ProtocolError::Refused { .. },
+            ..
+        }
+    ));
+
+    let frame: DaemonMessage = serde_json::from_str(&signals.recv().await.unwrap()).unwrap();
+    assert_eq!(
+        frame,
+        DaemonMessage::OpenChat {
+            phone: "12025550123".into(),
+            text: None,
+        }
+    );
+}
+
 /// The cap is per frame, not per connection: a long-lived client sending
 /// small valid requests must never hit an artificial EOF because they
 /// added up.

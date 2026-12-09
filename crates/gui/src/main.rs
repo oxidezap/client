@@ -50,15 +50,32 @@ fn main() {
     // Before the session exists, so the ask cannot be missed: `shutdown` keeps
     // a permit for one that arrives early.
     crate::platform::watch_for_departure();
+    // A `whatsapp://send` link the desktop handed this process: before any
+    // window exists, ask the daemon whether one is already up. If it is, the
+    // relay has handed the intent to that window and this process is done —
+    // opening a second window beside the first is the failure the relay
+    // exists to prevent. Otherwise the intent rides into the window opened
+    // below and acts there once its chat list has hydrated. A page has no
+    // argv to read a link from, so the intent is always absent there.
+    #[cfg(not(target_family = "wasm"))]
+    let launch_intent = oxidezap_core::send_intent_from_args(std::env::args());
+    #[cfg(target_family = "wasm")]
+    let launch_intent: Option<oxidezap_core::SendIntent> = None;
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(intent) = &launch_intent
+        && crate::session::relay_open_chat(intent)
+    {
+        return;
+    }
     // Behind whatever this platform has to fetch before it can draw, which on
     // a desktop is nothing and in a page is the emoji face: a font that lands
     // before the first frame avoids initial fallback. Later installations are
     // supported through add_fonts plus a window refresh. See `platform::fonts`.
-    crate::platform::with_downloaded_fonts(open_the_window);
+    crate::platform::with_downloaded_fonts(move || open_the_window(launch_intent));
 }
 
-fn open_the_window() {
-    let launch = |cx: &mut App| {
+fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
+    let launch = move |cx: &mut App| {
         // Before anything asks for one: a page's text system starts empty and
         // resolving a font it has not been given is a panic, not a fallback.
         crate::platform::fonts(cx);
@@ -133,6 +150,12 @@ fn open_the_window() {
             // and edits to an existing `theme.json` did nothing until
             // the next restart.
             view.update(cx, |app, cx| {
+                // The link that started this process, queued before the
+                // connection exists so the first history load is the retry
+                // that acts on it.
+                if let Some(intent) = launch_intent.clone() {
+                    app.queue_open_chat(intent);
+                }
                 app.set_notification_window(app_notification_window);
                 // Beside it, so the send-confirmation modal can build
                 // its caption field from event continuations that hold

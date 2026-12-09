@@ -31,6 +31,14 @@ dependency on libc.
   pairs the window with the launcher. `install-desktop.sh` writes the same file;
   when the AppImage finds such an entry it keeps its `Exec` as a user
   customization rather than taking the launcher over.
+- **The desktop entry claims `whatsapp://` links**
+  (`MimeType=x-scheme-handler/whatsapp;`, `Exec=oxidezap %u`): clicking a
+  click-to-chat button starts the window with the link as an argument, and
+  the daemon relays the intent to a window that is already up instead of a
+  second one opening. `%u` matters even where the link names nothing this
+  client handles — without it KDE treats the URL as a file to download.
+  `install-desktop.sh` writes the same claim, and AppRun's Exec rewrite
+  replaces only the program token so the `%u` survives integration.
 - **AppStream and Flatpak id `io.github.oxidezap.client`**: reverse-DNS on a
   name the project owns (the GitHub organization).
 - **Package version.** A tag's version is the package version. A name that is

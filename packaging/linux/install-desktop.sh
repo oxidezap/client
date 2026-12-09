@@ -47,8 +47,8 @@ mkdir -p "$data_dir/applications" "$data_dir/icons"
 cp "$archive_dir/$app_id.png" "$data_dir/icons/$app_id.png"
 {
     printf '[Desktop Entry]\nType=Application\nName=OxideZap\nComment=WhatsApp client\n'
-    printf 'Exec="%s"\nIcon=%s\nStartupWMClass=%s\n' "$exec_path" "$app_id" "$app_id"
-    printf 'Terminal=false\nCategories=Network;InstantMessaging;\nStartupNotify=true\n'
+    printf 'Exec="%s" %%u\nIcon=%s\nStartupWMClass=%s\n' "$exec_path" "$app_id" "$app_id"
+    printf 'Terminal=false\nCategories=Network;InstantMessaging;\nStartupNotify=true\nMimeType=x-scheme-handler/whatsapp;\n'
 } > "$data_dir/applications/$app_id.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$data_dir/applications" || true

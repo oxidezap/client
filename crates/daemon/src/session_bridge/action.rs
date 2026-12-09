@@ -138,6 +138,18 @@ pub enum Action {
     ForgetSession(AccountDisposition),
     /// Demand profile pictures for visible rows or overscan.
     EnsureAvatars(Vec<oxidezap_core::AvatarDemand>),
+    /// Whether a phone number is on WhatsApp, answered on `answer_to`.
+    ///
+    /// The session's own `check_contact` under a legacy id: the wire
+    /// protocol's `CheckContact` reaches the same call through
+    /// [`Action::Wire`], and this is the spelling the window speaks. The
+    /// lookup reaches WhatsApp, so it takes the network gate like every
+    /// other action that does.
+    CheckContact {
+        id: RequestId,
+        phone: String,
+        answer_to: Outbox,
+    },
     /// Asynchronous request from the new wire protocol.
     Wire {
         id: u64,

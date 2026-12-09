@@ -72,6 +72,115 @@ pub(super) fn connect_control() -> std::io::Result<(Session, Events)> {
     Ok((session, events))
 }
 
+/// How long a link relay may wait for the daemon's answer before this
+/// process stops waiting and becomes the window itself.
+///
+/// The daemon answers control requests from its connection loop, so the
+/// ordinary answer is immediate; the bound is for a daemon wedged in a way
+/// that never answers, where hanging the launch on it would be worse than a
+/// second window briefly coexisting with the one that was coming up.
+const RELAY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The id the one-shot relay asks and answers under.
+const RELAY_ID: u64 = 1;
+
+/// Hand a click-to-chat intent to the window that is already up, if there is
+/// one, and say whether it was handed over.
+///
+/// The process desktop activation started for a `whatsapp://send` link has no
+/// window yet and must not open a second one beside the first, so before
+/// GPUI starts it asks the daemon — on a short-lived control connection that
+/// claims no window of its own, which is what keeps the daemon's count honest
+/// — and the daemon answers `Accepted` only when a window was attached to
+/// hear the relay. Every other outcome (no daemon listening, a refusal, a
+/// wedged answer) is `false`, and the caller proceeds to open its window and
+/// act on the intent there. The probe never starts a daemon: with none
+/// listening there is no window to hand anything to, and the window this
+/// process is about to open starts one as usual.
+pub(crate) fn relay_open_chat(intent: &oxidezap_core::SendIntent) -> bool {
+    match Endpoint::connect() {
+        Ok(endpoint) => relay_over(endpoint, intent),
+        Err(_) => false,
+    }
+}
+
+/// [`relay_open_chat`] over an endpoint already connected, split so a test
+/// can stand its own listener up — the decision worth exercising is what the
+/// daemon's answer means, not where the socket lives.
+fn relay_over(endpoint: Endpoint, intent: &oxidezap_core::SendIntent) -> bool {
+    let Ok((reader, writer)) = endpoint.split() else {
+        return false;
+    };
+    let Ok(hangup) = reader.hangup() else {
+        return false;
+    };
+    let (answered, reply) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        use std::io::BufRead as _;
+        let mut reader = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = answered.send(false);
+                    return;
+                }
+                Ok(_) => {}
+            }
+            match super::frames::parse(&line) {
+                Some(oxidezap_ipc::DaemonMessage::Accepted { id: Some(RELAY_ID) }) => {
+                    let _ = answered.send(true);
+                    return;
+                }
+                Some(oxidezap_ipc::DaemonMessage::Error {
+                    id: Some(RELAY_ID), ..
+                }) => {
+                    let _ = answered.send(false);
+                    return;
+                }
+                // The control hello and anything else the daemon sends
+                // unsolicited: not the answer this probe is waiting on.
+                _ => {}
+            }
+        }
+    });
+    let link = Link::over_stream(writer);
+    let hello = oxidezap_ipc::Request::bare(oxidezap_ipc::ClientRequest::Hello {
+        protocol: oxidezap_ipc::PROTOCOL_VERSION,
+        scope: oxidezap_ipc::ClientScope::Control,
+        session_events: false,
+        owns_window: false,
+        call_video: false,
+    });
+    let ask = oxidezap_ipc::Request {
+        id: Some(RELAY_ID),
+        request: oxidezap_ipc::ClientRequest::OpenChat {
+            phone: intent.phone.clone(),
+            text: intent.text.clone(),
+        },
+    };
+    let sent = serde_json::to_vec(&hello)
+        .ok()
+        .and_then(|frame| link.send_line(&frame).ok())
+        .is_some()
+        && serde_json::to_vec(&ask)
+            .ok()
+            .and_then(|frame| link.send_line(&frame).ok())
+            .is_some();
+    if !sent {
+        hangup.hang_up();
+        return false;
+    }
+    match reply.recv_timeout(RELAY_TIMEOUT) {
+        Ok(relayed) => relayed,
+        Err(_) => {
+            hangup.hang_up();
+            false
+        }
+    }
+}
+
 /// Everything after the connection: split it, say hello, and start a reader.
 ///
 /// Taken apart from [`connect`] so an endpoint can come from somewhere other
@@ -456,6 +565,85 @@ mod tests {
     /// rather than a deadline: a slow box makes this test slower and never
     /// makes it wrong.
     const A_MOMENT: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// A daemon-shaped peer for the relay probe: reads the hello, answers it
+    /// with the control hello every control connection gets, then answers the
+    /// link request as told and hands back the line it arrived on.
+    fn relay_peer(
+        name: &str,
+        accepted: bool,
+    ) -> (std::path::PathBuf, std::thread::JoinHandle<String>) {
+        use std::io::Write as _;
+
+        let path =
+            std::env::temp_dir().join(format!("oxidezap-relay-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let heard = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let hello = lines.next().expect("the hello").unwrap();
+            assert!(hello.contains("\"request\":\"hello\""), "{hello}");
+            let control = oxidezap_ipc::DaemonMessage::ControlHello {
+                protocol: oxidezap_ipc::PROTOCOL_VERSION,
+                accounts: oxidezap_ipc::AccountsSnapshot {
+                    accounts: Vec::new(),
+                },
+            };
+            writeln!(stream, "{}", serde_json::to_string(&control).unwrap()).unwrap();
+            let ask = lines.next().expect("the link request").unwrap();
+            let answer = if accepted {
+                oxidezap_ipc::DaemonMessage::Accepted { id: Some(1) }
+            } else {
+                oxidezap_ipc::DaemonMessage::Error {
+                    id: Some(1),
+                    error: oxidezap_ipc::ProtocolError::Refused {
+                        detail: "no window is attached".into(),
+                    },
+                }
+            };
+            writeln!(stream, "{}", serde_json::to_string(&answer).unwrap()).unwrap();
+            ask
+        });
+        (path, heard)
+    }
+
+    /// Accepted is the daemon saying a window was attached to hear the link:
+    /// the probe that started this process exits, and no second window opens.
+    #[test]
+    fn a_relayed_link_intent_says_so() {
+        let (path, heard) = relay_peer("accepted", true);
+        let intent = oxidezap_core::SendIntent {
+            phone: "12025550123".into(),
+            text: Some("hi".into()),
+        };
+
+        assert!(super::relay_over(
+            Endpoint::connect_at(&path).unwrap(),
+            &intent
+        ));
+
+        let ask = heard.join().unwrap();
+        assert!(ask.contains("\"request\":\"open_chat\""), "{ask}");
+        assert!(ask.contains("12025550123"), "{ask}");
+    }
+
+    /// Refused is the daemon saying nobody is attached: the caller opens its
+    /// own window and acts on the intent there.
+    #[test]
+    fn an_unrelayed_link_intent_says_so() {
+        let (path, heard) = relay_peer("refused", false);
+        let intent = oxidezap_core::SendIntent {
+            phone: "12025550123".into(),
+            text: None,
+        };
+
+        assert!(!super::relay_over(
+            Endpoint::connect_at(&path).unwrap(),
+            &intent
+        ));
+        heard.join().unwrap();
+    }
 
     /// A daemon, to the extent these tests need one: something that accepts a
     /// connection and says what it reads.

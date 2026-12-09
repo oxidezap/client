@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::DateTime;
 use log::{debug, error, info, warn};
-use oxidezap_core::{CallState, Chat, MediaContent, UiEvent, VideoStream};
+use oxidezap_core::{CallState, Chat, CheckedNumber, MediaContent, UiEvent, VideoStream};
 use oxidezap_ipc::{
     ChatSummary, ConnectionState, DaemonEvent, DaemonMessage, PROTOCOL_VERSION, RequestId,
     StateSnapshot, StateVersion,
@@ -358,6 +358,9 @@ impl<'a> Frames<'a> {
                 return ControlFlow::Break(());
             }
             DaemonMessage::ShowWindow => self.publish(FromDaemon::ShowWindow)?,
+            DaemonMessage::OpenChat { phone, text } => {
+                self.publish(FromDaemon::OpenChat { phone, text })?
+            }
             DaemonMessage::HideWindow => self.publish(FromDaemon::HideWindow)?,
             // The id the module claimed, which is the daemon's answer and not
             // this window's guess at the file name it sent.
@@ -381,6 +384,24 @@ impl<'a> Frames<'a> {
                     None => debug!("a plugin listing arrived for {id}, which nobody is waiting on"),
                 }
             }
+            DaemonMessage::ContactCheck {
+                id,
+                phone,
+                is_registered,
+                jid,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::ContactCheck(tx)) => {
+                    let _ = tx.send(Ok(CheckedNumber {
+                        phone,
+                        registered: is_registered,
+                        jid,
+                    }));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected contact check"))
+                }
+                None => debug!("a contact check arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));
