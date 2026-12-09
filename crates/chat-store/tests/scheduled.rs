@@ -321,6 +321,240 @@ async fn history_inline_key_opens_the_envelope_immediately() {
     assert_eq!(row.timestamp, ts(T0));
 }
 
+fn history_cancel(target_id: &str) -> wa::WebMessageInfo {
+    let mut constructed: wa::WebMessageInfo = Default::default();
+    constructed.key = MessageField::some({
+        let mut constructed: wa::MessageKey = Default::default();
+        constructed.remote_jid = Some(PEER.into());
+        constructed.from_me = Some(true);
+        constructed.id = Some("HIST-CANCEL".into());
+        constructed
+    });
+    constructed.message = MessageField::from_box(Box::new(unschedule(target_id)));
+    constructed.message_timestamp = Some(T0 as u64 + 10);
+    constructed
+}
+
+#[tokio::test]
+async fn keyed_history_upgrades_a_row_keyless_history_sealed() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(true, false))]).await;
+    assert_eq!(
+        only_row(&chat_store).await.kind,
+        MessageKind::ScheduledMessage
+    );
+
+    // The keyed copy opens the envelope, but history inserts with
+    // overwrite:false, so the sealed row must be upgraded in place.
+    feed(&chat_store, [history_with(history_envelope(true, true))]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+}
+
+#[tokio::test]
+async fn keyed_history_does_not_resurrect_a_cancelled_sealed_row() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(true, false))]).await;
+    feed(&chat_store, [history_with(history_cancel("HIST-SCHED"))]).await;
+    assert!(only_row(&chat_store).await.revoked);
+
+    feed(&chat_store, [history_with(history_envelope(true, true))]).await;
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked);
+    assert!(row.text.is_none());
+}
+
+#[tokio::test]
+async fn envelope_recovery_of_a_counted_placeholder_does_not_double_count() {
+    let (_store, chat_store) = test_store().await;
+    let info = incoming_info(PEER, PEER, "SCHED1", T0);
+    feed(
+        &chat_store,
+        [Event::UndecryptableMessage(
+            wacore::types::events::UndecryptableMessage::builder()
+                .info(Arc::new(info.clone()))
+                .is_unavailable(false)
+                .unavailable_type(wacore::types::events::UnavailableType::Unknown)
+                .decrypt_fail_mode(wacore::types::events::DecryptFailMode::Show)
+                .build(),
+        )],
+    )
+    .await;
+    assert_eq!(
+        chat_store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+
+    // Recovery replaces the counted placeholder with the sealed envelope:
+    // the placeholder's badge goes away instead of surviving to meet the
+    // reveal's own count.
+    feed(&chat_store, [message_event(envelope(), info)]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(
+        chat_store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        0
+    );
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    assert_eq!(only_row(&chat_store).await.text.as_deref(), Some("hey"));
+    assert_eq!(
+        chat_store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn startup_repair_of_a_counted_unknown_envelope_drops_its_badge() {
+    let (store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    chat_store.close().await.expect("close first writer");
+
+    // Put the row back the way a pre-fix store left it: classified
+    // `unknown`, counted once, repair marker gone. Reopening reruns the
+    // repair, which reclassifies it sealed and must drop the old count.
+    store
+        .shared()
+        .run(|conn| {
+            diesel::sql_query("UPDATE messages SET kind = 'unknown' WHERE msg_id = 'SCHED1'")
+                .execute(conn)
+                .map_err(oxidezap_chat_store::db_err)?;
+            diesel::sql_query("UPDATE chats SET unread_count = 1 WHERE jid = ?")
+                .bind::<diesel::sql_types::Text, _>(PEER)
+                .execute(conn)
+                .map_err(oxidezap_chat_store::db_err)?;
+            diesel::sql_query("DELETE FROM chat_store_meta WHERE key = 'message_kind_classifier'")
+                .execute(conn)
+                .map_err(oxidezap_chat_store::db_err)?;
+            Ok::<(), wacore::store::error::StoreError>(())
+        })
+        .await
+        .expect("rewrite the row as a legacy store left it");
+    let chat_store = ChatStore::new(&store).await.expect("reopen runs repair");
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(
+        chat_store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        0
+    );
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    assert_eq!(
+        chat_store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_count,
+        1
+    );
+}
+
+#[tokio::test]
+async fn cancel_before_the_envelope_stays_sealed_and_unread_free() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            unschedule("SCHED1"),
+            incoming_info(PEER, PEER, "CANCEL1", T0),
+        )],
+    )
+    .await;
+
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked);
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+
+    // The envelope redelivered after the cancel must not resurrect, and
+    // neither must the reveal.
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked);
+    assert!(row.text.is_none());
+    let counted = chat_store
+        .chat(&jid(PEER))
+        .await
+        .unwrap()
+        .map_or(0, |chat| chat.unread_count);
+    assert_eq!(counted, 0);
+}
+
+#[tokio::test]
+async fn deleting_a_pending_envelope_does_not_clear_another_badge() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("real"),
+            incoming_info(PEER, PEER, "MSG-REAL", T0),
+        )],
+    )
+    .await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0 + 10),
+        )],
+    )
+    .await;
+    assert_eq!(unread(&chat_store).await, 1);
+
+    // The envelope contributed nothing, so deleting it drops nothing.
+    feed(
+        &chat_store,
+        [delete_for_me(jid(PEER), "SCHED1", false, ts(T0 + 20))],
+    )
+    .await;
+    assert_eq!(unread(&chat_store).await, 1);
+
+    // Deleting the message that did count still drops its badge.
+    feed(
+        &chat_store,
+        [delete_for_me(jid(PEER), "MSG-REAL", false, ts(T0 + 30))],
+    )
+    .await;
+    assert_eq!(unread(&chat_store).await, 0);
+}
+
 #[tokio::test]
 async fn history_without_an_inline_key_stays_pending_until_the_reveal() {
     let (_store, chat_store) = test_store().await;

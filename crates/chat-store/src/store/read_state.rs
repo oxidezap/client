@@ -257,6 +257,47 @@ pub(super) fn clear_unread_marker(
     Ok(())
 }
 
+/// Drop the one unread contribution a row made under its old kind, for the
+/// paths that rewrite a counted row into a kind the recounts exclude (a
+/// sealed `scheduled_message` envelope replacing an `undecryptable`
+/// placeholder, or the startup repair reclassifying a legacy `unknown`
+/// envelope). The predicate is the recount's own, so a row that never
+/// counted — own, shared, rendition, already excluded, or already covered
+/// by a read — subtracts nothing, and the manual-unread marker (`-1`) is
+/// left for the recount that clears it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn remove_unread_contribution(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    old_kind: &str,
+    from_me: bool,
+    ts_ms: i64,
+    msg_id: &str,
+    local_revoke_placeholder: bool,
+    shared_history: bool,
+    has_rendition_parent: bool,
+) -> QueryResult<bool> {
+    if from_me
+        || local_revoke_placeholder
+        || shared_history
+        || has_rendition_parent
+        || old_kind == "history_notice"
+        || old_kind == "group_membership"
+        || old_kind == "scheduled_message"
+    {
+        return Ok(false);
+    }
+    if read_state(conn, device_id, chat)?.covers(ts_ms, msg_id) {
+        return Ok(false);
+    }
+    let removed =
+        diesel::update(chat_row(device_id, chat).filter(schema::chats::unread_count.gt(0)))
+            .set(schema::chats::unread_count.eq(schema::chats::unread_count - 1))
+            .execute(conn)?;
+    Ok(removed > 0)
+}
+
 /// Incoming rows not covered by the read state.
 pub(super) fn count_unread(
     conn: &mut SqliteConnection,

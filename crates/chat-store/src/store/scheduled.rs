@@ -242,7 +242,10 @@ pub(super) fn apply_unschedule(
             dsl::sender_jid.eq(&sender),
             dsl::from_me.eq(target_from_me),
             dsl::timestamp_ms.eq(ts_ms),
-            dsl::kind.eq("unknown"),
+            // The sealed kind, not the revoke placeholder's `unknown`, so
+            // every unread recount keeps excluding a message that never
+            // posted — before and after its envelope is redelivered.
+            dsl::kind.eq(KIND_SCHEDULED_MESSAGE),
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
             dsl::revoked.eq(true),
             dsl::local_revoke_placeholder.eq(locally_sent),

@@ -153,6 +153,13 @@ pub(super) fn insert_message(
         if !new.overwrite
             && !(old_kind == crate::materialize::KIND_UNDECRYPTABLE
                 && new.rendition_parent_id.is_some())
+            // A keyed history copy opens a sealed row the refresh below
+            // rewrites in place; the revoked and edited guards under it
+            // still refuse a tombstone or a newer edit. An already-opened
+            // row keeps the live copy, because this branch only upgrades
+            // rows that are still sealed.
+            && !(old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE
+                && new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE)
         {
             // History is a stale copy: live rows and placeholders win.
             return Ok(StoredRow::Skipped);
@@ -216,6 +223,24 @@ pub(super) fn insert_message(
                 i32::from(counted),
             )?;
             changes.chats = true;
+        }
+        // Recovery rewrote a counted placeholder as a sealed envelope: the
+        // placeholder's badge goes away here, or the reveal would add a
+        // second count for the same message when it opens the row.
+        if refreshed > 0 && new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+            let removed = super::read_state::remove_unread_contribution(
+                conn,
+                device_id,
+                new.chat_jid,
+                &old_kind,
+                new.from_me,
+                old_ts,
+                new.msg_id,
+                local_tombstone,
+                shared,
+                old_parent.is_some(),
+            )?;
+            changes.chats |= removed;
         }
         return Ok(if refreshed > 0 {
             StoredRow::Refreshed

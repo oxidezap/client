@@ -433,9 +433,11 @@ pub(super) fn apply_event(
                 local_revoke_placeholder: bool,
                 #[diesel(sql_type = diesel::sql_types::BigInt)]
                 timestamp_ms: i64,
+                #[diesel(sql_type = diesel::sql_types::Text)]
+                kind: String,
             }
             let victim: Victim = diesel::sql_query(
-                "SELECT from_me, rendition_parent_id IS NOT NULL AS rendition, local_revoke_placeholder, timestamp_ms FROM messages WHERE device_id = ? AND id = ? LIMIT 1",
+                "SELECT from_me, rendition_parent_id IS NOT NULL AS rendition, local_revoke_placeholder, timestamp_ms, kind FROM messages WHERE device_id = ? AND id = ? LIMIT 1",
             )
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .bind::<diesel::sql_types::BigInt, _>(target.id)
@@ -453,9 +455,14 @@ pub(super) fn apply_event(
                 .bind::<diesel::sql_types::Integer, _>(device_id)
                 .bind::<diesel::sql_types::BigInt, _>(target.id)
                 .execute(conn)?;
+            // Only a row that counted toward the badge gives it back: the
+            // kinds every recount excludes contributed nothing to drop.
             if !victim.from_me
                 && !victim.rendition
                 && !victim.local_revoke_placeholder
+                && victim.kind != crate::materialize::KIND_SCHEDULED_MESSAGE
+                && victim.kind != "history_notice"
+                && victim.kind != "group_membership"
                 && !read_state(conn, device_id, &chat)?
                     .covers(victim.timestamp_ms, &update.message_id)
             {
