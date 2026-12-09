@@ -160,6 +160,85 @@ async fn prepare_repairs_recoverable_unknown_kind_idempotently() {
     assert_eq!(chats[0].last_message_at, Some(ts(1_700_000_200)));
 }
 
+/// A row written before the wrapper unwrap covered `question_message`
+/// carries kind `unknown` with its proto intact; the versioned repair pass
+/// re-derives kind and text from that proto on the next prepare.
+#[tokio::test]
+async fn prepare_repairs_a_wrapper_wrapped_unknown_row() {
+    let (store, chat_store) = test_store().await;
+    let chat = jid(PEER);
+    let question_image = {
+        let mut constructed: wa::Message = Default::default();
+        constructed.question_message = MessageField::some({
+            let mut constructed: wa::message::FutureProofMessage = Default::default();
+            constructed.message = MessageField::some({
+                let mut constructed: wa::Message = Default::default();
+                constructed.image_message = MessageField::some({
+                    let mut constructed: wa::message::ImageMessage = Default::default();
+                    constructed.caption = Some("wrapped caption".into());
+                    constructed
+                });
+                constructed
+            });
+            constructed
+        });
+        constructed
+    };
+    chat_store
+        .record_outgoing(
+            &chat,
+            "OUT-REPAIR-QUESTION",
+            &question_image,
+            ts(1_700_000_100),
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+    let stored = chat_store
+        .message(&chat, "OUT-REPAIR-QUESTION")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.kind, MessageKind::Image);
+
+    store
+        .shared()
+        .run(move |conn| {
+            diesel::sql_query(
+                "UPDATE messages SET kind = 'unknown', text_content = NULL \
+                 WHERE msg_id = 'OUT-REPAIR-QUESTION'",
+            )
+            .execute(conn)
+            .map_err(oxidezap_chat_store::db_err)?;
+            diesel::sql_query("DELETE FROM chat_store_meta WHERE key = 'message_kind_classifier'")
+                .execute(conn)
+                .map_err(oxidezap_chat_store::db_err)?;
+            Ok(())
+        })
+        .await
+        .expect("mark wrapped row unknown");
+
+    oxidezap_chat_store::ChatStore::prepare(&store)
+        .await
+        .expect("repair wrapped row");
+    chat_store.close().await.unwrap();
+    let chat_store = oxidezap_chat_store::ChatStore::new_prepared(&store)
+        .await
+        .expect("reopen repaired store");
+    let repaired = chat_store
+        .message(&chat, "OUT-REPAIR-QUESTION")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.kind, MessageKind::Image);
+    assert_eq!(repaired.text.as_deref(), Some("wrapped caption"));
+    let chats = chat_store.chats(false, 10).await.unwrap();
+    assert_eq!(chats[0].last_message_kind, Some(MessageKind::Image));
+    assert_eq!(
+        chats[0].last_message_preview.as_deref(),
+        Some("wrapped caption")
+    );
+}
+
 #[tokio::test]
 async fn outgoing_status_advances_monotonically() {
     let (_store, chat_store) = test_store().await;

@@ -60,7 +60,7 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         } else {
             "audio"
         }
-    } else if base.sticker_message.is_set() || base.lottie_sticker_message.is_set() {
+    } else if base.sticker_message.is_set() {
         "sticker"
     } else if base.sticker_pack_message.is_set() {
         "sticker_pack"
@@ -135,6 +135,12 @@ pub fn normalized_message(message: &wa::Message) -> &wa::Message {
     message_layers(message).last().unwrap_or(message)
 }
 
+/// One peel step, in the engine's order: `device_sent_message`, then the
+/// classified future-proof wrappers, then `edited_message`, matching
+/// `for_each_base_wrapper!` in the engine's `wacore/src/proto_helpers.rs`.
+/// The drift test in this module mirrors the same list against
+/// `MessageExt::get_base_message`; keep both in step when the engine adds a
+/// wrapper.
 fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
     std::iter::successors(Some(msg), |&base| {
         base.device_sent_message
@@ -147,10 +153,27 @@ fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
                     &base.view_once_message_v2,
                     &base.view_once_message_v2_extension,
                     &base.document_with_caption_message,
-                    &base.edited_message,
                     &base.group_mentioned_message,
+                    &base.bot_invoke_message,
                     &base.associated_child_message,
+                    &base.poll_creation_option_image_message,
+                    &base.event_cover_image,
+                    &base.group_status_message,
+                    &base.group_status_message_v2,
+                    &base.group_status_mention_message,
+                    &base.status_add_yours,
+                    &base.status_mention_message,
+                    &base.question_message,
+                    &base.question_reply_message,
+                    &base.spoiler_message,
+                    &base.lottie_sticker_message,
+                    &base.audio_sticker_message,
+                    &base.limit_sharing_message,
+                    &base.newsletter_admin_profile_message,
+                    &base.newsletter_admin_profile_message_v2,
                     &base.poll_creation_message_v4,
+                    &base.bot_forwarded_message,
+                    &base.edited_message,
                 ]
                 .into_iter()
                 .find_map(|w| w.as_option().and_then(|w| w.message.as_option()))
@@ -905,5 +928,192 @@ mod tests {
         // An ordinary message is not, which is what keeps the skip off the
         // conversation.
         assert!(!is_control_only(&wa::Message::text("oi")));
+    }
+
+    fn image_with_caption(caption: &str) -> wa::Message {
+        let mut constructed: wa::Message = Default::default();
+        constructed.image_message = MessageField::some({
+            let mut constructed: wa::message::ImageMessage = Default::default();
+            constructed.caption = Some(caption.into());
+            constructed
+        });
+        constructed
+    }
+
+    fn fp_wrap(inner: wa::Message) -> wa::message::FutureProofMessage {
+        let mut constructed: wa::message::FutureProofMessage = Default::default();
+        constructed.message = MessageField::some(inner);
+        constructed
+    }
+
+    /// Drift guard for `message_layers`. This table must mirror the engine's
+    /// `for_each_base_wrapper!` in `wacore/src/proto_helpers.rs` (the rev
+    /// pinned in this repo's `Cargo.lock`), in the engine's order. When the
+    /// engine adds a wrapper, add it here and in `message_layers`; this test
+    /// fails if either side is missing an entry.
+    #[test]
+    fn every_engine_wrapper_reaches_its_content() {
+        type WrapFn = fn(&mut wa::Message, wa::Message);
+        let wrappers: &[(&str, WrapFn)] = &[
+            ("device_sent_message", |m, inner| {
+                m.device_sent_message = MessageField::some({
+                    let mut constructed: wa::message::DeviceSentMessage = Default::default();
+                    constructed.message = MessageField::some(inner);
+                    constructed
+                });
+            }),
+            ("ephemeral_message", |m, inner| {
+                m.ephemeral_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("view_once_message", |m, inner| {
+                m.view_once_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("view_once_message_v2", |m, inner| {
+                m.view_once_message_v2 = MessageField::some(fp_wrap(inner))
+            }),
+            ("view_once_message_v2_extension", |m, inner| {
+                m.view_once_message_v2_extension = MessageField::some(fp_wrap(inner))
+            }),
+            ("document_with_caption_message", |m, inner| {
+                m.document_with_caption_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("group_mentioned_message", |m, inner| {
+                m.group_mentioned_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("bot_invoke_message", |m, inner| {
+                m.bot_invoke_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("associated_child_message", |m, inner| {
+                m.associated_child_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("poll_creation_option_image_message", |m, inner| {
+                m.poll_creation_option_image_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("event_cover_image", |m, inner| {
+                m.event_cover_image = MessageField::some(fp_wrap(inner))
+            }),
+            ("group_status_message", |m, inner| {
+                m.group_status_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("group_status_message_v2", |m, inner| {
+                m.group_status_message_v2 = MessageField::some(fp_wrap(inner))
+            }),
+            ("group_status_mention_message", |m, inner| {
+                m.group_status_mention_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("status_add_yours", |m, inner| {
+                m.status_add_yours = MessageField::some(fp_wrap(inner))
+            }),
+            ("status_mention_message", |m, inner| {
+                m.status_mention_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("question_message", |m, inner| {
+                m.question_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("question_reply_message", |m, inner| {
+                m.question_reply_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("spoiler_message", |m, inner| {
+                m.spoiler_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("lottie_sticker_message", |m, inner| {
+                m.lottie_sticker_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("audio_sticker_message", |m, inner| {
+                m.audio_sticker_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("limit_sharing_message", |m, inner| {
+                m.limit_sharing_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("newsletter_admin_profile_message", |m, inner| {
+                m.newsletter_admin_profile_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("newsletter_admin_profile_message_v2", |m, inner| {
+                m.newsletter_admin_profile_message_v2 = MessageField::some(fp_wrap(inner))
+            }),
+            ("poll_creation_message_v4", |m, inner| {
+                m.poll_creation_message_v4 = MessageField::some(fp_wrap(inner))
+            }),
+            ("bot_forwarded_message", |m, inner| {
+                m.bot_forwarded_message = MessageField::some(fp_wrap(inner))
+            }),
+            ("edited_message", |m, inner| {
+                m.edited_message = MessageField::some(fp_wrap(inner))
+            }),
+        ];
+        assert_eq!(wrappers.len(), 27, "engine base wrapper count changed");
+
+        for (name, wrap) in wrappers {
+            let mut msg: wa::Message = Default::default();
+            wrap(&mut msg, image_with_caption("inner image"));
+            let normalized = normalized_message(&msg);
+            assert!(
+                normalized.image_message.is_set(),
+                "{name} does not reach its content"
+            );
+            assert!(
+                std::ptr::eq(normalized, msg.get_base_message()),
+                "{name} disagrees with the engine unwrap"
+            );
+            assert_eq!(message_kind(&msg), "image", "{name}");
+            assert_eq!(
+                store_result(&msg),
+                ("image", Some("inner image".to_owned())),
+                "{name}"
+            );
+        }
+
+        // Wrappers nest: peeling repeats until content, in engine order.
+        let mut nested: wa::Message = Default::default();
+        nested.question_message = MessageField::some(fp_wrap({
+            let mut inner: wa::Message = Default::default();
+            inner.ephemeral_message =
+                MessageField::some(fp_wrap(image_with_caption("nested image")));
+            inner
+        }));
+        assert_eq!(
+            store_result(&nested),
+            ("image", Some("nested image".to_owned()))
+        );
+
+        // A lottie envelope around a sticker classifies by the sticker it
+        // carries, now that the unwrap reaches it.
+        let mut sticker: wa::Message = Default::default();
+        sticker.lottie_sticker_message = MessageField::some(fp_wrap({
+            let mut inner: wa::Message = Default::default();
+            inner.sticker_message = MessageField::some(wa::message::StickerMessage::default());
+            inner
+        }));
+        assert_eq!(message_kind(&sticker), "sticker");
+    }
+
+    /// The mention wrappers carry a `protocolMessage`, not renderable
+    /// content. Peeling them lands on the same handling a bare protocol
+    /// message gets (bookkeeping, no bubble) rather than a kind of their
+    /// own, so they neither store nor badge.
+    #[test]
+    fn mention_wrappers_around_protocol_messages_are_ignored() {
+        for wrap in [
+            |m: &mut wa::Message, inner: wa::Message| {
+                m.status_mention_message = MessageField::some(fp_wrap(inner))
+            },
+            |m: &mut wa::Message, inner: wa::Message| {
+                m.group_status_mention_message = MessageField::some(fp_wrap(inner))
+            },
+        ] {
+            let mut msg: wa::Message = Default::default();
+            wrap(&mut msg, {
+                let mut inner: wa::Message = Default::default();
+                inner.protocol_message = MessageField::some({
+                    let mut constructed: wa::message::ProtocolMessage = Default::default();
+                    constructed.r#type =
+                        Some(wa::message::protocol_message::Type::APP_STATE_SYNC_KEY_SHARE);
+                    constructed
+                });
+                inner
+            });
+            assert_eq!(message_kind(&msg), "unknown");
+            assert!(matches!(classify(&msg), MessageOp::Ignore));
+        }
     }
 }
