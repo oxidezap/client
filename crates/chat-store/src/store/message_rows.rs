@@ -157,9 +157,14 @@ pub(super) fn insert_message(
             // rewrites in place; the revoked and edited guards under it
             // still refuse a tombstone or a newer edit. An already-opened
             // row keeps the live copy, because this branch only upgrades
-            // rows that are still sealed.
+            // rows that are still sealed. Only a copy carrying opened
+            // content qualifies: a failed redelivery is an undecryptable
+            // placeholder with no proto, and letting it through would
+            // clear the saved envelope the reveal still needs.
             && !(old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE
-                && new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE)
+                && new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE
+                && new.kind != crate::materialize::KIND_UNDECRYPTABLE
+                && new.proto.is_some())
         {
             // History is a stale copy: live rows and placeholders win.
             return Ok(StoredRow::Skipped);

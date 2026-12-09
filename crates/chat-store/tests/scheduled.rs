@@ -353,6 +353,47 @@ async fn keyed_history_upgrades_a_row_keyless_history_sealed() {
 }
 
 #[tokio::test]
+async fn failed_redelivery_does_not_erase_a_sealed_envelope() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    assert_eq!(
+        only_row(&chat_store).await.kind,
+        MessageKind::ScheduledMessage
+    );
+
+    // A live redelivery that fails to decrypt arrives as an undecryptable
+    // placeholder with no proto; it must not clear the saved envelope.
+    let info = incoming_info(PEER, PEER, "SCHED1", T0);
+    feed(
+        &chat_store,
+        [Event::UndecryptableMessage(
+            wacore::types::events::UndecryptableMessage::builder()
+                .info(Arc::new(info))
+                .is_unavailable(false)
+                .unavailable_type(wacore::types::events::UnavailableType::Unknown)
+                .decrypt_fail_mode(wacore::types::events::DecryptFailMode::Show)
+                .build(),
+        )],
+    )
+    .await;
+    assert_eq!(
+        only_row(&chat_store).await.kind,
+        MessageKind::ScheduledMessage,
+        "the sealed row survives a failed redelivery"
+    );
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    assert_eq!(only_row(&chat_store).await.text.as_deref(), Some("hey"));
+}
+
+#[tokio::test]
 async fn keyed_history_does_not_resurrect_a_cancelled_sealed_row() {
     let (_store, chat_store) = test_store().await;
     feed(&chat_store, [history_with(history_envelope(true, false))]).await;
