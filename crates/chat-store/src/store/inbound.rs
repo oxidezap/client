@@ -7,7 +7,7 @@ use wacore::types::events::InboundMessage;
 use wacore_binary::JidExt;
 use waproto::whatsapp as wa;
 
-use crate::materialize::{MessageOp, classify};
+use crate::materialize::{KIND_SCHEDULED_MESSAGE, MessageOp, classify};
 use crate::store::chat_rows::{ChatBump, bump_chat};
 use crate::store::contacts::{upsert_contact_business_name, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
@@ -25,12 +25,30 @@ pub(super) fn apply_inbound(
 ) -> QueryResult<()> {
     let info = &inbound.info;
     let sender = info.source.sender.to_string();
-    let op = classify(&inbound.message);
+    // An own-device envelope arrives with its reveal key in the stanza
+    // metadata, so it opens here and never waits pending on this device.
+    // A peer's envelope carries no key and stores sealed (see classify).
+    let opened = inbound
+        .scheduled_metadata()
+        .and_then(|metadata| {
+            metadata
+                .reveal_key
+                .as_ref()
+                .map(|key| (metadata.reveal_key_id.as_str(), key))
+        })
+        .and_then(|(reveal_key_id, key)| {
+            super::scheduled::opened_inner(&inbound.message, reveal_key_id, key)
+        });
+    let message = opened.as_ref().unwrap_or(&inbound.message);
+    let op = classify(message);
     let status_post = info.is_status_stanza && !info.source.chat.is_status_broadcast();
     let chat = if status_post {
         if !matches!(
             op,
-            MessageOp::Store { .. } | MessageOp::Edit { .. } | MessageOp::Revoke { .. }
+            MessageOp::Store { .. }
+                | MessageOp::Edit { .. }
+                | MessageOp::Revoke { .. }
+                | MessageOp::Unschedule { .. }
         ) {
             return Ok(());
         }
@@ -74,7 +92,7 @@ pub(super) fn apply_inbound(
                 && !super::shared_history::notice_visible(
                     conn,
                     device_id,
-                    &inbound.message,
+                    message,
                     info.source.is_from_me,
                 )?
             {
@@ -83,15 +101,14 @@ pub(super) fn apply_inbound(
             // Compacted storage copy (quote snapshot dropped when the parent
             // is local, secret-only envelope stripped, large protos
             // compressed); the live message above is untouched.
-            let stored =
-                crate::storage_proto::storage_bytes_for(conn, device_id, &chat, &inbound.message)?;
+            let stored = crate::storage_proto::storage_bytes_for(conn, device_id, &chat, message)?;
             let proto_bytes = stored.bytes;
             let proto_codec = stored.codec;
             let feed_id = status_post
                 .then(|| scoped_id(conn, &info.id, &sender, info.source.is_from_me))
                 .transpose()?;
             let rendition_parent_id =
-                crate::rendition_parent_key(&inbound.message).and_then(|key| key.id.as_deref());
+                crate::rendition_parent_key(message).and_then(|key| key.id.as_deref());
             // A wire parent ID can be reused by another origin in the combined feed.
             let status_parent = if status_post {
                 rendition_parent_id
@@ -135,10 +152,14 @@ pub(super) fn apply_inbound(
             // already counted) must not inflate the unread badge again — and a
             // skipped one (revoked tombstone) must not surface its content in
             // the chat preview at all.
+            // A sealed envelope shows nothing until its reveal, so like a
+            // history notice it never badges at arrival; the reveal badges
+            // the opened message instead.
             let unread_delta = i32::from(
                 inserted == StoredRow::Inserted
                     && !info.source.is_from_me
-                    && kind != "history_notice",
+                    && kind != "history_notice"
+                    && kind != KIND_SCHEDULED_MESSAGE,
             );
             if inserted != StoredRow::Skipped && rendition_parent_id.is_none() {
                 bump_chat(
@@ -197,11 +218,32 @@ pub(super) fn apply_inbound(
                 cs.message_chats.insert(chat);
             }
         }
-        MessageOp::Revoke {
-            target_id,
-            target_from_me,
-            target_participant,
-        } => {
+        MessageOp::Revoke { .. } | MessageOp::Unschedule { .. } => {
+            // One translation serves both: a cancel names its envelope with
+            // the same key shape a revoke names its target.
+            let (unschedule, target_id, target_from_me, target_participant) = match &op {
+                MessageOp::Unschedule {
+                    target_id,
+                    target_from_me,
+                    target_participant,
+                } => (
+                    true,
+                    target_id.clone(),
+                    *target_from_me,
+                    target_participant.clone(),
+                ),
+                MessageOp::Revoke {
+                    target_id,
+                    target_from_me,
+                    target_participant,
+                } => (
+                    false,
+                    target_id.clone(),
+                    *target_from_me,
+                    target_participant.clone(),
+                ),
+                _ => return Ok(()),
+            };
             // Relay keys use the sending account's perspective. A true bit
             // names that account, even when the group key has a participant.
             // Only a peer's false bit needs checking against our own PN/LID;
@@ -230,18 +272,34 @@ pub(super) fn apply_inbound(
             } else {
                 target_id
             };
-            if apply_revoke(
-                conn,
-                device_id,
-                &chat,
-                &target_id,
-                target_sender,
-                target_from_me,
-                ts_ms,
-                false,
-                false,
-                cs,
-            )? {
+            let applied = if unschedule {
+                super::scheduled::apply_unschedule(
+                    conn,
+                    device_id,
+                    &chat,
+                    &target_id,
+                    target_sender,
+                    target_from_me,
+                    ts_ms,
+                    false,
+                    false,
+                    cs,
+                )?
+            } else {
+                apply_revoke(
+                    conn,
+                    device_id,
+                    &chat,
+                    &target_id,
+                    target_sender,
+                    target_from_me,
+                    ts_ms,
+                    false,
+                    false,
+                    cs,
+                )?
+            };
+            if applied {
                 cs.chats = true;
             }
             cs.message_chats.insert(if status_post {
@@ -259,7 +317,7 @@ pub(super) fn apply_inbound(
                 &sender,
                 ts_ms,
                 info.source.is_from_me,
-                &inbound.message,
+                message,
             )?;
         }
         MessageOp::Ignore => {}

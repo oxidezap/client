@@ -1030,6 +1030,7 @@ impl ChatStore {
                             .and(dsl::received_as_shared_history.eq(false))
                             .and(dsl::kind.ne("history_notice"))
                             .and(dsl::kind.ne("group_membership"))
+                            .and(dsl::kind.ne("scheduled_message"))
                             .and(
                                 dsl::timestamp_ms
                                     .gt(cursor.timestamp_ms)

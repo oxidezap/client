@@ -1,0 +1,300 @@
+//! Scheduled messages: a sealed envelope waits on its row until the server
+//! releases the reveal key, and a sender cancellation retires that envelope.
+//! The envelope proto stays on the pending row, so the reveal opens it in
+//! place — same row, same stanza id, inner content — instead of inserting a
+//! second message the timeline would have to reconcile.
+
+use diesel::prelude::*;
+use log::warn;
+use wacore::scheduled::{ScheduledMessage, ScheduledRevealKey};
+use wacore::types::events::ScheduledMessageRevealed;
+use wacore_binary::JidExt as _;
+use waproto::whatsapp as wa;
+
+use crate::materialize::{KIND_SCHEDULED_MESSAGE, MessageOp, classify};
+use crate::schema;
+use crate::store::chat_rows::{ChatBump, bump_chat, recompute_chat_preview};
+use crate::store::message_identity::{resolve_target, stored_sender};
+use crate::store::writer::ChangeSet;
+
+/// Open `message` when it is the scheduled envelope whose reveal key id is
+/// `reveal_key_id`. Used where the key already rides along with the message
+/// (own-device live metadata and own-device history), so those rows never
+/// sit pending waiting for a notification addressed to the recipient.
+pub(super) fn opened_inner(
+    message: &wa::Message,
+    reveal_key_id: &str,
+    key: &ScheduledRevealKey,
+) -> Option<wa::Message> {
+    let envelope = ScheduledMessage::from_message(message)?;
+    (envelope.reveal_key_id() == reveal_key_id)
+        .then(|| envelope.open(key).ok())
+        .flatten()
+}
+
+type PendingRow = (
+    i64,
+    String,
+    String,
+    bool,
+    i64,
+    Option<Vec<u8>>,
+    i32,
+    bool,
+    bool,
+);
+
+/// Open every pending envelope in scope whose reveal key id matches the
+/// released key. Scope is the notification's chat (resolved through its
+/// aliases) when it names one, and every pending row when it does not. Rows
+/// already opened, revoked or cancelled no longer carry the pending kind
+/// (or no proto), so a duplicate reveal finds nothing and changes nothing.
+pub(super) fn apply_reveal(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    revealed: &ScheduledMessageRevealed,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::messages::dsl;
+    let scope: Option<Vec<String>> = match &revealed.chat {
+        Some(chat) => {
+            let routed = crate::lid::route_chat_key(conn, device_id, &chat.to_string(), cs)?;
+            let mut keys = crate::lid::chat_key_candidates(conn, device_id, &routed)?;
+            if chat.is_status_broadcast()
+                && !keys.iter().any(|key| key == super::status_posts::POSTS)
+            {
+                keys.push(super::status_posts::POSTS.to_owned());
+            }
+            Some(keys)
+        }
+        None => None,
+    };
+    let mut query = dsl::messages
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::kind.eq(KIND_SCHEDULED_MESSAGE))
+                .and(dsl::revoked.eq(false))
+                .and(dsl::proto.is_not_null()),
+        )
+        .into_boxed();
+    if let Some(keys) = &scope {
+        query = query.filter(dsl::chat_jid.eq_any(keys.clone()));
+    }
+    // Pending rows are the only candidates, and a chat holds handfuls of
+    // scheduled messages at most; matching by decoding the stored envelope
+    // keeps the proto the single source of the reveal key id.
+    let rows: Vec<PendingRow> = query
+        .order(dsl::id.asc())
+        .select((
+            dsl::id,
+            dsl::chat_jid,
+            dsl::msg_id,
+            dsl::from_me,
+            dsl::timestamp_ms,
+            dsl::proto,
+            dsl::proto_codec,
+            dsl::local_revoke_placeholder,
+            dsl::received_as_shared_history,
+        ))
+        .load(conn)?;
+
+    for (row_id, chat, msg_id, from_me, old_ts, proto, codec, local_tombstone, shared) in rows {
+        let Some(proto) = proto else {
+            continue;
+        };
+        let Ok(decoded) = crate::storage_proto::decode_storage_proto(&proto, codec) else {
+            continue;
+        };
+        let Some(envelope) = ScheduledMessage::from_message(&decoded) else {
+            continue;
+        };
+        if envelope.reveal_key_id() != revealed.reveal_key_id.as_str() {
+            continue;
+        }
+        let inner = match envelope.open(&revealed.reveal_key) {
+            Ok(inner) => inner,
+            Err(_) => {
+                warn!("chat-store: scheduled reveal did not open envelope {msg_id} in {chat}");
+                continue;
+            }
+        };
+        let (kind, text) = match classify(&inner) {
+            MessageOp::Store { kind, text } => (kind, text),
+            _ => continue,
+        };
+        let ts_ms = revealed
+            .scheduled_at
+            .filter(|&at| at > 0)
+            .map(crate::types::wire_secs_to_ms)
+            .unwrap_or(old_ts);
+        let stored = crate::storage_proto::storage_bytes_for(conn, device_id, &chat, &inner)?;
+        let rendition_parent_id =
+            crate::rendition_parent_key(&inner).and_then(|key| key.id.as_deref());
+        let updated = diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(row_id))
+                .filter(dsl::revoked.eq(false))
+                .filter(dsl::kind.eq(KIND_SCHEDULED_MESSAGE)),
+        )
+        .set((
+            dsl::kind.eq(kind),
+            dsl::text_content.eq(text.as_deref()),
+            dsl::proto.eq(Some(stored.bytes)),
+            dsl::proto_codec.eq(stored.codec),
+            dsl::timestamp_ms.eq(ts_ms),
+            dsl::rendition_parent_id.eq(rendition_parent_id),
+        ))
+        .execute(conn)?;
+        if updated == 0 {
+            continue;
+        }
+        // The message becomes visible now, at its scheduled time: bump the
+        // chat like its first arrival would have, badging a peer's message
+        // the read state has not covered. The pending weeks it spent sealed
+        // never badged, because every recount excludes the pending kind.
+        if chat == super::status_posts::POSTS {
+            super::status_posts::touch_feed(conn, device_id, ts_ms, cs)?;
+        } else if rendition_parent_id.is_none() {
+            bump_chat(
+                conn,
+                device_id,
+                &chat,
+                ChatBump {
+                    msg_id: &msg_id,
+                    ts_ms,
+                    preview: text.as_deref(),
+                    kind: Some(kind),
+                    unread_delta: i32::from(!from_me && !local_tombstone && !shared),
+                },
+            )?;
+            cs.chats = true;
+        }
+        cs.message_chats.insert(chat);
+    }
+    Ok(())
+}
+
+/// Retire a still-pending envelope a sender cancelled before its reveal.
+/// A row already revealed is a posted message by then, and only a revoke
+/// takes those down, so a late or replayed cancel leaves it alone. A cancel
+/// naming a row not yet stored leaves a tombstone, so neither the envelope
+/// nor a later reveal can resurrect what was cancelled. Returns whether a
+/// stored pending row was retired.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_unschedule(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    target_id: &str,
+    sender: &str,
+    target_from_me: bool,
+    ts_ms: i64,
+    locally_sent: bool,
+    shared: bool,
+    changes: &mut ChangeSet,
+) -> QueryResult<bool> {
+    use schema::messages::dsl;
+    if let Some(target) = resolve_target(
+        conn,
+        device_id,
+        chat,
+        target_id,
+        target_from_me,
+        sender,
+        changes,
+    )? {
+        let (kind, proto_is_null, from_me, ts_ms, local_tombstone, shared, parent): (
+            String,
+            bool,
+            bool,
+            i64,
+            bool,
+            bool,
+            Option<String>,
+        ) = dsl::messages
+            .filter(dsl::id.eq(target.id))
+            .select((
+                dsl::kind,
+                dsl::proto.is_null(),
+                dsl::from_me,
+                dsl::timestamp_ms,
+                dsl::local_revoke_placeholder,
+                dsl::received_as_shared_history,
+                dsl::rendition_parent_id,
+            ))
+            .first(conn)?;
+        // An undecryptable placeholder with no proto is the same sealed
+        // envelope before its first successful decryption: retiring it
+        // here is what stops a later redelivery (and reveal) from
+        // resurrecting a cancelled message.
+        let cancellable = kind == KIND_SCHEDULED_MESSAGE
+            || (kind == crate::materialize::KIND_UNDECRYPTABLE && proto_is_null);
+        if !cancellable {
+            return Ok(false);
+        }
+        let updated = diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(target.id))
+                .filter(dsl::revoked.eq(false))
+                .filter(
+                    dsl::kind
+                        .eq(KIND_SCHEDULED_MESSAGE)
+                        .or(dsl::kind.eq(crate::materialize::KIND_UNDECRYPTABLE)),
+                ),
+        )
+        .set((
+            dsl::revoked.eq(true),
+            dsl::kind.eq(KIND_SCHEDULED_MESSAGE),
+            dsl::text_content.eq(None::<String>),
+            dsl::proto.eq(None::<Vec<u8>>),
+            dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
+        ))
+        .execute(conn)?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        if kind == crate::materialize::KIND_UNDECRYPTABLE {
+            // The placeholder counted as unread on arrival; retiring it
+            // must hand that count back in the same transaction.
+            super::read_state::remove_unread_contribution(
+                conn,
+                device_id,
+                chat,
+                &kind,
+                from_me,
+                ts_ms,
+                target_id,
+                local_tombstone,
+                shared,
+                parent.is_some(),
+            )?;
+        }
+        // The envelope never badged and may have been the preview head:
+        // re-derive the preview from whatever row precedes it now.
+        recompute_chat_preview(conn, device_id, chat)?;
+        return Ok(true);
+    }
+
+    let sender = stored_sender(sender, target_from_me);
+    diesel::insert_into(dsl::messages)
+        .values((
+            dsl::device_id.eq(device_id),
+            dsl::chat_jid.eq(chat),
+            dsl::msg_id.eq(target_id),
+            dsl::sender_jid.eq(&sender),
+            dsl::from_me.eq(target_from_me),
+            dsl::timestamp_ms.eq(ts_ms),
+            // The sealed kind, not the revoke placeholder's `unknown`, so
+            // every unread recount keeps excluding a message that never
+            // posted — before and after its envelope is redelivered.
+            dsl::kind.eq(KIND_SCHEDULED_MESSAGE),
+            dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
+            dsl::revoked.eq(true),
+            dsl::local_revoke_placeholder.eq(locally_sent),
+            dsl::received_as_shared_history.eq(shared),
+        ))
+        .on_conflict_do_nothing()
+        .execute(conn)?;
+    Ok(false)
+}

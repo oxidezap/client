@@ -59,6 +59,12 @@ pub enum MessageKind {
     /// A bot-message fanout. Permanently unavailable to a companion, like
     /// [`ViewOnce`](Self::ViewOnce).
     Bot,
+    /// A scheduled message's sealed envelope, waiting for the server to
+    /// release its reveal key. The row keeps the envelope proto; the reveal
+    /// rewrites the row as the inner message it was hiding. Until then it
+    /// has no content to show and never badges — WhatsApp shows nothing
+    /// until the scheduled time either.
+    ScheduledMessage,
     /// Real content this crate version doesn't classify.
     Unknown,
     /// A database label written by a newer crate version.
@@ -102,6 +108,7 @@ impl MessageKind {
             Self::ViewOnce => "view_once",
             Self::Hosted => "hosted",
             Self::Bot => "bot",
+            Self::ScheduledMessage => "scheduled_message",
             Self::HistoryNotice => "history_notice",
             Self::GroupMembership => "group_membership",
             Self::Unknown => "unknown",
@@ -150,6 +157,7 @@ impl MessageKind {
             "view_once" => Self::ViewOnce,
             "hosted" => Self::Hosted,
             "bot" => Self::Bot,
+            "scheduled_message" => Self::ScheduledMessage,
             "history_notice" => Self::HistoryNotice,
             "group_membership" => Self::GroupMembership,
             "unknown" => Self::Unknown,

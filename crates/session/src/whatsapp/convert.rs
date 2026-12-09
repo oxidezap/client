@@ -34,7 +34,8 @@ pub(super) fn stored_with_unread_tail(
                 && !row.local_revoke_placeholder
                 && !row.received_as_shared_history
                 && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
-                && row.kind != oxidezap_chat_store::MessageKind::GroupMembership;
+                && row.kind != oxidezap_chat_store::MessageKind::GroupMembership
+                && row.kind != oxidezap_chat_store::MessageKind::ScheduledMessage;
             let mut message = stored_to_chat_message(row);
             if eligible && remaining > 0 {
                 message.is_read = false;
