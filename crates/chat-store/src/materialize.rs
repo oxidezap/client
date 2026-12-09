@@ -34,6 +34,14 @@ pub(crate) enum MessageOp {
         target_from_me: bool,
         target_participant: Option<String>,
     },
+    /// A sender cancelling a scheduled message before its reveal: retire the
+    /// pending envelope its key names. Same key fields as a revoke, kept a
+    /// separate op because only a still-pending row may be retired this way.
+    Unschedule {
+        target_id: String,
+        target_from_me: bool,
+        target_participant: Option<String>,
+    },
     /// A deliberately shared group-history attachment, persisted before ACK.
     HistoryBundle,
     /// Protocol/bookkeeping payloads that don't belong in a chat log.
@@ -98,6 +106,8 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "interactive"
     } else if base.interactive_response_message.is_set() {
         "interactive_response"
+    } else if wacore::scheduled::ScheduledMessage::from_message(message).is_some() {
+        KIND_SCHEDULED_MESSAGE
     } else {
         "unknown"
     }
@@ -105,6 +115,13 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
 
 /// Kind label for a placeholder row of a message we could not decrypt.
 pub(crate) const KIND_UNDECRYPTABLE: &str = "undecryptable";
+
+/// Kind label for a scheduled message's sealed envelope, kept until the
+/// server releases its reveal key. Named for the content (the wire meta
+/// calls it `scheduled_message`), not `pending`, which already means an
+/// outgoing send still in flight in [`MessageStatus`](crate::types::MessageStatus).
+/// The envelope proto stays on the row so the reveal can open it in place.
+pub(crate) const KIND_SCHEDULED_MESSAGE: &str = "scheduled_message";
 
 /// Kind label for an `<unavailable>` fanout, or `None` when the failure is the
 /// ordinary kind a retry can still resolve.
@@ -268,6 +285,14 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
             (Some(ProtocolType::REVOKE), Some(target_id)) => {
                 let key = pm.key.as_option();
                 return MessageOp::Revoke {
+                    target_id,
+                    target_from_me: key.and_then(|k| k.from_me).unwrap_or(false),
+                    target_participant: key.and_then(|k| k.participant.clone()),
+                };
+            }
+            (Some(ProtocolType::MESSAGE_UNSCHEDULE), Some(target_id)) => {
+                let key = pm.key.as_option();
+                return MessageOp::Unschedule {
                     target_id,
                     target_from_me: key.and_then(|k| k.from_me).unwrap_or(false),
                     target_participant: key.and_then(|k| k.participant.clone()),
@@ -806,6 +831,54 @@ mod tests {
             }
             other => panic!("expected Edit, got {other:?}"),
         }
+    }
+
+    /// A sealed scheduled envelope (the engine's AES-GCM test vector, which
+    /// opens to the text "hey" under the key 0..32): content the store keeps
+    /// but cannot read yet, so its own kind rather than `unknown`.
+    fn scheduled_envelope() -> wa::Message {
+        use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+        let mut constructed: wa::Message = Default::default();
+        constructed.conditional_reveal_message = MessageField::some({
+            let mut reveal: wa::message::ConditionalRevealMessage = Default::default();
+            reveal.conditional_reveal_message_type =
+                Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
+            reveal.reveal_key_id = Some("vector-key".into());
+            reveal.enc_iv = Some(vec![0x5a; 12]);
+            reveal.enc_payload = Some(vec![
+                0x8d, 0x33, 0x8c, 0x3b, 0xcb, 0x28, 0x6b, 0x3e, 0x8b, 0xa2, 0xda, 0x1a, 0x3e, 0x1a,
+                0x8e, 0xa7, 0xf4, 0x69, 0x99, 0x6d, 0xd3,
+            ]);
+            reveal
+        });
+        constructed
+    }
+
+    #[test]
+    fn classifies_conditional_reveal_envelope_as_scheduled_not_unknown() {
+        let msg = scheduled_envelope();
+        assert_eq!(message_kind(&msg), "scheduled_message");
+        assert_eq!(MessageKind::of(&msg), MessageKind::ScheduledMessage);
+        assert_eq!(store_result(&msg), ("scheduled_message", None));
+    }
+
+    #[test]
+    fn classifies_message_unschedule() {
+        use wa::message::protocol_message::Type as ProtocolType;
+        let cancel = {
+            let mut constructed: wa::Message = Default::default();
+            constructed.protocol_message = MessageField::some({
+                let mut constructed: wa::message::ProtocolMessage = Default::default();
+                constructed.key = key_for("MSG4");
+                constructed.r#type = Some(ProtocolType::MESSAGE_UNSCHEDULE);
+                constructed
+            });
+            constructed
+        };
+        assert!(matches!(
+            classify(&cancel),
+            MessageOp::Unschedule { target_id, .. } if target_id == "MSG4"
+        ));
     }
 
     #[test]

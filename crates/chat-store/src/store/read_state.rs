@@ -71,6 +71,7 @@ pub(super) fn coverable_future_ids(
                 .and(msgs::from_me.eq(false))
                 .and(msgs::rendition_parent_id.is_null())
                 .and(msgs::local_revoke_placeholder.eq(false))
+                .and(msgs::kind.ne("scheduled_message"))
                 .and(msgs::timestamp_ms.gt(frontier_ms)),
         )
         .select(msgs::msg_id)
@@ -196,6 +197,7 @@ pub(super) fn advance_read_state(
                         .and(dsl::rendition_parent_id.is_null())
                         .and(dsl::kind.ne("history_notice"))
                         .and(dsl::kind.ne("group_membership"))
+                        .and(dsl::kind.ne("scheduled_message"))
                         .and(dsl::timestamp_ms.gt(state.watermark_ms)),
                 )
                 .select(dsl::msg_id)
@@ -274,6 +276,7 @@ pub(super) fn count_unread(
                 .and(dsl::rendition_parent_id.is_null())
                 .and(dsl::kind.ne("history_notice"))
                 .and(dsl::kind.ne("group_membership"))
+                .and(dsl::kind.ne("scheduled_message"))
                 .and(dsl::timestamp_ms.gt(state.watermark_ms)),
         )
         .into_boxed();
@@ -307,6 +310,7 @@ pub(super) fn count_uncovered_incoming(
                 .and(dsl::rendition_parent_id.is_null())
                 .and(dsl::kind.ne("history_notice"))
                 .and(dsl::kind.ne("group_membership"))
+                .and(dsl::kind.ne("scheduled_message"))
                 .and(dsl::timestamp_ms.gt(state.watermark_ms)),
         )
         .into_boxed();

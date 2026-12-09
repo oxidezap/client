@@ -58,6 +58,7 @@ pub fn message_fallback(kind: &MessageKind) -> &'static str {
         MessageKind::Hosted | MessageKind::Bot => {
             "This message is only available in WhatsApp on your phone."
         }
+        MessageKind::ScheduledMessage => "Scheduled message. It will appear at the scheduled time.",
         _ => "This message is not supported yet. Open it in WhatsApp on your phone.",
     }
 }

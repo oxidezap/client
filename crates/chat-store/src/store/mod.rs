@@ -29,6 +29,7 @@ mod recovery;
 mod renditions;
 pub(crate) mod retirement;
 mod revoke;
+mod scheduled;
 pub(crate) mod shared_history;
 pub(crate) mod status_posts;
 mod writer;
@@ -390,6 +391,7 @@ impl EventHandler for ChatStoreHandler {
             EventKind::ClearChatUpdate,
             EventKind::DeleteMessageForMeUpdate,
             EventKind::GroupUpdate,
+            EventKind::ScheduledMessageRevealed,
         ])
     }
 }
@@ -500,7 +502,7 @@ struct MetadataValue {
 fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryResult<()> {
     use diesel::sql_types::{BigInt, Nullable, Text};
     const KEY: &str = "message_kind_classifier";
-    const VERSION: &str = "2026-10-22-v2";
+    const VERSION: &str = "2026-12-09-v3";
     conn.transaction(|conn| {
         let version = diesel::sql_query("SELECT value FROM chat_store_meta WHERE key = ?")
             .bind::<Text, _>(KEY)

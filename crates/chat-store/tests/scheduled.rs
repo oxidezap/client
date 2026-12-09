@@ -1,0 +1,337 @@
+//! Scheduled messages: the sealed envelope a peer's scheduled message
+//! arrives as, the reveal that opens it at its scheduled time, and the
+//! cancellation that retires it before then.
+
+// Tests exercise the raw protobuf API.
+#![allow(clippy::disallowed_methods)]
+
+mod common;
+
+use common::*;
+use wacore::scheduled::ScheduledRevealKey;
+use wacore::types::events::{EventKind, ScheduledMessageRevealed};
+
+const T0: i64 = 1_700_000_000;
+const AT: i64 = 1_700_003_600;
+
+/// The engine's AES-GCM vector envelope: opens to the text "hey" under
+/// [`reveal_key`], reveal key id "vector-key".
+fn envelope() -> wa::Message {
+    use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+    let mut constructed: wa::Message = Default::default();
+    constructed.conditional_reveal_message = MessageField::some({
+        let mut reveal: wa::message::ConditionalRevealMessage = Default::default();
+        reveal.conditional_reveal_message_type =
+            Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
+        reveal.reveal_key_id = Some("vector-key".into());
+        reveal.enc_iv = Some(vec![0x5a; 12]);
+        reveal.enc_payload = Some(vec![
+            0x8d, 0x33, 0x8c, 0x3b, 0xcb, 0x28, 0x6b, 0x3e, 0x8b, 0xa2, 0xda, 0x1a, 0x3e, 0x1a,
+            0x8e, 0xa7, 0xf4, 0x69, 0x99, 0x6d, 0xd3,
+        ]);
+        reveal
+    });
+    constructed
+}
+
+fn reveal_key() -> ScheduledRevealKey {
+    ScheduledRevealKey::from_bytes(std::array::from_fn(|i| i as u8))
+}
+
+fn reveal_event(reveal_key_id: &str, scheduled_at: Option<i64>) -> Event {
+    Event::ScheduledMessageRevealed(Box::new(
+        ScheduledMessageRevealed::builder()
+            .reveal_key_id(reveal_key_id.into())
+            .reveal_key(reveal_key())
+            .maybe_chat(Some(jid(PEER)))
+            .maybe_scheduled_at(
+                scheduled_at
+                    .and_then(|at| u64::try_from(at).ok())
+                    .filter(|&at| at > 0),
+            )
+            .build(),
+    ))
+}
+
+/// A sender cancelling the scheduled message named by `target_id`.
+fn unschedule(target_id: &str) -> wa::Message {
+    let mut constructed: wa::Message = Default::default();
+    constructed.protocol_message = MessageField::some({
+        let mut constructed: wa::message::ProtocolMessage = Default::default();
+        constructed.key = MessageField::some({
+            let mut constructed: wa::MessageKey = Default::default();
+            constructed.id = Some(target_id.into());
+            constructed.from_me = Some(true);
+            constructed
+        });
+        constructed.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
+        constructed
+    });
+    constructed
+}
+
+async fn only_row(chat_store: &ChatStore) -> oxidezap_chat_store::StoredMessage {
+    let rows = chat_store.messages(&jid(PEER), None, 10).await.unwrap();
+    assert_eq!(rows.len(), 1, "rows: {rows:?}");
+    rows.into_iter().next().unwrap()
+}
+
+async fn unread(chat_store: &ChatStore) -> i32 {
+    let chats = chat_store.chats(false, 10).await.unwrap();
+    chats
+        .iter()
+        .find(|chat| chat.jid == jid(PEER))
+        .unwrap()
+        .unread_count
+}
+
+#[tokio::test]
+async fn pending_envelope_is_stored_not_unknown_and_never_badges() {
+    let (_store, chat_store) = test_store().await;
+    // The engine releases the key only to a subscribed handler: without
+    // this interest a store-only host would never see the reveal.
+    assert!(
+        chat_store
+            .handler()
+            .interest()
+            .wants(EventKind::ScheduledMessageRevealed)
+    );
+
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert!(row.text.is_none());
+    assert!(!row.revoked);
+    assert_eq!(unread(&chat_store).await, 0);
+}
+
+#[tokio::test]
+async fn reveal_opens_the_envelope_at_its_scheduled_time() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.timestamp, ts(AT));
+    assert_eq!(unread(&chat_store).await, 1);
+}
+
+#[tokio::test]
+async fn reveal_for_another_key_id_is_ignored() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(&chat_store, [reveal_event("someone-elses-key", Some(AT))]).await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert!(row.text.is_none());
+    assert_eq!(unread(&chat_store).await, 0);
+}
+
+#[tokio::test]
+async fn duplicate_reveal_and_envelope_redelivery_are_idempotent() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(
+        &chat_store,
+        [
+            reveal_event("vector-key", Some(AT)),
+            reveal_event("vector-key", Some(AT)),
+        ],
+    )
+    .await;
+    // The sealed stanza redelivered after its reveal must not re-seal the row.
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.timestamp, ts(AT));
+    assert_eq!(unread(&chat_store).await, 1);
+}
+
+#[tokio::test]
+async fn cancel_retires_the_pending_envelope_and_reveal_cannot_resurrect_it() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(
+        &chat_store,
+        [message_event(
+            unschedule("SCHED1"),
+            incoming_info(PEER, PEER, "CANCEL1", T0 + 10),
+        )],
+    )
+    .await;
+
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked, "cancelled envelope is tombstoned: {row:?}");
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked);
+    assert!(row.text.is_none());
+    assert_eq!(unread(&chat_store).await, 0);
+}
+
+#[tokio::test]
+async fn cancel_after_reveal_leaves_the_posted_message_alone() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    feed(
+        &chat_store,
+        [message_event(
+            unschedule("SCHED1"),
+            incoming_info(PEER, PEER, "CANCEL1", AT + 10),
+        )],
+    )
+    .await;
+
+    let row = only_row(&chat_store).await;
+    assert!(!row.revoked);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+}
+
+#[tokio::test]
+async fn reveal_before_the_envelope_is_stored_opens_nothing() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    assert!(
+        chat_store
+            .messages(&jid(PEER), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    feed(
+        &chat_store,
+        [message_event(
+            envelope(),
+            incoming_info(PEER, PEER, "SCHED1", T0),
+        )],
+    )
+    .await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+}
+
+fn history_with(message: wa::WebMessageInfo) -> Event {
+    history_sync_event({
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.into();
+            constructed.conversation_timestamp = Some(T0 as u64);
+            constructed.messages = vec![{
+                let mut constructed: wa::HistorySyncMsg = Default::default();
+                constructed.message = MessageField::some(message);
+                constructed
+            }];
+            constructed
+        }];
+        constructed
+    })
+}
+
+fn history_envelope(from_me: bool, inline_key: bool) -> wa::WebMessageInfo {
+    let mut constructed: wa::WebMessageInfo = Default::default();
+    constructed.key = MessageField::some({
+        let mut constructed: wa::MessageKey = Default::default();
+        constructed.remote_jid = Some(PEER.into());
+        constructed.from_me = Some(from_me);
+        constructed.id = Some("HIST-SCHED".into());
+        constructed
+    });
+    constructed.message = MessageField::from_box(Box::new(envelope()));
+    constructed.message_timestamp = Some(T0 as u64);
+    constructed.status = Some(wa::web_message_info::Status::READ);
+    if inline_key {
+        let metadata = constructed
+            .scheduled_message_metadata
+            .get_or_insert_default();
+        metadata.reveal_key_id = Some("vector-key".into());
+        metadata.reveal_key = Some((0..32).map(|i| i as u8).collect());
+        metadata.scheduled_time = Some(AT as u64);
+    }
+    constructed
+}
+
+#[tokio::test]
+async fn history_inline_key_opens_the_envelope_immediately() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(true, true))]).await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.timestamp, ts(T0));
+}
+
+#[tokio::test]
+async fn history_without_an_inline_key_stays_pending_until_the_reveal() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(false, false))]).await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.timestamp, ts(AT));
+}

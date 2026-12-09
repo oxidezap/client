@@ -177,6 +177,16 @@ pub(super) fn insert_message(
         {
             return Ok(StoredRow::Skipped);
         }
+        // A redelivered envelope must not re-seal a row its reveal already
+        // opened. An undecryptable placeholder holds no proto, so the live
+        // envelope still replaces it through the refresh below.
+        if new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE
+            && let Some(bytes) = proto.as_deref()
+            && let Ok(existing) = crate::storage_proto::decode_storage_proto(bytes, codec)
+            && wacore::scheduled::ScheduledMessage::from_message(&existing).is_none()
+        {
+            return Ok(StoredRow::Skipped);
+        }
         let refreshed = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(existing.id))
