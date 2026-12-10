@@ -51,11 +51,15 @@ impl AccountRegistry {
     /// and this answers with the accounts that remain.
     ///
     /// A retirement record whose successor is still in the store is
-    /// reported as the successor even when [`Self::retirement_target`]
-    /// cannot vouch for it yet, because the record is already durable and
-    /// the successor is already the account this id was retired into.
-    /// Attaching to it may still be refused as transient while it starts,
-    /// which the ordinary retry absorbs.
+    /// reported as the successor, provided the successor's durable
+    /// identity still matches the identity the record froze. That check
+    /// is the same one [`Self::retirement_target`] makes against its
+    /// proof, minus the live runtime. Without it, a successor that was
+    /// reset and paired with a different WhatsApp account after the
+    /// retirement completed would inherit front ends saved against the
+    /// old account, which is the one outcome a redirect must never
+    /// produce. Attaching to a verified successor may still be refused
+    /// as transient while it starts, which the ordinary retry absorbs.
     ///
     /// `None` also when no store is attached or the store cannot be read.
     /// Both mean the question has no authoritative answer, and the caller
@@ -75,16 +79,41 @@ impl AccountRegistry {
         }
         let successor = match stores.retirements().await {
             Ok(records) => {
-                let pairs: Vec<(AccountId, AccountId)> = records
-                    .iter()
-                    .filter_map(|record| {
-                        Some((
-                            AccountId::new(record.old_id).ok()?,
-                            AccountId::new(record.successor).ok()?,
-                        ))
-                    })
-                    .collect();
-                final_target(account, &pairs).filter(|target| available.contains(target))
+                // The record for this account froze the successor identity
+                // at retirement time. Its pn and lid are compared with
+                // the successor's durable device exactly as
+                // `restore_retirements_with` builds its proof, so a
+                // successor slot that has since been reset and paired with
+                // someone else is not reported as the successor.
+                let recorded = records.iter().find(|record| record.old_id == account.get());
+                let target = recorded.and_then(|_| {
+                    let pairs: Vec<(AccountId, AccountId)> = records
+                        .iter()
+                        .filter_map(|record| {
+                            Some((
+                                AccountId::new(record.old_id).ok()?,
+                                AccountId::new(record.successor).ok()?,
+                            ))
+                        })
+                        .collect();
+                    final_target(account, &pairs).filter(|target| available.contains(target))
+                });
+                let mut verified = None;
+                if let (Some(record), Some(target)) = (recorded, target)
+                    && let Ok(Some(stored)) = stores.durable_pairing(target).await
+                {
+                    let proof = StoredAccount {
+                        id: account,
+                        jid: Some(record.pn.clone()),
+                        lid: Some(record.lid.clone()),
+                        push_name: String::new(),
+                        linked: true,
+                    };
+                    if same_account_identity(&proof, &stored) {
+                        verified = Some(target);
+                    }
+                }
+                verified
             }
             Err(error) => {
                 log::warn!(
@@ -1033,6 +1062,57 @@ mod tests {
         assert!(f.registry.has_retirement(f.old));
         assert!(f.stores.durable_pairing(f.new).await.unwrap().is_some());
         assert_eq!(f.stores.accounts().await.unwrap().len(), 1);
+    }
+
+    /// The refusal path follows the same identity proof as
+    /// `retirement_target`. A successor still holding the frozen identity
+    /// is reported, and the same successor slot reset and paired with a
+    /// different account is not, even though the retirement record and
+    /// the successor id are unchanged. Reporting it would send a window
+    /// saved against the old account to a different person's account.
+    #[tokio::test]
+    async fn a_replaced_successor_identity_is_not_the_retirement_successor() {
+        let f = Fixture::new(
+            "absence-replaced-target",
+            "100001:9@s.whatsapp.net",
+            Some("200001:9@lid"),
+        )
+        .await;
+        f.registry
+            .consolidate_relinks_with(&f.stores, |old, _| {
+                let stores = Arc::clone(&f.stores);
+                async move {
+                    stores.remove_account(old).await.unwrap();
+                    session_bridge::AccountExit::RemoveCompleted
+                }
+            })
+            .await
+            .unwrap();
+        f.registry.attach_stores(Arc::clone(&f.stores));
+
+        let verified = f.registry.permanent_absence(f.old).await.unwrap();
+        assert_eq!(verified.successor, Some(f.new));
+        assert_eq!(verified.available, vec![f.new]);
+
+        let store = f.stores.store(f.new).await.unwrap();
+        let mut replacement = store.load().await.unwrap().unwrap();
+        replacement.pn = Some("100002@s.whatsapp.net".parse().unwrap());
+        replacement.lid = Some("200002@lid".parse().unwrap());
+        store.save(&replacement).await.unwrap();
+        f.registry
+            .get(f.new)
+            .unwrap()
+            .hub()
+            .set_account(AccountIdentity {
+                name: None,
+                jid: Some("100002@s.whatsapp.net".into()),
+                lid: Some("200002@lid".into()),
+            });
+
+        assert_eq!(f.registry.retirement_target(f.old), None);
+        let replaced = f.registry.permanent_absence(f.old).await.unwrap();
+        assert_eq!(replaced.successor, None);
+        assert_eq!(replaced.available, vec![f.new]);
     }
 
     #[tokio::test]
