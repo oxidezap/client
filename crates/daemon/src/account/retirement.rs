@@ -61,6 +61,13 @@ impl AccountRegistry {
     /// produce. Attaching to a verified successor may still be refused
     /// as transient while it starts, which the ordinary retry absorbs.
     ///
+    /// A successor whose durable identity cannot be read, or who has
+    /// none yet because a pairing is still in flight, makes the whole
+    /// answer unknown rather than absent. Unknown is not proven
+    /// different. Answering with the remaining accounts then would move
+    /// a front end onto a retained or older account and save that choice,
+    /// losing a redirect that a later retry would have made correctly.
+    ///
     /// `None` also when no store is attached or the store cannot be read.
     /// Both mean the question has no authoritative answer, and the caller
     /// keeps the refusal it sent before this existed rather than guessing
@@ -77,50 +84,59 @@ impl AccountRegistry {
         if available.contains(&account) {
             return None;
         }
-        let successor = match stores.retirements().await {
-            Ok(records) => {
-                // The record for this account froze the successor identity
-                // at retirement time. Its pn and lid are compared with
-                // the successor's durable device exactly as
-                // `restore_retirements_with` builds its proof, so a
-                // successor slot that has since been reset and paired with
-                // someone else is not reported as the successor.
-                let recorded = records.iter().find(|record| record.old_id == account.get());
-                let target = recorded.and_then(|_| {
-                    let pairs: Vec<(AccountId, AccountId)> = records
-                        .iter()
-                        .filter_map(|record| {
-                            Some((
-                                AccountId::new(record.old_id).ok()?,
-                                AccountId::new(record.successor).ok()?,
-                            ))
-                        })
-                        .collect();
-                    final_target(account, &pairs).filter(|target| available.contains(target))
-                });
-                let mut verified = None;
-                if let (Some(record), Some(target)) = (recorded, target)
-                    && let Ok(Some(stored)) = stores.durable_pairing(target).await
-                {
-                    let proof = StoredAccount {
-                        id: account,
-                        jid: Some(record.pn.clone()),
-                        lid: Some(record.lid.clone()),
-                        push_name: String::new(),
-                        linked: true,
-                    };
-                    if same_account_identity(&proof, &stored) {
-                        verified = Some(target);
-                    }
-                }
-                verified
-            }
+        let records = match stores.retirements().await {
+            Ok(records) => records,
             Err(error) => {
                 log::warn!(
                     "could not read account retirements while refusing account {account}: {error}"
                 );
-                None
+                return None;
             }
+        };
+        // The record for this account froze the successor identity at
+        // retirement time. Its pn and lid are compared with the
+        // successor's durable device exactly as
+        // `restore_retirements_with` builds its proof, so a successor
+        // slot that has since been reset and paired with someone else is
+        // not reported as the successor. A successor with no durable
+        // identity yet, or one whose read failed, proves nothing either
+        // way, so the whole answer is unknown and this returns `None`.
+        let recorded = records.iter().find(|record| record.old_id == account.get());
+        let target = recorded.and_then(|_| {
+            let pairs: Vec<(AccountId, AccountId)> = records
+                .iter()
+                .filter_map(|record| {
+                    Some((
+                        AccountId::new(record.old_id).ok()?,
+                        AccountId::new(record.successor).ok()?,
+                    ))
+                })
+                .collect();
+            final_target(account, &pairs).filter(|target| available.contains(target))
+        });
+        let successor = match (recorded, target) {
+            (Some(record), Some(target)) => {
+                let stored = match stores.durable_pairing(target).await {
+                    Ok(Some(stored)) => stored,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        log::warn!(
+                            "could not read the successor pairing while refusing account \
+                             {account}: {error}"
+                        );
+                        return None;
+                    }
+                };
+                let proof = StoredAccount {
+                    id: account,
+                    jid: Some(record.pn.clone()),
+                    lid: Some(record.lid.clone()),
+                    push_name: String::new(),
+                    linked: true,
+                };
+                same_account_identity(&proof, &stored).then_some(target)
+            }
+            _ => None,
         };
         Some(PermanentAbsence {
             successor,
@@ -1093,6 +1109,25 @@ mod tests {
         let verified = f.registry.permanent_absence(f.old).await.unwrap();
         assert_eq!(verified.successor, Some(f.new));
         assert_eq!(verified.available, vec![f.new]);
+
+        // A reset successor with no durable pairing yet is unknown, not
+        // proven different. The whole answer is `None`, so the saved
+        // choice survives until the pairing settles either way.
+        f.stores.reset_account(f.new).await.unwrap();
+        assert!(f.registry.permanent_absence(f.old).await.is_none());
+        let mut device = Device::new();
+        device.pn = Some("100001:9@s.whatsapp.net".parse().unwrap());
+        device.lid = Some("200001:9@lid".parse().unwrap());
+        Fixture::pair(&mut device);
+        f.stores
+            .store(f.new)
+            .await
+            .unwrap()
+            .save(&device)
+            .await
+            .unwrap();
+        let verified = f.registry.permanent_absence(f.old).await.unwrap();
+        assert_eq!(verified.successor, Some(f.new));
 
         let store = f.stores.store(f.new).await.unwrap();
         let mut replacement = store.load().await.unwrap().unwrap();
