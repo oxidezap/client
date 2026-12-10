@@ -5,6 +5,15 @@ use std::path::PathBuf;
 /// Bumped whenever a frame changes shape in a way an older peer would
 /// misread. The daemon refuses a mismatch rather than guessing.
 ///
+/// 49: `ProtocolError::AccountUnavailable` refuses an attach to a local
+/// account that is absent from the daemon's store, naming the persisted
+/// accounts that do exist. A front end whose saved selection points at the
+/// missing account used to retry the same refusal forever, because the
+/// string it received could not say whether the account was gone for good
+/// or only between a reset and its respawn. A v48 peer does not know the
+/// tag and reads the frame as unparsable, so the pair is refused at the
+/// hello instead.
+///
 /// 40: `ReconnectSession` interrupts the WhatsApp reconnect wait without
 /// replacing the account session. Older daemons cannot act on this request.
 ///
@@ -304,7 +313,7 @@ use std::path::PathBuf;
 /// through the second. A v47 daemon refuses both as malformed — the process
 /// holding the link then starts its window as usual, which is the pre-link
 /// behaviour — and a v47 client drops the relayed frame as unparsable.
-pub const PROTOCOL_VERSION: u32 = 48;
+pub const PROTOCOL_VERSION: u32 = 49;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

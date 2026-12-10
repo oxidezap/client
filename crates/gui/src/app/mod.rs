@@ -1314,6 +1314,10 @@ impl WhatsAppApp {
                     FromDaemon::AccountRetired { account, successor } => {
                         entity.update(cx, |app, cx| app.account_retired(account, successor, cx))
                     }
+                    FromDaemon::AccountUnavailable { account, available } => entity
+                        .update(cx, |app, cx| {
+                            app.account_unavailable(account, &available, cx)
+                        }),
                     FromDaemon::Session(event) => entity.update(cx, |app, cx| {
                         // The two events that carry media, and so the only
                         // two that can leave this window holding more of it

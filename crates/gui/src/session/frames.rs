@@ -324,8 +324,32 @@ impl<'a> Frames<'a> {
                 match id.and_then(|id| take_pending(self.pending, id)) {
                     Some(waiting) => self.fail(waiting, &Failure::from(&error)),
                     // A refusal for nothing in particular: a malformed frame,
-                    // or a request sent without an id.
-                    None => error!("daemon refused a request: {error}"),
+                    // or a request sent without an id. Two of them end the
+                    // connection that follows, and the daemon closes right
+                    // after either, so the ending is named now rather than
+                    // left for `finish` to report as a lost connection. The
+                    // account one also reaches the window, which is the
+                    // only place a saved selection can be moved off the
+                    // account the daemon just refused for good.
+                    None => {
+                        error!("daemon refused a request: {error}");
+                        match &error {
+                            oxidezap_ipc::ProtocolError::AccountUnavailable {
+                                account,
+                                available,
+                            } => {
+                                self.fault(Fault::unreachable(error.to_string()));
+                                self.publish(FromDaemon::AccountUnavailable {
+                                    account: *account,
+                                    available: available.clone(),
+                                })?;
+                            }
+                            oxidezap_ipc::ProtocolError::NoSession { .. } => {
+                                self.fault(Fault::unreachable(error.to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             DaemonMessage::AvatarReady { jid, key } => {
@@ -1194,6 +1218,39 @@ mod tests {
     }
 
     struct NoMedia;
+
+    /// The typed refusal reaches the window with the accounts that remain,
+    /// and ends this connection with that reason instead of the generic
+    /// lost-connection one, because the daemon closes right after it.
+    #[test]
+    fn an_unavailable_account_is_published_with_the_accounts_that_remain() {
+        use oxidezap_ipc::ProtocolError;
+
+        let missing = oxidezap_core::AccountId::new(3).unwrap();
+        let (sink, mut events) = super::super::sink::channel();
+        let pending = Pending::default();
+        let pictures = crate::video::LatestFrames::default();
+        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let _ = frames.apply(DaemonMessage::Error {
+            id: None,
+            error: ProtocolError::AccountUnavailable {
+                account: missing,
+                available: vec![oxidezap_core::AccountId::LEGACY],
+            },
+        });
+        assert!(matches!(
+            events.try_recv(),
+            Ok(FromDaemon::AccountUnavailable { account, available })
+                if account == missing
+                    && available == vec![oxidezap_core::AccountId::LEGACY]
+        ));
+        frames.finish();
+        assert!(matches!(
+            events.try_recv(),
+            Ok(FromDaemon::Ended(fault))
+                if fault.detail.contains("no longer exists")
+        ));
+    }
 
     #[test]
     fn edit_confirmation_is_correlated_and_refusals_and_disconnects_release_waiters() {

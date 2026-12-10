@@ -3,7 +3,7 @@
 use oxidezap_core::AccountId;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AccountSelection {
     pub active: AccountId,
     pub retained: Option<AccountId>,
@@ -37,6 +37,50 @@ impl AccountSelection {
             self.retained = None;
         }
         Some(active)
+    }
+
+    /// Drop references to accounts the daemon's store no longer holds.
+    ///
+    /// `available` is the daemon's persisted account list from a refusal
+    /// that already established the missing account is gone for good, not
+    /// a runtime snapshot, so an account between a reset and its respawn
+    /// is never in question here. An empty list changes nothing, because
+    /// it says only that the daemon currently has no account to offer and
+    /// the saved selection may be right again once one is created.
+    ///
+    /// Returns the new active account when the active one was replaced.
+    /// The replacement prefers the retained account, which this selection
+    /// already names, then the legacy slot the store mints first, then the
+    /// oldest remaining account. A retained account that no longer exists
+    /// is cleared either way, so no later visit tries to open it.
+    pub fn reconcile(&mut self, available: &[AccountId]) -> Option<AccountId> {
+        if available.is_empty() {
+            return None;
+        }
+        if let Some(retained) = self.retained
+            && !available.contains(&retained)
+        {
+            self.retained = None;
+        }
+        if available.contains(&self.active) {
+            return None;
+        }
+        let successor = self
+            .retained
+            .filter(|retained| available.contains(retained))
+            .or_else(|| {
+                available
+                    .iter()
+                    .find(|id| **id == AccountId::LEGACY)
+                    .copied()
+            })
+            .or_else(|| available.iter().min_by_key(|id| id.get()).copied())
+            .expect("a non-empty available list has a lowest id");
+        self.active = successor;
+        if self.retained == Some(successor) {
+            self.retained = None;
+        }
+        Some(successor)
     }
 
     pub fn load() -> Self {
@@ -346,6 +390,65 @@ mod tests {
                 .unwrap()
                 .active,
             final_id
+        );
+    }
+
+    #[test]
+    fn reconcile_replaces_a_missing_active_account_and_clears_a_missing_retained_one() {
+        let legacy = AccountId::LEGACY;
+        let second = AccountId::new(2).unwrap();
+        let third = AccountId::new(3).unwrap();
+
+        // The account a wiped store left behind is the one a fresh store
+        // mints first.
+        let mut wiped = AccountSelection {
+            active: third,
+            retained: None,
+        };
+        assert_eq!(wiped.reconcile(&[legacy]), Some(legacy));
+        assert_eq!(wiped.active, legacy);
+
+        // A retained account that still exists is the successor this
+        // selection already named, ahead of the legacy slot.
+        let mut with_retained = AccountSelection {
+            active: third,
+            retained: Some(second),
+        };
+        assert_eq!(with_retained.reconcile(&[legacy, second]), Some(second));
+        assert_eq!(with_retained.retained, None);
+
+        // A retained account the store no longer holds is dropped, and
+        // the active account it was kept beside is left alone.
+        let mut stale_retained = AccountSelection {
+            active: legacy,
+            retained: Some(third),
+        };
+        assert_eq!(stale_retained.reconcile(&[legacy, second]), None);
+        assert_eq!(stale_retained.active, legacy);
+        assert_eq!(stale_retained.retained, None);
+
+        // With neither retained nor legacy available, the oldest
+        // remaining account is the only choice the list offers.
+        let mut no_legacy = AccountSelection {
+            active: legacy,
+            retained: None,
+        };
+        assert_eq!(no_legacy.reconcile(&[third, second]), Some(second));
+
+        // An empty list is the daemon saying it has nothing to offer yet.
+        // Guessing an account from it would move the selection onto a
+        // stranger, so nothing changes.
+        let mut untouched = AccountSelection {
+            active: third,
+            retained: Some(second),
+        };
+        assert_eq!(untouched.reconcile(&[]), None);
+        assert_eq!(
+            untouched,
+            AccountSelection {
+                active: third,
+                retained: Some(second),
+            }
         );
     }
 

@@ -94,6 +94,10 @@ async fn service() -> Result<Arc<AccountRegistry>, StartFailed> {
 
     let registry = AccountRegistry::new();
     let stores = Arc::new(StoreRegistry::new(oxidezap_session::resolve_database_path()));
+    // The embedded twin of the supervisor's attach in
+    // `AccountSupervisor::with_shutdown`: a refusal here has the same
+    // store to ask whether the account asked for is gone for good.
+    registry.attach_stores(Arc::clone(&stores));
     registry
         .restore_retirements(&stores)
         .await

@@ -1,6 +1,16 @@
 use super::*;
 use oxidezap_session::{StoredAccount, same_account_identity};
 
+/// An account the store no longer holds, and where its front end can go.
+///
+/// `successor` follows the durable retirement record when one names an
+/// account still in the store. `available` is every persisted account id,
+/// oldest first, for the case with no successor to follow.
+pub(crate) struct PermanentAbsence {
+    pub successor: Option<AccountId>,
+    pub available: Vec<AccountId>,
+}
+
 impl AccountRegistry {
     pub fn has_retirement(&self, id: AccountId) -> bool {
         self.retired_ids
@@ -27,6 +37,66 @@ impl AccountRegistry {
 
     pub(crate) fn watch_retirements(&self) -> watch::Receiver<Vec<(AccountId, AccountId)>> {
         self.retirements.subscribe()
+    }
+
+    /// Whether `account` is absent from the store for good, and what a
+    /// front end stuck on it can attach to instead.
+    ///
+    /// Asked only when the registry holds no runtime for the id, which is
+    /// where a reset between its removal and its respawn under the same id
+    /// also lands. The store separates the two cases the runtime map
+    /// cannot: a reset keeps its device row, so an id still listed here is
+    /// transient and this answers `None`, while a removed account and an
+    /// account left behind by a deleted database file are listed nowhere
+    /// and this answers with the accounts that remain.
+    ///
+    /// A retirement record whose successor is still in the store is
+    /// reported as the successor even when [`Self::retirement_target`]
+    /// cannot vouch for it yet, because the record is already durable and
+    /// the successor is already the account this id was retired into.
+    /// Attaching to it may still be refused as transient while it starts,
+    /// which the ordinary retry absorbs.
+    ///
+    /// `None` also when no store is attached or the store cannot be read.
+    /// Both mean the question has no authoritative answer, and the caller
+    /// keeps the refusal it sent before this existed rather than guessing
+    /// in the one direction that abandons a live account.
+    pub(crate) async fn permanent_absence(&self, account: AccountId) -> Option<PermanentAbsence> {
+        let stores = self.attached_stores()?;
+        let available: Vec<AccountId> = stores
+            .accounts()
+            .await
+            .ok()?
+            .into_iter()
+            .map(|stored| stored.id)
+            .collect();
+        if available.contains(&account) {
+            return None;
+        }
+        let successor = match stores.retirements().await {
+            Ok(records) => {
+                let pairs: Vec<(AccountId, AccountId)> = records
+                    .iter()
+                    .filter_map(|record| {
+                        Some((
+                            AccountId::new(record.old_id).ok()?,
+                            AccountId::new(record.successor).ok()?,
+                        ))
+                    })
+                    .collect();
+                final_target(account, &pairs).filter(|target| available.contains(target))
+            }
+            Err(error) => {
+                log::warn!(
+                    "could not read account retirements while refusing account {account}: {error}"
+                );
+                None
+            }
+        };
+        Some(PermanentAbsence {
+            successor,
+            available,
+        })
     }
 
     pub async fn restore_retirements(&self, stores: &StoreRegistry) -> Result<()> {

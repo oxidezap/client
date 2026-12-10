@@ -219,6 +219,15 @@ pub struct AccountRegistry {
     /// where `AccountSupervisor` does not exist at all.
     #[cfg(not(target_family = "wasm"))]
     supervisor: std::sync::OnceLock<std::sync::Weak<AccountSupervisor>>,
+    /// The store registry the supervisor and the embedded service already
+    /// hold, attached once when this registry is assembled with one. The
+    /// runtime map alone cannot tell a permanently removed account from
+    /// one between a reset and its respawn under the same id, because both
+    /// are absent from it. The store can: a reset keeps its device row and
+    /// a removal deletes it. `None` on a registry nothing has attached
+    /// stores to, where that question has no authoritative answer and the
+    /// caller keeps the refusal it always sent.
+    stores: std::sync::OnceLock<Arc<StoreRegistry>>,
 }
 
 impl AccountRegistry {
@@ -240,6 +249,7 @@ impl AccountRegistry {
             retirement_ready: RwLock::new(std::collections::HashSet::new()),
             #[cfg(not(target_family = "wasm"))]
             supervisor: std::sync::OnceLock::new(),
+            stores: std::sync::OnceLock::new(),
         })
     }
 
@@ -250,6 +260,20 @@ impl AccountRegistry {
     #[must_use]
     pub fn supervisor(&self) -> Option<Arc<AccountSupervisor>> {
         self.supervisor.get()?.upgrade()
+    }
+
+    /// Attach the store registry this registry answers absence questions
+    /// from. Set once, by [`AccountSupervisor::with_shutdown`] and by the
+    /// embedded service, which are the two places a registry is assembled
+    /// with the stores every runtime in it will use. A second call keeps
+    /// the first registry, which is the one the existing runtimes opened.
+    pub(crate) fn attach_stores(&self, stores: Arc<StoreRegistry>) {
+        let _ = self.stores.set(stores);
+    }
+
+    #[must_use]
+    pub(crate) fn attached_stores(&self) -> Option<Arc<StoreRegistry>> {
+        self.stores.get().cloned()
     }
 
     /// Add a runtime, returning `false` when its id is already registered.
@@ -849,6 +873,13 @@ impl AccountSupervisor {
             .registry
             .supervisor
             .set(Arc::downgrade(&supervisor));
+        // The same assembly point for the store registry, so the refusal
+        // path can ask the store, rather than the runtime map, whether an
+        // unregistered id is gone for good or only between a reset and
+        // its respawn.
+        supervisor
+            .registry
+            .attach_stores(Arc::clone(&supervisor.stores));
         // Spawned once, here, rather than lazily on first use: every caller
         // of `spawn`/`create_and_spawn` relies on something already reaping
         // `spawns`, and a supervisor nobody has spawned the reaper for yet

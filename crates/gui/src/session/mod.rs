@@ -142,6 +142,14 @@ pub enum FromDaemon {
         account: AccountId,
         successor: AccountId,
     },
+    /// The daemon refused this connection because the account it was
+    /// opened for is absent from its store for good, and named every
+    /// persisted account that remains. Sent in place of a hello snapshot,
+    /// so nothing else arrives on this connection after it.
+    AccountUnavailable {
+        account: AccountId,
+        available: Vec<AccountId>,
+    },
     /// Something the session said.
     Session(Box<UiEvent>),
     /// The calls in progress at the moment this client attached.
@@ -308,7 +316,7 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
                     partial_forwarded: Some(*sent),
                 };
             }
-            E::TooManyClients { .. } => (error.to_string(), true),
+            E::TooManyClients { .. } | E::AccountUnavailable { .. } => (error.to_string(), true),
             E::VersionMismatch { .. } => (error.to_string(), false),
         };
         Self {

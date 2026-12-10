@@ -250,6 +250,103 @@ async fn a_stopping_account_refuses_a_new_connection() {
     served.abort();
 }
 
+/// An account id the store no longer holds is refused as gone for good,
+/// naming the accounts that remain. This is the selection a wiped
+/// database leaves behind: its ids restart from the legacy slot while a
+/// front end may still be saved against the third.
+#[tokio::test]
+async fn an_account_absent_from_the_store_is_refused_as_unavailable() {
+    let registry = AccountRegistry::new();
+    let stores = Arc::new(oxidezap_session::StoreRegistry::new(format!(
+        "file:memdb_absent_account_{}?mode=memory&cache=shared",
+        std::process::id()
+    )));
+    registry.attach_stores(Arc::clone(&stores));
+    assert_eq!(
+        stores.create_account().await.unwrap(),
+        oxidezap_core::AccountId::LEGACY
+    );
+
+    let missing = oxidezap_core::AccountId::new(3).unwrap();
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let served = tokio::spawn(serve_client_with_registry(Box::new(server), registry));
+    let hello = serde_json::to_string(&Request::bare(ClientRequest::Hello {
+        protocol: PROTOCOL_VERSION,
+        scope: ClientScope::Account { account: missing },
+        session_events: false,
+        owns_window: false,
+        call_video: false,
+    }))
+    .unwrap();
+    client
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(
+        matches!(
+            serde_json::from_str::<DaemonMessage>(&line).unwrap(),
+            DaemonMessage::Error {
+                error: ProtocolError::AccountUnavailable { account, available },
+                ..
+            } if account == missing
+                && available == vec![oxidezap_core::AccountId::LEGACY]
+        ),
+        "a removed account must not be refused as merely unreachable: {line}"
+    );
+    served.abort();
+}
+
+/// The same missing runtime with the account still in the store is the
+/// reset gap: the runtime is between its removal and its respawn under
+/// the same id. It keeps the transient refusal, because a front end
+/// acting on a permanent one would abandon an account that is about to
+/// accept connections again.
+#[tokio::test]
+async fn an_account_still_in_the_store_is_not_refused_as_unavailable() {
+    let registry = AccountRegistry::new();
+    let stores = Arc::new(oxidezap_session::StoreRegistry::new(format!(
+        "file:memdb_present_account_{}?mode=memory&cache=shared",
+        std::process::id()
+    )));
+    registry.attach_stores(Arc::clone(&stores));
+    for _ in 0..3 {
+        stores.create_account().await.unwrap();
+    }
+
+    let present = oxidezap_core::AccountId::new(3).unwrap();
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let served = tokio::spawn(serve_client_with_registry(Box::new(server), registry));
+    let hello = serde_json::to_string(&Request::bare(ClientRequest::Hello {
+        protocol: PROTOCOL_VERSION,
+        scope: ClientScope::Account { account: present },
+        session_events: false,
+        owns_window: false,
+        call_video: false,
+    }))
+    .unwrap();
+    client
+        .write_all(format!("{hello}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(client);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.unwrap();
+    assert!(
+        matches!(
+            serde_json::from_str::<DaemonMessage>(&line).unwrap(),
+            DaemonMessage::Error {
+                error: ProtocolError::NoSession { .. },
+                ..
+            }
+        ),
+        "an account between a reset and its respawn keeps the transient refusal: {line}"
+    );
+    served.abort();
+}
+
 /// `CreateAccount` needs a supervisor attached to the registry it is served
 /// through; every other control test in this file builds a bare
 /// `AccountRegistry::new()` (no `AccountSupervisor` over it), which is
