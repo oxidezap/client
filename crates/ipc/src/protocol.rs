@@ -1503,6 +1503,23 @@ pub enum ProtocolError {
     Malformed { detail: String },
     #[error("no session: {detail}")]
     NoSession { detail: String },
+    /// The account a connection asked for is not in the daemon's store at
+    /// all, so attaching to it will never succeed until something else
+    /// changes. Distinct from [`ProtocolError::NoSession`], which covers an
+    /// account that exists but cannot take a connection right now, because
+    /// the remedy differs. A transient absence must never carry this
+    /// variant, or a front end acting on it would abandon an account that
+    /// is between a reset and its respawn under the same id.
+    /// `available` is every persisted local account id the daemon found
+    /// when it refused, oldest first, and is empty when the store holds
+    /// none. A front end whose saved selection names `account` can pick
+    /// its next account from that list instead of retrying a refused
+    /// attach forever.
+    #[error("local account {account} no longer exists")]
+    AccountUnavailable {
+        account: oxidezap_core::AccountId,
+        available: Vec<oxidezap_core::AccountId>,
+    },
     /// The frame was valid and the session is alive; the daemon will not do
     /// this. Distinct from [`ProtocolError::NoSession`], which is about the
     /// account being unreachable, and from
@@ -1558,6 +1575,29 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ProtocolError>(&encoded).unwrap(),
             error
+        );
+    }
+
+    #[test]
+    fn unavailable_account_error_round_trips_the_accounts_that_exist() {
+        let missing = oxidezap_core::AccountId::new(3).expect("positive account id");
+        let error = ProtocolError::AccountUnavailable {
+            account: missing,
+            available: vec![oxidezap_core::AccountId::LEGACY],
+        };
+        let frame = serde_json::to_string(&DaemonMessage::Error {
+            id: None,
+            error: error.clone(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<DaemonMessage>(&frame).unwrap(),
+            DaemonMessage::Error { id: None, error }
+        );
+        assert!(
+            frame.contains("\"error\":\"account_unavailable\""),
+            "refusing an attach names the variant the front end acts on: {frame}"
         );
     }
 

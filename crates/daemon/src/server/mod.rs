@@ -232,6 +232,44 @@ pub(crate) async fn serve_client_with_registry(
                 return Ok(());
             }
             let Some(runtime) = registry.get(account) else {
+                // No runtime is not yet the whole story. An account between
+                // a reset and its respawn under the same id is absent here
+                // too, and refusing it as gone would move a front end off
+                // an account that is about to be attachable again. The
+                // store is the authority that separates the two, so it is
+                // asked before this refusal claims the account is gone.
+                if let Some(absent) = registry.permanent_absence(account).await {
+                    if let Some(successor) = absent.successor {
+                        if !attached.is_wire {
+                            write_line(
+                                &mut writer,
+                                &serde_json::to_string(&DaemonMessage::AccountRetired {
+                                    account,
+                                    successor,
+                                })?,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    // Wire clients name their account on the hello and hold
+                    // no saved selection to reconcile, and
+                    // `resolve_wire_account` above already refused an
+                    // unknown one in wire terms. The typed refusal is for
+                    // line-protocol front ends, which are the ones that
+                    // persist a selection across restarts.
+                    if !attached.is_wire {
+                        let frame = error_frame(
+                            None,
+                            ProtocolError::AccountUnavailable {
+                                account,
+                                available: absent.available,
+                            },
+                        )?;
+                        write_line(&mut writer, &frame).await?;
+                        return Ok(());
+                    }
+                }
                 let frame = error_frame(
                     None,
                     ProtocolError::NoSession {

@@ -171,26 +171,71 @@ impl WhatsAppApp {
         };
         self.save_account_selection(cx);
         if active {
-            self.event_task.take();
-            self.client.take();
-            self.app_state = AppState::Loading;
-            if let Some(window) = self.account_window {
-                cx.spawn(async move |app: WeakEntity<Self>, cx| {
-                    let _ = window.update(cx, |_, window, cx| {
-                        let _ = app.update(cx, |app, cx| {
-                            // A newer retirement can arrive while this window update waits.
-                            if app.account_selection.active != successor {
-                                return;
-                            }
-                            app.clear_account_view(window, cx);
-                            app.retry_connection(cx);
-                        });
-                    });
-                })
-                .detach();
-            }
+            self.switch_to_selected_account(cx);
         }
         cx.notify();
+    }
+
+    /// The daemon refused the connection for an account that is absent
+    /// from its store for good, and named the accounts that remain.
+    ///
+    /// The saved selection is reconciled against that list, which is the
+    /// one list a front end can trust for this question. A runtime
+    /// snapshot cannot separate a removed account from one between a
+    /// reset and its respawn, and switching away from the latter would
+    /// move the window onto a different account for no reason. This event
+    /// carries the store's answer, so acting on it cannot.
+    pub(super) fn account_unavailable(
+        &mut self,
+        account: oxidezap_core::AccountId,
+        available: &[oxidezap_core::AccountId],
+        cx: &mut Context<Self>,
+    ) {
+        if self.account_selection.active != account
+            && self.account_selection.retained != Some(account)
+        {
+            return;
+        }
+        let before = self.account_selection.clone();
+        let switched = self.account_selection.reconcile(available);
+        if self.account_selection == before {
+            return;
+        }
+        self.save_account_selection(cx);
+        if switched.is_some() {
+            self.switch_to_selected_account(cx);
+        }
+        cx.notify();
+    }
+
+    /// Drop the current account connection and attach to the selected
+    /// account once the window can clear the view it belonged to.
+    ///
+    /// Shared by the two ways the selected account changes under a live
+    /// window, a retirement into a successor and a refusal that moved the
+    /// selection to a remaining account. Both name the account they
+    /// switched to in the selection itself, and the deferred update
+    /// rechecks it, so a second switch that lands first is not overwritten
+    /// by the view clearing of the one that waited.
+    fn switch_to_selected_account(&mut self, cx: &mut Context<Self>) {
+        self.event_task.take();
+        self.client.take();
+        self.app_state = AppState::Loading;
+        if let Some(window) = self.account_window {
+            let successor = self.account_selection.active;
+            cx.spawn(async move |app: WeakEntity<Self>, cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    let _ = app.update(cx, |app, cx| {
+                        if app.account_selection.active != successor {
+                            return;
+                        }
+                        app.clear_account_view(window, cx);
+                        app.retry_connection(cx);
+                    });
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn open_retained_history(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -469,6 +514,59 @@ mod tests {
             );
             app.handle_event(UiEvent::Connected, cx);
             assert!(app.can_send());
+        });
+    }
+
+    /// A refusal that names the store's remaining accounts moves the saved
+    /// selection to one of them, so the next attach is to an account that
+    /// exists. The retained account the selection already names wins over
+    /// the legacy slot, and a retained account the store no longer holds
+    /// is cleared without disturbing the active one.
+    #[gpui::test]
+    fn an_unavailable_account_reconciles_the_saved_selection(cx: &mut gpui::TestAppContext) {
+        let legacy = oxidezap_core::AccountId::LEGACY;
+        let second = oxidezap_core::AccountId::new(2).unwrap();
+        let third = oxidezap_core::AccountId::new(3).unwrap();
+        let app = cx.new(WhatsAppApp::new);
+        app.update(cx, |app, cx| {
+            app.account_selection = AccountSelection {
+                active: third,
+                retained: Some(second),
+            };
+            app.account_unavailable(third, &[legacy, second], cx);
+            assert_eq!(
+                app.account_selection,
+                AccountSelection {
+                    active: second,
+                    retained: None,
+                }
+            );
+            assert!(matches!(app.app_state, AppState::Loading));
+
+            app.account_selection = AccountSelection {
+                active: legacy,
+                retained: Some(third),
+            };
+            app.account_unavailable(third, &[legacy], cx);
+            assert_eq!(
+                app.account_selection,
+                AccountSelection {
+                    active: legacy,
+                    retained: None,
+                }
+            );
+
+            // An account this selection never named cannot move it. The
+            // refusal arrived on a connection opened for the selected
+            // account, so anything else is not this window's to act on.
+            app.account_unavailable(second, &[legacy], cx);
+            assert_eq!(
+                app.account_selection,
+                AccountSelection {
+                    active: legacy,
+                    retained: None,
+                }
+            );
         });
     }
 
