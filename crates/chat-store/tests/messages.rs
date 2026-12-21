@@ -164,6 +164,7 @@ async fn business_verified_name_is_learned_from_live_messages() {
         name: Some("Fictitious Biz Ltd".into()),
         serial: Some("12345".into()),
         issuer: Some("smb:wa".into()),
+        verified_level: None,
         certificate: None,
     }));
     feed(
@@ -187,6 +188,7 @@ async fn later_message_without_verified_name_keeps_business_name() {
         name: Some("Fictitious Biz Ltd".into()),
         serial: None,
         issuer: None,
+        verified_level: None,
         certificate: None,
     }));
     let plain = incoming_info(PEER, PEER, "MSG-BIZ-3", 1_700_000_100);
@@ -212,6 +214,7 @@ async fn nameless_verified_cert_creates_no_contact_row() {
         name: None,
         serial: None,
         issuer: None,
+        verified_level: None,
         certificate: Some(vec![0xff, 0x13]),
     }));
     feed(&chat_store, [message_event(wa::Message::text("hi"), info)]).await;
