@@ -23,6 +23,9 @@ pub fn render_filters(
     div()
         .flex_shrink_0()
         .flex()
+        // A narrow sidebar wraps the chips onto a second line instead of
+        // clipping the last one mid-word.
+        .flex_wrap()
         .gap(metrics.space_sm())
         .px(metrics.space_lg())
         .pb(metrics.space_md())
