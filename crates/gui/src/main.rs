@@ -96,6 +96,12 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
                 title: Some(SharedString::from("WhatsApp")),
                 ..Default::default()
             }),
+            // GPUI caps a window that is not focused at 30 frames a second.
+            // A video is watched while typing elsewhere, and a phone records
+            // at 60: the cap showed every other frame. An idle window asks for
+            // no frames, so lifting it costs nothing until something moves;
+            // the Low Power Mode and thermal caps still apply.
+            inactive_frame_interval: None,
             ..Default::default()
         };
         crate::platform::window_identity::apply(&mut options, cx);
