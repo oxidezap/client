@@ -51,8 +51,8 @@ fn glyph_png(face: &[u8], glyph: usize) -> Option<&[u8]> {
 }
 
 #[derive(Default)]
-struct Artwork(indexmap::IndexMap<String, crate::retained_image::RetainedImage>);
-impl gpui::Global for Artwork {}
+struct ArtworkCache(indexmap::IndexMap<String, crate::retained_image::RetainedImage>);
+impl gpui::Global for ArtworkCache {}
 
 /// Controls use images, with a bounded cache and the normal image retirement
 /// leases. Shaping resolves joiners and modifiers before selecting the PNG.
@@ -80,7 +80,7 @@ fn picture_with_face(
     cx: &mut gpui::App,
 ) -> gpui::Div {
     use gpui::prelude::*;
-    let cached = cx.default_global::<Artwork>().0.get(text).cloned();
+    let cached = cx.default_global::<ArtworkCache>().0.get(text).cloned();
     let artwork = cached.or_else(|| {
         let face = face?;
         let runs = [gpui::TextRun {
@@ -104,7 +104,7 @@ fn picture_with_face(
             gpui::ImageFormat::Png,
             png.to_vec(),
         ));
-        let cache = &mut cx.default_global::<Artwork>().0;
+        let cache = &mut cx.default_global::<ArtworkCache>().0;
         if cache.len() == 128 {
             cache.shift_remove_index(0);
         }
@@ -127,6 +127,34 @@ fn picture_with_face(
             // can use Canvas/system fallback after a failed artwork download.
             None => element.child(text.to_owned()),
         })
+}
+
+/// An emoji drawn from the bundled artwork, for surfaces whose render
+/// function has no window to hand [`picture`].
+///
+/// Reaction chips are the case: they are drawn from the message list's
+/// `&App`-only render path, and their emoji set as text in the emoji family
+/// came out blank on macOS. As an element of its own it is given the window
+/// at render time, and falls back to the Unicode text like [`picture`].
+#[derive(gpui::IntoElement)]
+pub(crate) struct Artwork {
+    text: gpui::SharedString,
+    size: gpui::Pixels,
+}
+
+impl Artwork {
+    pub(crate) fn new(text: impl Into<gpui::SharedString>, size: gpui::Pixels) -> Self {
+        Self {
+            text: text.into(),
+            size,
+        }
+    }
+}
+
+impl gpui::RenderOnce for Artwork {
+    fn render(self, window: &mut gpui::Window, cx: &mut gpui::App) -> impl gpui::IntoElement {
+        picture(&self.text, self.size, window, cx)
+    }
 }
 
 #[cfg(test)]
