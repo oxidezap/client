@@ -10,7 +10,7 @@ use gpui::prelude::*;
 use gpui::{App, Entity, IntoElement, ParentElement, Styled, div};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Icon, Selectable as _};
+use gpui_component::{Icon, Selectable as _, Sizable as _};
 
 use crate::app::{Destination, WhatsAppApp};
 use crate::components::parts;
@@ -119,6 +119,7 @@ fn render_destination(
         .debug_selector(move || destination.id().into())
         .relative()
         .size(target)
+        .with_size(target)
         .flex()
         .items_center()
         .justify_center()
@@ -129,11 +130,14 @@ fn render_destination(
         .on_click(move |_, window, cx| {
             entity.update(cx, |app, cx| app.set_destination(destination, window, cx));
         })
-        .child(icon.size(metrics.icon()).text_color(if is_current {
-            cx.theme().foreground
-        } else {
-            parts::subtle(cx)
-        }));
+        .child(
+            icon.size(rail_icon(target, metrics))
+                .text_color(if is_current {
+                    cx.theme().foreground
+                } else {
+                    parts::subtle(cx)
+                }),
+        );
 
     // Button clips its internal content to the icon box. Keep the badge beside
     // it so all digits survive on compact desktop buttons too.
@@ -181,4 +185,11 @@ fn render_destination(
                     ),
             )
         })
+}
+
+/// The glyph inside a rail button: the theme's icon size, or less when the
+/// box is too small to hold it. A button pads a fifth of its size on each
+/// side, so at compact density the full icon was clipped to a sliver.
+fn rail_icon(target: gpui::Pixels, metrics: Metrics) -> gpui::Pixels {
+    metrics.icon().min(target * 0.55)
 }
