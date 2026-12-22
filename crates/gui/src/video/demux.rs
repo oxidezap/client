@@ -197,6 +197,9 @@ pub(super) struct Timeline {
     /// frame, and every one of those reads as a backward seek — a decoder
     /// reset and a replay from the last keyframe, several times a second, on
     /// exactly the streams this ordering exists for.
+    // The browser's decoder walks to it; the desktop's counts the pictures
+    // openh264 hands back, which reorders on its own.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     through: Vec<usize>,
     /// When each rank is shown, from the container's own composition times.
     at: Vec<Duration>,
@@ -268,6 +271,9 @@ impl Timeline {
 
     /// The sample a decode has to reach for the picture at `rank` to have
     /// been produced — see [`Self::through`].
+    // The browser's decoder walks to it; the desktop's counts the pictures
+    // openh264 hands back, which reorders on its own.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     fn decode_through(&self, rank: usize) -> usize {
         self.through.get(rank).copied().unwrap_or(0)
     }
@@ -549,15 +555,15 @@ impl Track {
     /// a walk forwards rather than a reset every third frame. A decoder that
     /// reorders has produced the picture by the time it has been fed this
     /// far, and says which one it is by the stamp it hands back.
+    // The browser's decoder walks to it; the desktop's counts the pictures
+    // openh264 hands back, which reorders on its own.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn decode_through(&self, rank: usize) -> usize {
         self.timeline.decode_through(rank)
     }
 
     /// Where the sample at `decode_index` is shown — the stamp it is fed
     /// under, and the index its picture comes back as.
-    // As `stamp_of`: the browser's decoder is the only caller, because the
-    // desktop's knows the rank it asked for and is never handed one back.
-    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     pub fn rank_of(&self, decode_index: usize) -> usize {
         self.timeline.rank(decode_index)
     }
