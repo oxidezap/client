@@ -28,15 +28,78 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use openh264::decoder::Decoder;
+use openh264::OpenH264API;
+use openh264::decoder::{DecodedYUV, Decoder, DecoderConfig, Flush};
 use openh264::formats::YUVSource;
 use smallvec::SmallVec;
 
 use super::audio::VideoAudio;
 use super::demux::{StreamingFrame, Track, nal_types};
 use super::geometry::{
-    MAX_VIDEO_PIXELS, declares_more_than, declares_unreadably, frame_byte_len, write_bgra_rotated,
+    MAX_VIDEO_PIXELS, Rotation, declares_more_than, declares_unreadably, frame_byte_len,
+    write_bgra_rotated,
 };
+
+/// An openh264 decoder that flushes only when asked to.
+///
+/// The crate's default flushes after every sample that yields no picture. On
+/// a stream with B-frames — what a phone records — that pulls pictures out of
+/// openh264's reorder queue early, the queue runs out of pictures a few
+/// frames into every group of pictures (`dsOutOfMemory`, 0x4000), and the
+/// rest of the group is refused until the next keyframe: a phone's video
+/// played at about one frame in six. Flushing belongs at the end of the
+/// stream, which is [`StreamingVideoDecoder::drain`].
+fn new_decoder() -> Result<Decoder, openh264::Error> {
+    Decoder::with_api_config(
+        OpenH264API::from_source(),
+        DecoderConfig::new().flush_after_decode(Flush::NoFlush),
+    )
+}
+
+/// Convert a decoded picture into the image the window draws, turned the way
+/// the track says.
+///
+/// `rgba_buffer` is scratch kept across frames and resized when a frame's own
+/// geometry says to; see [`frame_byte_len`].
+fn to_image(
+    yuv: &DecodedYUV<'_>,
+    rotation: Rotation,
+    rgba_buffer: &mut Vec<u8>,
+    frame_size: &mut (usize, usize),
+) -> Option<Arc<RenderImage>> {
+    let (frame_width, frame_height) = yuv.dimensions();
+    let Some(byte_len) = frame_byte_len(frame_width, frame_height) else {
+        log::warn!("refusing a {frame_width}x{frame_height} video frame");
+        return None;
+    };
+    if *frame_size != (frame_width, frame_height) {
+        *rgba_buffer = vec![0u8; byte_len];
+        *frame_size = (frame_width, frame_height);
+    }
+
+    // openh264 writes RGBA directly (SIMD path `write_rgba8_f32x8` when the
+    // host supports it, scalar fallback otherwise).
+    yuv.write_rgba8(rgba_buffer);
+
+    // `RenderImage` reads the buffer as BGRA, and the frame still has to be
+    // turned the way the track says.
+    let mut owned = vec![0u8; byte_len];
+    write_bgra_rotated(rgba_buffer, frame_width, frame_height, rotation, &mut owned);
+    let (display_width, display_height) = if rotation.transposes() {
+        (frame_height, frame_width)
+    } else {
+        (frame_width, frame_height)
+    };
+    let Some(image) = RgbaImage::from_raw(display_width as u32, display_height as u32, owned)
+    else {
+        log::warn!("RgbaImage::from_raw failed (size mismatch)");
+        return None;
+    };
+    Some(Arc::new(RenderImage::new(SmallVec::from_elem(
+        Frame::new(image),
+        1,
+    ))))
+}
 
 /// Streaming video decoder that decodes frames on-demand.
 pub struct StreamingVideoDecoder {
@@ -47,6 +110,8 @@ pub struct StreamingVideoDecoder {
     decoder: Decoder,
     /// Index of last decoded frame (-1 if none)
     last_decoded_index: i32,
+    /// The presentation rank of the next picture the decoder hands out.
+    next_output_rank: usize,
     /// Currently decoded frame (only 1 in memory)
     current_frame: Option<StreamingFrame>,
     /// Reusable RGBA scratch the decoder writes into, kept across frames: the
@@ -96,12 +161,13 @@ impl StreamingVideoDecoder {
         }
 
         // Create decoder
-        let decoder = Decoder::new().context("Failed to create H.264 decoder")?;
+        let decoder = new_decoder().context("Failed to create H.264 decoder")?;
 
         Ok(Self {
             track,
             decoder,
             last_decoded_index: -1,
+            next_output_rank: 0,
             current_frame: None,
             // Sized by the first frame that arrives, from its own geometry.
             rgba_buffer: Vec::new(),
@@ -124,13 +190,13 @@ impl StreamingVideoDecoder {
         self.seek_to_frame(self.track.index_at(time));
     }
 
-    /// Decode what the picture at `target_rank` needs, and keep that picture.
+    /// Decode until the picture at `target_rank` comes out, and keep it.
     ///
     /// `target_rank` is a position in presentation order — what the player
-    /// and the scrubber count in — while the samples are walked in decode
-    /// order. The two agree on a baseline stream and part company on one with
-    /// B-frames, so the target is translated once here and the walk below is
-    /// the only thing that counts in decode indices.
+    /// and the scrubber count in — while samples go in in decode order. On a
+    /// stream with B-frames openh264 holds pictures back and hands them out in
+    /// presentation order, so the walk counts what has come out
+    /// (`next_output_rank`) rather than inferring it from what went in.
     pub fn seek_to_frame(&mut self, target_rank: usize) {
         if target_rank >= self.track.samples.len() {
             return;
@@ -143,40 +209,65 @@ impl StreamingVideoDecoder {
             return;
         }
 
-        // Where the walk has to reach, which is a running maximum over the
-        // ranks up to this one rather than the sample this picture is coded
-        // as: openh264 reorders too, and asking for a sample behind the
-        // cursor would rebuild the decoder and replay the group of pictures
-        // about every third frame of ordinary forward playback.
-        let target_index = self.track.decode_through(target_rank);
-
-        // Determine where to start decoding from
-        let start_index = if target_index as i32 > self.last_decoded_index {
-            // Moving forward - continue from where we are
-            (self.last_decoded_index + 1) as usize
-        } else {
-            // Backwards: the decoder's state is no use, so it is rebuilt — but
-            // from the keyframe the target is coded against rather than from
-            // the start of the file. Each sample already knows whether it is
-            // one; nothing asked. Dragging into the middle of three minutes at
-            // thirty frames a second re-decoded about 2700 frames, on the
-            // thread that draws the window.
+        // Behind what has already come out: the decoder's state is no use,
+        // so it is rebuilt — from the keyframe the target is coded against
+        // rather than from the start of the file. Dragging into the middle of
+        // three minutes at thirty frames a second re-decoded about 2700
+        // frames, on the thread that draws the window.
+        if target_rank < self.next_output_rank {
             self.reset_decoder();
-            self.track.keyframe_for(target_rank)
-        };
+            let keyframe = self.track.keyframe_for(target_rank);
+            self.last_decoded_index = keyframe as i32 - 1;
+            self.next_output_rank = self.track.rank_of(keyframe);
+        }
 
-        // Decode frames from start_index to target_index
-        for idx in start_index..=target_index {
-            self.decode_frame(idx, (idx == target_index).then_some(target_rank));
+        let mut index = (self.last_decoded_index + 1) as usize;
+        while self.next_output_rank <= target_rank && index < self.track.samples.len() {
+            self.decode_frame(index, Some(target_rank));
+            index += 1;
+        }
+
+        // The last pictures are still held for reordering once every sample
+        // is in; only a flush hands them out.
+        if self.next_output_rank <= target_rank {
+            self.drain(target_rank);
+        }
+    }
+
+    /// Flush the pictures the decoder is still holding, keeping the one at or
+    /// past `target_rank`. Only at the end of the stream: see [`new_decoder`].
+    fn drain(&mut self, target_rank: usize) {
+        let Ok(pictures) = self.decoder.flush_remaining() else {
+            return;
+        };
+        for yuv in pictures {
+            let rank = self.next_output_rank;
+            self.next_output_rank += 1;
+            if rank >= target_rank
+                && let Some(image) = to_image(
+                    &yuv,
+                    self.track.rotation,
+                    &mut self.rgba_buffer,
+                    &mut self.frame_size,
+                )
+            {
+                self.current_frame = Some(StreamingFrame {
+                    image,
+                    timestamp: self.track.timestamp_of(rank),
+                    index: rank,
+                });
+                return;
+            }
         }
     }
 
     /// Reset decoder state (needed when seeking backward)
     fn reset_decoder(&mut self) {
         // Create new decoder instance
-        if let Ok(new_decoder) = Decoder::new() {
+        if let Ok(new_decoder) = new_decoder() {
             self.decoder = new_decoder;
             self.last_decoded_index = -1;
+            self.next_output_rank = 0;
 
             // Feed SPS/PPS to initialize
             if !self.track.sps_pps.is_empty() {
@@ -250,68 +341,26 @@ impl StreamingVideoDecoder {
                     );
                 }
 
-                // Only materialize a frame if the caller wants to keep it
-                if let Some(rank) = keep {
-                    let (frame_width, frame_height) = yuv.dimensions();
-                    let Some(byte_len) = frame_byte_len(frame_width, frame_height) else {
-                        log::warn!("refusing a {frame_width}x{frame_height} video frame");
-                        return;
-                    };
-                    if self.frame_size != (frame_width, frame_height) {
-                        self.rgba_buffer = vec![0u8; byte_len];
-                        self.frame_size = (frame_width, frame_height);
-                    }
-
-                    // openh264 writes RGBA directly (SIMD path `write_rgba8_f32x8`
-                    // when the host supports it, scalar fallback otherwise).
-                    yuv.write_rgba8(&mut self.rgba_buffer);
-
-                    // `RenderImage` reads the buffer as BGRA, and the frame
-                    // still has to be turned the way the track says.
-                    let rotation = self.track.rotation;
-                    let mut owned = vec![0u8; byte_len];
-                    write_bgra_rotated(
-                        &self.rgba_buffer,
-                        frame_width,
-                        frame_height,
-                        rotation,
-                        &mut owned,
-                    );
-                    let (display_width, display_height) = if rotation.transposes() {
-                        (frame_height, frame_width)
-                    } else {
-                        (frame_width, frame_height)
-                    };
-                    let Some(image) =
-                        RgbaImage::from_raw(display_width as u32, display_height as u32, owned)
-                    else {
-                        log::warn!(
-                            "Frame {}: RgbaImage::from_raw failed (size mismatch)",
-                            index
-                        );
-                        return;
-                    };
-                    let render_image =
-                        Arc::new(RenderImage::new(SmallVec::from_elem(Frame::new(image), 1)));
-
+                // Pictures come out in presentation order, a sample or two
+                // behind the one fed in when the stream reorders, so this one
+                // is the next rank out rather than the sample's own. Kept at
+                // or past the target: a picture the decoder dropped must not
+                // leave the walk with nothing to show.
+                let rank = self.next_output_rank;
+                self.next_output_rank += 1;
+                if keep.is_some_and(|target| rank >= target)
+                    && let Some(image) = to_image(
+                        &yuv,
+                        self.track.rotation,
+                        &mut self.rgba_buffer,
+                        &mut self.frame_size,
+                    )
+                {
                     self.current_frame = Some(StreamingFrame {
-                        image: render_image,
-                        // Where the picture is shown, not where it was
-                        // decoded: on a stream with B-frames those are
-                        // different positions and the scrubber reads this one.
+                        image,
                         timestamp: self.track.timestamp_of(rank),
                         index: rank,
                     });
-
-                    if index == 0 {
-                        log::debug!(
-                            "First frame BGRA created: {} bytes ({}x{}, rotation={:?})",
-                            byte_len,
-                            display_width,
-                            display_height,
-                            rotation
-                        );
-                    }
                 }
             }
             Ok(None) => {
