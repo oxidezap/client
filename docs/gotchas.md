@@ -1802,8 +1802,9 @@ Non-obvious behaviour, and the reasoning behind it. Read the entry before changi
   to the account, known PN/LID aliases and message id; incoming rows cannot
   consume it. It creates no chat or visible receipt before an outgoing row
   exists, never lowers delivery state and cannot revive a failed send.
-  Retention is pruned once per batch to 4096 observations per account and seven
-  days from local receipt. Learning PN/LID mappings retries the affected
+  Retention is pruned once per batch by age only — seven days from local
+  receipt, no count cap: evicting the oldest evidence first is exactly the
+  long-offline backlog whose ticks have no other record. Learning PN/LID mappings retries the affected
   components even when no existing row needs repair. Clearing/deleting discards
   unowned evidence after selecting survivors, preserving receipts for newer
   or starred outgoing rows that survive the action.

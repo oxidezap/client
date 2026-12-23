@@ -123,14 +123,20 @@ fn resolve_server_ack_message(
 /// may wait at once. Both are generous relative to the window they cover (a
 /// local enqueue losing to a network round trip) and small enough that a
 /// pathological stream of unmatchable ids cannot grow the writer's footprint.
-const DEFERRED_ACK_TTL_MS: i64 = 60_000;
-const DEFERRED_ACK_CAP: usize = 64;
+/// An ack drained from a long offline backlog can precede the row it
+/// answers by the whole drain, and thousands can be in that position at
+/// once; the window covers that, not just a local enqueue losing to a
+/// network round trip. Overflow is still refused visibly rather than
+/// evicting an admitted waiter.
+const DEFERRED_ACK_TTL_MS: i64 = 600_000;
+const DEFERRED_ACK_CAP: usize = 4096;
+const OPERATION_TTL_MS: i64 = 60_000;
 const OPERATION_CAP: usize = 256;
 
 /// Recent non-row sends. This is correlation state, not an outbox or evidence
 /// of server acceptance. It survives transaction rollback and reconnect within
 /// the same writer, but not process restart. Duplicate acks remain recognizable
-/// until the same 60-second window expires.
+/// until the 60-second operation window expires.
 #[derive(Clone)]
 struct Operation {
     registered_at_ms: i64,
@@ -310,7 +316,7 @@ impl DeferredAcks {
 
     fn expire_operations(&mut self, now_ms: i64) {
         self.operations.retain(|operation| {
-            now_ms.saturating_sub(operation.registered_at_ms) < DEFERRED_ACK_TTL_MS
+            now_ms.saturating_sub(operation.registered_at_ms) < OPERATION_TTL_MS
         });
     }
 

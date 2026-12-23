@@ -626,3 +626,153 @@ async fn history_without_name_does_not_erase_existing_name() {
         Some("Trip planning v2")
     );
 }
+
+#[tokio::test]
+async fn history_unread_zero_reconciles_a_live_first_badge() {
+    let (_store, chat_store) = test_store().await;
+    // Live drain materializes the backlog first and badges it; the read
+    // evidence was lost on the way, so only the phone's snapshot says the
+    // chat was read.
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("a"),
+                incoming_info(PEER, PEER, "LIVE-A", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("b"),
+                incoming_info(PEER, PEER, "LIVE-B", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 2);
+
+    let history = {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(1_700_000_200);
+            constructed.unread_count = Some(0);
+            constructed
+        }];
+        constructed
+    };
+    feed(&chat_store, [history_sync_event(history)]).await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn older_history_unread_zero_does_not_cover_a_newer_live_message() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("newer"),
+            incoming_info(PEER, PEER, "NEWER-LIVE", 1_700_000_200),
+        )],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 1);
+
+    // A read-zero snapshot from before that message: its frontier is
+    // evidence for what it covered, not for the newer live row, and the
+    // post-sync recount must not clear the badge with it.
+    let history = {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(1_700_000_100);
+            constructed.unread_count = Some(0);
+            constructed
+        }];
+        constructed
+    };
+    feed(
+        &chat_store,
+        [
+            history_sync_event(history),
+            Event::OfflineSyncCompleted(
+                wacore::types::events::OfflineSyncCompleted::builder()
+                    .count(1)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn seeded_unread_survives_an_older_zero_snapshot_and_reconciliation() {
+    let (_store, chat_store) = test_store().await;
+    let snapshot = |ts: u64, unread: u32| {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(ts);
+            constructed.unread_count = Some(unread);
+            constructed
+        }];
+        history_sync_event(constructed)
+    };
+    // Five unread seeded for rows that never materialize, then an older
+    // read-zero snapshot folds in a frontier that never covered them.
+    feed(&chat_store, [snapshot(1_700_000_200, 5)]).await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+    feed(
+        &chat_store,
+        [
+            snapshot(1_700_000_100, 0),
+            Event::OfflineSyncCompleted(
+                wacore::types::events::OfflineSyncCompleted::builder()
+                    .count(1)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn seeded_unread_without_a_snapshot_timestamp_survives_an_older_zero() {
+    let (_store, chat_store) = test_store().await;
+    // Positive seed, no conversation timestamp and no messages: the
+    // frontier is unknown, not zero, so an older read-zero snapshot and
+    // the post-drain recount must not erase the badge.
+    let snapshot = |ts: Option<u64>, unread: u32| {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = ts;
+            constructed.unread_count = Some(unread);
+            constructed
+        }];
+        history_sync_event(constructed)
+    };
+    feed(&chat_store, [snapshot(None, 5)]).await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+    feed(
+        &chat_store,
+        [
+            snapshot(Some(1_700_000_100), 0),
+            Event::OfflineSyncCompleted(
+                wacore::types::events::OfflineSyncCompleted::builder()
+                    .count(1)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+}

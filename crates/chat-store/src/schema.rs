@@ -20,6 +20,7 @@ diesel::table! {
         address_book_fallback -> Nullable<Text>,
         group_hierarchy -> Nullable<Text>,
         unread_initialized -> Bool,
+        unread_seed_ms -> BigInt,
     }
 }
 

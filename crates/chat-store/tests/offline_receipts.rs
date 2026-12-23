@@ -252,7 +252,7 @@ async fn expired_offline_receipts_cannot_advance_a_late_message() {
 }
 
 #[tokio::test]
-async fn offline_receipts_are_bounded_per_account() {
+async fn offline_receipt_evidence_is_not_evicted_by_count() {
     use diesel::sql_types::{BigInt, Text};
     let (db, store) = test_store().await;
     db.shared()
@@ -284,7 +284,7 @@ async fn offline_receipts_are_bounded_per_account() {
         })
         .await
         .unwrap();
-    assert_eq!(count.count, 4096);
+    assert_eq!(count.count, 4097);
     feed(
         &store,
         [phone_send(PEER, "OLD-1"), phone_send(PEER, "NEW-PHONE")],
@@ -297,7 +297,7 @@ async fn offline_receipts_are_bounded_per_account() {
             .unwrap()
             .unwrap()
             .status,
-        MessageStatus::ServerAck
+        MessageStatus::Delivered
     );
     assert_eq!(
         store
