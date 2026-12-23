@@ -100,17 +100,19 @@ fn apply_history_conversation(
     let history_unread_known = conv.unread_count.is_some() || conv.marked_as_unread == Some(true);
     // The conflict update below keeps a live-owned count, so read the row
     // first: the seed must agree with the count the sync leaves behind.
-    let stored_row: Option<(i32, bool, i64)> = chat_row(device_id, chat)
+    let stored_row: Option<(i32, bool, i64, i64)> = chat_row(device_id, chat)
         .select((
             schema::chats::unread_count,
             schema::chats::unread_initialized,
             schema::chats::last_message_ts,
+            schema::chats::unread_seed_ms,
         ))
         .first(conn)
         .optional()?;
     let stored_unread: Option<i32> =
-        stored_row.and_then(|(count, initialized, _)| initialized.then_some(count));
-    let stored_last_ts_ms = stored_row.map_or(0, |(_, _, last)| last);
+        stored_row.and_then(|(count, initialized, _, _)| initialized.then_some(count));
+    let stored_last_ts_ms = stored_row.map_or(0, |(_, _, last, _)| last);
+    let stored_seed_ms = stored_row.map_or(0, |(_, _, _, seed)| seed);
 
     {
         use schema::chats::dsl;
@@ -294,7 +296,9 @@ fn apply_history_conversation(
                 frontier_ms,
                 &future_ids,
             )?;
-            if stored_unread.is_none_or(|stored| stored == 0) || frontier_ms >= stored_last_ts_ms {
+            if stored_unread.is_none_or(|stored| stored == 0)
+                || (frontier_ms >= stored_last_ts_ms && frontier_ms >= stored_seed_ms)
+            {
                 // Rows materialized above may have merged (and recounted
                 // against the old boundary) on their way in; settle the
                 // badge against the frontier just written so cursor and
@@ -302,6 +306,11 @@ fn apply_history_conversation(
                 let state = crate::store::read_state::read_state(conn, device_id, chat)?;
                 let unread = crate::store::read_state::count_unread(conn, device_id, chat, &state)?;
                 crate::store::read_state::set_unread_count(conn, device_id, chat, unread, cs)?;
+                if stored_seed_ms > 0 && frontier_ms >= stored_seed_ms {
+                    diesel::update(chat_row(device_id, chat))
+                        .set(schema::chats::unread_seed_ms.eq(0))
+                        .execute(conn)?;
+                }
             }
         }
     }
