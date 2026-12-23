@@ -70,6 +70,28 @@ fn apply_history_conversation(
         .conversation_timestamp
         .map(crate::types::wire_secs_to_ms)
         .unwrap_or(0);
+    // A snapshot may omit its conversation timestamp while carrying
+    // timestamped messages; its frontier is the newest evidence either
+    // way, and with neither it is the moment the snapshot arrived —
+    // never zero, which would read as "no seed" and let an older
+    // snapshot erase a positive count it never covered.
+    let snapshot_frontier_ms = conv
+        .messages
+        .iter()
+        .filter_map(|hist_msg| {
+            hist_msg
+                .message
+                .as_option()?
+                .message_timestamp
+                .map(crate::types::wire_secs_to_ms)
+        })
+        .max()
+        .map_or(last_ts_ms, |msgs| last_ts_ms.max(msgs));
+    let seed_frontier_ms = if snapshot_frontier_ms > 0 {
+        snapshot_frontier_ms
+    } else {
+        wacore::time::now_millis()
+    };
     let unread_count = match conv.unread_count {
         _ if conv.marked_as_unread == Some(true) => UNREAD_MARKER,
         Some(count) if count > 0 => i32::try_from(count).unwrap_or(i32::MAX),
@@ -123,7 +145,7 @@ fn apply_history_conversation(
                 // an offline drain may only replace this count once read
                 // evidence reaches it, because the seeded rows may never
                 // materialize locally.
-                dsl::unread_seed_ms.eq(if unread_count > 0 { last_ts_ms } else { 0 }),
+                dsl::unread_seed_ms.eq(if unread_count > 0 { seed_frontier_ms } else { 0 }),
                 // Wire values are unix SECONDS; the columns (and the live
                 // app-state paths) are milliseconds.
                 dsl::pinned_at.eq(conv
@@ -215,18 +237,6 @@ fn apply_history_conversation(
     // erasing a seeded badge for rows it never saw. The advance itself is
     // monotonic, so a newer live read is never moved backwards.
     if unread_count == 0 && conv.unread_count == Some(0) && stored_unread != Some(UNREAD_MARKER) {
-        let synced_max_ms = conv
-            .messages
-            .iter()
-            .filter_map(|hist_msg| {
-                hist_msg
-                    .message
-                    .as_option()?
-                    .message_timestamp
-                    .map(crate::types::wire_secs_to_ms)
-            })
-            .max()
-            .unwrap_or(0);
         // Wire timestamps can be corrupt (u64::MAX clamps to a far-future
         // cursor, and `bump_chat` consults this watermark before badging),
         // so the frontier never outruns the local clock: a past cursor may
@@ -236,7 +246,7 @@ fn apply_history_conversation(
         // many there are, so a later recount still sees the phone's read
         // state for them.
         let now_ms = wacore::time::now_millis();
-        let frontier_ms = last_ts_ms.max(synced_max_ms).min(now_ms);
+        let frontier_ms = snapshot_frontier_ms.min(now_ms);
         if frontier_ms > 0 {
             // Above-frontier ids are evidence only for rows this snapshot
             // actually covers: its own future-dated messages, plus — when

@@ -107,18 +107,32 @@ pub(super) fn apply(
             pending::received_at_ms,
         ))
         .load::<(String, String, String, i32, i64, i64)>(conn)?;
-    // One owner lookup for the whole backlog: unowned evidence is retained
-    // by age only, so a per-receipt query would repeat against every
-    // still-unmatched row on each batch that touches the chat.
-    let owners: std::collections::HashMap<String, (String, bool)> = messages::table
-        .filter(messages::device_id.eq(device))
-        .filter(messages::chat_jid.eq_any(&keys))
-        .filter(messages::from_me.eq(true))
-        .select((messages::msg_id, messages::chat_jid, messages::revoked))
-        .load::<(String, String, bool)>(conn)?
-        .into_iter()
-        .map(|(id, key, revoked)| (id, (key, revoked)))
-        .collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // One owner lookup for the whole backlog, restricted to the pending
+    // ids: unowned evidence is retained by age only, so a per-receipt
+    // query would repeat against every still-unmatched row on each batch
+    // that touches the chat, and an unrestricted one would load the
+    // chat's entire outgoing history to match a handful of receipts.
+    let pending_ids: Vec<&str> = rows.iter().map(|row| row.1.as_str()).collect();
+    let mut owners: std::collections::HashMap<String, (String, bool)> =
+        std::collections::HashMap::new();
+    // Chunked below SQLite's bound-variable limit: the backlog this
+    // matches can itself run to thousands after a long offline drain.
+    for chunk in pending_ids.chunks(500) {
+        owners.extend(
+            messages::table
+                .filter(messages::device_id.eq(device))
+                .filter(messages::chat_jid.eq_any(&keys))
+                .filter(messages::msg_id.eq_any(chunk))
+                .filter(messages::from_me.eq(true))
+                .select((messages::msg_id, messages::chat_jid, messages::revoked))
+                .load::<(String, String, bool)>(conn)?
+                .into_iter()
+                .map(|(id, key, revoked)| (id, (key, revoked))),
+        );
+    }
     let cutoff = wacore::time::now_millis() - RETENTION_MS;
     for (wire_chat, id, user, status, timestamp, received) in rows {
         let owner = owners.get(&id).cloned();
