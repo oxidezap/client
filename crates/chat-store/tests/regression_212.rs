@@ -367,11 +367,12 @@ async fn zero_unread_history_does_not_seed_over_live_unread() {
     .await;
     assert_eq!(unread_of(&chat_store, PEER).await, 1);
 
-    // A stale snapshot reporting zero must not move the cursor under the
-    // live-owned badge: the count stays and no marker is seeded.
+    // A stale snapshot reporting zero folds its frontier in as evidence
+    // for what it covered, but the newer live-owned badge stays: the
+    // frontier predates the live row and does not cover it.
     feed(&chat_store, [read_history_chat()]).await;
     assert_eq!(unread_of(&chat_store, PEER).await, 1);
-    assert_eq!(read_boundary_ms(&store, PEER).await, 0);
+    assert_eq!(read_boundary_ms(&store, PEER).await, 1_700_000_020_000);
 }
 
 #[tokio::test]
@@ -621,7 +622,7 @@ async fn upgrade_repair_merging_incoming_duplicates_without_marker_keeps_zero() 
 }
 
 #[tokio::test]
-async fn oversized_future_snapshot_keeps_phone_read_zero() {
+async fn oversized_future_snapshot_retains_every_covered_id() {
     let (store, chat_store) = test_store().await;
     let future_secs = (wacore::time::now_millis() / 1000) as u64 + 3_600;
     let messages: Vec<wa::HistorySyncMsg> = (0..300)
@@ -655,18 +656,21 @@ async fn oversized_future_snapshot_keeps_phone_read_zero() {
         })],
     )
     .await;
-    // More coverable ids than the read state retains: the snapshot seeds
-    // nothing at all, so the stored zero stands and no truncated id list
-    // persists for a later recount to trip over.
+    // Every covered id is retained, however many: the frontier caps at
+    // the clock and the future rows ride along as explicit coverage, so
+    // the stored zero is durable against a later recount.
     assert_eq!(unread_of(&chat_store, PEER).await, 0);
-    assert_eq!(read_boundary_ms(&store, PEER).await, 0);
+    assert!(read_boundary_ms(&store, PEER).await > 0);
+    let ids = read_boundary_ids(&store, PEER).await.unwrap();
+    assert!(ids.contains("MSG-212-FLOOD-0"));
+    assert!(ids.contains("MSG-212-FLOOD-299"));
 }
 
 #[tokio::test]
-async fn seed_does_not_evict_existing_keyed_coverage() {
+async fn seed_keeps_existing_keyed_coverage_and_adds_its_own() {
     let (store, chat_store) = test_store().await;
     feed(&chat_store, [read_history_chat()]).await;
-    // Fill the retained-id list to its cap with explicit keyed coverage.
+    // Existing explicit keyed coverage the seed must not evict.
     let kept: Vec<String> = (0..256).map(|n| format!("MSG-212-KEPT-{n}")).collect();
     let kept_json = format!(
         "[{}]",
@@ -689,8 +693,8 @@ async fn seed_does_not_evict_existing_keyed_coverage() {
         })
         .await
         .unwrap();
-    // Another phone-read snapshot with one future row: no room beside the
-    // kept ids, so the seed refuses rather than evicting them.
+    // Another phone-read snapshot with one future row: its coverage is
+    // retained beside the kept ids, not instead of them.
     let future_secs = (wacore::time::now_millis() / 1000) as u64 + 3_600;
     feed(
         &chat_store,
@@ -721,10 +725,10 @@ async fn seed_does_not_evict_existing_keyed_coverage() {
     )
     .await;
     assert_eq!(unread_of(&chat_store, PEER).await, 0);
-    assert_eq!(
-        read_boundary_ids(&store, PEER).await.as_deref(),
-        Some(kept_json.as_str())
-    );
+    let ids = read_boundary_ids(&store, PEER).await.unwrap();
+    assert!(ids.contains("MSG-212-KEPT-0"), "kept coverage survives");
+    assert!(ids.contains("MSG-212-KEPT-255"), "kept coverage survives");
+    assert!(ids.contains("MSG-212-EVICT-NEW"), "new coverage is added");
 }
 
 /// A legacy chat with a future-dated row: the sweep caps the scalar but
@@ -827,7 +831,7 @@ async fn sweep_covers_future_rows_for_later_merges() {
 }
 
 #[tokio::test]
-async fn oversized_legacy_snapshot_seeds_nothing_at_all() {
+async fn oversized_legacy_snapshot_seeds_every_covered_id() {
     let (store, chat_store) = test_store().await;
     let future_secs = (wacore::time::now_millis() / 1000) as u64 + 3_600;
     let messages: Vec<wa::HistorySyncMsg> = (0..300)
@@ -862,16 +866,15 @@ async fn oversized_legacy_snapshot_seeds_nothing_at_all() {
     )
     .await;
     assert_eq!(unread_of(&chat_store, PEER).await, 0);
-    // Pre-patch shape on a store the upgrade is about to open: more
-    // coverable ids than the retained list holds, so the sweep must skip
-    // the scalar too rather than commit a marker its ids cannot back.
+    // Pre-patch shape on a store the upgrade is about to open: the sweep
+    // seeds the capped scalar and retains every future row's id.
     clear_read_marker(&store).await;
     set_full_repair_pending(&store).await;
     chat_store.flush().await.unwrap();
     drop(chat_store);
 
     let reopened = ChatStore::new(&store).await.unwrap();
-    assert_eq!(read_boundary_ms(&store, PEER).await, 0);
+    assert!(read_boundary_ms(&store, PEER).await > 0);
     assert_eq!(unread_of(&reopened, PEER).await, 0);
 }
 

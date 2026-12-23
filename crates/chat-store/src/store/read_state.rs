@@ -484,7 +484,7 @@ pub(super) fn reconcile_unread_counts(
     cs: &mut ChangeSet,
 ) -> QueryResult<()> {
     use schema::chats::dsl;
-    let chats: Vec<String> = dsl::chats
+    let chats: Vec<(String, i64)> = dsl::chats
         .filter(
             dsl::device_id
                 .eq(device_id)
@@ -495,10 +495,21 @@ pub(super) fn reconcile_unread_counts(
                         .or(dsl::read_boundary_ids.is_not_null()),
                 ),
         )
-        .select(dsl::jid)
+        .select((dsl::jid, dsl::unread_seed_ms))
         .load(conn)?;
-    for chat in chats {
+    for (chat, seed_ms) in chats {
         let state = read_state(conn, device_id, &chat)?;
+        // A history-seeded badge for rows that never materialized stands
+        // until read evidence reaches the seed's frontier; an older
+        // frontier does not establish that every seeded row is present.
+        if seed_ms > state.watermark_ms {
+            continue;
+        }
+        if seed_ms > 0 {
+            diesel::update(chat_row(device_id, &chat))
+                .set(dsl::unread_seed_ms.eq(0))
+                .execute(conn)?;
+        }
         let unread = count_unread(conn, device_id, &chat, &state)?;
         set_unread_count(conn, device_id, &chat, unread, cs)?;
     }

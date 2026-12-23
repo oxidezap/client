@@ -119,6 +119,11 @@ fn apply_history_conversation(
                 dsl::last_message_ts.eq(last_ts_ms),
                 dsl::unread_count.eq(unread_count),
                 dsl::unread_initialized.eq(history_unread_known),
+                // Frontier of a positive seed: the recount at the end of
+                // an offline drain may only replace this count once read
+                // evidence reaches it, because the seeded rows may never
+                // materialize locally.
+                dsl::unread_seed_ms.eq(if unread_count > 0 { last_ts_ms } else { 0 }),
                 // Wire values are unix SECONDS; the columns (and the live
                 // app-state paths) are milliseconds.
                 dsl::pinned_at.eq(conv
@@ -148,6 +153,9 @@ fn apply_history_conversation(
                 )),
                 dsl::unread_initialized.eq(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     "unread_initialized OR excluded.unread_initialized",
+                )),
+                dsl::unread_seed_ms.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                    "CASE WHEN unread_initialized OR NOT excluded.unread_initialized THEN unread_seed_ms ELSE excluded.unread_seed_ms END",
                 )),
                 dsl::name.eq(diesel::dsl::sql::<
                     diesel::sql_types::Nullable<diesel::sql_types::Text>,
@@ -248,7 +256,25 @@ fn apply_history_conversation(
                             .map(crate::types::wire_secs_to_ms)
                             .is_some_and(|ts| ts > frontier_ms)
                     })
-                    .filter_map(|wmi| wmi.key.as_option().and_then(|key| key.id.clone()))
+                    .flat_map(|wmi| {
+                        // An edit/revoke envelope materializes its target
+                        // row, not itself: retain both ids.
+                        let mut ids: Vec<String> = wmi
+                            .key
+                            .as_option()
+                            .and_then(|key| key.id.clone())
+                            .into_iter()
+                            .collect();
+                        if let Some(message) = wmi.message.as_option() {
+                            match classify(message) {
+                                MessageOp::Edit { target_id, .. }
+                                | MessageOp::Revoke { target_id, .. }
+                                | MessageOp::Unschedule { target_id, .. } => ids.push(target_id),
+                                _ => {}
+                            }
+                        }
+                        ids
+                    })
                     .collect()
             };
             crate::store::read_state::advance_read_state(

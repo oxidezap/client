@@ -707,3 +707,37 @@ async fn older_history_unread_zero_does_not_cover_a_newer_live_message() {
     .await;
     assert_eq!(chat_store.unread_total().await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn seeded_unread_survives_an_older_zero_snapshot_and_reconciliation() {
+    let (_store, chat_store) = test_store().await;
+    let snapshot = |ts: u64, unread: u32| {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(ts);
+            constructed.unread_count = Some(unread);
+            constructed
+        }];
+        history_sync_event(constructed)
+    };
+    // Five unread seeded for rows that never materialize, then an older
+    // read-zero snapshot folds in a frontier that never covered them.
+    feed(&chat_store, [snapshot(1_700_000_200, 5)]).await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+    feed(
+        &chat_store,
+        [
+            snapshot(1_700_000_100, 0),
+            Event::OfflineSyncCompleted(
+                wacore::types::events::OfflineSyncCompleted::builder()
+                    .count(1)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+}

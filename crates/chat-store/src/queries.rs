@@ -229,6 +229,8 @@ struct ChatRow {
     group_hierarchy: Option<String>,
     #[allow(dead_code)]
     unread_initialized: bool,
+    #[allow(dead_code)]
+    unread_seed_ms: i64,
 }
 
 impl From<ChatRow> for ChatEntry {
