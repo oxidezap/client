@@ -1808,6 +1808,10 @@ mod migration_tests {
             .await
             .expect("create device");
         ChatStore::new(&store).await.expect("run migrations");
+        // Migration time is whole seconds; the fallback seeds must land
+        // in the window this re-migration runs in, not merely past the
+        // fixtures' timestamps.
+        let migration_window_start_ms = wacore::time::now_millis() - 999;
         store
             .shared()
             .run(|conn| {
@@ -1837,6 +1841,7 @@ mod migration_tests {
             })
             .await
             .expect("rewind, seed legacy rows, re-migrate");
+        let migration_window_end_ms = wacore::time::now_millis();
 
         #[derive(QueryableByName)]
         struct Seed {
@@ -1860,7 +1865,8 @@ mod migration_tests {
                     .expect("read seed frontier")
             }
         };
-        assert!(seed_of("legacy@s.whatsapp.net").await > 0);
+        let legacy = seed_of("legacy@s.whatsapp.net").await;
+        assert!((migration_window_start_ms..=migration_window_end_ms).contains(&legacy));
         assert_eq!(seed_of("stamped@s.whatsapp.net").await, 1234);
         assert_eq!(seed_of("local@s.whatsapp.net").await, 0);
         assert_eq!(seed_of("manual@s.whatsapp.net").await, 0);
@@ -1874,12 +1880,17 @@ mod migration_tests {
         // already-read backfill) are not the seeded snapshot's frontier:
         // migration time stands in, so a zero snapshot covering only the
         // stored rows cannot clear a badge it never saw.
-        assert!(seed_of("partial@s.whatsapp.net").await > 5678);
-        assert!(seed_of("backfill@s.whatsapp.net").await > 5678);
+        for jid in ["partial@s.whatsapp.net", "backfill@s.whatsapp.net"] {
+            let seed = seed_of(jid).await;
+            assert!(
+                (migration_window_start_ms..=migration_window_end_ms).contains(&seed),
+                "{jid} seed {seed} outside migration window"
+            );
+        }
         // A future-dated row's frontier caps at migration time, matching
         // the clock cap on the read frontier it is compared against.
         let future = seed_of("future@s.whatsapp.net").await;
-        assert!(future > 5678 && future < 9_999_999_999_999);
+        assert!((migration_window_start_ms..=migration_window_end_ms).contains(&future));
     }
 }
 
