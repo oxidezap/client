@@ -1817,8 +1817,14 @@ mod migration_tests {
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'stamped@s.whatsapp.net', 7, 1234, 1234)",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'local@s.whatsapp.net', 7, 1234, 0)",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'manual@s.whatsapp.net', -1, 0, 0)",
-                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'materialized@s.whatsapp.net', 7, 0, 0)",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'materialized@s.whatsapp.net', 1, 0, 0)",
                     "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'materialized@s.whatsapp.net', 'm', 'materialized@s.whatsapp.net', 5678, 'text')",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'partial@s.whatsapp.net', 7, 0, 0)",
+                    "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'partial@s.whatsapp.net', 'm', 'partial@s.whatsapp.net', 5678, 'text')",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms, read_boundary_ms) VALUES (1, 'backfill@s.whatsapp.net', 7, 0, 0, 5678)",
+                    "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'backfill@s.whatsapp.net', 'm', 'backfill@s.whatsapp.net', 5678, 'text')",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'future@s.whatsapp.net', 1, 0, 0)",
+                    "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'future@s.whatsapp.net', 'm', 'future@s.whatsapp.net', 9999999999999, 'text')",
                 ] {
                     diesel::sql_query(sql)
                         .execute(conn)
@@ -1857,9 +1863,20 @@ mod migration_tests {
         assert_eq!(seed_of("stamped@s.whatsapp.net").await, 1234);
         assert_eq!(seed_of("local@s.whatsapp.net").await, 0);
         assert_eq!(seed_of("manual@s.whatsapp.net").await, 0);
-        // Stored messages carry their own frontier; migration time would
-        // keep this badge past read evidence that already covers it.
+        // Materialized unread rows accounting for the whole badge carry
+        // their own frontier; migration time would keep this badge past
+        // read evidence that already covers it.
         assert_eq!(seed_of("materialized@s.whatsapp.net").await, 5678);
+        // Rows that do not account for the badge (partial materialization,
+        // already-read backfill) are not the seeded snapshot's frontier:
+        // migration time stands in, so a zero snapshot covering only the
+        // stored rows cannot clear a badge it never saw.
+        assert!(seed_of("partial@s.whatsapp.net").await > 5678);
+        assert!(seed_of("backfill@s.whatsapp.net").await > 5678);
+        // A future-dated row's frontier caps at migration time, matching
+        // the clock cap on the read frontier it is compared against.
+        let future = seed_of("future@s.whatsapp.net").await;
+        assert!(future > 5678 && future < 9_999_999_999_999);
     }
 }
 
