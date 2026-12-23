@@ -15,12 +15,14 @@ impl Wake for AnswerReady {
 #[tokio::test]
 async fn cancellation_after_send_preserves_the_unreceived_error() {
     let (_db, store) = test_store().await;
-    let handler = store.handler();
+    // Local writes carry the bounded admission; SDK events spill past it.
     for index in 0..1025 {
-        handler.handle_event(Arc::new(message_event(
-            wa::Message::text("synthetic admission pressure"),
-            incoming_info(PEER, PEER, &format!("AFTER-SEND-{index}"), 1_700_000_000),
-        )));
+        let _ = store.record_outgoing(
+            &jid(PEER),
+            format!("AFTER-SEND-{index}"),
+            &wa::Message::text("synthetic admission pressure"),
+            ts(1_700_000_000),
+        );
     }
     let answer_ready = Arc::new(tokio::sync::Notify::new());
     let waker = Waker::from(Arc::new(AnswerReady(Arc::clone(&answer_ready))));
@@ -74,10 +76,12 @@ async fn later_write_overflow_remains_visible_behind_a_cancelled_backend_error()
         .unwrap();
     drop(cancelled);
     for index in 0..1025 {
-        handler.handle_event(Arc::new(message_event(
-            wa::Message::text("synthetic pressure"),
-            incoming_info(PEER, PEER, &format!("LATER-LOSS-{index}"), 1_700_000_001),
-        )));
+        let _ = store.record_outgoing(
+            &jid(PEER),
+            format!("LATER-LOSS-{index}"),
+            &wa::Message::text("synthetic pressure"),
+            ts(1_700_000_001),
+        );
     }
     db.shared()
         .run(|conn| {
@@ -98,22 +102,31 @@ async fn later_write_overflow_remains_visible_behind_a_cancelled_backend_error()
 #[tokio::test]
 async fn rejection_after_barrier_enqueue_belongs_to_the_next_flush() {
     let (_db, store) = test_store().await;
-    let handler = store.handler();
     for index in 0..1024 {
-        handler.handle_event(Arc::new(message_event(
-            wa::Message::text("accepted before barrier"),
-            incoming_info(PEER, PEER, &format!("ORDERED-{index}"), 1_700_000_000),
-        )));
+        store
+            .record_outgoing(
+                &jid(PEER),
+                format!("ORDERED-{index}"),
+                &wa::Message::text("accepted before barrier"),
+                ts(1_700_000_000),
+            )
+            .unwrap();
     }
     let answer_ready = Arc::new(tokio::sync::Notify::new());
     let waker = Waker::from(Arc::new(AnswerReady(answer_ready)));
     let mut context = Context::from_waker(&waker);
     let mut earlier = Box::pin(store.flush());
     assert!(matches!(earlier.as_mut().poll(&mut context), Poll::Pending));
-    handler.handle_event(Arc::new(message_event(
-        wa::Message::text("rejected after barrier"),
-        incoming_info(PEER, PEER, "AFTER-BARRIER", 1_700_000_001),
-    )));
+    assert!(
+        store
+            .record_outgoing(
+                &jid(PEER),
+                "AFTER-BARRIER",
+                &wa::Message::text("rejected after barrier"),
+                ts(1_700_000_001),
+            )
+            .is_err()
+    );
     earlier
         .await
         .expect("later traffic cannot fail the earlier barrier");
@@ -128,7 +141,7 @@ async fn rejection_after_barrier_enqueue_belongs_to_the_next_flush() {
     store.flush().await.unwrap();
     assert!(
         store
-            .message(&jid(PEER), "AFTER-BARRIER")
+            .own_message(&jid(PEER), "AFTER-BARRIER")
             .await
             .unwrap()
             .is_none()
