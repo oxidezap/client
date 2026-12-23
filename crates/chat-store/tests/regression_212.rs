@@ -976,7 +976,7 @@ async fn seed_counts_capacity_after_pruning_implied_ids() {
 }
 
 #[tokio::test]
-async fn seed_frees_only_ids_without_a_newer_row() {
+async fn seed_retains_straddling_and_new_ids_without_a_cap() {
     let (store, chat_store) = test_store().await;
     let future_secs = (wacore::time::now_millis() / 1000) as u64 + 3_600;
     // One id in two rows straddling any frontier: an old copy and a future
@@ -1047,9 +1047,8 @@ async fn seed_frees_only_ids_without_a_newer_row() {
         })
         .await
         .unwrap();
-    // Exactly one brand-new future row: the straddling id still has a row
-    // above the new frontier, so it frees no room and must survive the seed
-    // while the newcomer is refused rather than evicting it.
+    // One brand-new future row beside a full retained list: coverage is
+    // retained whole, so the straddling id and the newcomer both survive.
     feed(
         &chat_store,
         [history_sync_event({
@@ -1081,8 +1080,8 @@ async fn seed_frees_only_ids_without_a_newer_row() {
     assert_eq!(unread_of(&chat_store, PEER).await, 0);
     let ids = read_boundary_ids(&store, PEER).await.unwrap();
     assert!(
-        ids.contains("MSG-212-STRADDLE\"") && !ids.contains("MSG-212-STRADDLE-NEW"),
-        "the straddling id survives; the newcomer is refused rather than evicting"
+        ids.contains("MSG-212-STRADDLE\"") && ids.contains("MSG-212-STRADDLE-NEW"),
+        "both ids are retained; nothing is evicted to make room"
     );
 }
 
