@@ -1352,12 +1352,15 @@ async fn read_self_covering_a_thousand_ids_before_their_messages_keeps_every_one
         )],
     )
     .await;
+    // Every row sits at the receipt instant, where the scalar watermark
+    // stops one millisecond short: only the retained ids cover them, so
+    // dropping any of the thousand badges it.
     feed(
         &chat_store,
-        ids.iter().enumerate().map(|(i, id)| {
+        ids.iter().map(|id| {
             message_event(
                 wa::Message::text("backlog"),
-                incoming_info(PEER, PEER, id, 1_700_000_000 + i as i64),
+                incoming_info(PEER, PEER, id, 1_700_001_000),
             )
         }),
     )

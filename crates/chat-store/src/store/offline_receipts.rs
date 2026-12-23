@@ -107,16 +107,21 @@ pub(super) fn apply(
             pending::received_at_ms,
         ))
         .load::<(String, String, String, i32, i64, i64)>(conn)?;
+    // One owner lookup for the whole backlog: unowned evidence is retained
+    // by age only, so a per-receipt query would repeat against every
+    // still-unmatched row on each batch that touches the chat.
+    let owners: std::collections::HashMap<String, (String, bool)> = messages::table
+        .filter(messages::device_id.eq(device))
+        .filter(messages::chat_jid.eq_any(&keys))
+        .filter(messages::from_me.eq(true))
+        .select((messages::msg_id, messages::chat_jid, messages::revoked))
+        .load::<(String, String, bool)>(conn)?
+        .into_iter()
+        .map(|(id, key, revoked)| (id, (key, revoked)))
+        .collect();
     let cutoff = wacore::time::now_millis() - RETENTION_MS;
     for (wire_chat, id, user, status, timestamp, received) in rows {
-        let owner = messages::table
-            .filter(messages::device_id.eq(device))
-            .filter(messages::chat_jid.eq_any(&keys))
-            .filter(messages::msg_id.eq(&id))
-            .filter(messages::from_me.eq(true))
-            .select((messages::chat_jid, messages::revoked))
-            .first::<(String, bool)>(conn)
-            .optional()?;
+        let owner = owners.get(&id).cloned();
         if received >= cutoff {
             let Some((key, revoked)) = owner else {
                 continue;
