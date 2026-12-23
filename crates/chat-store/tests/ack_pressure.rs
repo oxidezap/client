@@ -19,9 +19,11 @@ async fn pressure(store: &ChatStore, mode: usize) {
         }
         store.flush().await.unwrap();
     }
-    // Mode 2's first 64 acks match registered operations and never defer,
-    // so it needs 64 more to fill the same 4096 unknown-ack window.
-    let acks = if mode == 2 { 4160 } else { 4096 };
+    // Mode 1 registers 320 operations but the registry retains 256, and
+    // those 256 acks settle instead of deferring; it needs that many more
+    // to fill the same 4096 unknown-ack window. Mode 2's chatless acks
+    // defer even when they match an operation, so it fills at 4096.
+    let acks = if mode == 1 { 4352 } else { 4096 };
     enqueue(
         store,
         (0..acks).map(|index| {
