@@ -230,8 +230,27 @@ fn apply_history_conversation(
         let now_ms = wacore::time::now_millis();
         let frontier_ms = last_ts_ms.max(synced_max_ms).min(now_ms);
         if frontier_ms > 0 {
-            let future_ids =
-                crate::store::read_state::coverable_future_ids(conn, device_id, chat, frontier_ms)?;
+            // Above-frontier ids are evidence only for rows this snapshot
+            // actually covers: its own future-dated messages, plus — when
+            // nothing live-owned badges — every present row, which the
+            // stored zero already says was read. A newer live message
+            // above an older snapshot's frontier is not covered by it,
+            // and retaining its id would let the post-sync recount clear
+            // a badge the snapshot never saw.
+            let future_ids = if stored_unread.is_none_or(|stored| stored == 0) {
+                crate::store::read_state::coverable_future_ids(conn, device_id, chat, frontier_ms)?
+            } else {
+                conv.messages
+                    .iter()
+                    .filter_map(|hist_msg| hist_msg.message.as_option())
+                    .filter(|wmi| {
+                        wmi.message_timestamp
+                            .map(crate::types::wire_secs_to_ms)
+                            .is_some_and(|ts| ts > frontier_ms)
+                    })
+                    .filter_map(|wmi| wmi.key.as_option().and_then(|key| key.id.clone()))
+                    .collect()
+            };
             crate::store::read_state::advance_read_state(
                 conn,
                 device_id,

@@ -664,3 +664,46 @@ async fn history_unread_zero_reconciles_a_live_first_badge() {
     feed(&chat_store, [history_sync_event(history)]).await;
     assert_eq!(chat_store.unread_total().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn older_history_unread_zero_does_not_cover_a_newer_live_message() {
+    let (_store, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("newer"),
+            incoming_info(PEER, PEER, "NEWER-LIVE", 1_700_000_200),
+        )],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 1);
+
+    // A read-zero snapshot from before that message: its frontier is
+    // evidence for what it covered, not for the newer live row, and the
+    // post-sync recount must not clear the badge with it.
+    let history = {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(1_700_000_100);
+            constructed.unread_count = Some(0);
+            constructed
+        }];
+        constructed
+    };
+    feed(
+        &chat_store,
+        [
+            history_sync_event(history),
+            Event::OfflineSyncCompleted(
+                wacore::types::events::OfflineSyncCompleted::builder()
+                    .count(1)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 1);
+}
