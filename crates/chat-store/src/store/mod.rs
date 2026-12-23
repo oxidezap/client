@@ -142,6 +142,13 @@ impl WriterSender {
     /// writer's suspended error rather than waiting indefinitely.
     async fn send_waiting(&self, message: WriterMsg) -> std::result::Result<(), &'static str> {
         use std::sync::atomic::Ordering;
+        // One pending acquire keeps this caller in the semaphore's fair
+        // queue: polling `try_acquire_owned` instead would let local
+        // producers take every released permit first and starve the
+        // inbound durability hook under sustained local saturation. The
+        // health tick only races the acquire, it never recreates it, so
+        // queue position survives each poll.
+        let mut acquire = Box::pin(Arc::clone(&self.capacity).acquire_owned());
         let permit = loop {
             if self.health.stopped.load(Ordering::Relaxed) {
                 return Err("writer stopped");
@@ -149,11 +156,13 @@ impl WriterSender {
             if self.health.suspended.load(Ordering::Relaxed) {
                 break None;
             }
-            match Arc::clone(&self.capacity).try_acquire_owned() {
-                Ok(permit) => break Some(permit),
-                Err(_) => {
-                    oxidezap_platform::sleep(std::time::Duration::from_millis(10)).await;
-                }
+            tokio::select! {
+                biased;
+                acquired = &mut acquire => match acquired {
+                    Ok(permit) => break Some(permit),
+                    Err(_) => return Err("writer stopped"),
+                },
+                _ = oxidezap_platform::sleep(std::time::Duration::from_millis(10)) => {}
             }
         };
         self.tx
@@ -1779,6 +1788,74 @@ mod migration_tests {
             assert_eq!(counts, (0, 1), "unexpected rows in {table}");
         }
     }
+
+    /// A legacy positive badge without a chat timestamp must not keep the
+    /// seed frontier 0 the first seed migration left it: 0 reads as "no
+    /// seed", so recounts could clear a badge whose rows never
+    /// materialized. The fallback migration stamps migration time, and
+    /// only for that shape.
+    #[tokio::test]
+    async fn seed_frontier_fallback_covers_legacy_badges_without_a_timestamp() {
+        let store = SqliteStore::open(&format!(
+            "file:memdb_chat_store_seed_fallback_{}?mode=memory&cache=shared",
+            std::process::id()
+        ))
+        .await
+        .expect("create store");
+        store
+            .database()
+            .provision_device(store.device_id())
+            .await
+            .expect("create device");
+        ChatStore::new(&store).await.expect("run migrations");
+        store
+            .shared()
+            .run(|conn| {
+                revert_last_chat_migration(conn)?;
+                for sql in [
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'legacy@s.whatsapp.net', 7, 0, 0)",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'stamped@s.whatsapp.net', 7, 1234, 1234)",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'local@s.whatsapp.net', 7, 1234, 0)",
+                    "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'manual@s.whatsapp.net', -1, 0, 0)",
+                ] {
+                    diesel::sql_query(sql)
+                        .execute(conn)
+                        .map_err(crate::error::db_err)?;
+                }
+                conn.run_pending_migrations(MIGRATIONS)
+                    .map_err(StoreError::Migration)?;
+                Ok(())
+            })
+            .await
+            .expect("rewind, seed legacy rows, re-migrate");
+
+        #[derive(QueryableByName)]
+        struct Seed {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            unread_seed_ms: i64,
+        }
+        let seed_of = |jid: &'static str| {
+            let store = store.clone();
+            async move {
+                store
+                    .shared()
+                    .read(move |conn| {
+                        diesel::sql_query(format!(
+                            "SELECT unread_seed_ms FROM chats WHERE jid = '{jid}'"
+                        ))
+                        .get_result::<Seed>(conn)
+                        .map(|row| row.unread_seed_ms)
+                        .map_err(crate::error::db_err)
+                    })
+                    .await
+                    .expect("read seed frontier")
+            }
+        };
+        assert!(seed_of("legacy@s.whatsapp.net").await > 0);
+        assert_eq!(seed_of("stamped@s.whatsapp.net").await, 1234);
+        assert_eq!(seed_of("local@s.whatsapp.net").await, 0);
+        assert_eq!(seed_of("manual@s.whatsapp.net").await, 0);
+    }
 }
 
 #[cfg(test)]
@@ -1888,5 +1965,45 @@ mod barrier_tests {
                 .into_result()
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod writer_sender_tests {
+    use super::{WriterHealth, WriterMsg, WriterSender};
+    use std::sync::{Arc, Mutex};
+
+    /// A waiting inbound caller holds its place in the permit queue: once
+    /// queued, a local send cannot take the next released permit ahead of
+    /// it, so sustained local saturation cannot starve the durability
+    /// hook.
+    #[tokio::test]
+    async fn waiting_sender_is_not_overtaken_by_local_sends() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let capacity = Arc::new(tokio::sync::Semaphore::new(1));
+        let sender = WriterSender {
+            tx,
+            capacity: Arc::clone(&capacity),
+            barriers: Arc::new(tokio::sync::Semaphore::new(1)),
+            rejected: Arc::new(Mutex::new(false)),
+            health: Arc::new(WriterHealth::default()),
+        };
+        let held = Arc::clone(&capacity)
+            .acquire_owned()
+            .await
+            .expect("hold the only permit");
+        let waiter = {
+            let sender = sender.clone();
+            tokio::spawn(async move { sender.send_waiting(WriterMsg::ReconcileAll).await })
+        };
+        // Let the waiter join the queue before the permit frees up.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        assert!(
+            sender.send(WriterMsg::ReconcileAll).is_err(),
+            "local send must not overtake the queued waiter"
+        );
+        waiter.await.expect("waiter task").expect("waiter admitted");
+        assert!(rx.try_recv().is_ok(), "waiter's write was queued");
     }
 }
