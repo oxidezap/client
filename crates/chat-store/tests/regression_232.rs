@@ -562,41 +562,25 @@ async fn ordinary_event_rollback_retains_mixed_writes_and_blocks_later_batches()
 }
 
 #[tokio::test]
-async fn handler_overflow_is_reported_by_flush_and_does_not_claim_delivery() {
+async fn handler_burst_past_the_local_write_cap_spills_instead_of_dropping() {
     let (_db, store) = test_store().await;
     let handler = store.handler();
-    // A synchronous burst cannot yield to the writer on this runtime.
-    for index in 0..1025 {
+    // An offline drain dispatches far more than the 1024 local-write permits
+    // before the writer can run, and every event is already acknowledged by
+    // the SDK: none may be shed at admission.
+    for index in 0..2100 {
         handler.handle_event(Arc::new(message_event(
             wa::Message::text("synthetic event"),
             incoming_info(PEER, PEER, &format!("EVENT-CAP-{index}"), 1_700_000_000),
         )));
     }
-    let error = store
-        .flush()
-        .await
-        .expect_err("EventHandler has no return value, so flush must expose rejection");
-    assert!(error.to_string().contains("overflow"));
-    assert!(
-        store
-            .message(&jid(PEER), "EVENT-CAP-1024")
-            .await
-            .unwrap()
-            .is_none()
-    );
     store.flush().await.unwrap();
-    handler.handle_event(Arc::new(message_event(
-        wa::Message::text("retry rejected event"),
-        incoming_info(PEER, PEER, "EVENT-CAP-1024", 1_700_000_010),
-    )));
-    store.flush().await.unwrap();
-    assert!(
-        store
-            .message(&jid(PEER), "EVENT-CAP-1024")
-            .await
-            .unwrap()
-            .is_some()
-    );
+    for id in ["EVENT-CAP-0", "EVENT-CAP-1024", "EVENT-CAP-2099"] {
+        assert!(
+            store.message(&jid(PEER), id).await.unwrap().is_some(),
+            "{id} survived the burst"
+        );
+    }
     store.close().await.unwrap();
 }
 
@@ -706,12 +690,15 @@ async fn cancelled_flush_does_not_consume_an_unobserved_admission_error() {
     use std::future::Future;
     use std::task::{Context, Poll, Waker};
     let (_db, store) = test_store().await;
-    let handler = store.handler();
+    // Local writes keep the bounded admission SDK events now spill past:
+    // the 1025th is refused and the refusal is the barrier's to report.
     for index in 0..1025 {
-        handler.handle_event(Arc::new(message_event(
-            wa::Message::text("synthetic admission pressure"),
-            incoming_info(PEER, PEER, &format!("CANCEL-{index}"), 1_700_000_000),
-        )));
+        let _ = store.record_outgoing(
+            &jid(PEER),
+            format!("CANCEL-{index}"),
+            &wa::Message::text("synthetic admission pressure"),
+            ts(1_700_000_000),
+        );
     }
     let mut cancelled = Box::pin(store.flush());
     let mut context = Context::from_waker(Waker::noop());
@@ -739,10 +726,12 @@ async fn one_barrier_reports_both_a_retained_batch_failure_and_admission_loss() 
             incoming_info(PEER, PEER, "POISON", 1_700_000_000),
         )));
         for index in 0..1025 {
-            handler.handle_event(Arc::new(message_event(
-                wa::Message::text("synthetic pressure"),
-                incoming_info(PEER, PEER, &format!("SAME-BARRIER-{index}"), 1_700_000_001),
-            )));
+            let _ = store.record_outgoing(
+                &jid(PEER),
+                format!("SAME-BARRIER-{index}"),
+                &wa::Message::text("synthetic pressure"),
+                ts(1_700_000_001),
+            );
         }
         let result = if stopping {
             store.close().await

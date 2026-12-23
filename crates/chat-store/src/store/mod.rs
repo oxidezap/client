@@ -70,7 +70,8 @@ const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 /// `RecvError::Lagged` and should re-query everything they display.
 const CHANGE_CHANNEL_CAPACITY: usize = 256;
 
-/// Includes writes waiting in the channel, executing, and retained after rollback.
+/// Local writes waiting in the channel, executing, and retained after
+/// rollback. SDK events do not draw on this: see [`WriterSender::send_event`].
 const WRITE_QUEUE_CAPACITY: usize = 1024;
 
 struct QueuedWrite {
@@ -88,10 +89,16 @@ struct WriterSender {
 }
 
 impl WriterSender {
-    fn send_app_state(&self, event: Arc<Event>) -> std::result::Result<(), &'static str> {
-        // The SDK dispatches an entire app-state page synchronously after
-        // advancing its cursor. Stage it in the writer's FIFO without using
-        // the permits reserved for other writes.
+    fn send_event(&self, event: Arc<Event>) -> std::result::Result<(), &'static str> {
+        // Every subscribed SDK event is already acknowledged or
+        // cursor-advanced by the time it is dispatched, and the handler has
+        // no return value to refuse it with: dropping one here loses it
+        // permanently, with no redelivery to reconcile from. An offline
+        // drain therefore spills into the writer's FIFO past the local-write
+        // permits instead of shedding receipts, read-self evidence, acks and
+        // history chunks once 1024 writes are in flight. The spill is the
+        // same custody app-state pages already had; local writes keep the
+        // bounded, visibly-refused admission below.
         self.tx
             .send(QueuedWrite {
                 message: WriterMsg::Event(event),
@@ -114,6 +121,21 @@ impl WriterSender {
                 message,
                 write_loss: false,
                 _permit: permit,
+            })
+            .map_err(|_| "writer stopped")
+    }
+
+    /// Admission for a caller that can wait: backpressure instead of refusal.
+    async fn send_waiting(&self, message: WriterMsg) -> std::result::Result<(), &'static str> {
+        let permit = Arc::clone(&self.capacity)
+            .acquire_owned()
+            .await
+            .map_err(|_| "writer stopped")?;
+        self.tx
+            .send(QueuedWrite {
+                message,
+                write_loss: false,
+                _permit: Some(permit),
             })
             .map_err(|_| "writer stopped")
     }
@@ -355,19 +377,7 @@ impl EventHandler for ChatStoreHandler {
         {
             return;
         }
-        let admitted = match event.kind() {
-            EventKind::ContactUpdate
-            | EventKind::ContactRemoved
-            | EventKind::PinUpdate
-            | EventKind::MuteUpdate
-            | EventKind::ArchiveUpdate
-            | EventKind::StarUpdate
-            | EventKind::MarkChatAsReadUpdate
-            | EventKind::DeleteChatUpdate
-            | EventKind::ClearChatUpdate
-            | EventKind::DeleteMessageForMeUpdate => self.tx.send_app_state(event),
-            _ => self.tx.send(WriterMsg::Event(event)),
-        };
+        let admitted = self.tx.send_event(event);
         if let Err(error) = admitted {
             log::error!("chat-store: event not accepted: {error}");
         }
@@ -375,6 +385,7 @@ impl EventHandler for ChatStoreHandler {
 
     fn interest(&self) -> EventInterest {
         EventInterest::of(&[
+            EventKind::OfflineSyncCompleted,
             EventKind::Messages,
             EventKind::Receipt,
             EventKind::ServerAck,
@@ -738,8 +749,11 @@ impl ChatStore {
                 .build(),
         ));
         let (done, result) = oneshot::channel();
+        // The hook caller can wait, so a full local-write queue backpressures
+        // it rather than refusing a batch the SDK is about to acknowledge.
         self.tx
-            .send(WriterMsg::InboundDurability { event, done })
+            .send_waiting(WriterMsg::InboundDurability { event, done })
+            .await
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))?;
         result
             .await
@@ -756,7 +770,7 @@ impl ChatStore {
     /// Record an outgoing message before sending with the same pre-generated id.
     /// Do not send if admission fails; call `mark_send_failed` if the send fails.
     /// Recording after the network send is supported only within the bounded
-    /// early-ACK window (64 unknown ACKs, 60 seconds). At capacity, admitted
+    /// early-ACK window (4096 unknown ACKs, 10 minutes). At capacity, admitted
     /// waiters remain and excess ACKs are rejected; flush/close reports the loss.
     /// Goes through the writer queue so
     /// it cannot race the server ack / receipts that follow it in event order.
@@ -799,10 +813,10 @@ impl ChatStore {
     /// Correlation is bounded to 256 operations for 60 seconds in this writer;
     /// reconnect preserves it, closing or restarting the store does not.
     /// Queue admission is not a commit acknowledgement or server acceptance.
-    /// Unknown acks still share the 64-entry early-message queue until their
+    /// Unknown acks still share the 4096-entry early-message queue until their
     /// operation is recorded. Chatless acks cannot be safely correlated and
     /// keep the ordinary early-row deferral. Evicting an operation at capacity
-    /// warns; its late acks become unknown again. More than 64 unknown acks
+    /// warns; its late acks become unknown again. More than 4096 unknown acks
     /// exceed the admission bound: existing waiters stay, excess ACKs are lost,
     /// and flush/close reports the loss. Reusing operation
     /// ids across chats or for message rows is unsupported: known collisions
