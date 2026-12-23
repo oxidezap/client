@@ -80,12 +80,23 @@ struct QueuedWrite {
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
+/// Writer state admission needs to see: retained poison writes hold every
+/// permit while the writer is suspended, and a caller waiting for one must
+/// reach the writer's suspended error instead of waiting for a flush that
+/// may never come.
+#[derive(Default)]
+pub(crate) struct WriterHealth {
+    pub(crate) suspended: std::sync::atomic::AtomicBool,
+    pub(crate) stopped: std::sync::atomic::AtomicBool,
+}
+
 #[derive(Clone)]
 struct WriterSender {
     tx: mpsc::UnboundedSender<QueuedWrite>,
     capacity: Arc<tokio::sync::Semaphore>,
     barriers: Arc<tokio::sync::Semaphore>,
     rejected: Arc<Mutex<bool>>,
+    health: Arc<WriterHealth>,
 }
 
 impl WriterSender {
@@ -125,17 +136,31 @@ impl WriterSender {
             .map_err(|_| "writer stopped")
     }
 
-    /// Admission for a caller that can wait: backpressure instead of refusal.
+    /// Admission for a caller that can wait: backpressure instead of
+    /// refusal, unless the writer is suspended — retained writes then hold
+    /// every permit, so the caller bypasses admission and receives the
+    /// writer's suspended error rather than waiting indefinitely.
     async fn send_waiting(&self, message: WriterMsg) -> std::result::Result<(), &'static str> {
-        let permit = Arc::clone(&self.capacity)
-            .acquire_owned()
-            .await
-            .map_err(|_| "writer stopped")?;
+        use std::sync::atomic::Ordering;
+        let permit = loop {
+            if self.health.stopped.load(Ordering::Relaxed) {
+                return Err("writer stopped");
+            }
+            if self.health.suspended.load(Ordering::Relaxed) {
+                break None;
+            }
+            match Arc::clone(&self.capacity).try_acquire_owned() {
+                Ok(permit) => break Some(permit),
+                Err(_) => {
+                    oxidezap_platform::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        };
         self.tx
             .send(QueuedWrite {
                 message,
                 write_loss: false,
-                _permit: Some(permit),
+                _permit: permit,
             })
             .map_err(|_| "writer stopped")
     }
@@ -678,11 +703,13 @@ impl ChatStore {
 
         let (queue_tx, rx) = mpsc::unbounded_channel();
         let rejected = Arc::new(Mutex::new(false));
+        let health = Arc::new(WriterHealth::default());
         let tx = WriterSender {
             tx: queue_tx,
             capacity: Arc::new(tokio::sync::Semaphore::new(WRITE_QUEUE_CAPACITY)),
             barriers: Arc::new(tokio::sync::Semaphore::new(1)),
             rejected: Arc::clone(&rejected),
+            health: Arc::clone(&health),
         };
         let (changes, _) = broadcast::channel(CHANGE_CHANNEL_CAPACITY);
 
@@ -694,7 +721,7 @@ impl ChatStore {
             skip_hook_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             avatar_seq_base,
         });
-        crate::spawn::spawn(writer_loop(db, device_id, rx, changes));
+        crate::spawn::spawn(writer_loop(db, device_id, rx, changes, health));
         Ok(this)
     }
 

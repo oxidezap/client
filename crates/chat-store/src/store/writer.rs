@@ -29,7 +29,7 @@ use crate::store::message_identity::authors_match;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message, message_row};
 use crate::store::reaction::apply_reaction;
 use crate::store::revoke::apply_revoke;
-use crate::store::{BarrierOutcome, QueuedWrite, WriterMsg};
+use crate::store::{BarrierOutcome, QueuedWrite, WriterHealth, WriterMsg};
 use crate::types::StoreChange;
 
 /// Max events applied per transaction. Bounds transaction size during
@@ -52,6 +52,7 @@ pub(super) async fn writer_loop(
     device_id: i32,
     mut rx: mpsc::UnboundedReceiver<QueuedWrite>,
     changes: broadcast::Sender<StoreChange>,
+    health: Arc<WriterHealth>,
 ) {
     let deferred = Arc::new(std::sync::Mutex::new(DeferredAcks::default()));
     let mut pending = VecDeque::new();
@@ -75,6 +76,9 @@ pub(super) async fn writer_loop(
                 // every retained payload and the database before answering.
                 let result = drain_pending(&db, device_id, &mut pending, &changes, &deferred).await;
                 paused = result.is_err();
+                health
+                    .suspended
+                    .store(paused, std::sync::atomic::Ordering::Relaxed);
                 if let Err(error) = result {
                     pending_error.get_or_insert(error);
                 }
@@ -102,6 +106,9 @@ pub(super) async fn writer_loop(
                     &unreceived,
                 );
                 if stopping {
+                    health
+                        .stopped
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     rx.close();
                     drop(pending);
                     drop(rx);
@@ -124,6 +131,9 @@ pub(super) async fn writer_loop(
                     drain_pending(&db, device_id, &mut pending, &changes, &deferred).await
                 };
                 paused = result.is_err();
+                health
+                    .suspended
+                    .store(paused, std::sync::atomic::Ordering::Relaxed);
                 let result = match result {
                     Ok(()) => {
                         let batch = Arc::new(vec![QueuedWrite {
@@ -174,11 +184,17 @@ pub(super) async fn writer_loop(
                         drain_pending(&db, device_id, &mut pending, &changes, &deferred).await
                 {
                     paused = true;
+                    health
+                        .suspended
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     pending_error.get_or_insert(error);
                 }
             }
         }
     }
+    health
+        .stopped
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     if !pending.is_empty() {
         log::error!(
             "chat-store: writer dropped with {} uncommitted writes",
