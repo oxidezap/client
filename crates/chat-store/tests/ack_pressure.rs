@@ -1,4 +1,4 @@
-//! Bounded unknown ACK admission and the consumer's record-before-send contract.
+//! Bounded unknown ACK admission (4096 waiters) and the consumer's record-before-send contract.
 mod common;
 use common::*;
 
@@ -11,7 +11,7 @@ fn enqueue(store: &ChatStore, events: impl IntoIterator<Item = Event>) {
 
 async fn pressure(store: &ChatStore, mode: usize) {
     if mode == 1 || mode == 2 {
-        let registrations = if mode == 1 { 320 } else { 64 };
+        let registrations = if mode == 1 { 320 } else { 4096 };
         for index in 0..registrations {
             store
                 .record_operation(&jid(PEER), &format!("OP-{index}"))
@@ -21,7 +21,7 @@ async fn pressure(store: &ChatStore, mode: usize) {
     }
     enqueue(
         store,
-        (0..64).map(|index| {
+        (0..4096).map(|index| {
             if mode == 2 {
                 Event::ServerAck(
                     ServerAck::builder()
@@ -57,7 +57,7 @@ async fn admitted_early_real_ack_survives_each_unknown_operation_burst() {
         let error = store
             .flush()
             .await
-            .expect_err("65 unknown ACKs exceed capacity");
+            .expect_err("4097 unknown ACKs exceed capacity");
         assert!(error.to_string().contains("unmatched ACK capacity"));
         record_real(&store);
         store.flush().await.unwrap();
