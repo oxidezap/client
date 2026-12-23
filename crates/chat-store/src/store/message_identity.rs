@@ -428,11 +428,9 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
     .into_iter()
     .map(|row| row.chat_jid)
     .collect();
-    // Past more coverable future ids than the retained list holds, no cover
-    // is durable for every row, so those chats seed nothing at all — scalar
-    // included, atomically: a committed scalar without its ids would leave
-    // the next merge recounting the uncovered rows. Their stored zero (and
-    // the unset-marker preservation below) carries them instead.
+    // Future-dated rows ride along as retained ids below, however many
+    // there are: the scalar alone would leave the next merge recounting
+    // the rows it cannot cover.
     diesel::sql_query(
         "UPDATE chats
          SET read_boundary_ms = (
@@ -453,19 +451,10 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
                AND messages.from_me = FALSE
                AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
            )
-           AND (
-             SELECT COUNT(DISTINCT msg_id) FROM messages
-             WHERE messages.device_id = chats.device_id
-               AND messages.chat_jid = chats.jid
-               AND messages.from_me = FALSE
-               AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
-               AND messages.timestamp_ms > ?
-           ) <= ?",
+",
     )
     .bind::<BigInt, _>(now_ms)
     .bind::<Integer, _>(device_id)
-    .bind::<BigInt, _>(now_ms)
-    .bind::<Integer, _>(crate::store::read_state::READ_EXTRA_IDS_CAP as i32)
     .execute(conn)?;
     for chat in &future_chats {
         let frontier: Option<i64> = crate::store::chat_rows::chat_row(device_id, chat)
@@ -475,11 +464,8 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
         let Some(frontier) = frontier.filter(|&ms| ms > 0) else {
             continue;
         };
-        if let Some(ids) =
-            crate::store::read_state::coverable_future_ids(conn, device_id, chat, frontier)?
-        {
-            crate::store::read_state::advance_read_state(conn, device_id, chat, frontier, &ids)?;
-        }
+        let ids = crate::store::read_state::coverable_future_ids(conn, device_id, chat, frontier)?;
+        crate::store::read_state::advance_read_state(conn, device_id, chat, frontier, &ids)?;
     }
     Ok(())
 }
@@ -810,16 +796,10 @@ fn refresh_chat_after_merge(
                 .first(conn)?;
             if let Some(max_ts) = max_ts.filter(|&ts| ts > 0) {
                 let baseline = max_ts.min(wacore::time::now_millis());
-                // Past more coverable ids than the retained list holds, a
-                // committed scalar without its ids would leave the next
-                // merge recounting the uncovered rows — so an overflowing
-                // baseline persists nothing at all and the stored zero
-                // carries on.
-                if baseline > 0
-                    && let Some(ids) = crate::store::read_state::coverable_future_ids(
+                if baseline > 0 {
+                    let ids = crate::store::read_state::coverable_future_ids(
                         conn, device_id, chat, baseline,
-                    )?
-                {
+                    )?;
                     crate::store::read_state::advance_read_state(
                         conn, device_id, chat, baseline, &ids,
                     )?;

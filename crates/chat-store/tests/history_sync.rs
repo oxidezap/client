@@ -626,3 +626,41 @@ async fn history_without_name_does_not_erase_existing_name() {
         Some("Trip planning v2")
     );
 }
+
+#[tokio::test]
+async fn history_unread_zero_reconciles_a_live_first_badge() {
+    let (_store, chat_store) = test_store().await;
+    // Live drain materializes the backlog first and badges it; the read
+    // evidence was lost on the way, so only the phone's snapshot says the
+    // chat was read.
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("a"),
+                incoming_info(PEER, PEER, "LIVE-A", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("b"),
+                incoming_info(PEER, PEER, "LIVE-B", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 2);
+
+    let history = {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut constructed: wa::Conversation = Default::default();
+            constructed.id = PEER.to_string();
+            constructed.conversation_timestamp = Some(1_700_000_200);
+            constructed.unread_count = Some(0);
+            constructed
+        }];
+        constructed
+    };
+    feed(&chat_store, [history_sync_event(history)]).await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 0);
+}

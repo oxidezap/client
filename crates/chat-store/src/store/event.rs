@@ -25,7 +25,7 @@ use crate::store::message_identity::resolve_target;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message, message_row};
 use crate::store::read_state::{
     UNREAD_MARKER, advance_read_state, clear_unread_marker, count_uncovered_incoming, count_unread,
-    range_bound, read_state, set_unread_count,
+    range_bound, read_state, reconcile_unread_counts, set_unread_count,
 };
 use crate::store::receipt::apply_receipt;
 use crate::store::writer::{ChangeSet, route_chat};
@@ -38,6 +38,16 @@ pub(super) fn apply_event(
     deferred: &mut DeferredAcks,
 ) -> QueryResult<()> {
     match event {
+        Event::OfflineSyncCompleted(_) => {
+            // The drain is over: every receipt and read verdict that
+            // survived it is in the writer FIFO ahead of this event.
+            // Apply retained tick evidence whose owners materialized
+            // under keys no batch named, then recount badges against the
+            // read evidence on hand — the reconciliation a lost or
+            // out-of-order read event otherwise never gets.
+            super::offline_receipts::apply_all(conn, device_id, cs)?;
+            reconcile_unread_counts(conn, device_id, cs)
+        }
         Event::Messages(batch) => {
             for inbound in batch.iter() {
                 apply_inbound(conn, device_id, inbound, cs)?;
@@ -299,12 +309,16 @@ pub(super) fn apply_event(
                             .select(diesel::dsl::max(dsl::timestamp_ms))
                             .first(conn)
                             .optional()?;
-                        // Empty chat: the action's own timestamp is the read
-                        // moment — the state must still advance, or a later
-                        // stale replay resurrects a badge this read cleared.
-                        let watermark = newest
-                            .flatten()
-                            .unwrap_or_else(|| update.timestamp.as_millis());
+                        // The action's own timestamp is the read moment:
+                        // app-state can overtake the offline drain, and
+                        // messages materializing after it with earlier
+                        // timestamps were already read on the other
+                        // device. The newest present row still wins when
+                        // it is later, and the clock caps a skewed action
+                        // timestamp so it cannot swallow future badges.
+                        let read_moment =
+                            update.timestamp.as_millis().min(wacore::time::now_millis());
+                        let watermark = newest.flatten().unwrap_or(0).max(read_moment);
                         advance_read_state(conn, device_id, &chat, watermark, &[])?
                     }
                 };

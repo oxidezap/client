@@ -1332,3 +1332,96 @@ async fn notification_read_query_respects_aliases_and_keyed_boundary_seconds() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn read_self_covering_a_thousand_ids_before_their_messages_keeps_every_one_read() {
+    let (_store, chat_store) = test_store().await;
+    // The long-offline shape: the read verdict for a whole backlog drains
+    // before the messages it covers materialize, far past any fixed
+    // boundary-id list.
+    let ids: Vec<String> = (0..1000).map(|i| format!("BACKLOG-{i}")).collect();
+    let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    feed(
+        &chat_store,
+        [offline_receipt(
+            jid(PEER),
+            jid(PEER),
+            &id_refs,
+            ReceiptType::ReadSelf,
+            ts(1_700_001_000),
+        )],
+    )
+    .await;
+    feed(
+        &chat_store,
+        ids.iter().enumerate().map(|(i, id)| {
+            message_event(
+                wa::Message::text("backlog"),
+                incoming_info(PEER, PEER, id, 1_700_000_000 + i as i64),
+            )
+        }),
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn mark_read_without_range_before_the_drain_covers_earlier_messages() {
+    let (_store, chat_store) = test_store().await;
+    // App-state overtakes the drain: the read lands on an empty chat, then
+    // the messages it read materialize with earlier timestamps.
+    feed(&chat_store, [mark_read_event(PEER, true, 1_700_000_500)]).await;
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("read on the phone"),
+                incoming_info(PEER, PEER, "EARLIER", 1_700_000_100),
+            ),
+            message_event(
+                wa::Message::text("after the read"),
+                incoming_info(PEER, PEER, "LATER", 1_700_000_900),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn offline_sync_completed_recounts_a_drifted_badge() {
+    let (db, chat_store) = test_store().await;
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("a"),
+                incoming_info(PEER, PEER, "MSG-A", 1_700_000_000),
+            ),
+            mark_read_event(PEER, true, 1_700_000_100),
+        ],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 0);
+    // Drift the denormalized count the way a lost recount leaves it; the
+    // read evidence is intact, so the drain's end must settle the badge.
+    db.shared()
+        .run(|conn| {
+            diesel::sql_query("UPDATE chats SET unread_count = 999 WHERE jid = ?")
+                .bind::<diesel::sql_types::Text, _>(PEER)
+                .execute(conn)
+                .map_err(db_err)
+        })
+        .await
+        .unwrap();
+    feed(
+        &chat_store,
+        [Event::OfflineSyncCompleted(
+            wacore::types::events::OfflineSyncCompleted::builder()
+                .count(1)
+                .build(),
+        )],
+    )
+    .await;
+    assert_eq!(chat_store.unread_total().await.unwrap(), 0);
+}

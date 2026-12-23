@@ -6,7 +6,6 @@ use diesel::sql_types::{BigInt, Integer};
 use super::writer::ChangeSet;
 use crate::schema::{messages, offline_receipts as pending};
 
-const MAX_PENDING: i64 = 4096;
 const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Check for deferred evidence before scanning affected chat components.
@@ -55,19 +54,36 @@ pub(super) fn retain(
 }
 
 /// Enforce retention once per batch, after matching available outgoing rows.
+/// Age is the only bound: a count cap evicts the oldest evidence first,
+/// which is exactly the long-offline backlog whose ticks have no other
+/// record, and it did so silently.
 pub(super) fn prune(conn: &mut SqliteConnection, device: i32) -> QueryResult<()> {
     let now = wacore::time::now_millis();
-    diesel::sql_query(
-        "DELETE FROM offline_receipts WHERE device_id = ? AND \
-        (received_at_ms < ? OR rowid IN (SELECT rowid FROM offline_receipts \
-        WHERE device_id = ? ORDER BY received_at_ms DESC, rowid DESC LIMIT -1 OFFSET ?))",
-    )
-    .bind::<Integer, _>(device)
-    .bind::<BigInt, _>(now - RETENTION_MS)
-    .bind::<Integer, _>(device)
-    .bind::<BigInt, _>(MAX_PENDING)
-    .execute(conn)?;
+    diesel::sql_query("DELETE FROM offline_receipts WHERE device_id = ? AND received_at_ms < ?")
+        .bind::<Integer, _>(device)
+        .bind::<BigInt, _>(now - RETENTION_MS)
+        .execute(conn)?;
     Ok(())
+}
+
+/// Apply every retained observation whose owner is now materialized, then
+/// prune expired evidence. The per-batch path only visits chats the batch
+/// touched; the end of the offline drain is where owners that arrived
+/// under an alias no batch named get their ticks.
+pub(super) fn apply_all(
+    conn: &mut SqliteConnection,
+    device: i32,
+    changes: &mut ChangeSet,
+) -> QueryResult<()> {
+    let chats: Vec<String> = pending::table
+        .filter(pending::device_id.eq(device))
+        .select(pending::chat_jid)
+        .distinct()
+        .load(conn)?;
+    for chat in chats {
+        apply(conn, device, &chat, changes)?;
+    }
+    prune(conn, device)
 }
 
 /// Match outgoing owners across known aliases and invalidate both chat keys.

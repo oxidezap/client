@@ -36,11 +36,16 @@ pub(super) fn range_bound(
     let range = range.as_option()?;
     let ts_secs = range.last_message_timestamp.filter(|&ts| ts > 0)?;
     let second_start_ms = crate::types::secs_to_ms(ts_secs);
-    let keys: Vec<String> = range
+    let mut keys: Vec<String> = Vec::new();
+    for key in range
         .messages
         .iter()
         .filter_map(|m| m.key.as_option().and_then(|k| k.id.clone()))
-        .collect();
+    {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
     Some(RangeBound {
         second_start_ms,
         second_end_ms: second_start_ms.saturating_add(999),
@@ -48,22 +53,19 @@ pub(super) fn range_bound(
     })
 }
 
-/// Extra read-boundary ids kept per chat; overflow drops the oldest entries.
-pub(super) const READ_EXTRA_IDS_CAP: usize = 256;
-
 /// Distinct incoming ids timestamped above `frontier_ms`: rows a capped
 /// scalar frontier cannot cover but an explicit read verdict still reaches.
-/// Returns `None` when more exist than the retained list can durably hold —
-/// persisting a truncated set would leave the dropped ids to a later
-/// recount — so the caller seeds nothing id-based instead.
+/// Every one is retained: a read covering more ids than some fixed list
+/// holds is exactly the long-offline case, and truncating the list badges
+/// the dropped ids when they materialize.
 pub(super) fn coverable_future_ids(
     conn: &mut SqliteConnection,
     device_id: i32,
     chat: &str,
     frontier_ms: i64,
-) -> QueryResult<Option<Vec<String>>> {
+) -> QueryResult<Vec<String>> {
     use schema::messages::dsl as msgs;
-    let ids: Vec<String> = msgs::messages
+    msgs::messages
         .filter(
             msgs::device_id
                 .eq(device_id)
@@ -76,29 +78,17 @@ pub(super) fn coverable_future_ids(
         )
         .select(msgs::msg_id)
         .distinct()
-        .limit((READ_EXTRA_IDS_CAP + 1) as i64)
-        .load(conn)?;
-    Ok((ids.len() <= READ_EXTRA_IDS_CAP).then_some(ids))
+        .load(conn)
 }
 
-/// Bound the kept ids, dropping the oldest first. The list is unbounded on the
-/// wire — a chat read a keyed second at a time accumulates one entry per
-/// boundary — and the oldest are the safest to lose: they sit furthest below
-/// the watermark, which already covers everything it reaches.
-pub(super) fn cap_read_ids(ids: &mut Vec<String>) {
-    if ids.len() > READ_EXTRA_IDS_CAP {
-        let overflow = ids.len() - READ_EXTRA_IDS_CAP;
-        ids.drain(..overflow);
-    }
-}
+/// Ids per `IN (...)` query. Retained read evidence is unbounded, so every
+/// query naming it chunks below SQLite's bound-variable limit.
+pub(super) const ID_QUERY_CHUNK: usize = 500;
 
 /// Encode the kept ids for `chats.read_boundary_ids`. An empty list — and a
 /// list that somehow refuses to serialize — is stored as NULL, which
 /// [`read_state`] reads back as no extra coverage.
 ///
-/// Separate from [`cap_read_ids`] on purpose: a caller that has not yet
-/// decided to write must be able to cap and compare without paying for the
-/// encode, which on a stale replay would be pure waste.
 pub(super) fn encode_read_ids(ids: &[String]) -> Option<String> {
     (!ids.is_empty())
         .then(|| serde_json::to_string(ids).ok())
@@ -159,58 +149,69 @@ pub(super) fn advance_read_state(
     if watermark_ms > state.watermark_ms {
         state.watermark_ms = watermark_ms;
     }
-    for id in covered_ids {
-        if !state.extra_ids.iter().any(|existing| existing == id) {
-            state.extra_ids.push(id.clone());
-        }
+    {
+        let known: std::collections::HashSet<&str> =
+            state.extra_ids.iter().map(String::as_str).collect();
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let fresh: Vec<String> = covered_ids
+            .iter()
+            .filter(|id| !known.contains(id.as_str()) && seen.insert(id.as_str()))
+            .cloned()
+            .collect();
+        state.extra_ids.extend(fresh);
     }
     if !state.extra_ids.is_empty() {
         // An id is implied only when every incoming row under it sits at or
         // below the watermark. Twins can straddle it — an older covered
         // copy must not drop the id a newer copy still needs — and outgoing
         // rows never badge, so only incoming rows decide either way.
-        let below: std::collections::HashSet<String> = dsl::messages
-            .filter(
-                dsl::device_id
-                    .eq(device_id)
-                    .and(dsl::chat_jid.eq(chat))
-                    .and(dsl::msg_id.eq_any(&state.extra_ids))
-                    .and(dsl::from_me.eq(false))
-                    .and(dsl::rendition_parent_id.is_null())
-                    .and(dsl::timestamp_ms.le(state.watermark_ms)),
-            )
-            .select(dsl::msg_id)
-            .distinct()
-            .load::<String>(conn)?
-            .into_iter()
-            .collect();
+        let mut below = std::collections::HashSet::new();
+        for chunk in state.extra_ids.chunks(ID_QUERY_CHUNK) {
+            below.extend(
+                dsl::messages
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq(chat))
+                            .and(dsl::msg_id.eq_any(chunk))
+                            .and(dsl::from_me.eq(false))
+                            .and(dsl::rendition_parent_id.is_null())
+                            .and(dsl::timestamp_ms.le(state.watermark_ms)),
+                    )
+                    .select(dsl::msg_id)
+                    .distinct()
+                    .load::<String>(conn)?,
+            );
+        }
         if !below.is_empty() {
-            let above: std::collections::HashSet<String> = dsl::messages
-                .filter(
-                    dsl::device_id
-                        .eq(device_id)
-                        .and(dsl::chat_jid.eq(chat))
-                        .and(dsl::msg_id.eq_any(&state.extra_ids))
-                        .and(dsl::from_me.eq(false))
-                        .and(dsl::local_revoke_placeholder.eq(false))
-                        .and(dsl::received_as_shared_history.eq(false))
-                        .and(dsl::rendition_parent_id.is_null())
-                        .and(dsl::kind.ne("history_notice"))
-                        .and(dsl::kind.ne("group_membership"))
-                        .and(dsl::kind.ne("scheduled_message"))
-                        .and(dsl::timestamp_ms.gt(state.watermark_ms)),
-                )
-                .select(dsl::msg_id)
-                .distinct()
-                .load::<String>(conn)?
-                .into_iter()
-                .collect();
+            let mut above = std::collections::HashSet::new();
+            for chunk in state.extra_ids.chunks(ID_QUERY_CHUNK) {
+                above.extend(
+                    dsl::messages
+                        .filter(
+                            dsl::device_id
+                                .eq(device_id)
+                                .and(dsl::chat_jid.eq(chat))
+                                .and(dsl::msg_id.eq_any(chunk))
+                                .and(dsl::from_me.eq(false))
+                                .and(dsl::local_revoke_placeholder.eq(false))
+                                .and(dsl::received_as_shared_history.eq(false))
+                                .and(dsl::rendition_parent_id.is_null())
+                                .and(dsl::kind.ne("history_notice"))
+                                .and(dsl::kind.ne("group_membership"))
+                                .and(dsl::kind.ne("scheduled_message"))
+                                .and(dsl::timestamp_ms.gt(state.watermark_ms)),
+                        )
+                        .select(dsl::msg_id)
+                        .distinct()
+                        .load::<String>(conn)?,
+                );
+            }
             state
                 .extra_ids
                 .retain(|id| !below.contains(id) || above.contains(id));
         }
     }
-    cap_read_ids(&mut state.extra_ids);
     if (state.watermark_ms, &state.extra_ids) == (before.0, &before.1) {
         return Ok(None);
     }
@@ -306,26 +307,35 @@ pub(super) fn count_unread(
     state: &ReadState,
 ) -> QueryResult<i32> {
     use schema::messages::dsl;
-    let mut query = dsl::messages
-        .filter(
-            dsl::device_id
-                .eq(device_id)
-                .and(dsl::chat_jid.eq(chat))
-                .and(dsl::from_me.eq(false))
-                .and(dsl::local_revoke_placeholder.eq(false))
-                .and(dsl::received_as_shared_history.eq(false))
-                .and(dsl::rendition_parent_id.is_null())
-                .and(dsl::kind.ne("history_notice"))
-                .and(dsl::kind.ne("group_membership"))
-                .and(dsl::kind.ne("scheduled_message"))
-                .and(dsl::timestamp_ms.gt(state.watermark_ms)),
-        )
-        .into_boxed();
-    if !state.extra_ids.is_empty() {
-        query = query.filter(dsl::msg_id.ne_all(&state.extra_ids));
+    let candidates = |conn: &mut SqliteConnection, ids: Option<&[String]>| {
+        let mut query = dsl::messages
+            .filter(
+                dsl::device_id
+                    .eq(device_id)
+                    .and(dsl::chat_jid.eq(chat))
+                    .and(dsl::from_me.eq(false))
+                    .and(dsl::local_revoke_placeholder.eq(false))
+                    .and(dsl::received_as_shared_history.eq(false))
+                    .and(dsl::rendition_parent_id.is_null())
+                    .and(dsl::kind.ne("history_notice"))
+                    .and(dsl::kind.ne("group_membership"))
+                    .and(dsl::kind.ne("scheduled_message"))
+                    .and(dsl::timestamp_ms.gt(state.watermark_ms)),
+            )
+            .into_boxed();
+        if let Some(ids) = ids {
+            query = query.filter(dsl::msg_id.eq_any(ids));
+        }
+        query.count().get_result::<i64>(conn)
+    };
+    // Subtract covered rows chunk by chunk rather than naming every
+    // retained id in one `NOT IN`, which SQLite's variable limit refuses
+    // exactly when a long offline read retained thousands of ids.
+    let mut unread = candidates(conn, None)?;
+    for chunk in state.extra_ids.chunks(ID_QUERY_CHUNK) {
+        unread -= candidates(conn, Some(chunk))?;
     }
-    let unread: i64 = query.count().get_result(conn)?;
-    Ok(unread.min(i32::MAX as i64) as i32)
+    Ok(unread.clamp(0, i32::MAX as i64) as i32)
 }
 
 /// Incoming rows NOT covered by `bound`: strictly newer than the boundary
@@ -340,40 +350,92 @@ pub(super) fn count_uncovered_incoming(
 ) -> QueryResult<i32> {
     use schema::messages::dsl;
     let state = read_state(conn, device_id, chat)?;
-    let mut base = dsl::messages
-        .filter(
-            dsl::device_id
-                .eq(device_id)
-                .and(dsl::chat_jid.eq(chat))
-                .and(dsl::from_me.eq(false))
-                .and(dsl::local_revoke_placeholder.eq(false))
-                .and(dsl::received_as_shared_history.eq(false))
-                .and(dsl::rendition_parent_id.is_null())
-                .and(dsl::kind.ne("history_notice"))
-                .and(dsl::kind.ne("group_membership"))
-                .and(dsl::kind.ne("scheduled_message"))
-                .and(dsl::timestamp_ms.gt(state.watermark_ms)),
-        )
-        .into_boxed();
-    if !state.extra_ids.is_empty() {
-        base = base.filter(dsl::msg_id.ne_all(state.extra_ids.clone()));
-    }
-    let uncovered: i64 = match &bound.keys {
-        None => base
-            .filter(dsl::timestamp_ms.gt(bound.second_end_ms))
-            .count()
-            .get_result(conn)?,
-        Some(keys) => base
-            .filter(dsl::timestamp_ms.gt(bound.second_start_ms - 1))
+    let candidates = |conn: &mut SqliteConnection, ids: Option<&[String]>| {
+        let mut base = dsl::messages
             .filter(
-                dsl::timestamp_ms
-                    .gt(bound.second_end_ms)
-                    .or(dsl::msg_id.ne_all(keys.clone())),
+                dsl::device_id
+                    .eq(device_id)
+                    .and(dsl::chat_jid.eq(chat))
+                    .and(dsl::from_me.eq(false))
+                    .and(dsl::local_revoke_placeholder.eq(false))
+                    .and(dsl::received_as_shared_history.eq(false))
+                    .and(dsl::rendition_parent_id.is_null())
+                    .and(dsl::kind.ne("history_notice"))
+                    .and(dsl::kind.ne("group_membership"))
+                    .and(dsl::kind.ne("scheduled_message"))
+                    .and(dsl::timestamp_ms.gt(state.watermark_ms)),
             )
-            .count()
-            .get_result(conn)?,
+            .into_boxed();
+        if let Some(ids) = ids {
+            base = base.filter(dsl::msg_id.eq_any(ids));
+        }
+        match &bound.keys {
+            None => base
+                .filter(dsl::timestamp_ms.gt(bound.second_end_ms))
+                .count()
+                .get_result::<i64>(conn),
+            Some(keys) => {
+                // Keyed boundary ids chunk the same way retained evidence
+                // does: count the boundary second's rows, then subtract
+                // the named ones a chunk at a time.
+                let newer = base
+                    .filter(dsl::timestamp_ms.gt(bound.second_end_ms))
+                    .count()
+                    .get_result::<i64>(conn)?;
+                let mut boundary = 0_i64;
+                for chunk in keys.chunks(ID_QUERY_CHUNK) {
+                    let mut query = dsl::messages
+                        .filter(
+                            dsl::device_id
+                                .eq(device_id)
+                                .and(dsl::chat_jid.eq(chat))
+                                .and(dsl::from_me.eq(false))
+                                .and(dsl::local_revoke_placeholder.eq(false))
+                                .and(dsl::received_as_shared_history.eq(false))
+                                .and(dsl::rendition_parent_id.is_null())
+                                .and(dsl::kind.ne("history_notice"))
+                                .and(dsl::kind.ne("group_membership"))
+                                .and(dsl::kind.ne("scheduled_message"))
+                                .and(dsl::timestamp_ms.gt(state.watermark_ms))
+                                .and(dsl::timestamp_ms.gt(bound.second_start_ms - 1))
+                                .and(dsl::timestamp_ms.le(bound.second_end_ms))
+                                .and(dsl::msg_id.eq_any(chunk)),
+                        )
+                        .into_boxed();
+                    if let Some(ids) = ids {
+                        query = query.filter(dsl::msg_id.eq_any(ids));
+                    }
+                    boundary += query.count().get_result::<i64>(conn)?;
+                }
+                let mut second = dsl::messages
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq(chat))
+                            .and(dsl::from_me.eq(false))
+                            .and(dsl::local_revoke_placeholder.eq(false))
+                            .and(dsl::received_as_shared_history.eq(false))
+                            .and(dsl::rendition_parent_id.is_null())
+                            .and(dsl::kind.ne("history_notice"))
+                            .and(dsl::kind.ne("group_membership"))
+                            .and(dsl::kind.ne("scheduled_message"))
+                            .and(dsl::timestamp_ms.gt(state.watermark_ms))
+                            .and(dsl::timestamp_ms.gt(bound.second_start_ms - 1))
+                            .and(dsl::timestamp_ms.le(bound.second_end_ms)),
+                    )
+                    .into_boxed();
+                if let Some(ids) = ids {
+                    second = second.filter(dsl::msg_id.eq_any(ids));
+                }
+                Ok(newer + second.count().get_result::<i64>(conn)? - boundary)
+            }
+        }
     };
-    Ok(uncovered.min(i32::MAX as i64) as i32)
+    let mut uncovered = candidates(conn, None)?;
+    for chunk in state.extra_ids.chunks(ID_QUERY_CHUNK) {
+        uncovered -= candidates(conn, Some(chunk))?;
+    }
+    Ok(uncovered.clamp(0, i32::MAX as i64) as i32)
 }
 
 /// Write a chat's unread count, and say so only when it moved.
@@ -405,5 +467,40 @@ pub(super) fn set_unread_count(
         ))
         .execute(conn)?;
     cs.chats |= stored.map(|(count, _)| count) != Some(unread);
+    Ok(())
+}
+
+/// Recount every badge the read evidence can settle. The offline drain's
+/// end is the one point where all read evidence that survived is in: a
+/// denormalized count that drifted from it (a read folded before its
+/// messages materialized, a merge, a partial history seed) is repaired
+/// here instead of waiting for the chat to be read again. Chats with no
+/// read evidence keep their count — a history-seeded badge for rows that
+/// never materialized is not this pass's to erase — and a manual-unread
+/// marker is the user's, not drift.
+pub(super) fn reconcile_unread_counts(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::chats::dsl;
+    let chats: Vec<String> = dsl::chats
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::unread_count.gt(0))
+                .and(
+                    dsl::read_boundary_ms
+                        .gt(0)
+                        .or(dsl::read_boundary_ids.is_not_null()),
+                ),
+        )
+        .select(dsl::jid)
+        .load(conn)?;
+    for chat in chats {
+        let state = read_state(conn, device_id, &chat)?;
+        let unread = count_unread(conn, device_id, &chat, &state)?;
+        set_unread_count(conn, device_id, &chat, unread, cs)?;
+    }
     Ok(())
 }

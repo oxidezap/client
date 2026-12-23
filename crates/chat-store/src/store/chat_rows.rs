@@ -7,7 +7,7 @@ use diesel::prelude::*;
 
 use crate::schema;
 use crate::store::read_state::{
-    RangeBound, ReadState, UNREAD_MARKER, cap_read_ids, count_unread, encode_read_ids, read_state,
+    RangeBound, ReadState, UNREAD_MARKER, count_unread, encode_read_ids, read_state,
 };
 
 /// When `msg_id` is the chat's most recent message, replace the denormalized
@@ -386,7 +386,6 @@ pub(crate) fn merge_chat_metadata(
             merged.extra_ids.push(id);
         }
     }
-    cap_read_ids(&mut merged.extra_ids);
     let ids_json = encode_read_ids(&merged.extra_ids);
 
     let unread = if src_row.1 == UNREAD_MARKER || dest_row.1 == UNREAD_MARKER {
