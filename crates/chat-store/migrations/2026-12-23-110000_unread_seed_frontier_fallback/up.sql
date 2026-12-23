@@ -4,8 +4,9 @@
 -- known when the materialized unread rows account for the whole badge:
 -- older backfill stored beside a snapshot whose rows never arrived is
 -- not that frontier, and a zero snapshot covering only the backfill must
--- not clear the badge. When the rows do account for it, their newest
--- timestamp is the frontier, capped at migration time so a future-dated
+-- not clear the badge. When the rows do account for it, the newest
+-- stored timestamp is the frontier the history path derives from a
+-- snapshot's messages, capped at migration time so a future-dated
 -- row cannot outrun the clock-capped read frontier forever. Otherwise
 -- the snapshot arrived sometime before this migration, so migration
 -- time is the frontier, matching the arrival-time fallback the history
@@ -32,18 +33,7 @@ SET unread_seed_ms = CASE
         (
             SELECT MAX(timestamp_ms)
             FROM messages
-            WHERE device_id = chats.device_id
-              AND chat_jid = chats.jid
-              AND from_me = 0
-              AND local_revoke_placeholder = 0
-              AND received_as_shared_history = 0
-              AND rendition_parent_id IS NULL
-              AND kind NOT IN ('history_notice', 'group_membership', 'scheduled_message')
-              AND timestamp_ms > chats.read_boundary_ms
-              AND NOT (
-                  chats.read_boundary_ids IS NOT NULL
-                  AND instr(chats.read_boundary_ids, '"' || msg_id || '"') > 0
-              )
+            WHERE device_id = chats.device_id AND chat_jid = chats.jid
         ),
         CAST(strftime('%s', 'now') AS INTEGER) * 1000
     )

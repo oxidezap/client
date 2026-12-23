@@ -1819,6 +1819,7 @@ mod migration_tests {
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'manual@s.whatsapp.net', -1, 0, 0)",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'materialized@s.whatsapp.net', 1, 0, 0)",
                     "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'materialized@s.whatsapp.net', 'm', 'materialized@s.whatsapp.net', 5678, 'text')",
+                    "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, from_me, timestamp_ms, kind) VALUES (1, 'materialized@s.whatsapp.net', 'own', '', 1, 6789, 'text')",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'partial@s.whatsapp.net', 7, 0, 0)",
                     "INSERT INTO messages (device_id, chat_jid, msg_id, sender_jid, timestamp_ms, kind) VALUES (1, 'partial@s.whatsapp.net', 'm', 'partial@s.whatsapp.net', 5678, 'text')",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms, read_boundary_ms) VALUES (1, 'backfill@s.whatsapp.net', 7, 0, 0, 5678)",
@@ -1866,7 +1867,9 @@ mod migration_tests {
         // Materialized unread rows accounting for the whole badge carry
         // their own frontier; migration time would keep this badge past
         // read evidence that already covers it.
-        assert_eq!(seed_of("materialized@s.whatsapp.net").await, 5678);
+        // The frontier is the snapshot's newest message, own rows included,
+        // as the history path derives it — not the newest unread row.
+        assert_eq!(seed_of("materialized@s.whatsapp.net").await, 6789);
         // Rows that do not account for the badge (partial materialization,
         // already-read backfill) are not the seeded snapshot's frontier:
         // migration time stands in, so a zero snapshot covering only the
