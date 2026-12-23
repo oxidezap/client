@@ -216,7 +216,7 @@ jobs:
       matrix:
         include:
           - name: macos-aarch64
-            os: macos-15
+            os: macos-26
           - name: windows-x86_64
             os: windows-latest
     steps:
