@@ -11,7 +11,7 @@ fn enqueue(store: &ChatStore, events: impl IntoIterator<Item = Event>) {
 
 async fn pressure(store: &ChatStore, mode: usize) {
     if mode == 1 || mode == 2 {
-        let registrations = if mode == 1 { 320 } else { 4096 };
+        let registrations = if mode == 1 { 320 } else { 64 };
         for index in 0..registrations {
             store
                 .record_operation(&jid(PEER), &format!("OP-{index}"))
@@ -19,9 +19,12 @@ async fn pressure(store: &ChatStore, mode: usize) {
         }
         store.flush().await.unwrap();
     }
+    // Mode 2's first 64 acks match registered operations and never defer,
+    // so it needs 64 more to fill the same 4096 unknown-ack window.
+    let acks = if mode == 2 { 4160 } else { 4096 };
     enqueue(
         store,
-        (0..4096).map(|index| {
+        (0..acks).map(|index| {
             if mode == 2 {
                 Event::ServerAck(
                     ServerAck::builder()
