@@ -125,6 +125,8 @@ pub fn render_media_viewer(
                             IconName::ChevronLeft,
                             crate::tr!(Previous),
                             can_step,
+                            metrics,
+                            cx,
                             move |cx| {
                                 prev_entity.update(cx, |app, cx| app.step_media_viewer(false, cx));
                             },
@@ -167,6 +169,8 @@ pub fn render_media_viewer(
                             IconName::ChevronRight,
                             crate::tr!(Next),
                             can_step,
+                            metrics,
+                            cx,
                             move |cx| {
                                 next_entity.update(cx, |app, cx| app.step_media_viewer(true, cx));
                             },
@@ -206,7 +210,7 @@ fn render_bar(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let on_scrim = parts::on_scrim(cx);
+    let theme = cx.theme();
 
     div()
         .flex_shrink_0()
@@ -215,29 +219,40 @@ fn render_bar(
         .gap(metrics.space_lg())
         .px(metrics.space_xxl())
         .py(metrics.space_lg())
+        .bg(theme.popover)
+        .text_color(theme.popover_foreground)
+        .border_b_1()
+        .border_color(theme.border)
         .child(
             parts::detail_stack()
+                .gap(metrics.space_xxs())
                 .child(
                     parts::one_line()
                         .text_size(metrics.text_secondary())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(on_scrim)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.popover_foreground)
                         .child(author),
                 )
                 .child(
                     div()
-                        .font_family(cx.theme().mono_font_family.clone())
+                        .font_family(theme.mono_font_family.clone())
                         .text_size(metrics.text_meta())
-                        .text_color(on_scrim.opacity(0.7))
+                        .text_color(parts::subtle(cx))
                         .child(when),
                 ),
         )
         .children(position.map(|position| {
             div()
                 .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
+                .px(metrics.space_md())
+                .py(metrics.space_xxs())
+                .rounded_full()
+                .bg(theme.secondary)
+                .border_1()
+                .border_color(parts::border_subtle(cx))
+                .font_family(theme.mono_font_family.clone())
                 .text_size(metrics.text_meta())
-                .text_color(on_scrim.opacity(0.7))
+                .text_color(theme.muted_foreground)
                 .child(position)
         }))
         .child(
@@ -363,12 +378,23 @@ fn step_button<F: Fn(&mut App) + 'static>(
     icon: IconName,
     tooltip: &'static str,
     enabled: bool,
+    metrics: Metrics,
+    cx: &App,
     on_click: F,
 ) -> impl IntoElement + use<F> {
-    ActionButton::new(id)
-        .ghost()
-        .icon(icon)
-        .tooltip(tooltip)
-        .disabled(!enabled)
-        .on_click(move |_, _window, cx| on_click(cx))
+    div()
+        .rounded_full()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(cx.theme().border)
+        .shadow_lg()
+        .p(metrics.space_xxs())
+        .child(
+            ActionButton::new(id)
+                .ghost()
+                .icon(icon)
+                .tooltip(tooltip)
+                .disabled(!enabled)
+                .on_click(move |_, _window, cx| on_click(cx)),
+        )
 }

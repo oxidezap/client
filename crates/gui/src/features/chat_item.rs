@@ -12,7 +12,7 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::{Icon, IconName};
 
 use crate::state::{ChatOpen, ChatRow, Preview, PreviewGlyph, Unread, WhatsAppApp};
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
     AvatarNode, BadgePill, ListRow, ProductIcon, RadiusRole, ResponsiveLayout, SurfaceRole, parts,
     status_ticks,
@@ -154,7 +154,11 @@ fn render_name_row(
                 } else {
                     cx.theme().foreground
                 })
-                .font_weight(gpui::FontWeight::MEDIUM)
+                .font_weight(if has_unread {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
                 .children(row.disambiguator.as_ref().map(|ordinal| {
                     div()
                         .flex_shrink_0()
@@ -304,6 +308,7 @@ fn render_unread(
     if !has_unread {
         return None;
     }
+    let product = cx.product();
     let badge_id = format!("unread-{jid}");
     let badge = div()
         .id(SharedString::from(badge_id.clone()))
@@ -311,7 +316,7 @@ fn render_unread(
         .whitespace_nowrap()
         .flex_shrink_0()
         .rounded_full()
-        .bg(cx.theme().primary)
+        .bg(product.unread_badge())
         .flex()
         .items_center()
         .justify_center();
@@ -324,8 +329,8 @@ fn render_unread(
             .line_height(gpui::relative(1.0))
             .px(metrics.space_sm())
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(metrics.text_meta())
-            .text_color(cx.theme().primary_foreground)
+            .text_size(metrics.text_micro())
+            .text_color(product.on_unread_badge())
             .child(
                 div()
                     .id("unread-label")

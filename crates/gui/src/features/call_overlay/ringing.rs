@@ -144,9 +144,7 @@ fn pulsing_avatar(jid: &str, name: &str, metrics: Metrics, cx: &App) -> impl Int
                 .border_1()
                 .border_color(cx.theme().primary.opacity(0.35)),
         )
-        .child(
-            AvatarNode::new(jid.to_string(), name, metrics.avatar_call()).on(cx.theme().secondary),
-        )
+        .child(AvatarNode::new(jid.to_string(), name, metrics.avatar_call()).on(cx.theme().popover))
 }
 
 fn identity(

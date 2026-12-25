@@ -25,7 +25,7 @@ use super::layers::{LayerNode, LayerTier};
 use super::modifiers::{RadiusRole, SpacingScale, SurfaceRole};
 use super::motion::{media_reveal, toggle_switch};
 use super::parts;
-use super::rich_text::{BubbleText, render_message_segment};
+use super::rich_text::{BubbleText, RichTextTone, render_message_segment_with_tone};
 use super::rich_text_selection::MessageSelection;
 use super::status_ticks::{bubble_status_ticks, status_ticks};
 
@@ -249,16 +249,27 @@ impl RenderOnce for PageHeader {
         let metrics = self.metrics;
         let px_val = self.padding_x.resolve(&metrics);
 
+        let is_standalone = self.subtitle.is_none();
+
         let title_col = parts::detail_stack()
             .gap(metrics.space_xxs())
             .child(
                 parts::one_line()
-                    .text_size(if self.subtitle.is_some() {
-                        metrics.text_strong()
-                    } else {
+                    .text_size(if is_standalone {
                         metrics.text_title()
+                    } else {
+                        metrics.text_strong()
                     })
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .line_height(if is_standalone {
+                        metrics.line_height_title()
+                    } else {
+                        metrics.line_height_heading()
+                    })
+                    .font_weight(if is_standalone {
+                        gpui::FontWeight::BOLD
+                    } else {
+                        gpui::FontWeight::SEMIBOLD
+                    })
                     .text_color(theme.foreground)
                     .child(self.title),
             )
@@ -279,7 +290,7 @@ impl RenderOnce for PageHeader {
             .px(px_val)
             .bg(self.surface.bg(cx))
             .when(self.bordered, |el| {
-                el.border_b_1().border_color(theme.border)
+                el.border_b_1().border_color(parts::border_subtle(cx))
             })
             .flex()
             .items_center()
@@ -378,7 +389,9 @@ impl RenderOnce for Section {
             .when_some(self.subtitle, |el, sub| {
                 el.child(
                     div()
+                        .font_family(theme.mono_font_family.clone())
                         .text_size(metrics.text_meta())
+                        .line_height(metrics.line_height_meta())
                         .text_color(parts::subtle(cx))
                         .child(sub),
                 )
@@ -412,6 +425,7 @@ pub struct Card {
     radius: RadiusRole,
     bordered: bool,
     elevated: bool,
+    interactive: bool,
     children: Vec<AnyElement>,
 }
 
@@ -429,6 +443,7 @@ impl Card {
             radius: RadiusRole::Lg,
             bordered: true,
             elevated: false,
+            interactive: false,
             children: Vec::new(),
         }
     }
@@ -465,6 +480,11 @@ impl Card {
         }
         self
     }
+
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
 }
 
 impl ParentElement for Card {
@@ -478,6 +498,8 @@ impl RenderOnce for Card {
         let theme = cx.theme();
         let pad = self.padding.resolve(&self.metrics);
         let gap = self.gap.resolve(&self.metrics);
+        let hover_bg = theme.list_hover;
+        let hover_border = theme.ring.opacity(0.45);
 
         div()
             .w_full()
@@ -493,6 +515,10 @@ impl RenderOnce for Card {
             .text_color(self.surface.fg(cx))
             .when(self.bordered, |el| el.border_1().border_color(theme.border))
             .when(self.elevated, |el| el.shadow_lg())
+            .when(self.interactive, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+            })
             .children(self.children)
     }
 }
@@ -682,13 +708,15 @@ where
         .text_size(metrics.text_small())
         .map(|el| {
             if selected {
-                el.bg(primary.opacity(0.14))
-                    .border_color(primary.opacity(0.45))
+                el.bg(parts::primary_soft(cx))
+                    .border_color(primary.opacity(0.50))
                     .text_color(primary)
-                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
             } else {
-                el.border_color(theme.border)
+                el.bg(theme.secondary)
+                    .border_color(parts::border_subtle(cx))
                     .text_color(theme.muted_foreground)
+                    .font_weight(gpui::FontWeight::MEDIUM)
             }
         })
         .child(label.into())
@@ -696,7 +724,7 @@ where
             div()
                 .font_family(theme.mono_font_family.clone())
                 .text_size(metrics.text_meta())
-                .text_color(theme.foreground)
+                .text_color(if selected { primary } else { parts::subtle(cx) })
                 .child(count.to_string())
         }))
         .cursor_pointer()
@@ -1215,7 +1243,7 @@ fn render_avatar_badge(badge: AvatarBadge, size: Pixels, ground: Hsla, cx: &App)
 
     match badge {
         AvatarBadge::Presence(AvatarPresence::Online) => {
-            ringed.bg(cx.theme().success).into_any_element()
+            ringed.bg(parts::online(cx)).into_any_element()
         }
         AvatarBadge::Presence(AvatarPresence::Away) => ringed
             .bg(cx.theme().secondary)
@@ -1781,6 +1809,7 @@ pub struct RichTextNode {
     parsed: BubbleText,
     selection_key: MessageSelection,
     document_order: u64,
+    tone: RichTextTone,
 }
 
 impl LayerNode for RichTextNode {
@@ -1797,13 +1826,34 @@ impl RichTextNode {
             parsed,
             selection_key: selection_key.into(),
             document_order,
+            tone: RichTextTone::Standard,
         }
+    }
+
+    pub fn tone(mut self, tone: RichTextTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    #[allow(
+        clippy::wrong_self_convention,
+        reason = "builder setter for bubble link contrast"
+    )]
+    pub fn from_me(mut self, is_from_me: bool) -> Self {
+        self.tone = RichTextTone::from_me(is_from_me);
+        self
     }
 }
 
 impl RenderOnce for RichTextNode {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        render_message_segment(&self.parsed, self.selection_key, self.document_order, cx)
+        render_message_segment_with_tone(
+            &self.parsed,
+            self.selection_key,
+            self.document_order,
+            self.tone,
+            cx,
+        )
     }
 }
 
@@ -2166,8 +2216,9 @@ impl RenderOnce for KeycapHint {
             .px(self.metrics.space_xs())
             .py(self.metrics.space_xxs())
             .rounded(self.metrics.radius_sm())
+            .bg(theme.secondary)
             .border_1()
-            .border_color(theme.border)
+            .border_color(parts::border_subtle(cx))
             .font_family(theme.mono_font_family.clone())
             .text_size(self.metrics.text_meta())
             .text_color(parts::faint(cx))
@@ -2312,6 +2363,23 @@ mod tests {
                                     .height(m.preset_preview_height())
                                     .bordered(true)
                                     .child(ActionButton::new("mf-play").danger().label("Play")),
+                            ),
+                    )
+                    .child(
+                        Card::new(m)
+                            .elevated(true)
+                            .interactive(true)
+                            .child(
+                                RichTextNode::new(
+                                    BubbleText::of("See https://example.com"),
+                                    std::sync::Arc::<str>::from("card-msg"),
+                                    0,
+                                )
+                                .from_me(true),
+                            )
+                            .child(
+                                StatusTicks::new(MessageStatus::Read, m.icon_small())
+                                    .on_accent(true),
                             ),
                     )
                     .child(

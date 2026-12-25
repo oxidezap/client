@@ -10,7 +10,7 @@ use oxidezap_core::{CallRecord, SystemNotice};
 
 use crate::state::WhatsAppApp;
 use crate::theme::Metrics;
-use crate::ui::{ActionButton, Card, ProductIcon, RadiusRole, SpacingScale, SurfaceRole};
+use crate::ui::{ActionButton, Card, ProductIcon, RadiusRole, SpacingScale, SurfaceRole, parts};
 
 pub fn render_call_record(
     record: CallRecord,
@@ -35,9 +35,9 @@ pub fn render_call_record(
         .px(metrics.space_lg())
         .py(metrics.space_md())
         .rounded(metrics.radius_lg())
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .child(
             Icon::new(if record.is_video {
                 ProductIcon::Video
@@ -85,9 +85,9 @@ pub fn render_notice(text: String, metrics: Metrics, cx: &App) -> impl IntoEleme
         .px(metrics.space_lg())
         .py(metrics.space_sm())
         .rounded_full()
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .text_size(metrics.text_small())
         .text_color(cx.theme().muted_foreground)
         .text_center()
@@ -96,35 +96,41 @@ pub fn render_notice(text: String, metrics: Metrics, cx: &App) -> impl IntoEleme
 }
 
 pub fn render_encryption_notice(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
-    div().max_w(metrics.call_card_width_wide()).child(
-        Card::new(metrics)
-            .surface(SurfaceRole::Secondary)
-            .padding(SpacingScale::Md)
-            .radius(RadiusRole::Lg)
-            .bordered(true)
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(metrics.space_md())
-                    .child(
-                        Icon::new(ProductIcon::Lock)
-                            .size(metrics.icon_small())
-                            .flex_shrink_0()
-                            .text_color(cx.theme().success),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(Pixels::ZERO)
-                            .text_size(metrics.text_small())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(crate::tr!(
-                                MessagesAreEndToEndEncryptedNobodyOutsideThisChatCanReadThem
-                            )),
-                    ),
-            ),
-    )
+    div()
+        .max_w(metrics.call_card_width_wide())
+        .rounded(metrics.radius_lg())
+        .border_1()
+        .border_color(parts::border_subtle(cx))
+        .overflow_hidden()
+        .child(
+            Card::new(metrics)
+                .surface(SurfaceRole::Elevated)
+                .padding(SpacingScale::Md)
+                .radius(RadiusRole::Lg)
+                .bordered(false)
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(metrics.space_md())
+                        .child(
+                            Icon::new(ProductIcon::Lock)
+                                .size(metrics.icon_small())
+                                .flex_shrink_0()
+                                .text_color(cx.theme().success),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(Pixels::ZERO)
+                                .text_size(metrics.text_small())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::tr!(
+                                    MessagesAreEndToEndEncryptedNobodyOutsideThisChatCanReadThem
+                                )),
+                        ),
+                ),
+        )
 }
 
 pub fn render_system_row(

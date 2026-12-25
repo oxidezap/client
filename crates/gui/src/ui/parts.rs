@@ -23,6 +23,26 @@ pub fn faint(cx: &App) -> Hsla {
     cx.product().hsla(cx.product().palette.faint_foreground)
 }
 
+/// Subtle inner hairline / divider colour.
+pub fn border_subtle(cx: &App) -> Hsla {
+    cx.product().border_subtle()
+}
+
+/// Soft primary wash calibrated over `sidebar`.
+pub fn primary_soft(cx: &App) -> Hsla {
+    cx.product().primary_soft()
+}
+
+/// Read/played double-check colour for non-bubble rows.
+pub fn read_tick(cx: &App) -> Hsla {
+    cx.product().read_tick()
+}
+
+/// Online presence dot colour.
+pub fn online(cx: &App) -> Hsla {
+    cx.product().online()
+}
+
 /// The wash a picture is shown over.
 pub fn scrim(cx: &App) -> Hsla {
     cx.product().hsla(cx.product().palette.scrim)

@@ -80,8 +80,10 @@ impl SettingsState {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.draft.palette != self.original.palette
-            || self.draft.preset != self.original.preset
+        self.draft.preset != self.original.preset
+            || self.draft.mode != self.original.mode
+            || self.draft.overrides != self.original.overrides
+            || self.draft.palette != self.original.palette
             || self.draft.density != self.original.density
             || self.draft.font_size != self.original.font_size
             || self.draft.language != self.original.language
@@ -202,8 +204,11 @@ impl Settings {
         let Some(settings) = &mut self.open else {
             return;
         };
+        let system_is_dark = cx.product().system_is_dark();
         let loaded = cx.product().settings();
         if settings.is_dirty() {
+            settings.draft.resolve_for_appearance(system_is_dark);
+            settings.original.resolve_for_appearance(system_is_dark);
             let draft = settings.draft.clone();
             crate::theme::install(draft, cx);
             return;
@@ -219,9 +224,29 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let system_is_dark = cx.product().system_is_dark();
         if let Some(settings) = &mut self.open {
             settings.draft.preset = preset;
-            settings.draft.palette = preset.palette();
+            settings.draft.overrides = crate::theme::config::ThemeOverrides::default();
+            settings.draft.resolve_for_appearance(system_is_dark);
+        }
+        self.apply_draft(window, cx);
+    }
+
+    #[allow(
+        dead_code,
+        reason = "called by M3b Appearance brightness mode selector"
+    )]
+    pub fn set_mode(
+        &mut self,
+        mode: crate::theme::ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let system_is_dark = cx.product().system_is_dark();
+        if let Some(settings) = &mut self.open {
+            settings.draft.mode = mode;
+            settings.draft.resolve_for_appearance(system_is_dark);
         }
         self.apply_draft(window, cx);
     }
@@ -474,8 +499,8 @@ impl WhatsAppApp {
 mod tests {
     use super::*;
     use crate::i18n::Language;
-    use crate::theme::Preset;
     use crate::theme::metrics::Density;
+    use crate::theme::{Preset, Rgb, ThemeMode};
     use gpui::{AppContext as _, IntoElement, Render, TestAppContext, div, px, size};
 
     #[test]
@@ -484,6 +509,12 @@ mod tests {
         let mut state = SettingsState::new(base);
         assert!(!state.is_dirty());
         assert!(state.draft_json().contains("font_size"));
+
+        // Toggling System -> Dark marks dirty even when System currently resolves dark.
+        state.draft.mode = ThemeMode::Dark;
+        assert!(state.is_dirty());
+        state.draft.mode = state.original.mode;
+        assert!(!state.is_dirty());
 
         state.draft.density = Density::Compact;
         assert!(state.is_dirty());
@@ -514,11 +545,28 @@ mod tests {
         handle
             .update(cx, |_, window, cx| {
                 settings_entity.update(cx, |settings, cx| {
-                    let initial = cx.product().settings();
+                    let mut initial = cx.product().settings();
+                    initial
+                        .overrides
+                        .colors
+                        .insert("ring".to_string(), Rgb(0xff8800));
+                    initial.resolve_for_appearance(cx.product().system_is_dark());
                     settings.show(SettingsState::new(initial.clone()), cx);
                     assert!(settings.is_open());
 
-                    settings.set_preset(Preset::TokyoNightLight, window, cx);
+                    // Changing brightness mode preserves overrides.
+                    settings.set_mode(ThemeMode::Light, window, cx);
+                    assert!(!cx.product().is_dark());
+                    assert_eq!(
+                        settings.state().unwrap().draft.overrides.colors.get("ring"),
+                        Some(&Rgb(0xff8800))
+                    );
+                    assert_eq!(cx.product().palette.ring, Rgb(0xff8800));
+
+                    // Changing preset clears overrides.
+                    settings.set_preset(Preset::FluentCobalt, window, cx);
+                    assert!(settings.state().unwrap().draft.overrides.is_empty());
+
                     settings.set_density(Density::Compact, window, cx);
                     settings.step_font_size(2.0, window, cx);
                     settings.set_language(Language::Portuguese, window, cx);
@@ -535,6 +583,7 @@ mod tests {
                     settings.revert(window, cx);
                     assert!(!settings.state().unwrap().is_dirty());
                     assert_eq!(settings.state().unwrap().draft.preset, initial.preset);
+                    assert_eq!(settings.state().unwrap().draft.mode, initial.mode);
                     assert_eq!(settings.state().unwrap().draft.density, initial.density);
                     assert_eq!(settings.state().unwrap().draft.language, initial.language);
 

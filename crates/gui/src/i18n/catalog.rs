@@ -442,4 +442,15 @@ catalog! {
     Tomorrow0900 => ("Tomorrow 09:00", "Amanhã 09:00");
     SendTime => ("Time", "Horário");
     SelectFutureDateTime => ("Select a future date and time.", "Selecione uma data e horário futuros.");
+    Edited => ("edited", "editada");
+    BrightnessMode => ("BRIGHTNESS MODE", "MODO DE BRILHO");
+    ThemeModeSystem => ("System", "Sistema");
+    ThemeModeLight => ("Light", "Claro");
+    ThemeModeDark => ("Dark", "Escuro");
+    Preview => ("PREVIEW", "PRÉVIA");
+    PreviewOnline => ("online", "online");
+    PreviewIncoming => ("How does the new theme look?", "Como ficou o novo tema?");
+    PreviewOutgoing => ("Crisp, balanced, and easy to read.", "Nítido, equilibrado e fácil de ler.");
+    CompactDescription => ("Tighter rows, more chats visible", "Linhas compactas, mais conversas visíveis");
+    ComfortableDescription => ("Spacious rows & balanced rhythm", "Linhas espaçosas e ritmo equilibrado");
 }

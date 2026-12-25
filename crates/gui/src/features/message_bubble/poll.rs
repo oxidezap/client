@@ -1,7 +1,7 @@
 //! Poll bubble rendering.
 
 use gpui::{
-    App, Entity, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
+    App, Entity, Hsla, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
     prelude::FluentBuilder as _,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -9,19 +9,34 @@ use gpui_component::{ActiveTheme as _, Disableable as _, h_flex, v_flex};
 use oxidezap_core::PollContent;
 
 use crate::state::WhatsAppApp;
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_poll(
     poll: &PollContent,
     chat_jid: SharedString,
     message_id: &str,
+    is_from_me: bool,
     attempted_vote: Option<u32>,
     vote_counts: Option<&[u32]>,
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let product = cx.product();
+    let fg = if is_from_me {
+        product.on_message_sent()
+    } else {
+        product.on_message_received()
+    };
+    let meta = if is_from_me {
+        product.message_sent_meta()
+    } else {
+        product.message_received_meta()
+    };
+    let accent = product.hsla(product.palette.bubble_link(is_from_me));
+    let track = product.bubble_quote_bg(is_from_me);
+
     let counts = vote_counts.filter(|counts| counts.len() == poll.options.len());
     let total: u32 = counts.map(|c| c.iter().sum()).unwrap_or(0);
     v_flex()
@@ -31,13 +46,13 @@ pub fn render_poll(
             div()
                 .text_size(metrics.text_body())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(cx.theme().foreground)
+                .text_color(fg)
                 .child(SharedString::from(poll.question.clone())),
         )
         .child(
             div()
                 .text_size(metrics.text_small())
-                .text_color(cx.theme().muted_foreground)
+                .text_color(meta)
                 .child(if poll.selectable_count > 1 {
                     crate::tr!(MultipleChoicesVotingUnavailableHere)
                 } else if attempted_vote.is_some() {
@@ -62,8 +77,6 @@ pub fn render_poll(
                         (Some(count), total) if total > 0 => count as f32 / total as f32,
                         _ => 0.0,
                     };
-                    let accent = cx.theme().primary;
-                    let track = cx.theme().secondary;
                     Button::new(SharedString::from(format!("poll-vote-{message_id}-{ix}")))
                         .ghost()
                         .w_full()
@@ -87,20 +100,20 @@ pub fn render_poll(
                                         .w_full()
                                         .items_center()
                                         .gap(metrics.space_sm())
-                                        .child(render_radio(metrics, cx))
+                                        .child(render_radio(meta, metrics))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w(Pixels::ZERO)
                                                 .text_size(metrics.text_body())
-                                                .text_color(cx.theme().foreground)
+                                                .text_color(fg)
                                                 .child(SharedString::from(option.clone())),
                                         )
                                         .children(attempted.then(|| {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(metrics.text_small())
-                                                .text_color(cx.theme().primary)
+                                                .text_color(accent)
                                                 .child(crate::tr!(Requested))
                                         }))
                                         .children(count.map(|count| {
@@ -108,7 +121,7 @@ pub fn render_poll(
                                                 .flex_shrink_0()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_size(metrics.text_small())
-                                                .text_color(cx.theme().muted_foreground)
+                                                .text_color(meta)
                                                 .child(format!("{count}"))
                                         })),
                                 )
@@ -133,7 +146,7 @@ pub fn render_poll(
         )
 }
 
-fn render_radio(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
+fn render_radio(border: Hsla, metrics: Metrics) -> impl IntoElement + use<> {
     div()
         .flex_shrink_0()
         .flex()
@@ -143,5 +156,5 @@ fn render_radio(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
         .h(metrics.icon_small())
         .rounded_full()
         .border_1()
-        .border_color(cx.theme().muted_foreground)
+        .border_color(border)
 }

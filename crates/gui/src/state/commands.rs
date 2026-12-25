@@ -321,6 +321,21 @@ impl WhatsAppApp {
             .update(cx, |settings, cx| settings.set_preset(preset, window, cx));
     }
 
+    /// Switch brightness mode (`System`, `Light`, or `Dark`).
+    #[allow(
+        dead_code,
+        reason = "called by M3b Appearance brightness mode selector"
+    )]
+    pub fn set_theme_mode(
+        &mut self,
+        mode: crate::theme::ThemeMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .update(cx, |settings, cx| settings.set_mode(mode, window, cx));
+    }
+
     pub fn set_language(
         &mut self,
         language: crate::i18n::Language,

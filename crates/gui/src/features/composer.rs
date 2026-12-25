@@ -429,23 +429,37 @@ impl gpui::Render for InputAreaView {
             .justify_center()
             .py(metrics.space_sm())
             .px(metrics.space_xl())
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .border_t_1()
-            .border_color(cx.theme().border)
+            .border_color(parts::border_subtle(cx))
             .children(self.editing.then(|| {
                 let entity = entity.clone();
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(if self.edit_pending {
-                        crate::tr!(SavingEdit)
-                    } else {
-                        crate::tr!(EditingMessage)
-                    })
+                    .px(metrics.space_md())
+                    .py(metrics.space_xs())
+                    .mb(metrics.space_xs())
+                    .rounded(metrics.radius_md())
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(parts::border_subtle(cx))
+                    .child(
+                        div()
+                            .text_size(metrics.text_small())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child(if self.edit_pending {
+                                crate::tr!(SavingEdit)
+                            } else {
+                                crate::tr!(EditingMessage)
+                            }),
+                    )
                     .child(
                         ActionButton::new("cancel-edit")
                             .ghost()
+                            .small(true)
                             .label(crate::tr!(Cancel))
                             .disabled(self.edit_pending)
                             .on_click(move |_, _, cx| {
@@ -463,7 +477,7 @@ impl gpui::Render for InputAreaView {
                 self.render_recording(control, metrics, cx)
                     .into_any_element()
             } else {
-                self.render_composer(control, metrics, cx)
+                self.render_composer(window, control, metrics, cx)
                     .into_any_element()
             })
     }
@@ -472,6 +486,7 @@ impl gpui::Render for InputAreaView {
 impl InputAreaView {
     fn render_composer(
         &self,
+        window: &Window,
         control: Pixels,
         metrics: Metrics,
         cx: &mut Context<Self>,
@@ -479,6 +494,7 @@ impl InputAreaView {
         let entity = cx.entity().clone();
         let record_entity = entity.clone();
         let attach_entity = entity.clone();
+        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let has_text = self
             .input
             .read(cx)
@@ -537,11 +553,21 @@ impl InputAreaView {
                 div()
                     .flex_1()
                     .min_w(Pixels::ZERO)
+                    .rounded(metrics.radius_lg())
+                    .bg(cx.product().input())
+                    .border_1()
+                    .border_color(if is_focused {
+                        cx.theme().ring
+                    } else {
+                        parts::border_subtle(cx)
+                    })
+                    .px(metrics.space_sm())
                     .capture_action::<Paste>(
                         cx.listener(|view, _: &Paste, _window, cx| view.paste_image(cx)),
                     )
                     .child(
                         Textarea::new(&self.input)
+                            .appearance(false)
                             .token(|token, window, cx| {
                                 crate::emoji::picture(
                                     token.token().text(),
@@ -559,8 +585,9 @@ impl InputAreaView {
             )
             .child(self.render_picker(control, cx))
             .child(if has_text || self.editing {
-                ActionButton::new("send")
+                Button::new("send")
                     .primary()
+                    .rounded_full()
                     .icon(IconName::ArrowRight)
                     .tooltip(if self.editing {
                         crate::tr!(SaveEdit)
@@ -568,7 +595,11 @@ impl InputAreaView {
                         crate::tr!(Send)
                     })
                     .disabled(self.edit_pending || (self.editing && !has_text))
-                    .size(control)
+                    .w(control)
+                    .h(control)
+                    .when(!(self.edit_pending || (self.editing && !has_text)), |btn| {
+                        btn.cursor_pointer()
+                    })
                     .on_click(move |_, window, cx| {
                         entity.update(cx, |view, cx| view.submit_input(window, cx));
                     })
@@ -645,11 +676,14 @@ impl InputAreaView {
                     .child(crate::tr!(Recording)),
             )
             .child(
-                ActionButton::new("send-recording")
+                Button::new("send-recording")
                     .primary()
+                    .rounded_full()
                     .icon(IconName::ArrowRight)
                     .tooltip(crate::tr!(SendVoiceMessage))
-                    .size(control)
+                    .w(control)
+                    .h(control)
+                    .cursor_pointer()
                     .on_click(move |_, _window, cx| {
                         entity.update(cx, |view, cx| view.toggle_recording(cx));
                     }),
@@ -704,7 +738,13 @@ fn render_reply_bar(
         .flex()
         .items_center()
         .gap(metrics.space_md())
-        .pb(metrics.space_md())
+        .px(metrics.space_md())
+        .py(metrics.space_sm())
+        .mb(metrics.space_xs())
+        .rounded(metrics.radius_md())
+        .bg(cx.theme().secondary)
+        .border_1()
+        .border_color(parts::border_subtle(cx))
         .child(
             div()
                 .w(metrics.selection_bar_width())

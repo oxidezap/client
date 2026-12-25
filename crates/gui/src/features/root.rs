@@ -5,6 +5,7 @@ use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Pixels, Render, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _,
 };
+use gpui_component::ActiveTheme as _;
 use oxidezap_core::{AppState, CallState};
 
 use super::call_overlay::render_call_overlay;
@@ -138,6 +139,9 @@ impl Render for WhatsAppApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_frame(window, cx);
 
+        if crate::theme::sync_window_appearance(window.appearance(), cx) {
+            window.refresh();
+        }
         if crate::theme::fit_to_viewport(window.viewport_size(), cx) {
             window.refresh();
         }
@@ -154,10 +158,14 @@ impl Render for WhatsAppApp {
             .and_then(|view| view.clone().downcast::<Body>().ok())
             .expect("root body view is Body");
 
+        let font_family = cx.theme().font_family.clone();
         let root = div()
             .size_full()
-            .map(|mut root| {
+            .map(move |mut root| {
+                root.text_style().font_family = Some(font_family);
                 root.text_style().font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+                    "IBM Plex Sans".into(),
+                    "Lilex".into(),
                     crate::emoji::FAMILY.into(),
                 ]));
                 root
@@ -451,6 +459,67 @@ mod tests {
             });
             visual.run_until_parked();
         }
+
+        // 6. Light & Dark modes and Compact & Comfortable densities across presets
+        for (preset, mode, density) in [
+            (
+                crate::theme::Preset::Emerald,
+                crate::theme::ThemeMode::Light,
+                crate::theme::metrics::Density::Comfortable,
+            ),
+            (
+                crate::theme::Preset::Emerald,
+                crate::theme::ThemeMode::Dark,
+                crate::theme::metrics::Density::Compact,
+            ),
+            (
+                crate::theme::Preset::BlackTouch,
+                crate::theme::ThemeMode::Light,
+                crate::theme::metrics::Density::Compact,
+            ),
+            (
+                crate::theme::Preset::MidnightOled,
+                crate::theme::ThemeMode::Dark,
+                crate::theme::metrics::Density::Comfortable,
+            ),
+        ] {
+            handle
+                .update(&mut visual, |_, window, cx| {
+                    let mut settings = crate::theme::ThemeSettings {
+                        preset,
+                        mode,
+                        density,
+                        ..Default::default()
+                    };
+                    settings.resolve_for_appearance(cx.product().system_is_dark());
+                    crate::theme::install(settings, cx);
+                    root_app.update(cx, |app, cx| {
+                        app.close_settings(cx);
+                        app.select_chat(fixtures::PEER.into(), ChatOpen::ToCompose, window, cx);
+                    });
+                    window.refresh();
+                })
+                .unwrap();
+            visual.run_until_parked();
+        }
+
+        // System polarity switching via sync_window_appearance
+        handle
+            .update(&mut visual, |_, window, cx| {
+                let mut settings = crate::theme::ThemeSettings {
+                    mode: crate::theme::ThemeMode::System,
+                    ..Default::default()
+                };
+                settings.resolve_for_appearance(true);
+                crate::theme::install(settings, cx);
+                crate::theme::sync_window_appearance(gpui::WindowAppearance::Light, cx);
+                assert!(!cx.product().is_dark());
+                crate::theme::sync_window_appearance(gpui::WindowAppearance::Dark, cx);
+                assert!(cx.product().is_dark());
+                window.refresh();
+            })
+            .unwrap();
+        visual.run_until_parked();
     }
 
     #[gpui::test]

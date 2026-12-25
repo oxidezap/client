@@ -45,7 +45,10 @@ pub use responsive::{
     AdaptiveSplit, Breakpoint, MobilePanel, ResponsiveGrid, ResponsiveLayout, ResponsiveStack,
 };
 #[allow(unused_imports)]
-pub use rich_text::{BubbleText, BusinessText, render_message_segment, render_rich_text};
+pub use rich_text::{
+    BubbleText, BusinessText, RichTextTone, render_message_segment,
+    render_message_segment_with_tone, render_rich_text,
+};
 #[allow(unused_imports)]
 pub use rich_text_selection::{
     MessageSelection, MessageTextSegment, RetainedSelectionKeepalive,

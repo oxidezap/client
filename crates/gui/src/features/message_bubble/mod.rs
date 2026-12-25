@@ -114,10 +114,10 @@ pub fn render_message_bubble(
     let sender_hue = cx.product().speaker(&message.sender);
 
     let product = cx.product();
-    let bubble_bg = if is_from_me {
-        product.hsla(product.palette.message_sent)
+    let (bubble_bg, bubble_fg) = if is_from_me {
+        (product.message_sent(), product.on_message_sent())
     } else {
-        product.hsla(product.palette.message_received)
+        (product.message_received(), product.on_message_received())
     };
 
     let retry_entity = entity.clone();
@@ -217,6 +217,10 @@ pub fn render_message_bubble(
                             }
                         })
                         .bg(bubble_bg)
+                        .text_color(bubble_fg)
+                        .when(!failed && !is_from_me, |el| {
+                            el.border_1().border_color(parts::border_subtle(cx))
+                        })
                         .when(failed, |el| el.border_1().border_color(cx.theme().danger))
                         .child(
                             v_flex()
@@ -232,6 +236,7 @@ pub fn render_message_bubble(
                                     render_quote(
                                         quoted,
                                         props.quoted_sender_is_self,
+                                        is_from_me,
                                         entity.clone(),
                                         metrics,
                                         cx,
@@ -241,6 +246,7 @@ pub fn render_message_bubble(
                                     business::render_header(
                                         content.business(),
                                         props.selection_order,
+                                        is_from_me,
                                         metrics,
                                         cx,
                                     )
@@ -250,6 +256,7 @@ pub fn render_message_bubble(
                                         poll,
                                         props.chat_jid.clone(),
                                         &message_id,
+                                        is_from_me,
                                         props.attempted_vote,
                                         None,
                                         entity.clone(),
@@ -262,6 +269,7 @@ pub fn render_message_bubble(
                                         el,
                                         media_content,
                                         message_id.clone(),
+                                        is_from_me,
                                         is_playing,
                                         entity.clone(),
                                         MediaProps {
@@ -297,15 +305,19 @@ pub fn render_message_bubble(
                                                     .flex_1()
                                                     .min_w(Pixels::ZERO)
                                                     .text_size(metrics.text_body())
-                                                    .text_color(cx.theme().foreground)
-                                                    .child(RichTextNode::new(
-                                                        content.clone(),
-                                                        ids.selection_key.clone(),
-                                                        props
-                                                            .selection_order
-                                                            .saturating_mul(3)
-                                                            .saturating_add(1),
-                                                    )),
+                                                    .line_height(metrics.line_height_body())
+                                                    .text_color(bubble_fg)
+                                                    .child(
+                                                        RichTextNode::new(
+                                                            content.clone(),
+                                                            ids.selection_key.clone(),
+                                                            props
+                                                                .selection_order
+                                                                .saturating_mul(3)
+                                                                .saturating_add(1),
+                                                        )
+                                                        .from_me(is_from_me),
+                                                    ),
                                             )
                                         })
                                         .child(render_meta(
@@ -323,6 +335,7 @@ pub fn render_message_bubble(
                                         business,
                                         content.business(),
                                         props.selection_order,
+                                        is_from_me,
                                         metrics,
                                         cx,
                                     )
@@ -510,14 +523,9 @@ fn render_meta(
 ) -> impl IntoElement + use<> {
     let product = cx.product();
     let colour = if is_from_me {
-        product.hsla(
-            product
-                .palette
-                .message_sent
-                .mix(product.palette.foreground, 0.55),
-        )
+        product.message_sent_meta()
     } else {
-        parts::subtle(cx)
+        product.message_received_meta()
     };
 
     h_flex()
@@ -529,9 +537,10 @@ fn render_meta(
             div()
                 .id(edited_id)
                 .debug_selector(move || selector.to_string())
+                .font_family(cx.theme().mono_font_family.clone())
                 .text_size(metrics.text_micro())
                 .text_color(colour)
-                .child("editada")
+                .child(crate::tr!(Edited))
         }))
         .child(
             div()
@@ -541,6 +550,7 @@ fn render_meta(
                 .child(time),
         )
         .children(
-            status.map(|status| StatusTicks::new(status, metrics.icon_small()).on_accent(true)),
+            status
+                .map(|status| StatusTicks::new(status, metrics.icon_small()).on_accent(is_from_me)),
         )
 }

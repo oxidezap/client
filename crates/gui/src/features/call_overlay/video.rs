@@ -230,7 +230,7 @@ fn video_controls(
     let asked = app.call_video_requested(cx);
 
     let round = |id: &'static str, icon: Icon, tip: &'static str| {
-        parts::icon_button(id, icon, tip, metrics.call_control())
+        parts::icon_button(id, icon, tip, metrics.call_control()).rounded_full()
     };
 
     div()

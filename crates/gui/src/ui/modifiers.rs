@@ -16,10 +16,12 @@ use super::motion::{TransitionKind, animate_layer};
 /// Semantic surface roles mapped onto `cx.theme()` and `cx.product()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SurfaceRole {
+    Rail,
     #[default]
     Background,
     Sidebar,
     Secondary,
+    Input,
     Elevated,
     Scrim,
     Danger,
@@ -32,9 +34,11 @@ impl SurfaceRole {
     pub fn bg(self, cx: &App) -> Hsla {
         let theme = cx.theme();
         match self {
+            Self::Rail => cx.product().rail(),
             Self::Background => theme.background,
             Self::Sidebar => theme.sidebar,
             Self::Secondary => theme.secondary,
+            Self::Input => cx.product().input(),
             Self::Elevated => theme.popover,
             Self::Scrim => cx.product().hsla(cx.product().palette.scrim),
             Self::Danger => theme.danger,
@@ -47,7 +51,7 @@ impl SurfaceRole {
     pub fn fg(self, cx: &App) -> Hsla {
         let theme = cx.theme();
         match self {
-            Self::Background | Self::Sidebar => theme.foreground,
+            Self::Rail | Self::Background | Self::Sidebar | Self::Input => theme.foreground,
             Self::Secondary => theme.secondary_foreground,
             Self::Elevated => theme.popover_foreground,
             Self::Scrim => cx.product().hsla(cx.product().palette.on_scrim),
@@ -197,9 +201,11 @@ mod tests {
             crate::theme::init(cx);
 
             let roles = [
+                SurfaceRole::Rail,
                 SurfaceRole::Background,
                 SurfaceRole::Sidebar,
                 SurfaceRole::Secondary,
+                SurfaceRole::Input,
                 SurfaceRole::Elevated,
                 SurfaceRole::Scrim,
                 SurfaceRole::Danger,
@@ -210,8 +216,12 @@ mod tests {
                 let _ = role.bg(cx);
                 let _ = role.fg(cx);
             }
+            assert_eq!(SurfaceRole::Rail.bg(cx), cx.product().rail());
+            assert_eq!(SurfaceRole::Rail.fg(cx), cx.theme().foreground);
             assert_eq!(SurfaceRole::Background.bg(cx), cx.theme().background);
             assert_eq!(SurfaceRole::Sidebar.bg(cx), cx.theme().sidebar);
+            assert_eq!(SurfaceRole::Input.bg(cx), cx.product().input());
+            assert_eq!(SurfaceRole::Input.fg(cx), cx.theme().foreground);
             assert_eq!(SurfaceRole::Primary.bg(cx), cx.theme().primary);
         });
 

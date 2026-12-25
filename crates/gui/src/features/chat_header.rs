@@ -13,10 +13,7 @@ use oxidezap_core::{Availability, Chat, GroupRoster, TypingSummary};
 
 use crate::state::{WhatsAppApp, display_name};
 use crate::theme::Metrics;
-use crate::ui::{
-    ActionButton, AvatarNode, PageHeader, Presence, ProductIcon, ResponsiveLayout, SurfaceRole,
-    parts,
-};
+use crate::ui::{AvatarNode, Presence, ProductIcon, ResponsiveLayout, SurfaceRole, parts};
 
 fn is_callable_user(jid: &str) -> bool {
     jid.parse::<wacore_binary::jid::Jid>()
@@ -146,13 +143,17 @@ pub fn render_chat_header(
         .gap(metrics.space_lg())
         .when(layout.show_back_button(), |el| {
             el.child(
-                ActionButton::new("back")
-                    .ghost()
-                    .icon(IconName::ArrowLeft)
-                    .tooltip(crate::tr!(BackToChats))
-                    .on_click(move |_, _window, cx| {
-                        back_entity.update(cx, |app, cx| app.navigate_back(cx));
-                    }),
+                parts::icon_button(
+                    "back",
+                    Icon::new(IconName::ArrowLeft),
+                    crate::tr!(BackToChats),
+                    layout.icon_button_size(),
+                )
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    back_entity.update(cx, |app, cx| app.navigate_back(cx));
+                }),
             )
         })
         .child(
@@ -163,24 +164,73 @@ pub fn render_chat_header(
                 .on(cx.theme().sidebar),
         );
 
-    let mut header = PageHeader::new(name, metrics)
-        .surface(SurfaceRole::Sidebar)
-        .height(layout.header_height())
-        .bordered(true)
-        .leading(leading);
+    let title_col = parts::detail_stack()
+        .gap(metrics.space_xxs())
+        .child(
+            parts::one_line()
+                .text_size(if sub.is_none() {
+                    metrics.text_title()
+                } else {
+                    metrics.text_strong()
+                })
+                .line_height(if sub.is_none() {
+                    metrics.line_height_title()
+                } else {
+                    metrics.line_height_heading()
+                })
+                .font_weight(if sub.is_none() {
+                    gpui::FontWeight::BOLD
+                } else {
+                    gpui::FontWeight::SEMIBOLD
+                })
+                .text_color(cx.theme().foreground)
+                .child(name),
+        )
+        .when_some(sub, |el, (text, is_typing)| {
+            el.child(
+                parts::one_line()
+                    .text_size(metrics.text_small())
+                    .text_color(if is_typing {
+                        cx.theme().primary
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .when(is_typing, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                    .child(text),
+            )
+        });
 
-    if let Some((text, _is_typing)) = sub {
-        header = header.subtitle(text);
-    }
-
-    header.trailing(render_actions(
-        chat,
-        can_send,
-        plugin_actions,
-        entity,
-        layout,
-        metrics,
-    ))
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .h(layout.header_height())
+        .px(metrics.space_lg())
+        .bg(SurfaceRole::Sidebar.bg(cx))
+        .text_color(SurfaceRole::Sidebar.fg(cx))
+        .border_b_1()
+        .border_color(parts::border_subtle(cx))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(metrics.space_md())
+        .child(
+            div()
+                .flex_1()
+                .min_w(Pixels::ZERO)
+                .flex()
+                .items_center()
+                .gap(metrics.space_md())
+                .child(leading)
+                .child(title_col),
+        )
+        .child(render_actions(
+            chat,
+            can_send,
+            plugin_actions,
+            entity,
+            layout,
+            metrics,
+        ))
 }
 
 fn render_actions(
@@ -216,39 +266,45 @@ fn render_actions(
         )
         .when(layout.show_call_buttons(), |el| {
             el.child(
-                ActionButton::new("search-in-chat")
-                    .ghost()
-                    .icon(IconName::Search)
-                    .tooltip(crate::tr!(SearchInConversation))
-                    .size(layout.icon_button_size())
-                    .on_click(move |_, window, cx| {
-                        search_entity
-                            .update(cx, |app, cx| app.toggle_conversation_search(window, cx));
-                    }),
+                parts::icon_button(
+                    "search-in-chat",
+                    Icon::new(IconName::Search),
+                    crate::tr!(SearchInConversation),
+                    layout.icon_button_size(),
+                )
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    search_entity.update(cx, |app, cx| app.toggle_conversation_search(window, cx));
+                }),
             )
         })
         .when(callable && layout.show_call_buttons(), |el| {
             el.child(
-                ActionButton::new("voice-call")
-                    .ghost()
-                    .icon(ProductIcon::Phone)
-                    .tooltip(crate::tr!(VoiceCall))
-                    .size(layout.icon_button_size())
-                    .on_click(move |_, _window, cx| {
-                        call_entity
-                            .update(cx, |app, cx| app.start_call(call_jid.clone(), false, cx));
-                    }),
+                parts::icon_button(
+                    "voice-call",
+                    Icon::new(ProductIcon::Phone),
+                    crate::tr!(VoiceCall),
+                    layout.icon_button_size(),
+                )
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    call_entity.update(cx, |app, cx| app.start_call(call_jid.clone(), false, cx));
+                }),
             )
             .child(
-                ActionButton::new("video-call")
-                    .ghost()
-                    .icon(ProductIcon::Video)
-                    .tooltip(crate::tr!(VideoCall))
-                    .size(layout.icon_button_size())
-                    .on_click(move |_, _window, cx| {
-                        video_entity
-                            .update(cx, |app, cx| app.start_call(video_jid.clone(), true, cx));
-                    }),
+                parts::icon_button(
+                    "video-call",
+                    Icon::new(ProductIcon::Video),
+                    crate::tr!(VideoCall),
+                    layout.icon_button_size(),
+                )
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    video_entity.update(cx, |app, cx| app.start_call(video_jid.clone(), true, cx));
+                }),
             )
         })
         .child(render_overflow_menu(
@@ -275,6 +331,7 @@ fn render_overflow_menu(
         crate::tr!(More),
         layout.icon_button_size(),
     )
+    .rounded_full()
     .cursor_pointer()
     .dropdown_menu(move |menu, _window, _cx| {
         let search_entity = search_entity.clone();

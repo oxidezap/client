@@ -1,13 +1,62 @@
 //! In-conversation search bar SubChild.
 
-use gpui::{App, Entity, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div};
+use gpui::{
+    App, Entity, Focusable as _, IntoElement, ParentElement as _, Pixels, RenderOnce, SharedString,
+    Styled as _, Window, div,
+};
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputState};
 use gpui_component::{Icon, IconName};
 
 use crate::state::{ConversationSearch, WhatsAppApp};
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{ActionButton, parts};
+
+#[derive(IntoElement)]
+struct ConversationSearchField {
+    input: Entity<InputState>,
+    metrics: Metrics,
+}
+
+impl RenderOnce for ConversationSearchField {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let theme = cx.theme();
+        let metrics = self.metrics;
+
+        div()
+            .h(metrics.search_field_height())
+            .w_full()
+            .px(metrics.space_md())
+            .rounded_full()
+            .bg(cx.product().input())
+            .border_1()
+            .border_color(if is_focused {
+                theme.ring
+            } else {
+                parts::border_subtle(cx)
+            })
+            .flex()
+            .items_center()
+            .gap(metrics.space_sm())
+            .child(
+                Icon::new(IconName::Search)
+                    .size(metrics.icon_small())
+                    .flex_shrink_0()
+                    .text_color(if is_focused {
+                        theme.primary
+                    } else {
+                        parts::subtle(cx)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(Pixels::ZERO)
+                    .child(Input::new(&self.input).appearance(false).cleanable(true)),
+            )
+    }
+}
 
 pub fn render_conversation_search(
     search: &ConversationSearch,
@@ -29,27 +78,25 @@ pub fn render_conversation_search(
         .items_center()
         .gap(metrics.space_md())
         .px(metrics.space_xl())
-        .py(metrics.space_md())
-        .bg(cx.theme().secondary)
+        .py(metrics.space_sm())
+        .bg(cx.theme().sidebar)
         .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            Icon::new(IconName::Search)
-                .size(metrics.icon_small())
-                .flex_shrink_0()
-                .text_color(subtle),
-        )
+        .border_color(parts::border_subtle(cx))
         .children(input.map(|input| {
             div()
                 .flex_1()
                 .min_w(Pixels::ZERO)
-                .child(Input::new(input).w_full())
+                .child(ConversationSearchField {
+                    input: input.clone(),
+                    metrics,
+                })
         }))
         .children(status.map(|status| {
             div()
                 .flex_shrink_0()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(metrics.text_meta())
+                .line_height(metrics.line_height_meta())
                 .text_color(subtle)
                 .child(status)
         }))

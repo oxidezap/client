@@ -102,7 +102,7 @@ fn render_nav(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(cx.theme().foreground)
                         .child(crate::tr!(Settings)),
                 ),
@@ -129,6 +129,18 @@ fn render_nav_item(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let label_color = if is_selected {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
+    let icon_color = if is_selected {
+        theme.primary
+    } else {
+        parts::subtle(cx)
+    };
+
     div()
         .relative()
         .w_full()
@@ -142,6 +154,13 @@ fn render_nav_item(
                 .pr(metrics.space_lg())
                 .rounded(metrics.radius_md())
                 .text_size(metrics.text_secondary())
+                .font_weight(if is_selected {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::MEDIUM
+                })
+                .text_color(label_color)
+                .when(is_selected, |el| el.bg(theme.list_active))
                 .child(
                     div()
                         .w_full()
@@ -152,6 +171,7 @@ fn render_nav_item(
                         .child(
                             Icon::new(icon_for(section))
                                 .size(metrics.icon_small())
+                                .text_color(icon_color)
                                 .flex_shrink_0(),
                         )
                         .child(section.label()),
@@ -170,7 +190,7 @@ fn render_nav_item(
                     .bottom(metrics.space_md())
                     .w(metrics.selection_bar_width())
                     .rounded_r(metrics.selection_bar_width())
-                    .bg(cx.theme().primary),
+                    .bg(theme.primary),
             )
         })
 }
@@ -190,7 +210,7 @@ fn render_section_strip(
         .py(metrics.space_md())
         .overflow_x_scroll()
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .children(SettingsSection::ALL.into_iter().map(|item| {
             let entity = entity.clone();
             ActionButton::new(SharedString::from(format!("settings-tab-{}", item.id())))
@@ -222,8 +242,9 @@ fn render_header(
         .min_h(metrics.header_height())
         .py(metrics.space_md())
         .px(metrics.space_xxl())
+        .bg(cx.theme().sidebar)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .when(is_mobile, |el| {
             el.child(
                 ActionButton::new("settings-back-mobile")
@@ -284,7 +305,7 @@ fn render_versions(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
         .px(metrics.space_xl())
         .py(metrics.space_lg())
         .border_t_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(metrics.text_micro())
         .text_color(subtle)

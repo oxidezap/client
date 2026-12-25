@@ -291,31 +291,48 @@ tokens! {
     // zoom.
 
     /// Screen and dialog titles.
-    text_title = scaled(19.0);
+    text_title = scaled(20.0);
     /// Section headings, a caller's name on the call card.
     text_heading = scaled(17.0);
     /// Names in a header.
-    text_strong = scaled(16.0);
+    text_strong = scaled(15.5);
     /// Body text.
-    text_body = scaled(15.0);
+    text_body = scaled(14.5);
     /// Secondary text: previews, subtitles.
-    text_secondary = scaled(13.5);
+    text_secondary = scaled(13.0);
     /// Chips and compact controls.
-    text_small = scaled(12.5);
+    text_small = scaled(12.0);
     /// Monospace metadata: timestamps, counters, shortcuts.
     text_meta = scaled(11.0);
     /// The smallest step: a tick's timestamp, a date divider.
-    text_micro = scaled(10.5);
+    text_micro = scaled(10.0);
+
+    // ---- line heights -------------------------------------------------
+
+    /// Line height for `text_title`.
+    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    line_height_title = scaled(26.0);
+    /// Line height for `text_heading`.
+    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    line_height_heading = scaled(22.0);
+    /// Line height for `text_body` in bubbles and prose.
+    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    line_height_body = scaled(20.5);
+    /// Line height for `text_secondary`.
+    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    line_height_secondary = scaled(18.0);
+    /// Line height for `text_meta` / `text_micro`.
+    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    line_height_meta = scaled(14.0);
 
     // ---- chat list ----------------------------------------------------
 
-    /// A conversation row. The design lifted this from 72 to 78 so the name,
-    /// preview and badge stop crowding each other.
-    chat_row_height = dense(78.0);
+    /// A conversation row: balanced so name, preview and badge breathe without crowding.
+    chat_row_height = dense(74.0);
     /// Gap between rows: rows read as cards, not as a ruled table.
-    chat_row_gap = dense(4.0);
+    chat_row_gap = dense(3.0);
     chat_row_padding_x = dense(12.0);
-    /// The teal bar that marks the selected row.
+    /// The accent bar that marks the selected row.
     selection_bar_width = scaled(3.0);
     avatar_row = dense(44.0);
     avatar_header = dense(38.0);
@@ -323,7 +340,7 @@ tokens! {
     avatar_inline = dense(28.0);
     avatar_call = dense(64.0);
     /// The presence dot on an avatar.
-    #[expect(
+    #[allow(
         dead_code,
         reason = "a step nothing draws today is still the step between the ones that do"
     )]
@@ -337,21 +354,21 @@ tokens! {
     sidebar_footer_height = dense(56.0);
     /// The conversation header: taller than the sidebar's, because it carries
     /// a subtitle under the name.
-    header_height = dense(60.0);
+    header_height = dense(58.0);
     mobile_header_height = dense(56.0);
     /// The composer's slot. `InputAreaView` is given this rather than owning a
     /// constant of its own, which is what used to clip it by 6px on mobile.
-    composer_height = dense(62.0);
+    composer_height = dense(60.0);
     /// Mobile keeps a full touch target plus its padding, and no more.
-    composer_height_mobile = dense(56.0);
+    composer_height_mobile = dense(54.0);
     /// The floor for a pointer target on touch.
     touch_target = dense(48.0);
-    #[expect(
+    #[allow(
         dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
+        reason = "consumed by M3a search bar"
     )]
-    search_field_height = dense(38.0);
-    filter_chip_height = dense(26.0);
+    search_field_height = dense(36.0);
+    filter_chip_height = dense(28.0);
     /// A quiet icon button in a header or toolbar.
     icon_button = dense(34.0);
     /// The glyph inside an icon button.
@@ -421,13 +438,6 @@ tokens! {
     /// about the glass: at double the base font a fixed 800px is no longer a
     /// screen, and a flick lands on rows nobody has measured.
     timeline_overdraw = scaled(800.0);
-
-    /// One line of body text in a bubble.
-    #[expect(
-        dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
-    )]
-    line_height = scaled(22.0);
 
     /// How wide a column of prose is allowed to get.
     ///
@@ -538,6 +548,23 @@ tokens! {
     /// Retains the existing 300px nominal media size at the reference rem.
     sticker_size = scaled(300.0);
 
+    // ---- datetime picker & plugin panel -------------------------------
+
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_calendar_width = scaled(264.0);
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_time_col_width = scaled(176.0);
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_cell_height = scaled(20.8);
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_digit_width = scaled(28.8);
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_grid_gap = scaled(1.6);
+    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
+    datetime_card_radius = scaled(6.4);
+    #[allow(dead_code, reason = "consumed by M3b plugin_ui")]
+    composer_plugin_panel_width = scaled(496.0);
+
     // ---- motion -------------------------------------------------------
 
     /// Page-level directional slide displacement, scaled with base font only.
@@ -603,20 +630,65 @@ mod tests {
     }
 
     #[test]
+    fn every_line_height_is_valid_and_scales_with_rem() {
+        let base = Metrics::new(REFERENCE_REM, Density::Comfortable);
+        let compact = Metrics::new(REFERENCE_REM, Density::Compact);
+        let zoomed = Metrics::new(24.0, Density::Comfortable);
+
+        let pairs = [
+            ("title", base.line_height_title(), base.text_title()),
+            ("heading", base.line_height_heading(), base.text_heading()),
+            ("body", base.line_height_body(), base.text_body()),
+            (
+                "secondary",
+                base.line_height_secondary(),
+                base.text_secondary(),
+            ),
+            ("meta", base.line_height_meta(), base.text_meta()),
+        ];
+        for (name, lh, text) in pairs {
+            assert!(
+                lh > text,
+                "{name}: line_height ({lh:?}) must exceed text size ({text:?})"
+            );
+        }
+        for win in pairs.windows(2) {
+            assert!(
+                win[0].1 > win[1].1,
+                "{} ({:?}) must sit above {} ({:?})",
+                win[0].0,
+                win[0].1,
+                win[1].0,
+                win[1].1,
+            );
+        }
+
+        assert_eq!(compact.line_height_body(), base.line_height_body());
+        assert_eq!(zoomed.line_height_body(), px(20.5 * 1.5));
+        assert_eq!(zoomed.datetime_calendar_width(), px(264.0 * 1.5));
+        assert_eq!(
+            compact.composer_plugin_panel_width(),
+            base.composer_plugin_panel_width()
+        );
+    }
+
+    #[test]
     fn reference_base_reproduces_the_designed_measurements() {
         let metrics = Metrics::new(16.0, Density::Comfortable);
-        assert_eq!(metrics.chat_row_height(), px(78.0));
+        assert_eq!(metrics.chat_row_height(), px(74.0));
         assert_eq!(metrics.avatar_row(), px(44.0));
         assert_eq!(metrics.radius_lg(), px(12.0));
-        assert_eq!(metrics.text_body(), px(15.0));
+        assert_eq!(metrics.text_body(), px(14.5));
+        assert_eq!(metrics.header_height(), px(58.0));
+        assert_eq!(metrics.composer_height(), px(60.0));
     }
 
     #[test]
     fn a_larger_base_font_scales_every_dimension() {
         let base = Metrics::new(16.0, Density::Comfortable);
         let zoomed = Metrics::new(24.0, Density::Comfortable);
-        assert_eq!(zoomed.chat_row_height(), px(78.0 * 1.5));
-        assert_eq!(zoomed.text_body(), px(15.0 * 1.5));
+        assert_eq!(zoomed.chat_row_height(), px(74.0 * 1.5));
+        assert_eq!(zoomed.text_body(), px(14.5 * 1.5));
         assert!(zoomed.space_lg() > base.space_lg());
     }
 

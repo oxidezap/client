@@ -67,51 +67,63 @@ pub fn render_paste_preview(props: PastePreviewProps<'_>, cx: &App) -> impl Into
                 .child(
                     div()
                         .text_size(metrics.text_title())
+                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(parts::on_scrim(cx))
                         .child(title_for(files)),
                 )
                 .child(render_files(files, list_scroll, metrics, cx))
-                .children(caption.map(|caption| {
-                    div()
-                        .id("paste-preview-caption")
-                        .debug_selector(|| "paste-preview-caption".into())
-                        .child(Input::new(caption).w_full())
-                }))
                 .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(metrics.space_lg())
+                    Card::new(metrics)
+                        .surface(SurfaceRole::Elevated)
+                        .padding(SpacingScale::Lg)
+                        .gap(SpacingScale::Md)
+                        .radius(RadiusRole::Lg)
+                        .bordered(true)
+                        .elevated(true)
+                        .children(caption.map(|caption| {
+                            div()
+                                .id("paste-preview-caption")
+                                .debug_selector(|| "paste-preview-caption".into())
+                                .child(Input::new(caption).w_full())
+                        }))
                         .child(
                             div()
-                                .id("paste-preview-cancel")
-                                .debug_selector(|| "paste-preview-cancel".into())
+                                .flex()
+                                .justify_end()
+                                .gap(metrics.space_lg())
                                 .child(
-                                    ActionButton::new("paste-preview-cancel-button")
-                                        .secondary()
-                                        .label(crate::tr!(Cancel))
-                                        .on_click({
-                                            let app = app.clone();
-                                            move |_event, _window, cx| {
-                                                app.update(cx, |app, cx| {
-                                                    app.cancel_paste_preview(cx);
-                                                });
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("paste-preview-send")
-                                .debug_selector(|| "paste-preview-send".into())
+                                    div()
+                                        .id("paste-preview-cancel")
+                                        .debug_selector(|| "paste-preview-cancel".into())
+                                        .child(
+                                            ActionButton::new("paste-preview-cancel-button")
+                                                .secondary()
+                                                .label(crate::tr!(Cancel))
+                                                .on_click({
+                                                    let app = app.clone();
+                                                    move |_event, _window, cx| {
+                                                        app.update(cx, |app, cx| {
+                                                            app.cancel_paste_preview(cx);
+                                                        });
+                                                    }
+                                                }),
+                                        ),
+                                )
                                 .child(
-                                    ActionButton::new("paste-preview-send-button")
-                                        .primary()
-                                        .label(crate::tr!(Send))
-                                        .disabled(!can_send)
-                                        .on_click(move |_event, _window, cx| {
-                                            app.update(cx, |app, cx| app.confirm_paste_preview(cx));
-                                        }),
+                                    div()
+                                        .id("paste-preview-send")
+                                        .debug_selector(|| "paste-preview-send".into())
+                                        .child(
+                                            ActionButton::new("paste-preview-send-button")
+                                                .primary()
+                                                .label(crate::tr!(Send))
+                                                .disabled(!can_send)
+                                                .on_click(move |_event, _window, cx| {
+                                                    app.update(cx, |app, cx| {
+                                                        app.confirm_paste_preview(cx)
+                                                    });
+                                                }),
+                                        ),
                                 ),
                         ),
                 )
@@ -176,28 +188,39 @@ fn render_file_row(file: &PreviewFile, metrics: Metrics, cx: &App) -> impl IntoE
         OutgoingMedia::Video => ProductIcon::Video,
         OutgoingMedia::Document => ProductIcon::FileText,
     };
-    div()
-        .flex()
-        .items_center()
-        .gap(metrics.space_lg())
+    Card::new(metrics)
+        .surface(SurfaceRole::Elevated)
+        .padding(SpacingScale::Lg)
+        .gap(SpacingScale::Zero)
+        .radius(RadiusRole::Lg)
+        .bordered(true)
         .child(
-            Icon::new(icon)
-                .size(metrics.icon_media())
-                .text_color(parts::on_scrim(cx)),
-        )
-        .child(
-            parts::detail_stack()
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space_lg())
                 .child(
-                    parts::one_line()
-                        .text_size(metrics.text_body())
-                        .text_color(parts::on_scrim(cx))
-                        .child(file.file.file_name.clone()),
+                    Icon::new(icon)
+                        .size(metrics.icon_media())
+                        .text_color(cx.theme().primary),
                 )
                 .child(
-                    div()
-                        .text_size(metrics.text_secondary())
-                        .text_color(parts::on_scrim(cx).opacity(0.7))
-                        .child(crate::utils::format_size(file.file.bytes.len() as u64)),
+                    parts::detail_stack()
+                        .gap(metrics.space_xxs())
+                        .child(
+                            parts::one_line()
+                                .text_size(metrics.text_body())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(cx.theme().popover_foreground)
+                                .child(file.file.file_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(metrics.text_meta())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(crate::utils::format_size(file.file.bytes.len() as u64)),
+                        ),
                 ),
         )
 }
@@ -240,7 +263,7 @@ pub fn render_message_delete(
                 .child(
                     div().w_full().max_w(metrics.bubble_max_width()).child(
                         Card::new(metrics)
-                            .surface(SurfaceRole::Background)
+                            .surface(SurfaceRole::Elevated)
                             .padding(SpacingScale::Xxl)
                             .gap(SpacingScale::Lg)
                             .radius(RadiusRole::Lg)
@@ -250,33 +273,44 @@ pub fn render_message_delete(
                                 div()
                                     .id("message-delete-scope")
                                     .debug_selector(|| "message-delete-scope".into())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_size(metrics.text_strong())
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(metrics.text_heading())
+                                    .text_color(cx.theme().popover_foreground)
                                     .child(scope),
                             )
                             .child(
-                                div()
-                                    .id("message-delete-chat")
-                                    .debug_selector(|| "message-delete-chat".into())
-                                    .text_size(metrics.text_small())
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(crate::tr!(conversation, chat_name)),
-                            )
-                            .child(
-                                div()
-                                    .id("message-delete-preview")
-                                    .debug_selector(|| "message-delete-preview".into())
-                                    .text_size(metrics.text_secondary())
-                                    .child(crate::tr!(message_preview, preview)),
-                            )
-                            .child(
-                                div()
-                                    .id("message-delete-time")
-                                    .debug_selector(|| "message-delete-time".into())
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(metrics.text_meta())
-                                    .text_color(parts::subtle(cx))
-                                    .child(crate::tr!(message_time, message_time)),
+                                Card::new(metrics)
+                                    .surface(SurfaceRole::Secondary)
+                                    .padding(SpacingScale::Lg)
+                                    .gap(SpacingScale::Xs)
+                                    .radius(RadiusRole::Md)
+                                    .bordered(true)
+                                    .child(
+                                        div()
+                                            .id("message-delete-chat")
+                                            .debug_selector(|| "message-delete-chat".into())
+                                            .text_size(metrics.text_small())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(crate::tr!(conversation, chat_name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("message-delete-preview")
+                                            .debug_selector(|| "message-delete-preview".into())
+                                            .text_size(metrics.text_secondary())
+                                            .text_color(cx.theme().foreground)
+                                            .child(crate::tr!(message_preview, preview)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("message-delete-time")
+                                            .debug_selector(|| "message-delete-time".into())
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(metrics.text_meta())
+                                            .text_color(parts::subtle(cx))
+                                            .child(crate::tr!(message_time, message_time)),
+                                    ),
                             )
                             .child(
                                 div()
@@ -342,9 +376,9 @@ pub fn render_selection_bar(
         .gap(metrics.space_md())
         .px(metrics.space_xl())
         .py(metrics.space_md())
-        .bg(cx.theme().background)
+        .bg(cx.theme().sidebar)
         .border_t_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .child(
             ActionButton::new("selection-cancel")
                 .ghost()
@@ -353,11 +387,18 @@ pub fn render_selection_bar(
                     cancel.update(cx, |app, cx| app.cancel_selection(cx));
                 }),
         )
-        .child(div().flex_1().child(crate::tr!(
-            selected_count,
-            count,
-            oxidezap_ipc::MAX_FORWARD_MESSAGES
-        )))
+        .child(
+            div()
+                .flex_1()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(metrics.text_small())
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::tr!(
+                    selected_count,
+                    count,
+                    oxidezap_ipc::MAX_FORWARD_MESSAGES
+                )),
+        )
         .child(
             ActionButton::new("selection-forward")
                 .primary()
@@ -420,13 +461,14 @@ pub fn render_forward_pick(
         .flex_1()
         .min_w(Pixels::ZERO)
         .min_h(Pixels::ZERO)
-        .bg(cx.theme().background)
+        .bg(cx.theme().sidebar)
         .p(metrics.space_xl())
         .gap(metrics.space_lg())
         .child(
             div()
                 .text_size(metrics.text_title())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(cx.theme().foreground)
                 .child(crate::tr!(ForwardTo)),
         )
         .child(Input::new(&search).w_full().disabled(pending))

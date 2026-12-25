@@ -153,16 +153,18 @@ fn removal(
 }
 
 fn empty(what: &'static str, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
-    div()
-        .w_full()
-        .rounded(metrics.radius_md())
-        .border_1()
-        .border_color(cx.theme().border)
-        .px(metrics.space_lg())
-        .py(metrics.space_xl())
-        .text_size(metrics.text_small())
-        .text_color(cx.theme().muted_foreground)
-        .child(what)
+    Card::new(metrics)
+        .surface(SurfaceRole::Secondary)
+        .padding(SpacingScale::Lg)
+        .gap(SpacingScale::Zero)
+        .radius(RadiusRole::Md)
+        .bordered(true)
+        .child(
+            div()
+                .text_size(metrics.text_small())
+                .text_color(cx.theme().muted_foreground)
+                .child(what),
+        )
 }
 
 fn plugin_controls(
@@ -208,6 +210,7 @@ pub fn label(text: &'static str, metrics: Metrics, cx: &App) -> impl IntoElement
     div()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(metrics.text_micro())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(parts::subtle(cx))
         .child(text)
 }
@@ -244,7 +247,7 @@ fn row(
         .px(metrics.space_lg())
         .py(metrics.space_lg())
         .when(!is_last, |el| {
-            el.border_b_1().border_color(cx.theme().border)
+            el.border_b_1().border_color(parts::border_subtle(cx))
         })
         .child(
             div()
@@ -514,33 +517,37 @@ fn files(count: u64) -> String {
 }
 
 fn advanced(entity: Entity<WhatsAppApp>, metrics: Metrics, cx: &App) -> AnyElement {
-    let diagnostics = diagnostics(entity.clone(), metrics, cx);
-    if !crate::platform::background::is_configurable() {
-        return diagnostics;
-    }
-    let keep = crate::platform::background::keep_running();
-    div()
-        .flex()
-        .flex_col()
-        .gap(metrics.space_xl())
-        .child(group(
+    let mut content = div().flex().flex_col().gap(metrics.space_xl());
+    if crate::platform::background::is_configurable() {
+        let keep = crate::platform::background::keep_running();
+        content = content.child(group(
             label(crate::tr!(Background), metrics, cx),
-            ToggleRow::new(
-                "keep-running",
-                crate::tr!(KeepRunningInBackground),
-                keep,
-                metrics,
-            )
-            .description(crate::tr!(KeepRunningNote))
-            .on_toggle({
-                let entity = entity.clone();
-                move |_, _, cx| {
-                    entity.update(cx, |app, cx| app.set_keep_running(!keep, cx));
-                }
-            }),
+            Card::new(metrics)
+                .surface(SurfaceRole::Secondary)
+                .padding(SpacingScale::Lg)
+                .gap(SpacingScale::Zero)
+                .radius(RadiusRole::Md)
+                .bordered(true)
+                .child(
+                    ToggleRow::new(
+                        "keep-running",
+                        crate::tr!(KeepRunningInBackground),
+                        keep,
+                        metrics,
+                    )
+                    .description(crate::tr!(KeepRunningNote))
+                    .on_toggle({
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |app, cx| app.set_keep_running(!keep, cx));
+                        }
+                    }),
+                ),
             metrics,
-        ))
-        .child(diagnostics)
+        ));
+    }
+    content
+        .child(diagnostics(entity, metrics, cx))
         .into_any_element()
 }
 

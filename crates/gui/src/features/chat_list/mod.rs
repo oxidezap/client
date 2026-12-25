@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Entity, FocusHandle, IntoElement, ParentElement as _, Pixels, Size, Styled as _, div,
-    prelude::*, size,
+    App, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement as _, Pixels, RenderOnce,
+    Size, Styled as _, Window, div, prelude::*, size,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputState};
@@ -20,7 +20,7 @@ use crate::state::{
     AccountSummary, CHAT_LIST_CONTEXT, ChatFilter, ChatListCache, Destination, SelectDown,
     SelectUp, ToggleSelectedCommunity, WhatsAppApp, nearing_end,
 };
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
     ActionButton, AvatarNode, EmptyState, KeycapHint, PageHeader, Panel, ResponsiveLayout,
     SpacingScale, SurfaceRole, parts,
@@ -137,6 +137,7 @@ fn render_title_bar(
         .surface(SurfaceRole::Sidebar)
         .height(metrics.sidebar_header_height())
         .padding_x(SpacingScale::Xl)
+        .bordered(true)
         .trailing(
             ActionButton::new("new-chat")
                 .ghost()
@@ -157,28 +158,71 @@ fn render_title_bar(
         )
 }
 
+#[derive(IntoElement)]
+struct SidebarSearchField {
+    input: Entity<InputState>,
+    metrics: Metrics,
+}
+
+impl RenderOnce for SidebarSearchField {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let theme = cx.theme();
+        let metrics = self.metrics;
+
+        div()
+            .h(metrics.search_field_height())
+            .w_full()
+            .px(metrics.space_md())
+            .rounded_full()
+            .bg(cx.product().input())
+            .border_1()
+            .border_color(if is_focused {
+                theme.ring
+            } else {
+                parts::border_subtle(cx)
+            })
+            .flex()
+            .items_center()
+            .gap(metrics.space_sm())
+            .child(
+                Icon::new(IconName::Search)
+                    .size(metrics.icon_small())
+                    .flex_shrink_0()
+                    .text_color(if is_focused {
+                        theme.primary
+                    } else {
+                        parts::subtle(cx)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(Pixels::ZERO)
+                    .child(Input::new(&self.input).appearance(false).cleanable(true)),
+            )
+            .child(KeycapHint::new(
+                if cfg!(target_os = "macos") {
+                    "⌘K"
+                } else {
+                    "Ctrl K"
+                },
+                metrics,
+            ))
+    }
+}
+
 fn render_search(
     input: Entity<InputState>,
     metrics: Metrics,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement + use<> {
     div()
         .flex_shrink_0()
         .px(metrics.space_lg())
+        .pt(metrics.space_md())
         .pb(metrics.space_md())
-        .child(
-            Input::new(&input)
-                .prefix(Icon::new(IconName::Search).text_color(cx.theme().muted_foreground))
-                .suffix(div().mr(metrics.space_md()).child(KeycapHint::new(
-                    if cfg!(target_os = "macos") {
-                        "⌘K"
-                    } else {
-                        "Ctrl K"
-                    },
-                    metrics,
-                )))
-                .cleanable(true),
-        )
+        .child(SidebarSearchField { input, metrics })
 }
 
 fn render_rows(
@@ -305,7 +349,8 @@ fn render_account(account: AccountSummary, metrics: Metrics, cx: &App) -> impl I
         .gap(metrics.space_lg())
         .px(metrics.space_xl())
         .border_t_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
+        .bg(cx.theme().sidebar)
         .child(
             AvatarNode::new(account.name.clone(), &account.name, metrics.avatar_inline())
                 .on(cx.theme().sidebar),
@@ -333,7 +378,7 @@ fn render_account(account: AccountSummary, metrics: Metrics, cx: &App) -> impl I
                                 .rounded_full()
                                 .flex_shrink_0()
                                 .bg(if account.is_healthy {
-                                    cx.theme().success
+                                    parts::online(cx)
                                 } else {
                                     cx.theme().warning
                                 }),

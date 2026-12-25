@@ -33,7 +33,7 @@ pub fn live_header(
         .px(metrics.space_xl())
         .py(metrics.space_md())
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .child(
             div()
                 .flex()
@@ -135,7 +135,7 @@ pub fn active_audio(
                         &call.peer_name,
                         metrics.avatar_call(),
                     )
-                    .on(cx.theme().secondary),
+                    .on(cx.theme().popover),
                 )
                 .child(
                     div()
@@ -222,7 +222,7 @@ fn controls(
     let muted = call.muted;
 
     let round = |id: &'static str, icon: Icon, tip: &'static str| {
-        parts::icon_button(id, icon, tip, metrics.call_control())
+        parts::icon_button(id, icon, tip, metrics.call_control()).rounded_full()
     };
 
     div()

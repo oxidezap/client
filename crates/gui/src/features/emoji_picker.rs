@@ -11,6 +11,7 @@ use gpui_component::{
 };
 
 use crate::theme::ActiveProductTheme as _;
+use crate::ui::parts;
 
 const COLUMNS: usize = 10;
 const VISIBLE_ROWS: f32 = 7.;
@@ -119,20 +120,57 @@ impl gpui::Render for EmojiPicker {
         let small = metrics.icon_button();
         let cell = self.cell.unwrap_or(small);
         let entity = cx.entity();
+        let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         div()
             .flex()
             .flex_col()
             .gap(metrics.space_sm())
             .w(cell * self.columns as f32)
             .text_color(cx.theme().popover_foreground)
-            .child(crate::tr!(ChooseEmoji))
-            .child(Input::new(&self.search).w_full())
-            .child(crate::tr!(EmojiSkinTone))
+            .child(
+                div()
+                    .text_size(metrics.text_small())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(crate::tr!(ChooseEmoji)),
+            )
+            .child(
+                div()
+                    .h(metrics.search_field_height())
+                    .w_full()
+                    .px(metrics.space_md())
+                    .rounded_full()
+                    .bg(cx.product().input())
+                    .border_1()
+                    .border_color(if search_focused {
+                        cx.theme().ring
+                    } else {
+                        parts::border_subtle(cx)
+                    })
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(gpui::Pixels::ZERO)
+                            .child(Input::new(&self.search).appearance(false).cleanable(true)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(metrics.text_small())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(parts::subtle(cx))
+                    .child(crate::tr!(EmojiSkinTone)),
+            )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(metrics.space_xs())
+                    .pb(metrics.space_xs())
+                    .border_b_1()
+                    .border_color(parts::border_subtle(cx))
                     .children(TONES.into_iter().enumerate().map(|(ix, tone)| {
                         let emoji = emojis::get("👋").unwrap().with_skin_tone(tone).unwrap();
                         Button::new(("emoji-tone", ix))
@@ -156,7 +194,13 @@ impl gpui::Render for EmojiPicker {
                     })),
             )
             .when(self.matches.is_empty(), |panel| {
-                panel.child(crate::tr!(NoEmojiFound))
+                panel.child(
+                    div()
+                        .py(metrics.space_md())
+                        .text_size(metrics.text_secondary())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(crate::tr!(NoEmojiFound)),
+                )
             })
             .child(
                 uniform_list(
