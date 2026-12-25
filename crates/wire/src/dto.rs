@@ -209,6 +209,17 @@ pub struct ChannelDto {
     pub description: Option<String>,
     pub subscriber_count: u64,
     pub picture_url: Option<String>,
+    /// Viewer role: `"owner"`, `"admin"`, `"subscriber"`, or `"guest"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// One pending group membership request.

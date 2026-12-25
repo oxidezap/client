@@ -93,7 +93,7 @@ fn contact_view_of(entry: oxidezap_chat_store::ContactEntry) -> ContactView {
     }
 }
 
-/// One subscribed channel.
+/// One subscribed or discovered channel.
 #[derive(Debug, Clone)]
 pub struct ChannelView {
     pub jid: String,
@@ -102,6 +102,11 @@ pub struct ChannelView {
     pub description: Option<String>,
     pub subscriber_count: u64,
     pub picture_url: Option<String>,
+    pub role: oxidezap_core::ChannelRole,
+    pub verified: bool,
+    pub invite_code: Option<String>,
+    pub following: bool,
+    pub category: Option<String>,
 }
 
 /// How much history the store holds.
@@ -979,35 +984,14 @@ impl WhatsAppClient {
             .spawn(async move { Self::refresh_into(&session, jid).await })
     }
 
-    /// Subscribed channels.
+    /// Subscribed (followed and owned/admin) channels.
     pub fn list_channels(&self) -> Task<Result<Vec<ChannelView>, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let mute_snapshot = live
-                .chat_store
-                .channel_mute_snapshot()
-                .await
-                .map_err(|e| e.to_string())?;
-            let subscribed = live
-                .client
-                .newsletter()
-                .list_subscribed()
-                .await
-                .map_err(|e| e.to_string())?;
-            live.chat_store
-                .apply_channel_mute_metadata(
-                    subscribed
-                        .iter()
-                        .filter_map(|meta| meta.muted.map(|muted| (meta.jid.to_string(), muted)))
-                        .collect(),
-                    mute_snapshot,
-                )
-                .map_err(|e| e.to_string())?;
-            live.chat_store.flush().await.map_err(|e| e.to_string())?;
-            Ok(subscribed.into_iter().map(channel_view_of).collect())
+            super::channels::sync_subscribed_channels(&live.client, &live.chat_store).await
         })
     }
 
@@ -1036,9 +1020,51 @@ impl WhatsAppClient {
                 live.chat_store
                     .apply_channel_mute_metadata(vec![(meta.jid.to_string(), muted)], mute_snapshot)
                     .map_err(|e| e.to_string())?;
-                live.chat_store.flush().await.map_err(|e| e.to_string())?;
             }
-            Ok(channel_view_of(meta))
+            let following = meta.role.is_some();
+            let view = super::channels::channel_view_of(meta, following);
+            if following {
+                live.chat_store
+                    .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                    .map_err(|e| e.to_string())?;
+            }
+            live.chat_store.flush().await.map_err(|e| e.to_string())?;
+            Ok(view)
+        })
+    }
+
+    /// Discover recommended/directory channels via MEX GraphQL queries.
+    pub fn discover_channels(
+        &self,
+        query: Option<String>,
+        view: Option<String>,
+        limit: Option<u32>,
+    ) -> Task<Result<Vec<ChannelView>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            super::channels::discover_channels(&live.client, query, view, limit).await
+        })
+    }
+
+    /// Resolve a channel by invite code or full `whatsapp.com/channel/...` URL.
+    pub fn get_channel_by_invite(&self, invite_code: String) -> Task<Result<ChannelView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let code = super::channels::extract_invite_code(&invite_code);
+            let meta = live
+                .client
+                .newsletter()
+                .get_metadata_by_invite(&code)
+                .await
+                .map_err(|e| e.to_string())?;
+            let following = meta.role.is_some();
+            Ok(super::channels::channel_view_of(meta, following))
         })
     }
 
@@ -1067,9 +1093,13 @@ impl WhatsAppClient {
                 live.chat_store
                     .apply_channel_mute_metadata(vec![(meta.jid.to_string(), muted)], mute_snapshot)
                     .map_err(|e| e.to_string())?;
-                live.chat_store.flush().await.map_err(|e| e.to_string())?;
             }
-            Ok(channel_view_of(meta))
+            let view = super::channels::channel_view_of(meta, true);
+            live.chat_store
+                .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                .map_err(|e| e.to_string())?;
+            live.chat_store.flush().await.map_err(|e| e.to_string())?;
+            Ok(view)
         })
     }
 
@@ -1087,7 +1117,105 @@ impl WhatsAppClient {
                 .newsletter()
                 .leave(&channel)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let _ = live.chat_store.set_channel_following(channel_jid, false);
+            let _ = live.chat_store.flush().await;
+            Ok(())
+        })
+    }
+
+    /// Create a new channel owned by this account.
+    pub fn create_channel(
+        &self,
+        name: String,
+        description: Option<String>,
+    ) -> Task<Result<ChannelView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let meta = live
+                .client
+                .newsletter()
+                .create(&name, description.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let view = super::channels::channel_view_of(meta, true);
+            live.chat_store
+                .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                .map_err(|e| e.to_string())?;
+            live.chat_store.flush().await.map_err(|e| e.to_string())?;
+            Ok(view)
+        })
+    }
+
+    /// Delete a channel owned by this account.
+    pub fn delete_channel(&self, channel_jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .newsletter()
+                .delete(&channel)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = live.chat_store.set_channel_following(channel_jid, false);
+            let _ = live.chat_store.flush().await;
+            Ok(())
+        })
+    }
+
+    /// Mute or unmute updates (`MUTE_ADMIN_ACTIVITY`) for a channel.
+    pub fn set_channel_mute(&self, channel_jid: String, muted: bool) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            // `set_admin_mute` toggles `MUTE_ADMIN_ACTIVITY` — the channel's own
+            // updates — which is what WA Web stores as the chat's mute state.
+            live.client
+                .newsletter()
+                .set_admin_mute(&channel, muted)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = live
+                .chat_store
+                .apply_channel_mutes(vec![(channel_jid, muted)]);
+            let _ = live.chat_store.flush().await;
+            Ok(())
+        })
+    }
+
+    /// Fetch and persist a page of messages from a channel.
+    pub fn fetch_channel_messages(
+        &self,
+        channel_jid: String,
+        count: u32,
+        before_server_id: Option<u64>,
+    ) -> Task<Result<Vec<oxidezap_core::ChatMessage>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            super::channels::fetch_and_store_channel_messages(
+                &live.client,
+                &live.chat_store,
+                &channel_jid,
+                count,
+                before_server_id,
+            )
+            .await
         })
     }
 
@@ -1515,18 +1643,6 @@ fn poll_view_of(stored: oxidezap_chat_store::StoredMessage) -> Option<PollView> 
             .collect(),
         selectable_count: creation.selectable_options_count.unwrap_or(1),
     })
-}
-
-/// A subscribed channel as a plain view.
-fn channel_view_of(meta: whatsapp_rust::features::NewsletterMetadata) -> ChannelView {
-    ChannelView {
-        muted: meta.muted,
-        jid: meta.jid.to_string(),
-        name: meta.name,
-        description: meta.description,
-        subscriber_count: meta.subscriber_count,
-        picture_url: meta.picture_url,
-    }
 }
 
 #[cfg(test)]

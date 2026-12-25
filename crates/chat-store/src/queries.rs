@@ -262,6 +262,7 @@ impl From<ChatRow> for ChatEntry {
                 .as_deref()
                 .and_then(|raw| serde_json::from_str(raw).ok()),
             group_hierarchy_json,
+            channel_info: None,
         }
     }
 }
@@ -562,6 +563,8 @@ impl From<MessageRow> for StoredMessage {
             local_revoke_placeholder: row.local_revoke_placeholder,
             received_as_shared_history: row.received_as_shared_history,
             seq: row.id,
+            channel_server_id: None,
+            views_count: None,
         }
     }
 }
@@ -720,7 +723,9 @@ impl ChatStore {
                 Ok(rows)
             })
             .await?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        let mut entries: Vec<ChatEntry> = rows.into_iter().map(Into::into).collect();
+        self.hydrate_channel_infos(&mut entries).await?;
+        Ok(entries)
     }
 
     /// Count of this device's stored archived chat rows with `unread_count > 0`,
@@ -789,7 +794,125 @@ impl ChatStore {
                     .map_err(db_err)
             })
             .await?;
-        Ok(row.map(Into::into))
+        let mut entry = row.map(Into::into);
+        if let Some(one) = entry.as_mut() {
+            self.hydrate_channel_infos(std::slice::from_mut(one))
+                .await?;
+        }
+        Ok(entry)
+    }
+
+    /// Populate `channel_info` on any `@newsletter` chat entries in one read.
+    async fn hydrate_channel_infos(&self, entries: &mut [ChatEntry]) -> Result<()> {
+        let jids: Vec<String> = entries
+            .iter()
+            .filter(|e| e.jid.is_newsletter())
+            .map(|e| e.jid.to_string())
+            .collect();
+        if jids.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id();
+        type MetaRow = (
+            String,
+            String,
+            i32,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i32,
+            Option<String>,
+        );
+        let rows: Vec<MetaRow> = self
+            .db()
+            .read(move |conn| {
+                use schema::channel_metadata::dsl;
+                dsl::channel_metadata
+                    .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq_any(&jids)))
+                    .select((
+                        dsl::jid,
+                        dsl::role,
+                        dsl::verified,
+                        dsl::subscriber_count,
+                        dsl::description,
+                        dsl::invite_code,
+                        dsl::picture_url,
+                        dsl::following,
+                        dsl::category,
+                    ))
+                    .load(conn)
+                    .map_err(db_err)
+            })
+            .await?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let by_jid: std::collections::HashMap<String, oxidezap_core::ChannelInfo> = rows
+            .into_iter()
+            .map(
+                |(
+                    jid,
+                    role,
+                    verified,
+                    subscriber_count,
+                    description,
+                    invite_code,
+                    picture_url,
+                    following,
+                    category,
+                )| {
+                    (
+                        jid,
+                        oxidezap_core::ChannelInfo {
+                            role: crate::store::channels::role_from_db(&role),
+                            verified: verified != 0,
+                            subscriber_count: subscriber_count.max(0) as u64,
+                            description,
+                            invite_code,
+                            picture_url,
+                            following: following != 0,
+                            category,
+                        },
+                    )
+                },
+            )
+            .collect();
+        for entry in entries.iter_mut() {
+            if let Some(info) = by_jid.get(&entry.jid.to_string()) {
+                entry.channel_info = Some(info.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Stored post count and oldest server id for a `@newsletter` channel.
+    pub async fn channel_post_count_and_oldest_server_id(
+        &self,
+        chat_jid: &str,
+    ) -> Result<(usize, Option<u64>)> {
+        let device_id = self.device_id();
+        let chat_jid = chat_jid.to_owned();
+        let (count, oldest): (i64, Option<i64>) = self
+            .db()
+            .read(move |conn| {
+                use diesel::dsl::{count_star, min};
+                use schema::channel_post_meta::dsl;
+                dsl::channel_post_meta
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq(&chat_jid)),
+                    )
+                    .select((count_star(), min(dsl::server_id)))
+                    .first(conn)
+                    .map_err(db_err)
+            })
+            .await?;
+        Ok((
+            count.max(0) as usize,
+            oldest.and_then(|v| u64::try_from(v).ok()),
+        ))
     }
 
     /// Whether a phone or companion read verdict already covers this incoming
@@ -968,7 +1091,9 @@ impl ChatStore {
                 Ok(rows)
             })
             .await?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        let mut entries: Vec<ChatEntry> = rows.into_iter().map(Into::into).collect();
+        self.hydrate_channel_infos(&mut entries).await?;
+        Ok(entries)
     }
 
     /// One page of a chat's messages and how much of the unread tail it still
@@ -1576,7 +1701,66 @@ pub(crate) fn finalize_messages(
 ) -> std::result::Result<Vec<StoredMessage>, wacore::store::error::StoreError> {
     let mut messages: Vec<StoredMessage> = rows.into_iter().map(Into::into).collect();
     hydrate_quotes(conn, device_id, &mut messages)?;
+    hydrate_channel_post_meta(conn, device_id, &mut messages)?;
     Ok(messages)
+}
+
+fn hydrate_channel_post_meta(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    messages: &mut [StoredMessage],
+) -> std::result::Result<(), wacore::store::error::StoreError> {
+    let mut chat_jids: Vec<String> = Vec::new();
+    let mut msg_ids: Vec<String> = Vec::new();
+    for msg in messages.iter() {
+        if msg.chat_jid.is_newsletter() {
+            let cj = msg.chat_jid.to_string();
+            if !chat_jids.contains(&cj) {
+                chat_jids.push(cj);
+            }
+            msg_ids.push(msg.id.clone());
+        }
+    }
+    if msg_ids.is_empty() {
+        return Ok(());
+    }
+    use schema::channel_post_meta::dsl;
+    let rows: Vec<(String, String, i64, Option<i64>)> = dsl::channel_post_meta
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::chat_jid.eq_any(&chat_jids))
+                .and(dsl::message_id.eq_any(&msg_ids)),
+        )
+        .select((
+            dsl::chat_jid,
+            dsl::message_id,
+            dsl::server_id,
+            dsl::views_count,
+        ))
+        .load(conn)
+        .map_err(db_err)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let meta: std::collections::HashMap<(String, String), (u64, Option<u64>)> = rows
+        .into_iter()
+        .map(|(cj, mid, sid, views)| {
+            (
+                (cj, mid),
+                (sid.max(0) as u64, views.and_then(|v| u64::try_from(v).ok())),
+            )
+        })
+        .collect();
+    for msg in messages.iter_mut() {
+        if msg.chat_jid.is_newsletter()
+            && let Some((sid, views)) = meta.get(&(msg.chat_jid.to_string(), msg.id.clone()))
+        {
+            msg.channel_server_id = Some(*sid);
+            msg.views_count = *views;
+        }
+    }
+    Ok(())
 }
 
 impl ChatStore {

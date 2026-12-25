@@ -619,6 +619,9 @@ impl WhatsAppClient {
                 if entry.group_hierarchy.is_some() {
                     existing.group_hierarchy = entry.group_hierarchy.clone();
                 }
+                if entry.channel_info.is_some() {
+                    existing.channel_info = entry.channel_info.clone();
+                }
                 existing.set_name_if_better(name, name_priority);
                 continue;
             }
@@ -629,6 +632,7 @@ impl WhatsAppClient {
             chat.muted_until = entry.muted_until;
             chat.archived = entry.archived;
             chat.group_hierarchy = entry.group_hierarchy.clone();
+            chat.channel_info = entry.channel_info.clone();
             chat.unread_count = entry.unread_count.max(0) as u32;
             // -1 = manually marked unread (WA Web convention); .max(0) above
             // must not silently eat the flag.

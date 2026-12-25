@@ -306,11 +306,41 @@ pub enum ClientRequest {
     GetChannelInfo {
         channel_jid: String,
     },
+    DiscoverChannels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    GetChannelByInvite {
+        invite_code: String,
+    },
     JoinChannel {
         channel_jid: String,
     },
     LeaveChannel {
         channel_jid: String,
+    },
+    CreateChannel {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    DeleteChannel {
+        channel_jid: String,
+    },
+    SetChannelMute {
+        channel_jid: String,
+        muted: bool,
+    },
+    LoadChannelMessages {
+        channel_jid: String,
+        #[serde(default = "default_backfill_count")]
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_server_id: Option<u64>,
     },
 
     // --- Calls & History ---
@@ -409,6 +439,9 @@ impl ClientRequest {
             | Self::GetPoll { .. }
             | Self::ListChannels
             | Self::GetChannelInfo { .. }
+            | Self::DiscoverChannels { .. }
+            | Self::GetChannelByInvite { .. }
+            | Self::LoadChannelMessages { .. }
             | Self::ListCalls { .. }
             | Self::HistoryCoverage { .. }
             | Self::GetStorageUsage
@@ -446,6 +479,9 @@ impl ClientRequest {
             | Self::ManageGroupJoinRequest { .. }
             | Self::JoinChannel { .. }
             | Self::LeaveChannel { .. }
+            | Self::CreateChannel { .. }
+            | Self::DeleteChannel { .. }
+            | Self::SetChannelMute { .. }
             | Self::CleanupChats
             | Self::PurgeMessages { .. }
             | Self::MarkRead { .. }

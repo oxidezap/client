@@ -361,8 +361,14 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::ManageGroupJoinRequest { .. }
         | R::ListChannels
         | R::GetChannelInfo { .. }
+        | R::DiscoverChannels { .. }
+        | R::GetChannelByInvite { .. }
         | R::JoinChannel { .. }
         | R::LeaveChannel { .. }
+        | R::CreateChannel { .. }
+        | R::DeleteChannel { .. }
+        | R::SetChannelMute { .. }
+        | R::LoadChannelMessages { .. }
         | R::GetProfile { .. }
         | R::GetBusinessProfile { .. }
         | R::SetProfileAbout { .. }

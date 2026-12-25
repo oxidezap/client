@@ -127,7 +127,7 @@ impl MessageKind {
         "image", "video", "ptv", "audio", "ptt", "sticker", "document",
     ];
 
-    pub(crate) fn from_db(label: String) -> Self {
+    pub fn from_db(label: String) -> Self {
         match label.as_str() {
             "text" => Self::Text,
             "image" => Self::Image,
@@ -271,6 +271,8 @@ pub struct ChatEntry {
     /// Original database value retained so an older client can CAS-replace an
     /// unrecognized future role after fetching a fresh authoritative overview.
     pub group_hierarchy_json: Option<String>,
+    /// Channel metadata for `@newsletter` chats, when known.
+    pub channel_info: Option<oxidezap_core::ChannelInfo>,
 }
 
 /// Which chats to include in a chat-list page.
@@ -357,6 +359,25 @@ pub struct StoredMessage {
     /// replaced was wrong for roughly three of every four such pairs, in a
     /// fixed direction.
     pub seq: i64,
+    /// Monotonic server id for posts in `@newsletter` channels.
+    pub channel_server_id: Option<u64>,
+    /// View count for channel posts when provided by the server.
+    pub views_count: Option<u64>,
+}
+
+/// A channel (newsletter) post ready to persist in `messages` + `channel_post_meta`.
+#[derive(Debug, Clone)]
+pub struct StoredChannelPost {
+    pub message_id: String,
+    pub server_id: u64,
+    pub timestamp_ms: i64,
+    pub is_from_me: bool,
+    pub kind: String,
+    pub text: Option<String>,
+    pub proto: Option<Box<wa::Message>>,
+    pub views_count: Option<u64>,
+    pub revoked: bool,
+    pub edited_at_ms: Option<i64>,
 }
 
 /// Whole seconds as whole milliseconds, inside the range a `DateTime` can

@@ -133,6 +133,8 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         system,
         poll,
         business,
+        channel_server_id: stored.channel_server_id,
+        views_count: stored.views_count,
     }
 }
 
@@ -355,6 +357,8 @@ mod tests {
             local_revoke_placeholder: false,
             received_as_shared_history: false,
             seq: 1,
+            channel_server_id: None,
+            views_count: None,
         }
     }
 

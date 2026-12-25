@@ -1355,6 +1355,60 @@ impl Bridge {
                     DaemonResponse::Ack
                 });
             }
+            WireRequest::DiscoverChannels { query, view, limit } => {
+                let task = client.discover_channels(query, view, limit);
+                run_wire(answer_to.clone(), id, reply, permit, task, |channels| {
+                    DaemonResponse::Channels {
+                        channels: channels.into_iter().map(channel_view_to_dto).collect(),
+                    }
+                });
+            }
+            WireRequest::GetChannelByInvite { invite_code } => {
+                let task = client.get_channel_by_invite(invite_code);
+                run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
+                    DaemonResponse::Channel(channel_view_to_dto(channel))
+                });
+            }
+            WireRequest::CreateChannel { name, description } => {
+                let task = client.create_channel(name, description);
+                run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
+                    DaemonResponse::Channel(channel_view_to_dto(channel))
+                });
+            }
+            WireRequest::DeleteChannel { channel_jid } => {
+                let task = client.delete_channel(channel_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::SetChannelMute { channel_jid, muted } => {
+                let task = client.set_channel_mute(channel_jid, muted);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::LoadChannelMessages {
+                channel_jid,
+                count,
+                before_server_id,
+            } => {
+                let jid = channel_jid.clone();
+                let task = client.fetch_channel_messages(channel_jid, count, before_server_id);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    move |messages| DaemonResponse::Messages {
+                        messages: messages
+                            .into_iter()
+                            .map(|m| chat_message_to_dto(&jid, m))
+                            .collect(),
+                        next_cursor: None,
+                    },
+                );
+            }
             WireRequest::GetProfile { jid } => {
                 let task = client.get_profile(jid);
                 run_wire(answer_to.clone(), id, reply, permit, task, |profile| {
@@ -2547,6 +2601,12 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
 
 /// A subscribed channel as the protocol's channel.
 fn channel_view_to_dto(channel: oxidezap_session::ChannelView) -> ChannelDto {
+    let role = match channel.role {
+        oxidezap_core::ChannelRole::Owner => "owner",
+        oxidezap_core::ChannelRole::Admin => "admin",
+        oxidezap_core::ChannelRole::Subscriber => "subscriber",
+        oxidezap_core::ChannelRole::Guest => "guest",
+    };
     ChannelDto {
         is_muted: channel.muted,
         jid: channel.jid,
@@ -2554,6 +2614,11 @@ fn channel_view_to_dto(channel: oxidezap_session::ChannelView) -> ChannelDto {
         description: channel.description,
         subscriber_count: channel.subscriber_count,
         picture_url: channel.picture_url,
+        role: Some(role.to_string()),
+        verified: channel.verified,
+        invite_code: channel.invite_code,
+        following: channel.following,
+        category: channel.category,
     }
 }
 
@@ -3209,6 +3274,11 @@ mod tests {
                 description: None,
                 subscriber_count: 1,
                 picture_url: None,
+                role: oxidezap_core::ChannelRole::Subscriber,
+                verified: false,
+                invite_code: None,
+                following: true,
+                category: None,
             });
             assert_eq!(dto.is_muted, muted);
             let value = serde_json::to_value(dto).unwrap();

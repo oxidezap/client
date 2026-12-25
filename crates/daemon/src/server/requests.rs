@@ -1072,8 +1072,14 @@ pub(super) async fn handle_wire_request(
         | WireRequest::ManageGroupJoinRequest { .. }
         | WireRequest::ListChannels
         | WireRequest::GetChannelInfo { .. }
+        | WireRequest::DiscoverChannels { .. }
+        | WireRequest::GetChannelByInvite { .. }
         | WireRequest::JoinChannel { .. }
         | WireRequest::LeaveChannel { .. }
+        | WireRequest::CreateChannel { .. }
+        | WireRequest::DeleteChannel { .. }
+        | WireRequest::SetChannelMute { .. }
+        | WireRequest::LoadChannelMessages { .. }
         | WireRequest::GetProfile { .. }
         | WireRequest::GetBusinessProfile { .. }
         | WireRequest::SetProfileAbout { .. }

@@ -10,6 +10,7 @@
 mod ack;
 mod audio_played;
 mod avatar;
+pub(crate) mod channels;
 mod chat_names;
 mod chat_rows;
 mod contacts;
@@ -245,6 +246,15 @@ pub(crate) enum WriterMsg {
     ChannelMutes {
         writes: Vec<(String, bool)>,
         expected: Option<crate::types::ChannelMuteSnapshot>,
+    },
+    ChannelMetadata(Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>),
+    ChannelFollowing {
+        jid: String,
+        following: bool,
+    },
+    ChannelMessages {
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
     },
     /// Authoritative, typed community relationships read from group overviews.
     GroupHierarchies(Vec<GroupHierarchyWrite>),
@@ -1245,6 +1255,41 @@ impl ChatStore {
                 writes,
                 expected: Some(expected),
             })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Upsert rich metadata for followed/owned channels and ensure each has a
+    /// `chats` row so the chat list includes them immediately.
+    pub fn upsert_channel_metadata(
+        &self,
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMetadata(channels))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Update whether the user follows a stored channel.
+    pub fn set_channel_following(&self, jid: String, following: bool) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ChannelFollowing { jid, following })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Persist backfilled channel posts and their `(server_id, views_count)` metadata.
+    pub fn store_channel_messages(
+        &self,
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
+    ) -> Result<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMessages { chat_jid, posts })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 

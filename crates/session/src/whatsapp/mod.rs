@@ -4,6 +4,8 @@
 mod avatar;
 /// Voice calls, which are the one part of the session a page cannot run.
 mod calls;
+/// WhatsApp Channels (Newsletters): discovery, sync, and gentle backfill.
+mod channels;
 /// Display names for special chats, resolved on their own lifecycle.
 mod chat_names;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
@@ -1399,6 +1401,24 @@ impl WhatsAppClient {
         );
         {
             let client = bot.client();
+            let chat_store = chat_store.clone();
+            let reload = reload.clone();
+            let mut stopping = stopping.clone();
+            oxidezap_platform::spawn(async move {
+                loop {
+                    let woke = tokio::select! {
+                        () = reload.notified() => true,
+                        _ = stopping.changed() => false,
+                    };
+                    if !woke {
+                        return;
+                    }
+                    channels::backfill_channels_gentle(client.clone(), chat_store.clone()).await;
+                }
+            });
+        }
+        {
+            let client = bot.client();
             let ui_tx = ui_tx.clone();
             let calls = calls.clone();
             let names = names.clone();
@@ -2442,6 +2462,8 @@ impl WhatsAppClient {
             system: None,
             poll,
             business,
+            channel_server_id: None,
+            views_count: None,
         };
 
         if let Some(media) = media_result {

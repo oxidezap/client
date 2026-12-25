@@ -68,6 +68,12 @@ pub struct ChatMessage {
     /// Display-only template, interactive card or business response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business: Option<crate::BusinessContent>,
+    /// Monotonic server id for posts in `@newsletter` channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_server_id: Option<u64>,
+    /// View count for channel posts when the viewer's role entitles them to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views_count: Option<u64>,
 }
 
 /// What a failed message can be sent again as.
@@ -132,6 +138,8 @@ impl ChatMessage {
             system: None,
             poll: None,
             business: None,
+            channel_server_id: None,
+            views_count: None,
         }
     }
 
@@ -165,6 +173,8 @@ impl ChatMessage {
             system: None,
             poll: None,
             business: None,
+            channel_server_id: None,
+            views_count: None,
         }
     }
 

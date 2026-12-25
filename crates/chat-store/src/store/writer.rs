@@ -681,6 +681,15 @@ fn apply_writer_msg(
         WriterMsg::ChatNames(names) => {
             crate::store::chat_names::apply_chat_names(conn, device_id, names, cs)
         }
+        WriterMsg::ChannelMetadata(channels) => {
+            crate::store::channels::upsert_channel_metadata(conn, device_id, channels, cs)
+        }
+        WriterMsg::ChannelFollowing { jid, following } => {
+            crate::store::channels::set_channel_following(conn, device_id, jid, *following, cs)
+        }
+        WriterMsg::ChannelMessages { chat_jid, posts } => {
+            crate::store::channels::store_channel_messages(conn, device_id, chat_jid, posts, cs)
+        }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
         }

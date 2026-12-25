@@ -102,6 +102,9 @@ impl Chat {
         if hydrated.group_hierarchy.is_some() {
             self.group_hierarchy = hydrated.group_hierarchy;
         }
+        if hydrated.channel_info.is_some() {
+            self.channel_info = hydrated.channel_info;
+        }
         // A hydrated avatar is the one identity a restart can restore without
         // the network: a durable descriptor read back from the store says which
         // picture belongs here and under which cache key. A load that carries
@@ -221,6 +224,13 @@ impl Chat {
             if message.sender_name.is_none() {
                 message.sender_name = existing.sender_name.clone();
             }
+            if message.channel_server_id.is_none() {
+                message.channel_server_id = existing.channel_server_id;
+            }
+            message.views_count = match (existing.views_count, message.views_count) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => b.or(a),
+            };
             unchanged = existing == message;
         }
         let pos = self

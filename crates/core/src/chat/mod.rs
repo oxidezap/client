@@ -91,6 +91,38 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// The viewer's role within a WhatsApp channel (newsletter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelRole {
+    Owner,
+    Admin,
+    #[default]
+    Subscriber,
+    Guest,
+}
+
+/// Durable metadata for a WhatsApp channel (newsletter).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    #[serde(default)]
+    pub role: ChannelRole,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
+    #[serde(default)]
+    pub subscriber_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
 /// A chat/conversation
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
@@ -129,6 +161,9 @@ pub struct Chat {
     /// not an assertion that this is a standalone group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_hierarchy: Option<GroupHierarchy>,
+    /// Channel metadata for `@newsletter` chats, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_info: Option<ChannelInfo>,
     /// Whether this is the status broadcast.
     ///
     /// Not a conversation: nothing is addressed to it and nothing is replied
@@ -227,6 +262,7 @@ impl Chat {
             archived: false,
             is_group,
             group_hierarchy: None,
+            channel_info: None,
             is_status,
             avatar_picture_id: None,
             avatar_cache_key: None,

@@ -2164,6 +2164,8 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         system: None,
         poll: None,
         business: None,
+        channel_server_id: None,
+        views_count: None,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
     chat.messages = vec![message("MSG-A"), message("MSG-B")];
@@ -2209,6 +2211,8 @@ fn watched_updates_come_back_watched() {
         system: None,
         poll: None,
         business: None,
+        channel_server_id: None,
+        views_count: None,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());
     broadcast.messages = vec![
@@ -2524,6 +2528,7 @@ async fn history_hydration_carries_persisted_group_hierarchy_to_core_chat() {
         ephemeral_expiration: None,
         group_hierarchy: Some(hierarchy.clone()),
         group_hierarchy_json: None,
+        channel_info: None,
     };
 
     let chats = WhatsAppClient::hydrate_entries(&chat_store, &client, &book(), vec![entry], |_| 0)
@@ -2560,6 +2565,7 @@ async fn alias_hydration_is_archived_only_when_both_rows_are_archived() {
         ephemeral_expiration: None,
         group_hierarchy: None,
         group_hierarchy_json: None,
+        channel_info: None,
     };
     for (first, second, expected) in [
         (true, false, false),
@@ -2773,6 +2779,8 @@ fn a_message_cursor_survives_the_round_trip() {
         edited_at: None,
         starred: false,
         seq: 4242,
+        channel_server_id: None,
+        views_count: None,
     };
     let token = message_cursor(&row);
     assert_eq!(token, "m1:1700000000123:4242");
@@ -2820,6 +2828,8 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 local_revoke_placeholder: false,
                 received_as_shared_history: false,
                 seq: 1,
+                channel_server_id: None,
+                views_count: None,
             };
             let mut plain = stored.clone();
             plain.edited_at = None;
@@ -2905,6 +2915,7 @@ fn a_chat_cursor_keeps_an_address_with_a_colon_in_it() {
         ephemeral_expiration: None,
         group_hierarchy: None,
         group_hierarchy_json: None,
+        channel_info: None,
     };
     let token = chat_cursor(&entry);
     assert_eq!(

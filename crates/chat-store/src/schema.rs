@@ -191,3 +191,29 @@ diesel::table! {
         received_at_ms -> BigInt,
     }
 }
+
+diesel::table! {
+    channel_metadata (device_id, jid) {
+        device_id -> Integer,
+        jid -> Text,
+        role -> Text,
+        verified -> Integer,
+        subscriber_count -> BigInt,
+        description -> Nullable<Text>,
+        invite_code -> Nullable<Text>,
+        picture_url -> Nullable<Text>,
+        following -> Integer,
+        category -> Nullable<Text>,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    channel_post_meta (device_id, chat_jid, message_id) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        message_id -> Text,
+        server_id -> BigInt,
+        views_count -> Nullable<BigInt>,
+    }
+}

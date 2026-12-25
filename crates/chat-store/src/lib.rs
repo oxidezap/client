@@ -60,7 +60,7 @@ pub use types::{
     ArrivalCursor, AvatarDescriptor, ChannelMuteSnapshot, ChatArchiveFilter, ChatCursor, ChatEntry,
     ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry, GroupHierarchyWrite,
     MediaRef, MessageCoverage, MessageCursor, MessageKind, MessageStatus, ReactionEntry,
-    ReceiptEntry, StoreChange, StoredMessage,
+    ReceiptEntry, StoreChange, StoredChannelPost, StoredMessage,
 };
 
 mod business;
