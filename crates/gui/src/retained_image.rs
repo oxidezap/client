@@ -50,7 +50,7 @@ impl Asset for Decoder {
         let renderer = cx.svg_renderer();
         async move {
             if source.sticker {
-                crate::components::message_bubble::decode_sticker(&source.image.bytes)
+                crate::features::message_bubble::decode_sticker(&source.image.bytes)
                     .map_err(Into::into)
             } else {
                 source.image.to_image_data(renderer).map_err(Into::into)

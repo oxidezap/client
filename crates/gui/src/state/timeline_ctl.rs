@@ -1,0 +1,234 @@
+//! Acting on a message: replying, retrying, reacting, jumping to a quote.
+
+use super::*;
+
+enum Retry {
+    Text(String),
+    VoiceNote(Box<MediaContent>),
+}
+
+impl WhatsAppApp {
+    /// Focus target for the call card, so its actions are reachable from the
+    /// keyboard while it floats.
+    pub fn call_focus(&self) -> &FocusHandle {
+        &self.call_focus
+    }
+
+    /// Scroll the timeline to a message, for the jump out of a quote.
+    pub fn jump_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected_chat_data() else {
+            return;
+        };
+        let Some(position) = chat.messages.iter().position(|m| m.id == message_id) else {
+            debug!("quoted message {message_id} is outside the loaded window");
+            return;
+        };
+        let cache = self.message_list_cache.borrow();
+        let item_ix = cache.get(&chat.jid).and_then(|cache| {
+            cache.items.iter().position(
+                |item| matches!(item, TimelineItem::Message { ix, .. } if *ix == position),
+            )
+        });
+        drop(cache);
+
+        if let Some(item_ix) = item_ix {
+            self.message_list.scroll_to_reveal_item(item_ix);
+            cx.notify();
+        }
+    }
+
+    /// Start composing a reply to `message_id`.
+    pub fn begin_reply(&mut self, message_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit_is_pending() {
+            return;
+        }
+        self.cancel_message_edit(window, cx);
+        let Some(chat) = self.selected_chat_data() else {
+            return;
+        };
+        let Some(message) = chat.messages.iter().find(|m| m.id == message_id) else {
+            return;
+        };
+
+        let sender_name = if message.is_from_me {
+            self.account_name.clone().unwrap_or_default()
+        } else {
+            chat.author_name(message)
+                .map(str::to_owned)
+                .unwrap_or_else(|| chat.name.clone())
+        };
+        let preview = message.content.clone();
+
+        let sender = if message.is_from_me {
+            self.account_jid
+                .clone()
+                .or_else(|| self.account_lid.clone())
+                .unwrap_or_else(|| message.sender.clone())
+        } else {
+            message.sender.clone()
+        };
+
+        let draft = ReplyDraft {
+            message_id: message_id.to_string(),
+            sender,
+            sender_name,
+            sender_is_self: message.is_from_me,
+            preview,
+            kind: message
+                .media
+                .as_ref()
+                .and_then(|media| oxidezap_core::QuotedKind::of(&media.media_type)),
+        };
+
+        self.reply_to = Some(draft.clone());
+        if let Some(input) = &self.input_area {
+            input.set_reply(Some(draft), cx);
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    /// Drop the reply being composed.
+    pub fn cancel_reply(&mut self, cx: &mut Context<Self>) {
+        self.reply_to = None;
+        if let Some(input) = &self.input_area {
+            input.set_reply(None, cx);
+        }
+        cx.notify();
+    }
+
+    /// Send a failed message again.
+    pub fn retry_send(&mut self, message_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send() {
+            warn!("Cannot send again: this window is offline");
+            return;
+        }
+        let Some(chat) = self.selected_chat_data() else {
+            return;
+        };
+        let Some(message) = chat.messages.iter().find(|m| m.id == message_id) else {
+            return;
+        };
+        let Some(again) = message.resend() else {
+            return;
+        };
+        let quoted = message.quoted.clone();
+        let again = match again {
+            Resend::Text(text) => Retry::Text(text.to_owned()),
+            Resend::VoiceNote(media) => Retry::VoiceNote(Box::new(media.clone())),
+        };
+        let jid = chat.jid.clone();
+        let _ = window;
+
+        match again {
+            Retry::Text(content) => self.send_quoted(&content, quoted, cx),
+            Retry::VoiceNote(media) => {
+                self.send_voice_note(
+                    cx,
+                    &jid,
+                    (*media.data).clone(),
+                    media.waveform.as_deref().cloned().unwrap_or_default(),
+                    media.duration_secs.unwrap_or(0),
+                    quoted,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Vote on a poll option.
+    pub fn vote_poll(
+        &mut self,
+        chat_jid: &str,
+        message_id: &str,
+        option_index: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send() {
+            warn!("Cannot vote: this window is offline");
+            return;
+        }
+        let limit = self
+            .find_chat(chat_jid)
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == message_id))
+            .and_then(|message| message.poll.as_ref())
+            .map_or(1, |poll| poll.selectable_count.max(1));
+        if limit > 1 {
+            warn!("Multiple-choice voting needs synchronized ballots");
+            return;
+        }
+        if let Some(client) = self.client.as_ref() {
+            client.vote_poll(chat_jid, message_id, vec![option_index]);
+            self.attempted_poll_votes
+                .insert((chat_jid.to_string(), message_id.to_string()), option_index);
+            self.invalidate_message_cache(chat_jid, cx);
+            cx.notify();
+            debug!("poll vote requested for {message_id}; no confirmation on legacy IPC");
+        }
+    }
+
+    pub fn attempted_poll_vote(&self, chat_jid: &str, message_id: &str) -> Option<u32> {
+        self.attempted_poll_votes
+            .get(&(chat_jid.to_string(), message_id.to_string()))
+            .copied()
+    }
+
+    pub const QUICK_REACTIONS: [&'static str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
+
+    pub fn toggle_reaction_picker(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let open = self.reaction_picker_for.as_deref() == Some(message_id);
+        self.reaction_picker_for = (!open).then(|| message_id.to_string());
+        if let Some(jid) = self.selected_chat_jid() {
+            self.invalidate_message_cache(&jid, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_reaction(
+        &mut self,
+        message_id: &str,
+        emoji: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = window;
+        if !self.can_send() {
+            warn!("Cannot react: this window is offline");
+            return;
+        }
+        let Some(own) = self
+            .account_lid
+            .clone()
+            .or_else(|| self.account_jid.clone())
+        else {
+            warn!("Cannot react: the account identity is not known yet");
+            return;
+        };
+        let Some(chat) = self.selected_chat_data() else {
+            return;
+        };
+        let Some(message) = chat.messages.iter().find(|m| m.id == message_id) else {
+            return;
+        };
+        let chat_jid = chat.jid.clone();
+        let already_ours = message
+            .reactions
+            .get(emoji)
+            .is_some_and(|senders| senders.contains(&own));
+        let send = if already_ours {
+            String::new()
+        } else {
+            emoji.to_string()
+        };
+
+        if let Some(session) = &self.client {
+            session.send_reaction(&chat_jid, message_id, &send);
+        }
+        if let Some(chat) = self.find_chat_mut(&chat_jid) {
+            chat.add_reaction(message_id, send, own);
+            self.invalidate_message_cache(&chat_jid, cx);
+        }
+        self.reaction_picker_for = None;
+        cx.notify();
+    }
+}

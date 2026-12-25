@@ -1607,7 +1607,7 @@ mod tests {
             let first = picture("current", VideoStream::Remote);
             let image = Arc::clone(&first.image);
             decoded(first);
-            let drawn = crate::app::exercise_call_frame_adoption(client, &mut events, ui, || {
+            let drawn = crate::state::exercise_call_frame_adoption(client, &mut events, ui, || {
                 if let Some(next) = replacement.as_ref() {
                     assert!(
                         frames

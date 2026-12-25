@@ -1,0 +1,369 @@
+//! Window-level commands: search, settings, and dismissing overlays.
+
+use super::*;
+
+impl WhatsAppApp {
+    /// Move the open conversation by one viewport and let normal paging fetch
+    /// older rows when the movement reaches the loaded history's start.
+    pub fn page_chat_history(&mut self, forward: bool, window: &Window, cx: &mut Context<Self>) {
+        let Some(selected_chat) = self.selected_chat.as_deref() else {
+            return;
+        };
+        if self.visible_chat.as_deref() != Some(selected_chat)
+            || self.message_list.item_count() == 0
+        {
+            return;
+        }
+        let distance = crate::platform::keyboard::page_scroll_distance(window);
+        self.message_list
+            .scroll_by(if forward { distance } else { -distance });
+        cx.notify();
+    }
+
+    /// Move focus to the conversation search field.
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.app_state,
+            AppState::Connected | AppState::Offline | AppState::OfflineLoggedOut { .. }
+        ) {
+            return;
+        }
+        self.close_settings(cx);
+        if !self.destination.has_conversations() {
+            self.set_destination(Destination::Chats, window, cx);
+        }
+        if self.mobile_panel.is_chat() {
+            self.mobile_panel = MobilePanel::ChatList;
+        }
+        self.ensure_chat_search_input(window, cx);
+        self.search
+            .update(cx, |search, cx| search.focus_list_input(window, cx));
+        cx.notify();
+    }
+
+    pub fn media_viewer<'a>(&self, cx: &'a App) -> Option<&'a MediaViewer> {
+        self.viewer.read(cx).showing()
+    }
+
+    pub fn viewer_focus<'a>(&self, cx: &'a App) -> &'a FocusHandle {
+        self.viewer.read(cx).focus()
+    }
+
+    /// The message the viewer is showing, resolved against the live chat.
+    pub fn media_viewer_message<'a>(&'a self, cx: &App) -> Option<&'a ChatMessage> {
+        let viewer = self.viewer.read(cx);
+        let jid = viewer.jid()?;
+        let id = viewer.current_id()?;
+        self.find_chat(jid)?
+            .messages
+            .iter()
+            .find(|message| message.id == id)
+    }
+
+    /// Open a picture full screen.
+    pub fn open_media_viewer(
+        &mut self,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(jid) = self.selected_chat.clone() else {
+            return;
+        };
+        let Some(chat) = self.find_chat(&jid) else {
+            return;
+        };
+        let Some(viewer) = MediaViewer::open(jid, message_id, &chat.messages) else {
+            return;
+        };
+        self.viewer.update(cx, |state, cx| state.open(viewer, cx));
+        self.stop_user_media();
+        let _ = window;
+        cx.notify();
+    }
+
+    pub fn close_media_viewer(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self.viewer.update(cx, |state, cx| state.close(cx));
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Walk to the next picture in the conversation.
+    pub fn step_media_viewer(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(jid) = self.viewer.read(cx).jid().map(str::to_string) else {
+            return;
+        };
+        let messages = self.find_chat(&jid).map(|chat| chat.messages.as_slice());
+        self.viewer
+            .update(cx, |state, cx| state.step(forward, messages, cx));
+        cx.notify();
+    }
+
+    pub fn conversation_search<'a>(&self, cx: &'a App) -> Option<&'a ConversationSearch> {
+        self.search.read(cx).conversation()
+    }
+
+    pub fn conversation_search_input<'a>(&self, cx: &'a App) -> Option<&'a Entity<InputState>> {
+        self.search.read(cx).conversation_input()
+    }
+
+    /// Open — or close — the search over the conversation on screen.
+    pub fn toggle_conversation_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(selected_chat) = self.selected_chat.as_deref() else {
+            return;
+        };
+        if self.visible_chat.as_deref() != Some(selected_chat) {
+            return;
+        }
+        if self.search.read(cx).conversation().is_some() {
+            self.close_conversation_search(cx);
+            return;
+        }
+        let Some(jid) = self.selected_chat.clone() else {
+            self.focus_search(window, cx);
+            return;
+        };
+        let input = self
+            .search
+            .read(cx)
+            .conversation_input()
+            .is_none()
+            .then(|| {
+                use gpui_component::input::InputEvent;
+
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(crate::tr!(SearchInThisConversation))
+                });
+                cx.subscribe(&input, |this, input, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
+                        let query = input.read(cx).value().to_string();
+                        this.set_conversation_search(query, cx);
+                    }
+                    InputEvent::PressEnter { shift, .. } => {
+                        this.step_conversation_search(!shift, cx);
+                    }
+                    _ => {}
+                })
+                .detach();
+                input
+            });
+        self.search.update(cx, |search, cx| {
+            search.open_conversation(jid, input, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn close_conversation_search(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self
+            .search
+            .update(cx, |search, cx| search.close_conversation(cx));
+        if closed {
+            self.keyboard_owner = None;
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Re-run the query, and follow it to its match.
+    pub fn set_conversation_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let Some(jid) = self.search.read(cx).conversation_jid().map(str::to_string) else {
+            return;
+        };
+        let target = match self.find_chat(&jid) {
+            Some(chat) => self.search.update(cx, |search, cx| {
+                search.refresh_conversation(&query, &chat.messages, cx)
+            }),
+            None => None,
+        };
+        if let Some(target) = target {
+            self.jump_to_message(&target, cx);
+        }
+        cx.notify();
+    }
+
+    /// Walk the matches. `forward` is down the timeline, the way reading goes.
+    pub fn step_conversation_search(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(target) = self
+            .search
+            .update(cx, |search, cx| search.step_conversation(forward, cx))
+        else {
+            return;
+        };
+        self.jump_to_message(&target, cx);
+        cx.notify();
+    }
+
+    /// Empty the search field and restore the full list.
+    pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.clear_list_query(window, cx));
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
+    /// Open Settings over the conversation view.
+    pub fn open_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(
+            self.app_state,
+            AppState::Connected | AppState::Offline | AppState::OfflineLoggedOut { .. }
+        ) {
+            return;
+        }
+        self.cancel_hidden_media_autoplay();
+        if self.showing_settings(cx) {
+            return;
+        }
+        self.close_media_viewer(cx);
+        let state = SettingsState::new(cx.product().settings());
+        self.settings
+            .update(cx, |settings, cx| settings.show(state, cx));
+        self.refresh_storage_usage(cx);
+        self.refresh_installed_plugins(cx);
+        cx.notify();
+    }
+
+    /// Move to another pane, re-measuring what that pane is about.
+    pub fn set_settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        let Some(section) = self
+            .settings
+            .update(cx, |settings, cx| settings.set_section(section, cx))
+        else {
+            return;
+        };
+        self.cancel_camera_preview(cx);
+        self.settings
+            .update(cx, |settings, _| settings.devices.cancel_prepared_call());
+        if section == SettingsSection::AudioVideo {
+            self.refresh_call_devices(cx);
+        }
+        if section == SettingsSection::Storage {
+            self.refresh_storage_usage(cx);
+        }
+        if section == SettingsSection::Plugins {
+            self.refresh_installed_plugins(cx);
+        }
+        cx.notify();
+    }
+
+    /// Close Settings, keeping whatever theme is currently installed.
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) -> bool {
+        self.cancel_camera_preview(cx);
+        let closed = self.settings.update(cx, |settings, cx| settings.close(cx));
+        if closed {
+            cx.notify();
+        }
+        closed
+    }
+
+    /// Escape: dismiss the topmost surface, one layer per press.
+    pub fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.call_state(cx).waiting().is_some() {
+            self.decline_waiting_call(cx);
+            return;
+        }
+        if self.cancel_message_delete(cx) {
+            return;
+        }
+        if self.cancel_paste_preview(cx) {
+            return;
+        }
+        if self.close_media_viewer(cx) {
+            return;
+        }
+        if self.showing_settings(cx) {
+            self.close_settings(cx);
+            return;
+        }
+        if self.forward_pick.is_some() {
+            self.cancel_forward(cx);
+            return;
+        }
+        if self.forward_selection.is_some() {
+            self.cancel_selection(cx);
+            return;
+        }
+        if self.close_conversation_search(cx) {
+            return;
+        }
+        if self.is_searching(cx) {
+            self.clear_search(window, cx);
+            return;
+        }
+        if self.cancel_message_edit(window, cx) {
+            return;
+        }
+        let composer_focused = self
+            .input_area
+            .as_ref()
+            .is_some_and(|input| input.focus_handle(cx).is_focused(window));
+        if self.keyboard_owner == Some(KeyboardOwner::Composer) || composer_focused {
+            self.keyboard_intent = ChatOpen::ToPreview;
+            self.keyboard_owner = Some(KeyboardOwner::Root);
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            return;
+        }
+        if self.mobile_panel.is_chat() {
+            self.navigate_back(cx);
+        }
+    }
+
+    /// Switch preset, taking its palette wholesale.
+    pub fn set_theme_preset(
+        &mut self,
+        preset: crate::theme::Preset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .update(cx, |settings, cx| settings.set_preset(preset, window, cx));
+    }
+
+    pub fn set_language(
+        &mut self,
+        language: crate::i18n::Language,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |settings, cx| {
+            settings.set_language(language, window, cx)
+        });
+        cx.notify();
+    }
+
+    pub fn set_theme_density(
+        &mut self,
+        density: crate::theme::metrics::Density,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings
+            .update(cx, |settings, cx| settings.set_density(density, window, cx));
+    }
+
+    /// Nudge the base font, which scales the whole interface.
+    pub fn step_font_size(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| {
+            settings.step_font_size(delta, window, cx)
+        });
+    }
+
+    /// Put back the theme that was in force when Settings opened.
+    pub fn revert_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |settings, cx| settings.revert(window, cx));
+    }
+
+    /// Write the draft to `theme.json`.
+    pub fn save_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |settings, cx| settings.save(cx));
+    }
+
+    /// Re-read `theme.json` from disk, discarding the draft.
+    pub fn reload_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |settings, cx| settings.reload(window, cx));
+    }
+}

@@ -16,26 +16,25 @@
 // its console so `cargo run` still shows logs where they can be read.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
 mod assets;
-mod components;
 mod emoji;
+mod features;
 mod i18n;
 mod platform;
-mod responsive;
 mod retained_image;
 mod session;
+mod state;
 mod theme;
+mod ui;
 mod utils;
 mod video;
-mod views;
 
 use gpui::{
     App, AppContext, Bounds, Pixels, SharedString, Size, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::Root;
 
-use crate::app::{WhatsAppApp, init_app_bindings};
+use crate::state::{WhatsAppApp, init_app_bindings};
 
 /// The window, on whatever this was built for.
 ///
@@ -86,6 +85,8 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         // reports what it could not honour in Settings.
         theme::init(cx);
         init_app_bindings(cx);
+        crate::features::InputAreaView::init_bindings(cx);
+        crate::features::composer::register_composer_factory(cx);
         install_menus(cx);
 
         let bounds = Bounds::centered(None, opening_size(cx), cx);
@@ -200,12 +201,12 @@ fn install_menus(cx: &mut App) {
     use gpui::{Menu, MenuItem, OsAction};
     use gpui_component::input::{Copy, Cut, Paste, SelectAll};
 
-    cx.on_action(|_: &crate::app::Quit, cx| cx.quit());
+    cx.on_action(|_: &crate::state::Quit, cx| cx.quit());
     // `load`, not `new`: only it resolves the `secondary` alias to Command on
     // macOS and Control elsewhere. See `init_app_bindings`.
     cx.bind_keys([gpui::KeyBinding::load(
         "secondary-q",
-        Box::new(crate::app::Quit),
+        Box::new(crate::state::Quit),
         None,
         false,
         None,
@@ -214,9 +215,9 @@ fn install_menus(cx: &mut App) {
     .expect("valid application shortcut")]);
     cx.set_menus(vec![
         Menu::new("OxideZap").items([
-            MenuItem::action("Settings…", crate::app::OpenSettings),
+            MenuItem::action("Settings…", crate::state::OpenSettings),
             MenuItem::separator(),
-            MenuItem::action("Quit OxideZap", crate::app::Quit),
+            MenuItem::action("Quit OxideZap", crate::state::Quit),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Cut", Cut, OsAction::Cut),

@@ -1,0 +1,374 @@
+//! Fullscreen media viewer modal composed via `OverlayLayer::fullscreen` and `MediaFrame`.
+
+use std::sync::Arc;
+
+use gpui::{
+    App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div,
+    img,
+};
+use gpui_component::ActiveTheme as _;
+use gpui_component::FocusTrapElement as _;
+use gpui_component::spinner::Spinner;
+use gpui_component::{Icon, IconName, Sizable as _};
+use oxidezap_core::{ChatMessage, MediaType};
+
+use crate::retained_image::RetainedImage;
+use crate::state::{MediaViewer, VIEWER_CONTEXT, ViewerNext, ViewerPrev, WhatsAppApp};
+use crate::theme::Metrics;
+use crate::ui::{
+    ActionButton, MediaFrame, OverlayLayer, ProductIcon, RadiusRole, SurfaceRole, TransitionKind,
+    parts,
+};
+use crate::utils::format_list_time;
+
+/// How much of a caption the viewer shows before it scrolls, in multiples of
+/// its own type size.
+pub(crate) const CAPTION_LINES: f32 = 9.0;
+
+/// What the viewer needs that only the app can resolve.
+pub struct ViewerProps {
+    pub message: ChatMessage,
+    pub image: Option<RetainedImage>,
+    pub frame: Option<Arc<RenderImage>>,
+    pub is_loading: bool,
+    pub author: SharedString,
+}
+
+pub fn render_media_viewer(
+    viewer: &MediaViewer,
+    props: ViewerProps,
+    entity: Entity<WhatsAppApp>,
+    focus_handle: &FocusHandle,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let scrim_entity = entity.clone();
+    let key_prev_entity = entity.clone();
+    let key_next_entity = entity.clone();
+    let prev_entity = entity.clone();
+    let next_entity = entity.clone();
+    let close_entity = entity.clone();
+    let save_entity = entity;
+    let message_id = props.message.id.clone();
+    let can_step = viewer.can_step();
+    let position: Option<SharedString> = viewer.position().map(Into::into);
+    let is_video = props
+        .message
+        .media
+        .as_ref()
+        .is_some_and(|media| media.media_type == MediaType::Video);
+    let caption: Option<SharedString> = props
+        .message
+        .media
+        .as_ref()
+        .and_then(|media| media.caption.clone())
+        .filter(|caption| !caption.is_empty())
+        .or_else(|| Some(props.message.content.clone()).filter(|content| !content.is_empty()))
+        .map(Into::into);
+    let when: SharedString = format_list_time(&props.message.timestamp).into();
+
+    OverlayLayer::fullscreen(metrics)
+        .id("media-viewer-layer")
+        .scrim(false)
+        .transition("media-viewer-anim", TransitionKind::Overlay)
+        .child(
+            div()
+                .id("media-viewer")
+                .key_context(VIEWER_CONTEXT)
+                .track_focus(focus_handle)
+                .on_scroll(|_, _window, cx| cx.stop_propagation())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(gpui::MouseButton::Left, |_, _window, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(|_, _window, cx| cx.stop_propagation())
+                .occlude()
+                .on_action(move |_: &ViewerPrev, _window, cx| {
+                    key_prev_entity.update(cx, |app, cx| app.step_media_viewer(false, cx));
+                })
+                .on_action(move |_: &ViewerNext, _window, cx| {
+                    key_next_entity.update(cx, |app, cx| app.step_media_viewer(true, cx));
+                })
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(parts::scrim(cx).opacity(0.92))
+                .child(render_bar(
+                    props.author,
+                    when,
+                    position,
+                    props
+                        .message
+                        .media
+                        .as_ref()
+                        .is_some_and(|media| !media.data.is_empty() && !media.data_is_preview),
+                    close_entity,
+                    save_entity,
+                    message_id.clone(),
+                    metrics,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(Pixels::ZERO)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.space_lg())
+                        .px(metrics.space_xl())
+                        .child(step_button(
+                            "viewer-prev",
+                            IconName::ChevronLeft,
+                            crate::tr!(Previous),
+                            can_step,
+                            move |cx| {
+                                prev_entity.update(cx, |app, cx| app.step_media_viewer(false, cx));
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("viewer-scrim")
+                                .flex_1()
+                                .min_w(Pixels::ZERO)
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(move |_, _window, cx| {
+                                    scrim_entity.update(cx, |app, cx| {
+                                        app.close_media_viewer(cx);
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .id("viewer-frame")
+                                        .flex()
+                                        .max_w_full()
+                                        .max_h_full()
+                                        .on_click(|_, _window, cx| cx.stop_propagation())
+                                        .child(render_frame(
+                                            &message_id,
+                                            props.image,
+                                            props.frame,
+                                            is_video,
+                                            props.is_loading,
+                                            metrics,
+                                            cx,
+                                        )),
+                                ),
+                        )
+                        .child(step_button(
+                            "viewer-next",
+                            IconName::ChevronRight,
+                            crate::tr!(Next),
+                            can_step,
+                            move |cx| {
+                                next_entity.update(cx, |app, cx| app.step_media_viewer(true, cx));
+                            },
+                        )),
+                )
+                .children(caption.map(|caption| {
+                    div()
+                        .id("viewer-caption")
+                        .flex_shrink_0()
+                        .max_h(metrics.text_secondary() * CAPTION_LINES)
+                        .overflow_y_scroll()
+                        .px(metrics.space_xxxl())
+                        .py(metrics.space_xl())
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(metrics.reading_width())
+                                .text_size(metrics.text_secondary())
+                                .text_color(parts::on_scrim(cx))
+                                .child(caption),
+                        )
+                }))
+                .focus_trap("media-viewer-trap", focus_handle),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bar(
+    author: SharedString,
+    when: SharedString,
+    position: Option<SharedString>,
+    can_save: bool,
+    close_entity: Entity<WhatsAppApp>,
+    save_entity: Entity<WhatsAppApp>,
+    message_id: String,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let on_scrim = parts::on_scrim(cx);
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(metrics.space_lg())
+        .px(metrics.space_xxl())
+        .py(metrics.space_lg())
+        .child(
+            parts::detail_stack()
+                .child(
+                    parts::one_line()
+                        .text_size(metrics.text_secondary())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(on_scrim)
+                        .child(author),
+                )
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(metrics.text_meta())
+                        .text_color(on_scrim.opacity(0.7))
+                        .child(when),
+                ),
+        )
+        .children(position.map(|position| {
+            div()
+                .flex_shrink_0()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(metrics.text_meta())
+                .text_color(on_scrim.opacity(0.7))
+                .child(position)
+        }))
+        .child(
+            ActionButton::new("viewer-save")
+                .ghost()
+                .icon(IconName::ArrowDown)
+                .disabled(!can_save)
+                .tooltip(if can_save {
+                    crate::tr!(SaveToDownloads)
+                } else {
+                    crate::tr!(NothingToSaveThisFileCouldNotBeRead)
+                })
+                .on_click(move |_, _window, cx| {
+                    save_entity.update(cx, |app, cx| app.save_media(&message_id, cx));
+                }),
+        )
+        .child(
+            ActionButton::new("viewer-close")
+                .ghost()
+                .icon(IconName::Close)
+                .tooltip(crate::tr!(Close))
+                .on_click(move |_, _window, cx| {
+                    close_entity.update(cx, |app, cx| {
+                        app.close_media_viewer(cx);
+                    });
+                }),
+        )
+}
+
+fn render_frame(
+    message_id: &str,
+    image: Option<RetainedImage>,
+    frame: Option<Arc<RenderImage>>,
+    is_video: bool,
+    is_loading: bool,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    if let Some(frame) = frame {
+        return MediaFrame::new(
+            SharedString::from(format!("viewer-video-{message_id}")),
+            metrics,
+        )
+        .surface(SurfaceRole::Scrim)
+        .radius(RadiusRole::Md)
+        .already_settled(true)
+        .child(
+            img(crate::video::video_image(frame))
+                .max_w_full()
+                .max_h_full()
+                .object_fit(gpui::ObjectFit::Contain)
+                .rounded(metrics.radius_md()),
+        )
+        .into_any_element();
+    }
+    if let Some(image) = image {
+        return MediaFrame::new(
+            SharedString::from(format!("viewer-img-{message_id}")),
+            metrics,
+        )
+        .surface(SurfaceRole::Scrim)
+        .radius(RadiusRole::Md)
+        .already_settled(true)
+        .child(
+            img(image.source(false))
+                .max_w_full()
+                .max_h_full()
+                .object_fit(gpui::ObjectFit::Contain)
+                .rounded(metrics.radius_md()),
+        )
+        .into_any_element();
+    }
+
+    if is_loading {
+        return div()
+            .id("viewer-loading")
+            .debug_selector(|| "viewer-loading".into())
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(metrics.space_lg())
+            .child(
+                Spinner::new()
+                    .small()
+                    .color(parts::on_scrim(cx).opacity(0.6)),
+            )
+            .child(
+                div()
+                    .text_size(metrics.text_secondary())
+                    .text_color(parts::on_scrim(cx).opacity(0.6))
+                    .child(crate::tr!(LoadingImage)),
+            )
+            .into_any_element();
+    }
+
+    div()
+        .id("viewer-unavailable")
+        .debug_selector(|| "viewer-unavailable".into())
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(metrics.space_lg())
+        .child(
+            Icon::new(if is_video {
+                ProductIcon::Film
+            } else {
+                ProductIcon::Image
+            })
+            .size(metrics.icon())
+            .text_color(parts::on_scrim(cx).opacity(0.6)),
+        )
+        .child(
+            div()
+                .text_size(metrics.text_secondary())
+                .text_color(parts::on_scrim(cx).opacity(0.6))
+                .child(crate::tr!(ThisFileCannotBeShownHere)),
+        )
+        .into_any_element()
+}
+
+fn step_button<F: Fn(&mut App) + 'static>(
+    id: &'static str,
+    icon: IconName,
+    tooltip: &'static str,
+    enabled: bool,
+    on_click: F,
+) -> impl IntoElement + use<F> {
+    ActionButton::new(id)
+        .ghost()
+        .icon(icon)
+        .tooltip(tooltip)
+        .disabled(!enabled)
+        .on_click(move |_, _window, cx| on_click(cx))
+}

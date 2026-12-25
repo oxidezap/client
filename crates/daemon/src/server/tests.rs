@@ -9,7 +9,9 @@
 use oxidezap_ipc::{ClientScope, PROTOCOL_VERSION};
 use tokio::io::AsyncBufReadExt as _;
 
-use super::accept::{acquire_startup_lock, prepare_state_dir, reject};
+#[cfg(unix)]
+use super::accept::prepare_state_dir;
+use super::accept::{acquire_startup_lock, reject};
 use super::handshake::{Attached, check_hello, handshake, read_frame};
 use super::requests::handle_request;
 use super::*;

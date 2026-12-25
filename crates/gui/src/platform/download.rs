@@ -15,11 +15,9 @@
 /// does not disclose a local path to the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadOutcome {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     NativeFile(std::path::PathBuf),
-    #[cfg_attr(
-        not(any(target_family = "wasm", test)),
-        expect(dead_code, reason = "constructed by the browser implementation")
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     BrowserDownloadRequested(String),
 }
 

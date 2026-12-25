@@ -59,7 +59,7 @@ oxidezap-logging = { workspace = true }
 portable-atomic = { workspace = true }
 # `image` and nothing else. The crate's defaults add two more renderers this
 # file has never asked for — an SVG one and a `pic`/troff one — and the whole
-# use of it is `render::<image::Luma<u8>>()` in `views/pairing.rs`, which is
+# use of it is `render::<image::Luma<u8>>()` in `features/pairing.rs`, which is
 # the `image` feature.
 qrcode = { version = "0.14.1", default-features = false, features = ["image"] }
 # `include-exclude` is not a default feature, and the icon set is selected
