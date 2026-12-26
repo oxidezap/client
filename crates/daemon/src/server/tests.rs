@@ -2901,3 +2901,245 @@ fn close_request_belongs_to_the_departing_control_window() {
     assert!(windows.detach(true));
     assert!(!windows.attach());
 }
+
+#[tokio::test]
+async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
+    let connected = connected_hub();
+    let offline = StateHub::new();
+
+    let network_queries = [
+        ClientRequest::DiscoverChannels(Box::new(oxidezap_ipc::DiscoverChannels {
+            query: Some("rust".into()),
+            view: None,
+            limit: 10,
+        })),
+        ClientRequest::GetChannelByInvite {
+            invite_code: "AbCdEf".into(),
+        },
+        ClientRequest::CreateChannel(Box::new(oxidezap_ipc::CreateChannel {
+            name: "Updates".into(),
+            description: Some("News".into()),
+        })),
+        ClientRequest::LoadChannelMessages(Box::new(oxidezap_ipc::LoadChannelMessages {
+            channel_jid: "120363000000000002@newsletter".into(),
+            count: 30,
+            before_server_id: None,
+        })),
+    ];
+
+    let local_queries = [
+        ClientRequest::LoadPinnedMessages {
+            chat_jid: "1@s.whatsapp.net".into(),
+        },
+        ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+            chat_jid: Some("1@s.whatsapp.net".into()),
+            limit: 50,
+        })),
+        ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            tab: oxidezap_core::SharedMediaTab::Media,
+            before_ms: None,
+            limit: 30,
+        })),
+        ClientRequest::LoadChatInfo {
+            chat_jid: "1@s.whatsapp.net".into(),
+        },
+    ];
+
+    for request in network_queries.iter().chain(local_queries.iter()) {
+        let (commands, _taken) = bridge(CommandOutcome::Accepted);
+        let missing_id = handle_request(
+            bare(request.clone()),
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(missing_id.frame),
+            DaemonMessage::Error {
+                id: None,
+                error: ProtocolError::Malformed { .. },
+            }
+        ));
+
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(77),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(
+            answer.frame.is_none(),
+            "out-of-band request {request:?} answers later"
+        );
+        assert!(taken.await.unwrap().is_some());
+    }
+
+    // Network channel queries are refused offline, while local R3 queries are allowed offline.
+    for request in network_queries {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(88),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(answer.frame),
+            DaemonMessage::Error {
+                id: Some(88),
+                error: ProtocolError::NoSession { .. },
+            }
+        ));
+        drop(commands);
+        assert!(taken.await.unwrap().is_none());
+    }
+
+    for request in local_queries {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(89),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(answer.frame.is_none());
+        let action = taken.await.unwrap().expect("dispatched offline");
+        assert!(!action.needs_network());
+    }
+}
+
+#[tokio::test]
+async fn r1_r2_r3_commands_await_outcome_and_gate_offline() {
+    let connected = connected_hub();
+    let offline = StateHub::new();
+
+    let commands_list = [
+        ClientRequest::DeleteChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::JoinChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::LeaveChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::SetChannelMute {
+            jid: "120363000000000002@newsletter".into(),
+            muted: true,
+        },
+        ClientRequest::PinChat {
+            jid: "1@s.whatsapp.net".into(),
+            pin: true,
+        },
+        ClientRequest::MuteChat {
+            jid: "1@s.whatsapp.net".into(),
+            duration_secs: Some(28_800),
+        },
+        ClientRequest::ArchiveChat {
+            jid: "1@s.whatsapp.net".into(),
+            archive: true,
+        },
+        ClientRequest::MarkUnread {
+            jid: "1@s.whatsapp.net".into(),
+        },
+        ClientRequest::PinMessage(Box::new(oxidezap_ipc::PinMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+            duration: oxidezap_core::PinDuration::Days7,
+        })),
+        ClientRequest::UnpinMessage(Box::new(oxidezap_ipc::UnpinMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+        })),
+        ClientRequest::StarMessage(Box::new(oxidezap_ipc::StarMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+            starred: true,
+        })),
+        ClientRequest::LeaveGroup {
+            chat_jid: "123@g.us".into(),
+        },
+    ];
+
+    for request in commands_list {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let ok_answer = handle_request(
+            Request {
+                id: Some(10),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(ok_answer.frame),
+            DaemonMessage::Accepted { id: Some(10) }
+        ));
+        let action = taken.await.unwrap().expect("dispatched");
+        assert!(action.needs_network());
+
+        let (commands, _taken) = bridge(CommandOutcome::Refused("remote error".into()));
+        let err_answer = handle_request(
+            Request {
+                id: Some(11),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(err_answer.frame),
+            DaemonMessage::Error {
+                id: Some(11),
+                error: ProtocolError::Refused { ref detail },
+            } if detail == "remote error"
+        ));
+
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let offline_answer = handle_request(
+            Request {
+                id: Some(12),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(offline_answer.frame),
+            DaemonMessage::Error {
+                id: Some(12),
+                error: ProtocolError::NoSession { .. },
+            }
+        ));
+        drop(commands);
+        assert!(taken.await.unwrap().is_none());
+    }
+}

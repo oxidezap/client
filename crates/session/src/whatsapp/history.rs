@@ -157,6 +157,8 @@ impl WhatsAppClient {
         let ui_tx = ui_tx.clone();
         crate::exec::spawn_owned(async move {
             let mut open = true;
+            let mut last_favorites: Option<Vec<String>> = None;
+            let mut last_labels: Option<Vec<oxidezap_core::ChatLabel>> = None;
             while open {
                 let mut scope = ReloadScope::empty();
                 // Either a store change or somebody asking outright. An
@@ -243,6 +245,30 @@ impl WhatsAppClient {
                             tokio::select! {
                                 _ = stopping.changed() => break,
                                 () = crate::exec::sleep(Self::RELOAD_DEBOUNCE) => {}
+                            }
+                        } else if scope.everything() {
+                            if let Ok(favorites) = chat_store.favorites().await {
+                                let should_emit = match &last_favorites {
+                                    None => !favorites.is_empty(),
+                                    Some(prev) => prev != &favorites,
+                                };
+                                if should_emit {
+                                    last_favorites = Some(favorites.clone());
+                                    let _ =
+                                        ui_tx.send(UiEvent::FavoritesUpdated { jids: favorites });
+                                }
+                            }
+                            if let Ok(labels) = chat_store.all_labels().await {
+                                let labels: Vec<oxidezap_core::ChatLabel> =
+                                    labels.into_iter().map(Into::into).collect();
+                                let should_emit = match &last_labels {
+                                    None => !labels.is_empty(),
+                                    Some(prev) => prev != &labels,
+                                };
+                                if should_emit {
+                                    last_labels = Some(labels.clone());
+                                    let _ = ui_tx.send(UiEvent::LabelsUpdated { labels });
+                                }
                             }
                         }
                     }
@@ -616,6 +642,37 @@ impl WhatsAppClient {
                 // An active alias keeps the logical conversation active,
                 // regardless of which PN/LID row leads display order.
                 existing.archived &= entry.archived;
+                existing.is_saved_contact |= entry.is_saved_contact;
+                existing.is_favorite |= entry.is_favorite;
+                for label_id in &entry.label_ids {
+                    if !existing.label_ids.contains(label_id) {
+                        existing.label_ids.push(label_id.clone());
+                    }
+                }
+                if existing.ephemeral_expiration.is_none() {
+                    existing.ephemeral_expiration = entry.ephemeral_expiration;
+                }
+                if !entry.pinned_messages.is_empty() {
+                    for pin in &entry.pinned_messages {
+                        let mut normalized = pin.clone();
+                        normalized.chat_jid = existing.jid.clone();
+                        if let Some(pos) = existing
+                            .pinned_messages
+                            .iter()
+                            .position(|p| p.message_id == normalized.message_id)
+                        {
+                            if normalized.pinned_at_ms > existing.pinned_messages[pos].pinned_at_ms
+                            {
+                                existing.pinned_messages[pos] = normalized;
+                            }
+                        } else {
+                            existing.pinned_messages.push(normalized);
+                        }
+                    }
+                    existing
+                        .pinned_messages
+                        .sort_by_key(|a| std::cmp::Reverse(a.pinned_at_ms));
+                }
                 if entry.group_hierarchy.is_some() {
                     existing.group_hierarchy = entry.group_hierarchy.clone();
                 }
@@ -631,6 +688,19 @@ impl WhatsAppClient {
             chat.pinned_at = entry.pinned_at;
             chat.muted_until = entry.muted_until;
             chat.archived = entry.archived;
+            chat.is_saved_contact = entry.is_saved_contact;
+            chat.is_favorite = entry.is_favorite;
+            chat.label_ids = entry.label_ids.clone();
+            chat.ephemeral_expiration = entry.ephemeral_expiration;
+            chat.pinned_messages = entry
+                .pinned_messages
+                .iter()
+                .map(|pin| {
+                    let mut normalized = pin.clone();
+                    normalized.chat_jid = jid_str.clone();
+                    normalized
+                })
+                .collect();
             chat.group_hierarchy = entry.group_hierarchy.clone();
             chat.channel_info = entry.channel_info.clone();
             chat.unread_count = entry.unread_count.max(0) as u32;

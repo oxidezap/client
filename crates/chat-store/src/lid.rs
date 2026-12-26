@@ -707,6 +707,54 @@ pub(crate) fn merge_split_chat(
         .bind::<Text, _>(src)
         .execute(conn)?;
 
+    // In-chat pins: keep the newer pinned_at_ms per target_msg_id.
+    diesel::sql_query(
+        "DELETE FROM pin_in_chat_message WHERE device_id = ?1 AND chat_jid = ?3 AND EXISTS \
+         (SELECT 1 FROM pin_in_chat_message s WHERE s.device_id = ?1 AND s.chat_jid = ?2 \
+          AND s.target_msg_id = pin_in_chat_message.target_msg_id \
+          AND s.pinned_at_ms > pin_in_chat_message.pinned_at_ms)",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE pin_in_chat_message SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM pin_in_chat_message WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    // Favorites & label associations: move without duplicating primary keys.
+    diesel::sql_query(
+        "UPDATE OR IGNORE app_favorites SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM app_favorites WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    diesel::sql_query(
+        "UPDATE OR IGNORE chat_label_associations SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM chat_label_associations WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
     crate::store::merge_chat_metadata(conn, device_id, src, dest)?;
 
     cs.chats = true;

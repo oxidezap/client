@@ -133,6 +133,23 @@ impl Chat {
         if hydrated.from_store {
             self.muted_until = hydrated.muted_until;
             self.archived = hydrated.archived;
+            self.is_saved_contact = hydrated.is_saved_contact;
+            self.is_favorite = hydrated.is_favorite;
+            self.label_ids = hydrated.label_ids;
+            self.ephemeral_expiration = hydrated.ephemeral_expiration;
+            self.pinned_messages = hydrated.pinned_messages;
+        } else {
+            self.is_saved_contact |= hydrated.is_saved_contact;
+            self.is_favorite |= hydrated.is_favorite;
+            if !hydrated.label_ids.is_empty() {
+                self.label_ids = hydrated.label_ids;
+            }
+            if hydrated.ephemeral_expiration.is_some() {
+                self.ephemeral_expiration = hydrated.ephemeral_expiration;
+            }
+            if !hydrated.pinned_messages.is_empty() {
+                self.pinned_messages = hydrated.pinned_messages;
+            }
         }
         if hydrated.last_message_time >= self.last_message_time {
             // What an absent preview means depends on whether the load
@@ -184,53 +201,7 @@ impl Chat {
         let mut unchanged = false;
         if let Some(pos) = self.messages.iter().position(|m| m.id == message.id) {
             let existing = self.messages.remove(pos);
-            // The store never holds downloaded media bytes — hydrated rows
-            // come back empty or with just a preview thumbnail; graft the
-            // bytes the live bubble already fetched so a reload can't
-            // downgrade a full download.
-            if let Some(new_media) = message.media.as_mut()
-                && let Some(old_media) = existing.media.as_ref()
-                && !old_media.data.is_empty()
-                && (new_media.data.is_empty()
-                    || (new_media.data_is_preview && !old_media.data_is_preview)
-                    || (new_media.data_is_preview
-                        && !new_media.data_is_server_preview
-                        && old_media.data_is_server_preview))
-            {
-                new_media.data = Arc::clone(&old_media.data);
-                new_media.mime_type = old_media.mime_type.clone();
-                new_media.data_is_preview = old_media.data_is_preview;
-                new_media.data_is_server_preview = old_media.data_is_server_preview;
-                if new_media.data_is_server_preview && new_media.preview_downloadable.is_none() {
-                    new_media.preview_downloadable = old_media.preview_downloadable.clone();
-                }
-            }
-            // Live-only state the store doesn't carry must also survive the
-            // replace: a delivery state the hydrated row has not caught up
-            // with, and the push name on group bubbles. `advance` is what
-            // makes this safe in both directions — whichever side is further
-            // along wins, so a reload can neither un-fail a send nor pull a
-            // read bubble back to delivered.
-            message.status.advance(existing.status);
-            // An accepted edit cannot become unedited. A history read begun
-            // before that commit can finish after the live edit acknowledgement;
-            // its stale row must not briefly remove the label while the next
-            // store reload catches up.
-            if message.is_from_me == existing.is_from_me
-                && (message.is_from_me || message.sender == existing.sender)
-            {
-                message.edited |= existing.edited;
-            }
-            if message.sender_name.is_none() {
-                message.sender_name = existing.sender_name.clone();
-            }
-            if message.channel_server_id.is_none() {
-                message.channel_server_id = existing.channel_server_id;
-            }
-            message.views_count = match (existing.views_count, message.views_count) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => b.or(a),
-            };
+            merge_from_existing(&existing, &mut message);
             unchanged = existing == message;
         }
         let pos = self
@@ -312,6 +283,65 @@ impl Chat {
             .map(|m| m.status.advance(MessageStatus::Failed))
             .is_some()
     }
+}
+
+impl ChatMessage {
+    /// Merge an incoming/hydrated copy of the same message into `self`,
+    /// preserving downloaded media bytes, monotonic delivery status, accepted
+    /// edits, push names, and channel metadata while adopting authoritative
+    /// fields (`content`, `revoked`, `starred`, `pinned_until_ms`, ...).
+    pub fn merge(&mut self, mut incoming: ChatMessage) {
+        merge_from_existing(self, &mut incoming);
+        *self = incoming;
+    }
+}
+
+fn merge_from_existing(existing: &ChatMessage, message: &mut ChatMessage) {
+    // The store never holds downloaded media bytes — hydrated rows come back
+    // empty or with just a preview thumbnail; graft the bytes the live bubble
+    // already fetched so a reload can't downgrade a full download.
+    if let Some(new_media) = message.media.as_mut()
+        && let Some(old_media) = existing.media.as_ref()
+        && !old_media.data.is_empty()
+        && (new_media.data.is_empty()
+            || (new_media.data_is_preview && !old_media.data_is_preview)
+            || (new_media.data_is_preview
+                && !new_media.data_is_server_preview
+                && old_media.data_is_server_preview))
+    {
+        new_media.data = Arc::clone(&old_media.data);
+        new_media.mime_type = old_media.mime_type.clone();
+        new_media.data_is_preview = old_media.data_is_preview;
+        new_media.data_is_server_preview = old_media.data_is_server_preview;
+        if new_media.data_is_server_preview && new_media.preview_downloadable.is_none() {
+            new_media.preview_downloadable = old_media.preview_downloadable.clone();
+        }
+    }
+    // Live-only state the store doesn't carry must also survive the replace:
+    // a delivery state the hydrated row has not caught up with, and the push
+    // name on group bubbles. `advance` is what makes this safe in both
+    // directions — whichever side is further along wins, so a reload can
+    // neither un-fail a send nor pull a read bubble back to delivered.
+    message.status.advance(existing.status);
+    // An accepted edit cannot become unedited. A history read begun before
+    // that commit can finish after the live edit acknowledgement; its stale row
+    // must not briefly remove the label while the next store reload catches
+    // up.
+    if message.is_from_me == existing.is_from_me
+        && (message.is_from_me || message.sender == existing.sender)
+    {
+        message.edited |= existing.edited;
+    }
+    if message.sender_name.is_none() {
+        message.sender_name = existing.sender_name.clone();
+    }
+    if message.channel_server_id.is_none() {
+        message.channel_server_id = existing.channel_server_id;
+    }
+    message.views_count = match (existing.views_count, message.views_count) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => b.or(a),
+    };
 }
 
 #[cfg(test)]
@@ -1158,5 +1188,118 @@ mod tests {
         assert_eq!(chat.messages[2].id, "old2");
         assert_eq!(chat.messages[3].id, "old3");
         assert_eq!(chat.messages[4].id, "new");
+    }
+
+    #[test]
+    fn merge_history_preserves_and_updates_synced_chat_metadata() {
+        use crate::PinnedMessage;
+        let jid = fixtures::PEER.to_string();
+        let mut live = Chat::new(jid.clone());
+        live.is_saved_contact = true;
+        live.is_favorite = true;
+        live.label_ids = vec!["lbl-1".into()];
+        live.ephemeral_expiration = Some(604_800);
+        live.pinned_messages = vec![PinnedMessage {
+            chat_jid: jid.clone(),
+            message_id: "M1".into(),
+            sender_jid: jid.clone(),
+            sender_name: Some("Ana".into()),
+            preview: "hello".into(),
+            pinned_at_ms: 1_700_000_000_000,
+            expires_at_ms: Some(1_700_086_400_000),
+        }];
+
+        // A non-store bare Chat value must not wipe out live metadata.
+        live.merge_history(Chat::new(jid.clone()));
+        assert!(live.is_saved_contact);
+        assert!(live.is_favorite);
+        assert_eq!(live.label_ids, vec!["lbl-1"]);
+        assert_eq!(live.ephemeral_expiration, Some(604_800));
+        assert_eq!(live.pinned_messages.len(), 1);
+
+        // An authoritative store hydration replaces synced metadata (including clearing).
+        let mut hydrated = Chat::from_store(jid.clone(), "Ana".into(), 3);
+        hydrated.is_saved_contact = true;
+        hydrated.is_favorite = false;
+        hydrated.label_ids = vec!["lbl-2".into(), "lbl-3".into()];
+        hydrated.ephemeral_expiration = None;
+        hydrated.pinned_messages = Vec::new();
+
+        live.merge_history(hydrated);
+        assert!(live.is_saved_contact);
+        assert!(!live.is_favorite);
+        assert_eq!(live.label_ids, vec!["lbl-2", "lbl-3"]);
+        assert_eq!(live.ephemeral_expiration, None);
+        assert!(live.pinned_messages.is_empty());
+    }
+
+    #[test]
+    fn chat_message_merge_updates_starred_and_pin_while_preserving_local_media() {
+        let mut existing = make_message("M1", 1000);
+        existing.is_from_me = true;
+        existing.status = MessageStatus::Delivered;
+        existing.media = Some(make_media(vec![1, 2, 3], false));
+        existing.channel_server_id = Some(42);
+        existing.views_count = Some(100);
+
+        let mut incoming = make_message("M1", 1000);
+        incoming.is_from_me = true;
+        incoming.status = MessageStatus::Sent;
+        incoming.media = Some(make_media(Vec::new(), false));
+        incoming.starred = true;
+        incoming.pinned_until_ms = Some(1_700_086_400_000);
+        incoming.views_count = Some(90);
+
+        existing.merge(incoming);
+        assert_eq!(existing.status, MessageStatus::Delivered);
+        assert_eq!(existing.media.as_ref().unwrap().data.as_slice(), &[1, 2, 3]);
+        assert_eq!(existing.channel_server_id, Some(42));
+        assert_eq!(existing.views_count, Some(100));
+        assert!(existing.starred);
+        assert_eq!(existing.pinned_until_ms, Some(1_700_086_400_000));
+
+        // Unstarring / unpinning in an authoritative copy clears those fields.
+        let mut cleared = make_message("M1", 1000);
+        cleared.is_from_me = true;
+        existing.merge(cleared);
+        assert!(!existing.starred);
+        assert_eq!(existing.pinned_until_ms, None);
+    }
+
+    #[test]
+    fn serde_defaults_handle_older_chat_and_message_frames() {
+        let mut chat = Chat::new(fixtures::PEER.to_string());
+        chat.is_saved_contact = true;
+        chat.is_favorite = true;
+        chat.label_ids = vec!["1".into()];
+        chat.ephemeral_expiration = Some(86_400);
+        let mut json = serde_json::to_value(&chat).unwrap();
+        let obj = json.as_object_mut().unwrap();
+        for key in [
+            "is_saved_contact",
+            "is_favorite",
+            "label_ids",
+            "ephemeral_expiration",
+            "pinned_messages",
+        ] {
+            obj.remove(key);
+        }
+        let decoded_chat: Chat = serde_json::from_value(json).unwrap();
+        assert!(!decoded_chat.is_saved_contact);
+        assert!(!decoded_chat.is_favorite);
+        assert!(decoded_chat.label_ids.is_empty());
+        assert_eq!(decoded_chat.ephemeral_expiration, None);
+        assert!(decoded_chat.pinned_messages.is_empty());
+
+        let mut msg = make_message("M1", 1000);
+        msg.starred = true;
+        msg.pinned_until_ms = Some(12345);
+        let mut msg_json = serde_json::to_value(&msg).unwrap();
+        let msg_obj = msg_json.as_object_mut().unwrap();
+        msg_obj.remove("starred");
+        msg_obj.remove("pinned_until_ms");
+        let decoded_msg: ChatMessage = serde_json::from_value(msg_json).unwrap();
+        assert!(!decoded_msg.starred);
+        assert_eq!(decoded_msg.pinned_until_ms, None);
     }
 }

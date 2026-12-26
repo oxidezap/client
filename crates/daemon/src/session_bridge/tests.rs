@@ -1037,3 +1037,111 @@ fn overflow_cannot_restart_a_logged_out_account() {
         ConnectionState::LoggedOut { .. }
     ));
 }
+
+#[test]
+fn history_load_populates_extended_summary_fields_and_app_state_events_translate() {
+    use oxidezap_ipc::DaemonEvent;
+
+    let mut bridge = bridge();
+    let mut updates = bridge.hub.subscribe();
+    let channel_jid = "120363000000000002@newsletter";
+    let mut chat = stored_chat(channel_jid, 0, Vec::new());
+    chat.archived = true;
+    chat.is_saved_contact = true;
+    chat.is_favorite = true;
+    chat.label_ids = vec!["lbl-1".into()];
+    chat.ephemeral_expiration = Some(604_800);
+    chat.channel_info = Some(oxidezap_core::ChannelInfo {
+        role: oxidezap_core::ChannelRole::Owner,
+        verified: true,
+        subscriber_count: 100,
+        description: Some("Official".into()),
+        invite_code: Some("inv123".into()),
+        picture_url: None,
+        following: true,
+        category: Some("Tech".into()),
+    });
+    bridge.observe(loaded(vec![chat.clone()]));
+
+    let summary = bridge.hub.chat(channel_jid).unwrap();
+    assert!(summary.archived);
+    assert!(summary.is_saved_contact);
+    assert!(summary.is_favorite);
+    assert_eq!(summary.label_ids, vec!["lbl-1"]);
+    assert_eq!(summary.ephemeral_expiration, Some(604_800));
+    assert_eq!(summary.channel_info, chat.channel_info);
+
+    let pin = oxidezap_core::PinnedMessage {
+        chat_jid: "1@s.whatsapp.net".into(),
+        message_id: "m-pin".into(),
+        sender_jid: "1@s.whatsapp.net".into(),
+        sender_name: Some("Alice".into()),
+        preview: "remember".into(),
+        pinned_at_ms: 1_700_000_000_000,
+        expires_at_ms: None,
+    };
+    let label = oxidezap_core::ChatLabel {
+        id: "lbl-2".into(),
+        name: "Family".into(),
+        color: 1,
+        predefined_id: None,
+    };
+    for event in [
+        UiEvent::ChatPinnedMessages {
+            chat_jid: "1@s.whatsapp.net".into(),
+            pins: vec![pin.clone()],
+        },
+        UiEvent::MessageStarred {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m-star".into(),
+            starred: true,
+        },
+        UiEvent::FavoritesUpdated {
+            jids: vec!["1@s.whatsapp.net".into()],
+        },
+        UiEvent::LabelsUpdated {
+            labels: vec![label.clone()],
+        },
+        UiEvent::ChatLabelsChanged {
+            chat_jid: "1@s.whatsapp.net".into(),
+            label_ids: vec!["lbl-2".into()],
+        },
+    ] {
+        bridge.observe(event);
+    }
+
+    let snap = bridge.hub.snapshot();
+    assert_eq!(snap.favorites, vec!["1@s.whatsapp.net"]);
+    assert_eq!(snap.labels, vec![label]);
+
+    let mut received_events = Vec::new();
+    while let Ok(raw) = updates.try_recv() {
+        if let Ok(DaemonMessage::Update { event, .. }) = serde_json::from_str(&raw) {
+            received_events.push(*event);
+        }
+    }
+    assert!(received_events.iter().any(|e| matches!(
+        e,
+        DaemonEvent::PinnedMessagesUpdated { chat_jid, pins }
+            if chat_jid == "1@s.whatsapp.net" && pins == std::slice::from_ref(&pin)
+    )));
+    assert!(received_events.iter().any(|e| matches!(
+        e,
+        DaemonEvent::MessageStarred { chat_jid, message_id, starred: true }
+            if chat_jid == "1@s.whatsapp.net" && message_id == "m-star"
+    )));
+    assert!(received_events.iter().any(|e| matches!(
+        e,
+        DaemonEvent::FavoritesUpdated { jids } if jids == &["1@s.whatsapp.net".to_string()]
+    )));
+    assert!(
+        received_events
+            .iter()
+            .any(|e| matches!(e, DaemonEvent::LabelsUpdated { .. }))
+    );
+    assert!(received_events.iter().any(|e| matches!(
+        e,
+        DaemonEvent::ChatLabelsChanged { chat_jid, label_ids }
+            if chat_jid == "1@s.whatsapp.net" && label_ids == &["lbl-2".to_string()]
+    )));
+}

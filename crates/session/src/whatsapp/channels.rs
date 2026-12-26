@@ -82,6 +82,12 @@ pub(super) fn channel_view_of(meta: NewsletterMetadata, following: bool) -> Chan
     }
 }
 
+/// Convert a [`ChannelView`] into an [`oxidezap_core::Chat`] for IPC channel
+/// discovery, invite-lookup, and creation responses.
+pub fn channel_view_to_chat(view: ChannelView) -> oxidezap_core::Chat {
+    view.into_chat()
+}
+
 /// Convert a `ChannelView` into the `(jid, name, muted, ChannelInfo)` tuple
 /// stored in `oxidezap-chat-store`.
 pub(super) fn store_tuple(view: &ChannelView) -> (String, String, Option<bool>, ChannelInfo) {
@@ -356,6 +362,8 @@ pub(super) async fn fetch_and_store_channel_messages(
             business,
             channel_server_id: Some(msg.server_id),
             views_count: msg.views_count,
+            starred: false,
+            pinned_until_ms: None,
         });
     }
 

@@ -313,7 +313,17 @@ use std::path::PathBuf;
 /// through the second. A v47 daemon refuses both as malformed — the process
 /// holding the link then starts its window as usual, which is the pre-link
 /// behaviour — and a v47 client drops the relayed frame as unparsable.
-pub const PROTOCOL_VERSION: u32 = 49;
+///
+/// 50 adds R1 channel requests/responses (`DiscoverChannels`,
+/// `GetChannelByInvite`, `CreateChannel`, `DeleteChannel`, `JoinChannel`,
+/// `LeaveChannel`, `SetChannelMute`, `LoadChannelMessages`), R2 App State
+/// chat actions (`PinChat`, `MuteChat`, `ArchiveChat`, `MarkUnread`), R3
+/// pins/starred/info requests/responses (`PinMessage`, `UnpinMessage`,
+/// `StarMessage`, `LoadPinnedMessages`, `LoadStarredMessages`,
+/// `LoadSharedMedia`, `LoadChatInfo`, `LeaveGroup`), extended `ChatSummary`
+/// and `StateSnapshot` fields, and `DaemonEvent` updates for pins, stars,
+/// favorites, and labels.
+pub const PROTOCOL_VERSION: u32 = 50;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

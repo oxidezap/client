@@ -184,6 +184,25 @@ pub(super) fn apply_inbound(
                 cs.message_chats.insert(chat);
             }
         }
+        MessageOp::PinInChat(pin_op) => {
+            let pin_sender = if info.source.is_from_me {
+                ""
+            } else {
+                sender.as_str()
+            };
+            super::pins::apply_pin_in_chat(
+                conn,
+                device_id,
+                super::pins::PinInChatRowWrite {
+                    chat_jid: &chat,
+                    pin_msg_id: &info.id,
+                    sender_jid: pin_sender,
+                    fallback_ts_ms: ts_ms,
+                    op: &pin_op,
+                },
+                cs,
+            )?;
+        }
         MessageOp::Edit {
             target_id,
             new_text,

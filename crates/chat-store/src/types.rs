@@ -273,6 +273,14 @@ pub struct ChatEntry {
     pub group_hierarchy_json: Option<String>,
     /// Channel metadata for `@newsletter` chats, when known.
     pub channel_info: Option<oxidezap_core::ChannelInfo>,
+    /// Whether this peer has a saved address-book contact (`full_name` or `first_name`).
+    pub is_saved_contact: bool,
+    /// Whether this conversation is in WhatsApp Favorites (App State).
+    pub is_favorite: bool,
+    /// Synced WhatsApp App State label IDs assigned to this conversation.
+    pub label_ids: Vec<String>,
+    /// Active pinned messages in this conversation, newest pin first.
+    pub pinned_messages: Vec<oxidezap_core::PinnedMessage>,
 }
 
 /// Which chats to include in a chat-list page.
@@ -363,6 +371,58 @@ pub struct StoredMessage {
     pub channel_server_id: Option<u64>,
     /// View count for channel posts when provided by the server.
     pub views_count: Option<u64>,
+    /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
+    pub pinned_until_ms: Option<i64>,
+}
+
+/// Filter tab for `ChatStore::shared_media`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedMediaFilter {
+    Media,
+    Docs,
+    Links,
+}
+
+impl From<oxidezap_core::SharedMediaTab> for SharedMediaFilter {
+    fn from(tab: oxidezap_core::SharedMediaTab) -> Self {
+        match tab {
+            oxidezap_core::SharedMediaTab::Media => Self::Media,
+            oxidezap_core::SharedMediaTab::Docs => Self::Docs,
+            oxidezap_core::SharedMediaTab::Links => Self::Links,
+        }
+    }
+}
+
+/// Local in-chat pin/unpin write payload for [`ChatStore::record_pin_in_chat`].
+#[derive(Debug, Clone)]
+pub struct PinInChatWrite {
+    pub chat: Jid,
+    pub target_msg_id: String,
+    pub pin_msg_id: String,
+    pub sender: String,
+    pub pinned: bool,
+    pub duration_secs: Option<u32>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Synced App State label entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelEntry {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub predefined_id: Option<i32>,
+}
+
+impl From<LabelEntry> for oxidezap_core::ChatLabel {
+    fn from(entry: LabelEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            color: entry.color,
+            predefined_id: entry.predefined_id,
+        }
+    }
 }
 
 /// A channel (newsletter) post ready to persist in `messages` + `channel_post_meta`.

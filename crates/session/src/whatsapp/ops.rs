@@ -109,6 +109,38 @@ pub struct ChannelView {
     pub category: Option<String>,
 }
 
+impl ChannelView {
+    /// Convert this channel view into an [`oxidezap_core::Chat`], preserving
+    /// its `channel_info`, `muted_until`, and display name.
+    pub fn into_chat(self) -> oxidezap_core::Chat {
+        let mut chat = oxidezap_core::Chat::with_name(self.jid.clone(), self.name);
+        chat.muted_until = match self.muted {
+            Some(true) => Some(oxidezap_core::time::from_sdk(
+                wacore::Timestamp::from_millis(wacore::Timestamp::MAX_MILLIS)
+                    .expect("MAX_MILLIS fits UTC"),
+            )),
+            _ => None,
+        };
+        chat.channel_info = Some(oxidezap_core::ChannelInfo {
+            role: self.role,
+            verified: self.verified,
+            subscriber_count: self.subscriber_count,
+            description: self.description,
+            invite_code: self.invite_code,
+            picture_url: self.picture_url,
+            following: self.following,
+            category: self.category,
+        });
+        chat
+    }
+}
+
+impl From<ChannelView> for oxidezap_core::Chat {
+    fn from(view: ChannelView) -> Self {
+        view.into_chat()
+    }
+}
+
 /// How much history the store holds.
 #[derive(Debug, Clone, Copy)]
 pub struct HistoryCoverage {
@@ -1625,6 +1657,352 @@ impl WhatsAppClient {
                 rows.into_iter().map(stored_to_chat_message).collect();
             Ok(chats.into_iter().zip(messages).collect())
         })
+    }
+
+    /// Active (non-expired) pinned messages for a conversation, newest pin first.
+    pub fn get_pinned_messages(
+        &self,
+        chat_jid: String,
+    ) -> Task<Result<Vec<oxidezap_core::PinnedMessage>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "not a chat address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let canonical = live
+                .names
+                .chat_key(&live.client, &chat)
+                .await
+                .unwrap_or_else(|| chat.to_non_ad_string());
+            let now_ms = whatsapp_rust::wacore::time::now_millis();
+            let mut pins = live
+                .chat_store
+                .pinned_messages(&canonical, now_ms)
+                .await
+                .map_err(|e| format!("database query failed: {e}"))?;
+            hydrate_pin_senders(&live, &mut pins).await;
+            Ok(pins)
+        })
+    }
+
+    /// Starred messages globally (`chat_jid: None`) or scoped to one chat, newest first.
+    pub fn get_starred_messages(
+        &self,
+        chat_jid: Option<String>,
+        limit: u32,
+    ) -> Task<Result<Vec<oxidezap_core::ChatMessage>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let limit = i64::from(limit.clamp(1, 200));
+            let rows = match chat_jid {
+                Some(jid_str) => {
+                    let chat: Jid = jid_str
+                        .parse()
+                        .map_err(|_| "not a chat address".to_string())?;
+                    let canonical = live
+                        .names
+                        .chat_key(&live.client, &chat)
+                        .await
+                        .unwrap_or_else(|| chat.to_non_ad_string());
+                    live.chat_store
+                        .starred_messages_in_chat(&canonical, limit)
+                        .await
+                }
+                None => live.chat_store.starred_messages(limit).await,
+            }
+            .map_err(|e| format!("database query failed: {e}"))?;
+            let mut messages: Vec<oxidezap_core::ChatMessage> =
+                rows.into_iter().map(stored_to_chat_message).collect();
+            Self::hydrate_sender_names(
+                &live.chat_store,
+                &live.client,
+                &mut messages,
+                &live.names,
+                false,
+            )
+            .await;
+            Ok(messages)
+        })
+    }
+
+    /// Shared media, documents, or link messages in a conversation, newest first.
+    pub fn get_shared_media(
+        &self,
+        chat_jid: String,
+        tab: oxidezap_core::SharedMediaTab,
+        before_ms: Option<i64>,
+        limit: u32,
+    ) -> Task<Result<(Vec<oxidezap_core::SharedMediaItem>, bool), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "not a chat address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let canonical = live
+                .names
+                .chat_key(&live.client, &chat)
+                .await
+                .unwrap_or_else(|| chat.to_non_ad_string());
+            let limit = limit.clamp(1, 200);
+            let mut rows = live
+                .chat_store
+                .shared_media(&canonical, tab.into(), before_ms, i64::from(limit) + 1)
+                .await
+                .map_err(|e| format!("database query failed: {e}"))?;
+            let has_more = rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+            let kinds: Vec<String> = rows.iter().map(|r| r.kind.as_str().to_owned()).collect();
+            let mut messages: Vec<oxidezap_core::ChatMessage> =
+                rows.into_iter().map(stored_to_chat_message).collect();
+            Self::hydrate_sender_names(
+                &live.chat_store,
+                &live.client,
+                &mut messages,
+                &live.names,
+                false,
+            )
+            .await;
+            let items = messages
+                .into_iter()
+                .zip(kinds)
+                .map(|(msg, kind)| {
+                    let links = oxidezap_core::find_message_links(&msg.content)
+                        .into_iter()
+                        .map(|span| span.target)
+                        .collect();
+                    let sender_name = if msg.is_from_me {
+                        Some("You".to_string())
+                    } else {
+                        msg.sender_name
+                    };
+                    oxidezap_core::SharedMediaItem {
+                        message_id: msg.id,
+                        chat_jid: canonical.clone(),
+                        sender_name,
+                        timestamp_ms: msg.timestamp.timestamp_millis(),
+                        kind,
+                        text: msg.content,
+                        links,
+                        media: msg.media,
+                    }
+                })
+                .collect();
+            Ok((items, has_more))
+        })
+    }
+
+    /// Detailed metadata for the right-side Chat / Group / Channel Info drawer.
+    pub fn get_chat_info(&self, chat_jid: String) -> Task<Result<oxidezap_core::ChatInfo, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "not a chat address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let canonical = live
+                .names
+                .chat_key(&live.client, &chat)
+                .await
+                .unwrap_or_else(|| chat.to_non_ad_string());
+            let chat_entry = live.chat_store.chat(&chat).await.ok().flatten();
+            let ephemeral_expiration = chat_entry.as_ref().and_then(|e| e.ephemeral_expiration);
+
+            if chat.is_group() {
+                let mut description = None;
+                let mut participant_count = None;
+                if live.client.is_socket_connected()
+                    && let Ok(meta) = live.client.groups().fetch_metadata(&chat).await
+                {
+                    description = meta.description.filter(|d| !d.is_empty());
+                    participant_count = Some(
+                        meta.participant_count
+                            .map(|c| c as usize)
+                            .unwrap_or(meta.participants.len()),
+                    );
+                }
+                if participant_count.is_none()
+                    && let Ok(Some(bytes)) = live
+                        .client
+                        .persistence_manager()
+                        .backend()
+                        .get_group_metadata(&canonical)
+                        .await
+                    && let Ok(routing) =
+                        serde_json::from_slice::<wacore::client::context::GroupRoutingInfo>(&bytes)
+                {
+                    participant_count = Some(routing.participants.len());
+                }
+                return Ok(oxidezap_core::ChatInfo {
+                    jid: canonical,
+                    phone: None,
+                    about: None,
+                    description,
+                    is_business: false,
+                    ephemeral_expiration,
+                    common_groups: Vec::new(),
+                    participant_count,
+                });
+            }
+
+            if chat.is_newsletter() {
+                let mut description = chat_entry
+                    .as_ref()
+                    .and_then(|e| e.channel_info.as_ref())
+                    .and_then(|c| c.description.clone());
+                if description.is_none()
+                    && live.client.is_socket_connected()
+                    && let Ok(meta) = live.client.newsletter().get_metadata(&chat).await
+                {
+                    description = meta.description;
+                }
+                return Ok(oxidezap_core::ChatInfo {
+                    jid: canonical,
+                    phone: None,
+                    about: None,
+                    description,
+                    is_business: false,
+                    ephemeral_expiration,
+                    common_groups: Vec::new(),
+                    participant_count: None,
+                });
+            }
+
+            // 1:1 contact
+            let identity = live.names.identity(&live.client, &chat).await;
+            let mut phone = identity
+                .contact_jids
+                .iter()
+                .chain(std::iter::once(&chat))
+                .find(|j| j.is_pn())
+                .map(|j| format!("+{}", j.user_base()));
+            let contact_entry = live.chat_store.contact(&chat).await.ok().flatten();
+            let mut is_business = contact_entry
+                .as_ref()
+                .is_some_and(|c| c.business_name.is_some());
+            let mut about = None;
+            if live.client.is_socket_connected()
+                && let Ok(info_map) = live
+                    .client
+                    .contacts()
+                    .get_user_info(std::slice::from_ref(&chat))
+                    .await
+                && let Some(info) = info_map.values().next()
+            {
+                about = info.status.clone().filter(|s| !s.is_empty());
+                is_business |= info.is_business;
+                if phone.is_none() {
+                    phone = info
+                        .pn_jid
+                        .as_ref()
+                        .or_else(|| info.jid.is_pn().then_some(&info.jid))
+                        .map(|j| format!("+{}", j.user_base()));
+                }
+            }
+
+            let common_entries = live
+                .chat_store
+                .common_groups(&canonical)
+                .await
+                .unwrap_or_default();
+            let mut common_groups = Vec::with_capacity(common_entries.len());
+            for entry in common_entries {
+                let g_identity = live.names.identity(&live.client, &entry.jid).await;
+                let (name, _) = live
+                    .names
+                    .resolve(
+                        &live.chat_store,
+                        &entry.jid,
+                        entry.name.as_deref(),
+                        &g_identity,
+                    )
+                    .await;
+                let participant_count = live
+                    .client
+                    .persistence_manager()
+                    .backend()
+                    .get_group_metadata(&g_identity.canonical_jid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<wacore::client::context::GroupRoutingInfo>(&bytes)
+                            .ok()
+                    })
+                    .map(|routing| routing.participants.len());
+                common_groups.push(oxidezap_core::ChatInfoGroup {
+                    jid: g_identity.canonical_jid.clone(),
+                    name,
+                    participant_count,
+                });
+            }
+
+            Ok(oxidezap_core::ChatInfo {
+                jid: canonical,
+                phone,
+                about,
+                description: None,
+                is_business,
+                ephemeral_expiration,
+                common_groups,
+                participant_count: None,
+            })
+        })
+    }
+
+    /// Ordered list of favorite chat JIDs from App State.
+    pub fn list_favorites(&self) -> Task<Result<Vec<String>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.chat_store
+                .favorites()
+                .await
+                .map_err(|e| format!("database query failed: {e}"))
+        })
+    }
+
+    /// All active synced WhatsApp App State labels.
+    pub fn list_labels(&self) -> Task<Result<Vec<oxidezap_core::ChatLabel>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.chat_store
+                .all_labels()
+                .await
+                .map(|rows| rows.into_iter().map(Into::into).collect())
+                .map_err(|e| format!("database query failed: {e}"))
+        })
+    }
+}
+
+pub(super) async fn hydrate_pin_senders(
+    live: &super::Session,
+    pins: &mut [oxidezap_core::PinnedMessage],
+) {
+    let mine = super::history::own_jids(&live.client);
+    for pin in pins {
+        if pin.sender_name.is_none() && !pin.sender_jid.is_empty() {
+            if mine.iter().any(|own| own == &pin.sender_jid) {
+                pin.sender_name = Some("You".to_string());
+            } else if let Ok(sender_jid) = pin.sender_jid.parse::<Jid>() {
+                pin.sender_name = live.names.known(&live.client, &sender_jid, None).await;
+            }
+        }
     }
 }
 

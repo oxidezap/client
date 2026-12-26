@@ -690,6 +690,40 @@ fn apply_writer_msg(
         WriterMsg::ChannelMessages { chat_jid, posts } => {
             crate::store::channels::store_channel_messages(conn, device_id, chat_jid, posts, cs)
         }
+        WriterMsg::PinInChat {
+            chat,
+            target_msg_id,
+            pin_msg_id,
+            sender,
+            pinned,
+            duration_secs,
+            timestamp_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let op = crate::materialize::PinInChatOp {
+                target_msg_id: target_msg_id.clone(),
+                pin_type: if *pinned {
+                    crate::materialize::PinOpKind::Pin
+                } else {
+                    crate::materialize::PinOpKind::Unpin
+                },
+                sender_ts_ms: Some(*timestamp_ms),
+                duration_secs: *duration_secs,
+            };
+            crate::store::pins::apply_pin_in_chat(
+                conn,
+                device_id,
+                crate::store::pins::PinInChatRowWrite {
+                    chat_jid: &chat_str,
+                    pin_msg_id,
+                    sender_jid: sender,
+                    fallback_ts_ms: *timestamp_ms,
+                    op: &op,
+                },
+                cs,
+            )?;
+            Ok(())
+        }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
         }

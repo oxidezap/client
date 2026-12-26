@@ -72,6 +72,7 @@ pub use ui_queue::{Receiver as UiEventReceiver, TryRecvError as UiEventTryRecvEr
 
 /// How far back a read receipt reaches: the last row a front end was shown,
 /// and the ids it is bounded by. Written in `paging`, beside the cursors.
+pub use channels::channel_view_to_chat;
 pub use groups::{
     GroupDetails, GroupListEntry, GroupParticipantView, JoinGroupView, JoinRequestView,
     ParticipantChange,
@@ -2464,6 +2465,8 @@ impl WhatsAppClient {
             business,
             channel_server_id: None,
             views_count: None,
+            starred: false,
+            pinned_until_ms: None,
         };
 
         if let Some(media) = media_result {

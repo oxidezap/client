@@ -135,6 +135,8 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         business,
         channel_server_id: stored.channel_server_id,
         views_count: stored.views_count,
+        starred: stored.starred,
+        pinned_until_ms: stored.pinned_until_ms,
     }
 }
 
@@ -359,6 +361,7 @@ mod tests {
             seq: 1,
             channel_server_id: None,
             views_count: None,
+            pinned_until_ms: None,
         }
     }
 

@@ -2166,6 +2166,8 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         business: None,
         channel_server_id: None,
         views_count: None,
+        starred: false,
+        pinned_until_ms: None,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
     chat.messages = vec![message("MSG-A"), message("MSG-B")];
@@ -2213,6 +2215,8 @@ fn watched_updates_come_back_watched() {
         business: None,
         channel_server_id: None,
         views_count: None,
+        starred: false,
+        pinned_until_ms: None,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());
     broadcast.messages = vec![
@@ -2529,6 +2533,10 @@ async fn history_hydration_carries_persisted_group_hierarchy_to_core_chat() {
         group_hierarchy: Some(hierarchy.clone()),
         group_hierarchy_json: None,
         channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
 
     let chats = WhatsAppClient::hydrate_entries(&chat_store, &client, &book(), vec![entry], |_| 0)
@@ -2566,6 +2574,10 @@ async fn alias_hydration_is_archived_only_when_both_rows_are_archived() {
         group_hierarchy: None,
         group_hierarchy_json: None,
         channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
     for (first, second, expected) in [
         (true, false, false),
@@ -2781,6 +2793,7 @@ fn a_message_cursor_survives_the_round_trip() {
         seq: 4242,
         channel_server_id: None,
         views_count: None,
+        pinned_until_ms: None,
     };
     let token = message_cursor(&row);
     assert_eq!(token, "m1:1700000000123:4242");
@@ -2830,6 +2843,7 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 seq: 1,
                 channel_server_id: None,
                 views_count: None,
+                pinned_until_ms: None,
             };
             let mut plain = stored.clone();
             plain.edited_at = None;
@@ -2916,6 +2930,10 @@ fn a_chat_cursor_keeps_an_address_with_a_colon_in_it() {
         group_hierarchy: None,
         group_hierarchy_json: None,
         channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
     let token = chat_cursor(&entry);
     assert_eq!(
@@ -4088,4 +4106,371 @@ fn history_backfill_wait_detects_older_rows_without_count_growth() {
             ..before
         }
     ));
+}
+
+#[test]
+fn stored_to_chat_message_preserves_starred_and_pinned_until_ms() {
+    use super::convert::stored_to_chat_message;
+
+    let timestamp =
+        oxidezap_core::time::from_sdk(wacore::Timestamp::from_millis(1_700_000_000_000).unwrap());
+    let stored = oxidezap_chat_store::StoredMessage {
+        group_membership: None,
+        chat_jid: "559900000001@s.whatsapp.net".parse().unwrap(),
+        id: "MSG-STAR-PIN".to_string(),
+        sender_jid: "559900000001@s.whatsapp.net".parse().unwrap(),
+        from_me: false,
+        timestamp,
+        kind: oxidezap_chat_store::MessageKind::Text,
+        text: Some("important".into()),
+        message: None,
+        status: oxidezap_chat_store::MessageStatus::Delivered,
+        starred: true,
+        edited_at: None,
+        revoked: false,
+        local_revoke_placeholder: false,
+        received_as_shared_history: false,
+        seq: 1,
+        channel_server_id: None,
+        views_count: None,
+        pinned_until_ms: Some(1_700_086_400_000),
+    };
+    let msg = stored_to_chat_message(stored);
+    assert!(msg.starred);
+    assert_eq!(msg.pinned_until_ms, Some(1_700_086_400_000));
+}
+
+#[test]
+fn channel_view_into_chat_preserves_muted_and_metadata() {
+    use super::ops::ChannelView;
+
+    let view = ChannelView {
+        jid: "120363000000000077@newsletter".into(),
+        muted: Some(true),
+        name: "News".into(),
+        description: Some("Updates".into()),
+        subscriber_count: 1234,
+        picture_url: None,
+        role: oxidezap_core::ChannelRole::Owner,
+        verified: true,
+        invite_code: Some("abc".into()),
+        following: true,
+        category: Some("Tech".into()),
+    };
+    let chat = super::channel_view_to_chat(view);
+    assert_eq!(chat.jid, "120363000000000077@newsletter");
+    assert_eq!(chat.name, "News");
+    assert_eq!(
+        chat.muted_until.map(|t| t.timestamp_millis()),
+        Some(wacore::Timestamp::MAX_MILLIS)
+    );
+    let info = chat.channel_info.expect("channel_info preserved");
+    assert_eq!(info.role, oxidezap_core::ChannelRole::Owner);
+    assert!(info.verified);
+    assert_eq!(info.subscriber_count, 1234);
+    assert!(info.following);
+    assert_eq!(info.invite_code.as_deref(), Some("abc"));
+}
+
+#[tokio::test]
+async fn history_hydration_carries_app_state_and_pins_across_aliases() {
+    let (chat_store, client) = test_session("app-state-alias-hydration").await;
+    let pn = "559900000018@s.whatsapp.net";
+    let lid = "111000011119999@lid";
+    client
+        .add_lid_pn_mapping(
+            "111000011119999",
+            "559900000018",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .expect("synthetic alias mapping");
+
+    let pin_older = oxidezap_core::PinnedMessage {
+        chat_jid: pn.into(),
+        message_id: "MSG-1".into(),
+        sender_jid: pn.into(),
+        sender_name: Some("Ana".into()),
+        preview: "first".into(),
+        pinned_at_ms: 1_700_000_010_000,
+        expires_at_ms: Some(1_700_086_410_000),
+    };
+    let pin_newer = oxidezap_core::PinnedMessage {
+        chat_jid: lid.into(),
+        message_id: "MSG-1".into(),
+        sender_jid: lid.into(),
+        sender_name: Some("Ana".into()),
+        preview: "first".into(),
+        pinned_at_ms: 1_700_000_020_000,
+        expires_at_ms: None,
+    };
+    let pin_second = oxidezap_core::PinnedMessage {
+        chat_jid: pn.into(),
+        message_id: "MSG-2".into(),
+        sender_jid: pn.into(),
+        sender_name: None,
+        preview: "second".into(),
+        pinned_at_ms: 1_700_000_015_000,
+        expires_at_ms: None,
+    };
+
+    let lid_entry = ChatEntry {
+        jid: lid.parse().unwrap(),
+        name: Some("Ana".into()),
+        last_message_at: None,
+        last_message_preview: None,
+        last_message_kind: None,
+        unread_count: 0,
+        pinned_at: None,
+        muted_until: None,
+        archived: false,
+        ephemeral_expiration: Some(86_400),
+        group_hierarchy: None,
+        group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: false,
+        is_favorite: true,
+        label_ids: vec!["lbl-1".into()],
+        pinned_messages: vec![pin_newer.clone()],
+    };
+    let pn_entry = ChatEntry {
+        jid: pn.parse().unwrap(),
+        name: None,
+        last_message_at: None,
+        last_message_preview: None,
+        last_message_kind: None,
+        unread_count: 0,
+        pinned_at: None,
+        muted_until: None,
+        archived: false,
+        ephemeral_expiration: None,
+        group_hierarchy: None,
+        group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: true,
+        is_favorite: false,
+        label_ids: vec!["lbl-1".into(), "lbl-2".into()],
+        pinned_messages: vec![pin_older, pin_second],
+    };
+
+    let chats = WhatsAppClient::hydrate_entries(
+        &chat_store,
+        &client,
+        &book(),
+        vec![lid_entry, pn_entry],
+        |_| 0,
+    )
+    .await
+    .expect("alias rows hydrate");
+    assert_eq!(chats.len(), 1);
+    let chat = &chats[0];
+    assert_eq!(chat.jid, lid);
+    assert!(chat.is_saved_contact);
+    assert!(chat.is_favorite);
+    assert_eq!(
+        chat.label_ids,
+        vec!["lbl-1".to_string(), "lbl-2".to_string()]
+    );
+    assert_eq!(chat.ephemeral_expiration, Some(86_400));
+    assert_eq!(chat.pinned_messages.len(), 2);
+    assert_eq!(chat.pinned_messages[0].message_id, "MSG-1");
+    assert_eq!(chat.pinned_messages[0].pinned_at_ms, 1_700_000_020_000);
+    assert_eq!(chat.pinned_messages[0].chat_jid, lid);
+    assert_eq!(chat.pinned_messages[1].message_id, "MSG-2");
+    assert_eq!(chat.pinned_messages[1].chat_jid, lid);
+}
+
+#[tokio::test]
+async fn optimistic_local_commits_reconcile_idempotently_with_syncd_echo() {
+    use whatsapp_rust::wacore::types::events::{
+        ArchiveUpdate, BatchOrigin, InboundMessage, MessageBatch, MuteUpdate, PinUpdate, StarUpdate,
+    };
+    use whatsapp_rust::waproto::whatsapp::sync_action_value::{
+        ArchiveChatAction, MuteAction, PinAction, StarAction,
+    };
+
+    let base_secs = wacore::time::now_millis() / 1000 - 100;
+    let op_ms = (base_secs + 50) * 1000;
+    let mute_until_ms = op_ms + 86_400_000;
+
+    let (store, client) = test_session("optimistic-syncd-reconcile").await;
+    let peer: Jid = TEST_PEER.parse().unwrap();
+    feed(
+        &store,
+        from(
+            TEST_PEER,
+            TEST_PEER,
+            Some("Ana"),
+            wa::Message::text("hi"),
+            "M-OPT",
+            base_secs,
+        ),
+    )
+    .await;
+
+    let now = oxidezap_core::time::from_sdk(wacore::Timestamp::from_millis(op_ms).unwrap());
+    // 1. Optimistic local commits
+    store.record_pin_chat(&peer, true, now).unwrap();
+    store
+        .record_mute_chat(&peer, Some(mute_until_ms), now)
+        .unwrap();
+    store.record_archive_chat(&peer, true, now).unwrap();
+    store.record_mark_chat_read(&peer, false, now).unwrap();
+    store
+        .record_star_message(&peer, "M-OPT", false, None, true, now)
+        .unwrap();
+    store
+        .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+            chat: peer.clone(),
+            target_msg_id: "M-OPT".into(),
+            pin_msg_id: "PIN-OPT".into(),
+            sender: "559900000099@s.whatsapp.net".into(),
+            pinned: true,
+            duration_secs: Some(604_800),
+            timestamp: now,
+        })
+        .unwrap();
+    store.flush().await.unwrap();
+
+    let entry_before = store.chat(&peer).await.unwrap().unwrap();
+    assert!(entry_before.pinned_at.is_some());
+    assert_eq!(
+        entry_before.muted_until.map(|t| t.timestamp_millis()),
+        Some(mute_until_ms)
+    );
+    assert!(entry_before.archived);
+    assert_eq!(entry_before.unread_count, -1);
+    assert_eq!(entry_before.pinned_messages.len(), 1);
+    assert_eq!(entry_before.pinned_messages[0].message_id, "M-OPT");
+    let msg_before = store.message(&peer, "M-OPT").await.unwrap().unwrap();
+    assert!(msg_before.starred);
+    assert_eq!(msg_before.pinned_until_ms, Some(op_ms + 604_800_000));
+
+    // 2. Replayed syncd echo with the same state/timestamp (and an older pin
+    //    replay) must reconcile idempotently without duplicating or reverting.
+    let sdk_ts = wacore::Timestamp::from_millis(op_ms).unwrap();
+    feed(
+        &store,
+        Event::PinUpdate(
+            PinUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = PinAction::default();
+                    a.pinned = Some(true);
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::MuteUpdate(
+            MuteUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = MuteAction::default();
+                    a.muted = Some(true);
+                    a.mute_end_timestamp = Some(mute_until_ms);
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::ArchiveUpdate(
+            ArchiveUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = ArchiveChatAction::default();
+                    a.archived = Some(true);
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::StarUpdate(
+            StarUpdate::builder()
+                .chat_jid(peer.clone())
+                .message_id("M-OPT".into())
+                .from_me(false)
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = StarAction::default();
+                    a.starred = Some(true);
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    let mut pin_msg = wa::Message::default();
+    pin_msg.pin_in_chat_message = MessageField::some({
+        let mut p = wa::message::PinInChatMessage::default();
+        p.r#type = Some(wa::message::pin_in_chat_message::Type::PIN_FOR_ALL);
+        p.sender_timestamp_ms = Some(op_ms - 10_000); // older replay
+        p.key = MessageField::some({
+            let mut k = wa::MessageKey::default();
+            k.id = Some("M-OPT".into());
+            k
+        });
+        p
+    });
+    let info = whatsapp_rust::wacore::types::message::MessageInfo {
+        id: "PIN-OLD".into(),
+        source: whatsapp_rust::wacore::types::message::MessageSource {
+            chat: peer.clone(),
+            sender: peer.clone(),
+            ..Default::default()
+        },
+        timestamp: wacore::Timestamp::from_secs(base_secs + 40).unwrap(),
+        ..Default::default()
+    };
+    feed(
+        &store,
+        Event::Messages(
+            MessageBatch::builder()
+                .origin(BatchOrigin::Live)
+                .messages(Arc::from(vec![
+                    InboundMessage::builder()
+                        .info(Arc::new(info))
+                        .message(Arc::new(pin_msg))
+                        .build(),
+                ]))
+                .build(),
+        ),
+    )
+    .await;
+
+    let chats = WhatsAppClient::hydrate_entries(
+        &store,
+        &client,
+        &book(),
+        vec![store.chat(&peer).await.unwrap().unwrap()],
+        |_| 8,
+    )
+    .await
+    .unwrap();
+    assert_eq!(chats.len(), 1);
+    let chat = &chats[0];
+    assert!(chat.pinned_at.is_some());
+    assert!(chat.archived);
+    assert!(chat.manually_unread);
+    assert_eq!(chat.pinned_messages.len(), 1);
+    assert_eq!(chat.pinned_messages[0].pinned_at_ms, op_ms);
+    assert_eq!(chat.messages.len(), 1);
+    assert!(chat.messages[0].starred);
+    assert_eq!(chat.messages[0].pinned_until_ms, Some(op_ms + 604_800_000));
 }

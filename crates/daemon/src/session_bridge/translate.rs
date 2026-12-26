@@ -353,6 +353,12 @@ impl Bridge {
                     pinned_at_ms: None,
                     muted_until_ms: None,
                     group_hierarchy: None,
+                    archived: notification_archived.unwrap_or(false),
+                    is_saved_contact: false,
+                    is_favorite: false,
+                    label_ids: Vec::new(),
+                    ephemeral_expiration: None,
+                    channel_info: None,
                 });
                 if notification_archived.is_some() {
                     summary.muted_until_ms = chat_muted_until_ms;
@@ -423,6 +429,38 @@ impl Bridge {
                 let mut reads = self.reads();
                 changes.extend(chats.iter().map(|chat| chat_updated(chat, &mut reads)));
                 changes
+            }
+            UiEvent::ChatPinnedMessages { chat_jid, pins } => {
+                vec![Change::live(DaemonEvent::PinnedMessagesUpdated {
+                    chat_jid,
+                    pins,
+                })]
+            }
+            UiEvent::MessageStarred {
+                chat_jid,
+                message_id,
+                starred,
+            } => {
+                vec![Change::live(DaemonEvent::MessageStarred {
+                    chat_jid,
+                    message_id,
+                    starred,
+                })]
+            }
+            UiEvent::FavoritesUpdated { jids } => {
+                vec![Change::live(DaemonEvent::FavoritesUpdated { jids })]
+            }
+            UiEvent::LabelsUpdated { labels } => {
+                vec![Change::live(DaemonEvent::LabelsUpdated { labels })]
+            }
+            UiEvent::ChatLabelsChanged {
+                chat_jid,
+                label_ids,
+            } => {
+                vec![Change::live(DaemonEvent::ChatLabelsChanged {
+                    chat_jid,
+                    label_ids,
+                })]
             }
             _ => Vec::new(),
         }
@@ -542,6 +580,12 @@ pub(super) fn chat_updated(chat: &Chat, reads: &mut ReadTracker) -> Change {
         pinned_at_ms: chat.pinned_at.map(|t| t.timestamp_millis()),
         muted_until_ms: chat.muted_until.map(|t| t.timestamp_millis()),
         group_hierarchy: chat.group_hierarchy.clone(),
+        archived: chat.archived,
+        is_saved_contact: chat.is_saved_contact,
+        is_favorite: chat.is_favorite,
+        label_ids: chat.label_ids.clone(),
+        ephemeral_expiration: chat.ephemeral_expiration,
+        channel_info: chat.channel_info.clone(),
         last_message: chat.last_message.as_ref().map(|text| MessagePreview {
             id: newest.map(|m| m.id.clone()),
             text: text.clone(),

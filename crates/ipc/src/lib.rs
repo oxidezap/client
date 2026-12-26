@@ -57,12 +57,15 @@ pub use oxidezap_wire as wire;
 #[cfg(feature = "legacy-protocol")]
 pub use protocol::{
     AccountIdentity, AccountOverview, AccountStatus, AccountsSnapshot, AvatarDemand, CallAction,
-    CallDeviceAction, CallDeviceReply, CameraPreviewFrame, ChatSummary, ClientRequest, ClientScope,
-    ConnectionState, DaemonEvent, DaemonMessage, Download, EditMessage, EnsureAvatars,
-    GroupMembers, InstallPlugin, LoadChats, LoadMessages, MAX_FORWARD_MESSAGES, MarkAudioPlayed,
-    MarkRead, MarkStatusWatched, MessagePreview, PageCursor, PairingCode, ProtocolError,
-    PublishStatusMedia, Request, RequestId, RevokeMessage, SendAudio, SendMedia, SendReaction,
-    SendText, StateSnapshot, StateVersion, Typing, VotePoll,
+    CallDeviceAction, CallDeviceReply, CameraPreviewFrame, ChannelListResult,
+    ChannelMessagesResult, ChatSummary, ClientRequest, ClientScope, ConnectionState, CreateChannel,
+    DaemonEvent, DaemonMessage, DiscoverChannels, Download, EditMessage, EnsureAvatars,
+    GroupMembers, InstallPlugin, LoadChannelMessages, LoadChats, LoadMessages,
+    LoadSharedMediaRequest, LoadStarredRequest, MAX_FORWARD_MESSAGES, MarkAudioPlayed, MarkRead,
+    MarkStatusWatched, MessagePreview, PageCursor, PairingCode, PinMessageRequest,
+    PinnedMessagesResult, ProtocolError, PublishStatusMedia, Request, RequestId, RevokeMessage,
+    SendAudio, SendMedia, SendReaction, SendText, SharedMediaResult, StarMessageRequest,
+    StarredMessagesResult, StateSnapshot, StateVersion, Typing, UnpinMessageRequest, VotePoll,
 };
 pub use transport::{
     ACCOUNT_STAGED_INFIX, DEFAULT_WEB_PORT, MAX_STAGED_BYTES, PROTOCOL_VERSION, STAGED_PREFIX,

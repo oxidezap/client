@@ -91,6 +91,111 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A synced WhatsApp App State label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLabel {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predefined_id: Option<i32>,
+}
+
+/// Duration for an in-chat pinned message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinDuration {
+    Hours24,
+    #[default]
+    Days7,
+    Days30,
+    Always,
+}
+
+impl PinDuration {
+    /// Duration in seconds on the WhatsApp wire (`0` = no expiry).
+    pub fn as_secs(self) -> u32 {
+        match self {
+            Self::Hours24 => 86_400,
+            Self::Days7 => 604_800,
+            Self::Days30 => 2_592_000,
+            Self::Always => 0,
+        }
+    }
+}
+
+/// An active in-chat pinned message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessage {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub sender_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub preview: String,
+    pub pinned_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Tabs in the Info Drawer's shared media / docs / links gallery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedMediaTab {
+    #[default]
+    Media,
+    Docs,
+    Links,
+}
+
+/// One item in the Info Drawer's shared media / docs / links gallery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMediaItem {
+    pub message_id: String,
+    pub chat_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub timestamp_ms: i64,
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaContent>,
+}
+
+/// Summary of a group in common with a 1:1 contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfoGroup {
+    pub jid: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_count: Option<usize>,
+}
+
+/// Detailed metadata for the right-side Chat / Group Info drawer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfo {
+    pub jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_business: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common_groups: Vec<ChatInfoGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_count: Option<usize>,
+}
+
 /// The viewer's role within a WhatsApp channel (newsletter).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -153,6 +258,21 @@ pub struct Chat {
     /// Store hydration is authoritative for this value.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// Whether this peer has a saved address-book contact (`full_name` or `first_name`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_saved_contact: bool,
+    /// Whether this conversation is in WhatsApp Favorites (App State).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_favorite: bool,
+    /// Synced WhatsApp App State label IDs assigned to this conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_ids: Vec<String>,
+    /// Disappearing messages timer in seconds (`None` or `0` = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    /// Active pinned messages in this conversation, newest pin first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_messages: Vec<PinnedMessage>,
     /// Whether this is a group chat
     pub is_group: bool,
     /// The server-reported community relationship, if it is known.
@@ -260,6 +380,11 @@ impl Chat {
             pinned_at: None,
             muted_until: None,
             archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            pinned_messages: Vec::new(),
             is_group,
             group_hierarchy: None,
             channel_info: None,
