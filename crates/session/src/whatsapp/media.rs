@@ -480,7 +480,7 @@ mod tests {
                 .all(|r| r.url.contains("/v/channel-hq?token="))
         );
         assert!(
-            matches!(&requests[0].decryption, MediaDecryption::Plaintext { file_sha256 } if file_sha256 == &[8; 32])
+            matches!(&requests[0].decryption, MediaDecryption::Plaintext { file_sha256 } if file_sha256.as_bytes() == &[8; 32])
         );
 
         let full = media.downloadable.unwrap();

@@ -234,9 +234,9 @@ impl WhatsAppClient {
                     let mut constructed: wa::message::AudioMessage = Default::default();
                     constructed.url = Some(upload.url);
                     constructed.direct_path = Some(upload.direct_path);
-                    constructed.media_key = Some(upload.media_key.to_vec());
-                    constructed.file_sha256 = Some(upload.file_sha256.to_vec());
-                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    constructed.media_key = Some(upload.media_key.as_bytes().to_vec());
+                    constructed.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
                     constructed.file_length = Some(upload.file_length);
                     constructed.mimetype = Some("audio/ogg; codecs=opus".to_string());
                     constructed.seconds = Some(0);
@@ -308,9 +308,9 @@ impl WhatsAppClient {
                     let mut constructed: wa::message::StickerMessage = Default::default();
                     constructed.url = Some(upload.url);
                     constructed.direct_path = Some(upload.direct_path);
-                    constructed.media_key = Some(upload.media_key.to_vec());
-                    constructed.file_sha256 = Some(upload.file_sha256.to_vec());
-                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
+                    constructed.media_key = Some(upload.media_key.as_bytes().to_vec());
+                    constructed.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
+                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
                     constructed.file_length = Some(upload.file_length);
                     constructed.mimetype = Some("image/webp".to_string());
                     constructed

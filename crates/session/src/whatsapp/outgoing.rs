@@ -714,9 +714,9 @@ impl From<UploadResponse> for Uploaded {
         Self {
             url: response.url,
             direct_path: response.direct_path,
-            media_key: response.media_key.to_vec(),
-            file_sha256: response.file_sha256.to_vec(),
-            file_enc_sha256: response.file_enc_sha256.to_vec(),
+            media_key: response.media_key.as_bytes().to_vec(),
+            file_sha256: response.file_sha256.as_bytes().to_vec(),
+            file_enc_sha256: response.file_enc_sha256.as_bytes().to_vec(),
             file_length: response.file_length,
             media_key_timestamp: response.media_key_timestamp,
             streaming_sidecar: response.streaming_sidecar,
