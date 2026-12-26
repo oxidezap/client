@@ -58,8 +58,10 @@ pub use call_devices::*;
 pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
 pub use chat::STATUS_BROADCAST_JID;
 pub use chat::{
-    Chat, ChatMessage, DownloadableMedia, GroupHierarchy, MediaContent, MediaType, OutgoingMedia,
-    PickerSticker, PollContent, ReleasedMedia, Resend, SubgroupKind,
+    ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
+    DownloadableMedia, GroupHierarchy, MediaContent, MediaType, OutgoingMedia, PickerSticker,
+    PinDuration, PinnedMessage, PollContent, ReleasedMedia, Resend, SharedMediaItem,
+    SharedMediaTab, SubgroupKind,
 };
 pub use chat::{fallback_chat_name, fallback_sender_name};
 pub use events::{AvatarOutcome, AvatarResolution, ReceiptType, UiEvent};

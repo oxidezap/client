@@ -13,7 +13,6 @@ repository.workspace = true
 # the only executor-free combinator this crate needs. The same crate the
 # session, the plugin host and the window already race with.
 futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
-log = { workspace = true }
 # The desktop's executor *and* its clock: `spawn` is `tokio::spawn` and
 # `sleep` is the wheel a runtime already carries. `rt` rather than
 # `rt-multi-thread` — nothing here builds a runtime, it only reaches the one
@@ -29,6 +28,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 # `src/web.rs`, which is now the one place in the tree that says so.
 [target.'cfg(target_family = "wasm")'.dependencies]
 futures-channel = "0.3.34"
+log = { workspace = true }
 js-sys = "0.3.106"
 wasm-bindgen = "0.2.129"
 wasm-bindgen-futures = "0.4.79"

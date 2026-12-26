@@ -10,6 +10,7 @@
 mod ack;
 mod audio_played;
 mod avatar;
+pub(crate) mod channels;
 mod chat_names;
 mod chat_rows;
 mod contacts;
@@ -22,6 +23,7 @@ mod inbound;
 pub(crate) mod message_identity;
 mod message_rows;
 mod offline_receipts;
+mod pins;
 mod reaction;
 pub(crate) mod read_state;
 mod receipt;
@@ -255,6 +257,24 @@ pub(crate) enum WriterMsg {
         writes: Vec<(String, bool)>,
         expected: Option<crate::types::ChannelMuteSnapshot>,
     },
+    ChannelMetadata(Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>),
+    ChannelFollowing {
+        jid: String,
+        following: bool,
+    },
+    ChannelMessages {
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
+    },
+    PinInChat {
+        chat: Jid,
+        target_msg_id: String,
+        pin_msg_id: String,
+        sender: String,
+        pinned: bool,
+        duration_secs: Option<u32>,
+        timestamp_ms: i64,
+    },
     /// Authoritative, typed community relationships read from group overviews.
     GroupHierarchies(Vec<GroupHierarchyWrite>),
     SendFailed {
@@ -432,6 +452,9 @@ impl EventHandler for ChatStoreHandler {
             EventKind::ArchiveUpdate,
             EventKind::StarUpdate,
             EventKind::MarkChatAsReadUpdate,
+            EventKind::FavoritesUpdate,
+            EventKind::LabelEditUpdate,
+            EventKind::LabelAssociationUpdate,
             EventKind::DeleteChatUpdate,
             EventKind::ClearChatUpdate,
             EventKind::DeleteMessageForMeUpdate,
@@ -1254,6 +1277,214 @@ impl ChatStore {
                 writes,
                 expected: Some(expected),
             })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Upsert rich metadata for followed/owned channels and ensure each has a
+    /// `chats` row so the chat list includes them immediately.
+    pub fn upsert_channel_metadata(
+        &self,
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMetadata(channels))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Update whether the user follows a stored channel.
+    pub fn set_channel_following(&self, jid: String, following: bool) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ChannelFollowing { jid, following })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Persist backfilled channel posts and their `(server_id, views_count)` metadata.
+    pub fn store_channel_messages(
+        &self,
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
+    ) -> Result<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMessages { chat_jid, posts })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Record a local in-chat message pin or unpin so the store updates immediately
+    /// without waiting for a sync echo.
+    pub fn record_pin_in_chat(&self, write: crate::types::PinInChatWrite) -> Result<()> {
+        self.tx
+            .send(WriterMsg::PinInChat {
+                chat: write.chat,
+                target_msg_id: write.target_msg_id,
+                pin_msg_id: write.pin_msg_id,
+                sender: write.sender,
+                pinned: write.pinned,
+                duration_secs: write.duration_secs,
+                timestamp_ms: write.timestamp.timestamp_millis(),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested message star/unstar through the same materializer
+    /// as the app-state event that will later arrive from linked devices.
+    pub fn record_star_message(
+        &self,
+        chat: &Jid,
+        target_id: &str,
+        from_me: bool,
+        participant: Option<Jid>,
+        starred: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::StarUpdate;
+
+        let update = StarUpdate::builder()
+            .chat_jid(chat.clone())
+            .maybe_participant_jid(participant)
+            .message_id(target_id.to_owned())
+            .from_me(from_me)
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("star timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::StarAction = Default::default();
+                action.starred = Some(starred);
+                action
+            }))
+            .from_full_sync(false)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::StarUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat pin/unpin through the same materializer as App State.
+    pub fn record_pin_chat(
+        &self,
+        chat: &Jid,
+        pinned: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::PinUpdate;
+
+        let update = PinUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("pin timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::PinAction = Default::default();
+                action.pinned = Some(pinned);
+                action
+            }))
+            .from_full_sync(false)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::PinUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat mute/unmute through the same materializer as App State.
+    /// `mute_end_ms`: `None` = unmute, `Some(i64::MAX)` = indefinite, `Some(ms)` = deadline.
+    pub fn record_mute_chat(
+        &self,
+        chat: &Jid,
+        mute_end_ms: Option<i64>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::MuteUpdate;
+
+        let muted = mute_end_ms.is_some();
+        let mute_end_timestamp = Some(match mute_end_ms {
+            None => 0,
+            Some(i64::MAX) => -1,
+            Some(ms) => ms,
+        });
+        let update = MuteUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("mute timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::MuteAction = Default::default();
+                action.muted = Some(muted);
+                action.mute_end_timestamp = mute_end_timestamp;
+                action
+            }))
+            .from_full_sync(false)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::MuteUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat archive/unarchive through the same materializer as App State.
+    pub fn record_archive_chat(
+        &self,
+        chat: &Jid,
+        archived: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::ArchiveUpdate;
+
+        let update = ArchiveUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("archive timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::ArchiveChatAction = Default::default();
+                action.archived = Some(archived);
+                action
+            }))
+            .from_full_sync(false)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::ArchiveUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested mark-chat-unread/read through the same materializer as App State.
+    pub fn record_mark_chat_read(
+        &self,
+        chat: &Jid,
+        read: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::MarkChatAsReadUpdate;
+
+        let update = MarkChatAsReadUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("read timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::MarkChatAsReadAction = Default::default();
+                action.read = Some(read);
+                action
+            }))
+            .from_full_sync(false)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::MarkChatAsReadUpdate(
+                update,
+            ))))
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 

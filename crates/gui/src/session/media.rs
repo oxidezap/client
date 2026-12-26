@@ -123,6 +123,7 @@ pub trait MediaCache: Send + Sync {
 impl super::Session {
     /// The native directory outlives the IPC connection. A retained-history
     /// view can still hydrate its account-qualified keys after that link ends.
+    #[allow(dead_code)]
     pub(crate) fn retained_media_cache() -> Option<Arc<dyn MediaCache>> {
         imp::retained_cache()
     }
@@ -133,6 +134,7 @@ mod imp {
     use super::{Arc, Directory, MediaCache};
     use std::sync::OnceLock;
 
+    #[allow(dead_code)]
     pub(super) fn retained_cache() -> Option<Arc<dyn MediaCache>> {
         static CACHE: OnceLock<Arc<dyn MediaCache>> = OnceLock::new();
         Some(Arc::clone(CACHE.get_or_init(|| Arc::new(Directory))))
@@ -143,6 +145,7 @@ mod imp {
 mod imp {
     use super::{Arc, MediaCache};
 
+    #[allow(dead_code)]
     pub(super) fn retained_cache() -> Option<Arc<dyn MediaCache>> {
         None
     }

@@ -156,6 +156,100 @@ pub enum Action {
         request: oxidezap_wire::request::ClientRequest,
         answer_to: Outbox,
     },
+    /// Discover WhatsApp channels from directory or search.
+    DiscoverChannels {
+        id: RequestId,
+        request: oxidezap_ipc::DiscoverChannels,
+        answer_to: Outbox,
+    },
+    /// Look up a channel by invite code or URL.
+    GetChannelByInvite {
+        id: RequestId,
+        invite_code: String,
+        answer_to: Outbox,
+    },
+    /// Create a new WhatsApp channel.
+    CreateChannel {
+        id: RequestId,
+        request: oxidezap_ipc::CreateChannel,
+        answer_to: Outbox,
+    },
+    /// Delete an owned WhatsApp channel.
+    DeleteChannel {
+        jid: String,
+    },
+    /// Follow a WhatsApp channel.
+    JoinChannel {
+        jid: String,
+    },
+    /// Unfollow a WhatsApp channel.
+    LeaveChannel {
+        jid: String,
+    },
+    /// Mute or unmute a WhatsApp channel.
+    SetChannelMute {
+        jid: String,
+        muted: bool,
+    },
+    /// Load recent or older posts in a WhatsApp channel.
+    LoadChannelMessages {
+        id: RequestId,
+        request: oxidezap_ipc::LoadChannelMessages,
+        answer_to: Outbox,
+    },
+    /// Pin or unpin a chat via WhatsApp App State.
+    PinChat {
+        jid: String,
+        pin: bool,
+    },
+    /// Mute or unmute a chat via WhatsApp App State.
+    MuteChat {
+        jid: String,
+        duration_secs: Option<u64>,
+    },
+    /// Archive or unarchive a chat via WhatsApp App State.
+    ArchiveChat {
+        jid: String,
+        archive: bool,
+    },
+    /// Mark a chat unread via WhatsApp App State.
+    MarkUnread {
+        jid: String,
+    },
+    /// Pin a message inside a chat.
+    PinMessage(oxidezap_ipc::PinMessageRequest),
+    /// Unpin a message inside a chat.
+    UnpinMessage(oxidezap_ipc::UnpinMessageRequest),
+    /// Star or unstar a message.
+    StarMessage(oxidezap_ipc::StarMessageRequest),
+    /// Load active pinned messages for a chat from the local store.
+    LoadPinnedMessages {
+        id: RequestId,
+        chat_jid: String,
+        answer_to: Outbox,
+    },
+    /// Load starred messages globally or for a chat from the local store.
+    LoadStarredMessages {
+        id: RequestId,
+        request: oxidezap_ipc::LoadStarredRequest,
+        answer_to: Outbox,
+    },
+    /// Load shared media, docs, or links for a chat from the local store.
+    LoadSharedMedia {
+        id: RequestId,
+        request: oxidezap_ipc::LoadSharedMediaRequest,
+        answer_to: Outbox,
+    },
+    /// Load detailed metadata for a chat or group (falls back to local store offline).
+    LoadChatInfo {
+        id: RequestId,
+        chat_jid: String,
+        answer_to: Outbox,
+    },
+    /// Exit a group chat.
+    LeaveGroup {
+        chat_jid: String,
+    },
 }
 
 /// What a session's teardown leaves the account in.
@@ -291,6 +385,10 @@ impl Action {
                     | Self::RefreshAvatars
                     | Self::Download { .. }
                     | Self::GroupMembers { .. }
+                    | Self::LoadPinnedMessages { .. }
+                    | Self::LoadStarredMessages { .. }
+                    | Self::LoadSharedMedia { .. }
+                    | Self::LoadChatInfo { .. }
             ),
         }
     }
@@ -361,8 +459,14 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::ManageGroupJoinRequest { .. }
         | R::ListChannels
         | R::GetChannelInfo { .. }
+        | R::DiscoverChannels { .. }
+        | R::GetChannelByInvite { .. }
         | R::JoinChannel { .. }
         | R::LeaveChannel { .. }
+        | R::CreateChannel { .. }
+        | R::DeleteChannel { .. }
+        | R::SetChannelMute { .. }
+        | R::LoadChannelMessages { .. }
         | R::GetProfile { .. }
         | R::GetBusinessProfile { .. }
         | R::SetProfileAbout { .. }

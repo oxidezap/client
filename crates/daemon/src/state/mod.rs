@@ -378,6 +378,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
             last_message: Some(MessagePreview {
                 id: Some(format!("{jid}-newest")),
                 text: "t".into(),
@@ -1005,5 +1011,59 @@ mod tests {
         hub.refresh_tray();
         assert_eq!(tray.borrow_and_update().unread, 7);
         assert_eq!(hub.chat(&summary.jid).unwrap().unread, 7);
+    }
+
+    #[test]
+    fn favorites_labels_and_app_state_events_update_snapshot_and_clear_on_forget() {
+        let hub = StateHub::new();
+        hub.apply(stored(chat("a@s.whatsapp.net", 0, 10)));
+        hub.apply(stored(chat("b@s.whatsapp.net", 0, 20)));
+
+        let label = oxidezap_core::ChatLabel {
+            id: "lbl-1".into(),
+            name: "VIP".into(),
+            color: 3,
+            predefined_id: None,
+        };
+        hub.apply(Change::live(DaemonEvent::LabelsUpdated {
+            labels: vec![label.clone()],
+        }));
+        hub.apply(Change::live(DaemonEvent::FavoritesUpdated {
+            jids: vec!["a@s.whatsapp.net".into()],
+        }));
+        hub.apply(Change::live(DaemonEvent::ChatLabelsChanged {
+            chat_jid: "a@s.whatsapp.net".into(),
+            label_ids: vec!["lbl-1".into()],
+        }));
+        hub.apply(Change::live(DaemonEvent::PinnedMessagesUpdated {
+            chat_jid: "a@s.whatsapp.net".into(),
+            pins: Vec::new(),
+        }));
+        hub.apply(Change::live(DaemonEvent::MessageStarred {
+            chat_jid: "a@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+            starred: true,
+        }));
+
+        let snap = hub.snapshot();
+        assert_eq!(snap.favorites, vec!["a@s.whatsapp.net"]);
+        assert_eq!(snap.labels, vec![label]);
+        let a = hub.chat("a@s.whatsapp.net").unwrap();
+        let b = hub.chat("b@s.whatsapp.net").unwrap();
+        assert!(a.is_favorite);
+        assert!(!b.is_favorite);
+        assert_eq!(a.label_ids, vec!["lbl-1"]);
+
+        // Removing from favorites clears ChatSummary::is_favorite.
+        hub.apply(Change::live(DaemonEvent::FavoritesUpdated {
+            jids: vec!["b@s.whatsapp.net".into()],
+        }));
+        assert!(!hub.chat("a@s.whatsapp.net").unwrap().is_favorite);
+        assert!(hub.chat("b@s.whatsapp.net").unwrap().is_favorite);
+
+        hub.forget_account();
+        let wiped = hub.snapshot();
+        assert!(wiped.favorites.is_empty());
+        assert!(wiped.labels.is_empty());
     }
 }

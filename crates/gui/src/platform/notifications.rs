@@ -49,7 +49,7 @@ pub fn show_notification_with_avatar(
 /// The browser hands a click to a JS callback, not to GPUI's response path,
 /// so the callback queues the tag and the application's pump task awaits it
 /// here, then opens the conversation through the ordinary
-/// [`crate::app::WhatsAppApp::open_system_notification`] path. Away from the
+/// [`crate::state::WhatsAppApp::open_system_notification`] path. Away from the
 /// web there is no such queue — clicks arrive through GPUI already — so this
 /// never resolves and the pump task parks forever.
 pub async fn next_notification_activation() -> String {

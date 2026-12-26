@@ -127,7 +127,7 @@ impl MessageKind {
         "image", "video", "ptv", "audio", "ptt", "sticker", "document",
     ];
 
-    pub(crate) fn from_db(label: String) -> Self {
+    pub fn from_db(label: String) -> Self {
         match label.as_str() {
             "text" => Self::Text,
             "image" => Self::Image,
@@ -271,6 +271,16 @@ pub struct ChatEntry {
     /// Original database value retained so an older client can CAS-replace an
     /// unrecognized future role after fetching a fresh authoritative overview.
     pub group_hierarchy_json: Option<String>,
+    /// Channel metadata for `@newsletter` chats, when known.
+    pub channel_info: Option<oxidezap_core::ChannelInfo>,
+    /// Whether this peer has a saved address-book contact (`full_name` or `first_name`).
+    pub is_saved_contact: bool,
+    /// Whether this conversation is in WhatsApp Favorites (App State).
+    pub is_favorite: bool,
+    /// Synced WhatsApp App State label IDs assigned to this conversation.
+    pub label_ids: Vec<String>,
+    /// Active pinned messages in this conversation, newest pin first.
+    pub pinned_messages: Vec<oxidezap_core::PinnedMessage>,
 }
 
 /// Which chats to include in a chat-list page.
@@ -357,6 +367,77 @@ pub struct StoredMessage {
     /// replaced was wrong for roughly three of every four such pairs, in a
     /// fixed direction.
     pub seq: i64,
+    /// Monotonic server id for posts in `@newsletter` channels.
+    pub channel_server_id: Option<u64>,
+    /// View count for channel posts when provided by the server.
+    pub views_count: Option<u64>,
+    /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
+    pub pinned_until_ms: Option<i64>,
+}
+
+/// Filter tab for `ChatStore::shared_media`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedMediaFilter {
+    Media,
+    Docs,
+    Links,
+}
+
+impl From<oxidezap_core::SharedMediaTab> for SharedMediaFilter {
+    fn from(tab: oxidezap_core::SharedMediaTab) -> Self {
+        match tab {
+            oxidezap_core::SharedMediaTab::Media => Self::Media,
+            oxidezap_core::SharedMediaTab::Docs => Self::Docs,
+            oxidezap_core::SharedMediaTab::Links => Self::Links,
+        }
+    }
+}
+
+/// Local in-chat pin/unpin write payload for [`ChatStore::record_pin_in_chat`].
+#[derive(Debug, Clone)]
+pub struct PinInChatWrite {
+    pub chat: Jid,
+    pub target_msg_id: String,
+    pub pin_msg_id: String,
+    pub sender: String,
+    pub pinned: bool,
+    pub duration_secs: Option<u32>,
+    pub timestamp: DateTime<Utc>,
+}
+
+/// Synced App State label entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelEntry {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    pub predefined_id: Option<i32>,
+}
+
+impl From<LabelEntry> for oxidezap_core::ChatLabel {
+    fn from(entry: LabelEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            color: entry.color,
+            predefined_id: entry.predefined_id,
+        }
+    }
+}
+
+/// A channel (newsletter) post ready to persist in `messages` + `channel_post_meta`.
+#[derive(Debug, Clone)]
+pub struct StoredChannelPost {
+    pub message_id: String,
+    pub server_id: u64,
+    pub timestamp_ms: i64,
+    pub is_from_me: bool,
+    pub kind: String,
+    pub text: Option<String>,
+    pub proto: Option<Box<wa::Message>>,
+    pub views_count: Option<u64>,
+    pub revoked: bool,
+    pub edited_at_ms: Option<i64>,
 }
 
 /// Whole seconds as whole milliseconds, inside the range a `DateTime` can

@@ -1,0 +1,694 @@
+//! Connected workspace shell: `SplitShell`, `NavRailLayer`, `OfflineBanner`, and `TransitionTracker` transitions.
+
+use gpui::{
+    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _,
+};
+use gpui_component::ActiveTheme as _;
+use gpui_component::checkbox::Checkbox;
+use gpui_component::input::Input;
+use gpui_component::{Disableable as _, Icon, IconName};
+use oxidezap_core::{CallState, Chat};
+
+use super::chat_header::render_chat_header;
+use super::chat_list::{ChatListProps, render_chat_list};
+use super::composer::InputAreaView;
+use super::conversation_search::render_conversation_search;
+use super::overlays::{render_forward_pick, render_offline_strip, render_selection_bar};
+use super::plugin_ui::{self, PluginContext};
+use super::status::{
+    StatusListProps, StatusSelection, StatusViewProps, render_status_list, render_status_view,
+};
+use super::timeline::render_message_list;
+use super::viewer::{ViewerProps, render_media_viewer};
+use crate::state::{
+    Destination, KeyboardSurfaces, MessageListCache, OfflineRecovery, StatusPost, WhatsAppApp,
+};
+use crate::theme::Metrics;
+use crate::ui::{
+    ActionButton, BannerStrip, CenteredStage, EmptyState, NavRailItem, NavRailLayer, ProductIcon,
+    ResponsiveLayout, SpacingScale, SplitShell, SurfaceRole, TransitionKind, parts,
+};
+
+pub fn render_connected_view(
+    app: &mut WhatsAppApp,
+    calls: &CallState,
+    window: &mut Window,
+    cx: &mut Context<WhatsAppApp>,
+) -> impl IntoElement + use<> {
+    app.ensure_file_drop(cx);
+    app.ensure_input_area(window, cx);
+    app.ensure_chat_search_input(window, cx);
+    app.sync_plugin_fields(window, cx);
+
+    let layout = app.responsive_layout(window, cx);
+    let metrics = *layout.metrics();
+    let entity = cx.entity().clone();
+    let plugin_ctx = PluginContext {
+        entity: entity.clone(),
+        metrics,
+    };
+    let plugin_actions = plugin_ui::slot(
+        app.plugins(cx),
+        oxidezap_core::PluginSlot::ChatHeader,
+        app,
+        &plugin_ctx,
+        cx,
+    );
+    let plugin_composer = plugin_ui::composer(app, &plugin_ctx, cx);
+    let selected_jid = app.selected_destination_jid();
+    app.sync_selection_chat(selected_jid.as_deref(), cx);
+
+    let chat_list_scroll = app.chat_list_scroll().clone();
+    let chat_list_focus = app.chat_list_focus().clone();
+    let chat_search_input = app.chat_search_input(cx).cloned();
+    let message_list = app.message_list().clone();
+    let input_area = app.input_area_view();
+
+    if let Some(input_view) = input_area
+        .as_ref()
+        .and_then(|view| view.clone().downcast::<InputAreaView>().ok())
+    {
+        input_view.update(cx, |view, cx| {
+            view.set_layout(layout.input_area_height(), layout.min_touch_target(), cx);
+        });
+    }
+
+    let visible = (app.destination().has_conversations()
+        && layout.show_chat_area()
+        && !app.paste_preview_showing()
+        && app.forward_pick().is_none()
+        && app.media_viewer(cx).is_none())
+    .then(|| selected_jid.clone())
+    .flatten();
+    app.note_visible_conversation(visible, window, cx);
+    app.prune_departed_chats(cx);
+
+    let viewer_focus = app.viewer_focus(cx).clone();
+    let media = app.media_cache();
+
+    let chat_list_cache = app.get_chat_list_cache(cx);
+    let list_selected_jid = app.chat_list_selection_jid(&chat_list_cache);
+    let list_props = ChatListProps {
+        cache: chat_list_cache,
+        destination: app.destination(),
+        loading: app.chat_list_loading(cx),
+        selected_jid: list_selected_jid,
+        filter: app.chat_filter(),
+        unread_count: app.unread_chat_count(),
+        is_searching: app.is_searching(cx),
+        search_input: chat_search_input.as_ref(),
+        account: app.account_summary(),
+        media: media.clone(),
+    };
+
+    if app.destination().has_conversations() && (app.chat_list_is_empty(cx) || app.is_searching(cx))
+    {
+        app.want_more_chats(cx);
+    }
+
+    let open_chat = selected_jid.clone().filter(|jid| app.has_chat(jid));
+    let typing = open_chat.as_ref().and_then(|jid| app.typing_in(jid));
+    let availability = open_chat
+        .as_ref()
+        .and_then(|jid| app.availability_of(jid))
+        .cloned();
+    let message_cache = open_chat
+        .as_ref()
+        .map(|jid| app.get_message_list_cache(jid, typing.clone(), layout, cx));
+
+    let banner = calls
+        .active()
+        .filter(|call| open_chat.as_deref().is_none_or(|jid| jid != call.peer_jid))
+        .map(|call| (call.peer_name.clone(), call.elapsed_label()));
+
+    let search_bar = app.conversation_search(cx).map(|search| {
+        render_conversation_search(
+            search,
+            app.conversation_search_input(cx),
+            entity.clone(),
+            metrics,
+            cx,
+        )
+        .into_any_element()
+    });
+
+    let viewer = app.media_viewer(cx).and_then(|viewer| {
+        let message = app.media_viewer_message(cx)?.clone();
+        let media = message.media.as_ref()?;
+        let image = (!media.data.is_empty() && !media.data_is_preview)
+            .then(|| app.get_decoded_image(&message.id, media, cx))
+            .flatten();
+        let frame = app.video_current_frame(&message.id);
+        let author = if message.is_from_me {
+            SharedString::from(crate::tr!(You))
+        } else {
+            SharedString::from(app.author_label(open_chat.as_deref(), &message))
+        };
+        let is_loading = app.awaiting_cached_media(&viewer.jid, &message);
+        Some(
+            render_media_viewer(
+                viewer,
+                ViewerProps {
+                    message,
+                    image,
+                    frame,
+                    is_loading,
+                    author,
+                },
+                entity.clone(),
+                &viewer_focus,
+                metrics,
+                cx,
+            )
+            .into_any_element(),
+        )
+    });
+
+    let destination = app.destination();
+    if destination == Destination::Status {
+        app.ensure_status_page(cx);
+        app.reconcile_status_pane(cx);
+    }
+    let status_feed = (destination == Destination::Status).then(|| app.status_feed());
+    let status_view = status_feed.as_ref().and_then(|feed| {
+        if app.status_post().is_some() {
+            return None;
+        }
+        let selected = app.status_pane().author()?;
+        let author = feed.author(selected)?;
+        let at = app.status_pane().index_in(author.count());
+        let message = feed.updates_of(author).nth(at)?.clone();
+        let image = message
+            .media
+            .as_ref()
+            .filter(|media| !media.data.is_empty())
+            .and_then(|media| app.get_decoded_image(&message.id, media, cx));
+        let frame = app.video_current_frame(&message.id);
+        let is_loading_update = image.is_none()
+            && frame.is_none()
+            && (app.is_downloading(&message.id)
+                || app
+                    .video_player_state(&message.id)
+                    .is_some_and(|state| state.is_loading()));
+        let reply_input = app.status_reply_input(&author.jid, &author.name, &message, window, cx);
+        let video_progress = message
+            .media
+            .as_ref()
+            .filter(|media| media.media_type == oxidezap_core::MediaType::Video)
+            .map(|_| app.video_progress(&message.id));
+        Some(StatusViewProps {
+            playback_revision: app.status_pane().playback_revision(),
+            video_progress,
+            reply_input,
+            can_reply: app.can_send(),
+            author_jid: author.jid.clone(),
+            author_name: author.name.clone().into(),
+            message,
+            image,
+            frame,
+            index: at,
+            count: author.count(),
+            is_loading: is_loading_update,
+        })
+    });
+    app.note_media_surface(cx);
+    let status_list = status_feed.map(|feed| StatusListProps {
+        feed,
+        can_load_more: app.status_can_load_more(cx),
+        selected: StatusSelection::of(app.status_pane().author()),
+        scroll: app.status_list_scroll().clone(),
+    });
+    let unseen_status = app.status_unseen();
+    let unread_chats = app.unread_chat_count();
+    let unread_channels = app.unread_destination_count(Destination::Channels);
+    let unread_communities = app.unread_destination_count(Destination::Communities);
+    let offline_recovery = app.offline_recovery();
+    let is_offline = offline_recovery.is_some();
+    let is_own_number = open_chat
+        .as_deref()
+        .is_some_and(|jid| app.is_own_number(jid));
+    let can_send = app.can_send();
+
+    app.note_keyboard_surfaces(KeyboardSurfaces {
+        chat_list: destination.has_conversations() && layout.show_sidebar(),
+        composer: destination.has_conversations()
+            && layout.show_chat_area()
+            && open_chat.is_some()
+            && !is_offline
+            && selected_jid
+                .as_deref()
+                .and_then(|jid| app.selection_in(jid))
+                .is_none(),
+        viewer: viewer.is_some(),
+        paste_preview: false,
+        forward_picker: app.forward_pick().is_some(),
+        forward_selection: layout.show_chat_area()
+            && selected_jid
+                .as_deref()
+                .and_then(|jid| app.selection_in(jid))
+                .is_some(),
+        message_edit: false,
+        message_delete: false,
+        call_card: false,
+    });
+
+    let (dest_seq, dest_dir) = app.destination_transition();
+    let (panel_seq, panel_dir) = app.panel_transition();
+    let (chat_seq, _chat_dir) = app.chat_transition();
+
+    let rail = NavRailLayer::new(layout).items(Destination::ALL.into_iter().map(|dest| {
+        let badge = match dest {
+            Destination::Chats => unread_chats,
+            Destination::Status => unseen_status,
+            Destination::Channels => unread_channels,
+            Destination::Communities => unread_communities,
+        };
+        let icon = match dest {
+            Destination::Chats => Icon::new(ProductIcon::MessageSquare),
+            Destination::Status => Icon::new(ProductIcon::CircleDashed),
+            Destination::Channels => Icon::new(ProductIcon::Channels),
+            Destination::Communities => Icon::new(ProductIcon::Users),
+        };
+        let entity = entity.clone();
+        NavRailItem::new(dest.id(), dest.label(), icon)
+            .selected(dest == destination)
+            .badge(badge)
+            .on_click(move |window, cx| {
+                entity.update(cx, |app, cx| app.set_destination(dest, window, cx));
+            })
+    }));
+
+    let sidebar_el = match status_list {
+        Some(props) => render_status_list(props, entity.clone(), layout, cx).into_any_element(),
+        None => render_chat_list(
+            list_props,
+            &chat_list_scroll,
+            &chat_list_focus,
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element(),
+    };
+
+    let forward_pick = app
+        .forward_pick()
+        .is_some()
+        .then(|| render_forward_pick(app, entity.clone(), metrics, cx).into_any_element());
+    let selected_chat = open_chat.as_deref().and_then(|jid| app.chat_named(jid));
+    let members = open_chat.as_deref().and_then(|jid| app.group_members(jid));
+
+    let stage_el = if let Some(forward_pick) = forward_pick {
+        forward_pick
+    } else if destination == Destination::Status {
+        if app.status_post().is_some() {
+            render_status_post(app, entity.clone(), metrics, cx).into_any_element()
+        } else {
+            render_status_view(status_view, entity.clone(), layout, cx).into_any_element()
+        }
+    } else {
+        render_chat_area(
+            ChatAreaProps {
+                selected_chat,
+                message_cache,
+                banner,
+                typing: typing.as_ref(),
+                availability: availability.as_ref(),
+                members,
+                search_bar,
+                input_area,
+                can_send,
+                offline_recovery,
+                is_own_number,
+                plugin_actions,
+                plugin_composer,
+                selection_bar: selected_jid
+                    .as_deref()
+                    .and_then(|jid| app.selection_in(jid))
+                    .map(|selected| {
+                        render_selection_bar(
+                            selected.len(),
+                            entity.clone(),
+                            app.forward_selection_focus(),
+                            metrics,
+                            cx,
+                        )
+                    }),
+                media,
+            },
+            &message_list,
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
+    };
+
+    let shell_anim_id = SharedString::from(format!("shell-page-{dest_seq}-{panel_seq}"));
+    let stage_anim_id = SharedString::from(format!("shell-detail-{chat_seq}"));
+
+    let shell = SplitShell::new(layout)
+        .sidebar_border(false)
+        .transition(
+            shell_anim_id,
+            TransitionKind::Page {
+                direction: if layout.is_mobile() {
+                    panel_dir
+                } else {
+                    dest_dir
+                },
+            },
+        )
+        .stage_transition(
+            stage_anim_id,
+            TransitionKind::Detail {
+                from_trailing: true,
+            },
+        )
+        .rail(rail)
+        .sidebar(sidebar_el)
+        .stage(stage_el);
+
+    div().relative().size_full().child(shell).children(viewer)
+}
+
+fn render_status_post(
+    app: &WhatsAppApp,
+    entity: Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let post = app.status_post().expect("status composer is open");
+    let editable = app.can_send() && !post.pending;
+    let search = post.search.read(cx).value();
+    let selected = app
+        .status_recipients("")
+        .filter(|(jid, _)| post.recipients.contains(*jid));
+    let matches = app
+        .status_recipients(&search)
+        .filter(|(jid, _)| !post.recipients.contains(*jid))
+        .take(50);
+    let recipients = selected
+        .chain(matches)
+        .map(|(jid, name)| {
+            let entity = entity.clone();
+            let jid = jid.to_owned();
+            Checkbox::new(SharedString::from(format!("status-recipient-{jid}")))
+                .label(name.to_owned())
+                .checked(post.recipients.contains(&jid))
+                .disabled(!editable)
+                .on_click(move |selected, _, cx| {
+                    entity.update(cx, |app, cx| app.set_status_recipient(&jid, *selected, cx));
+                })
+        })
+        .collect::<Vec<_>>();
+    let no_matches = recipients.is_empty();
+    let cancel = entity.clone();
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(Pixels::ZERO)
+        .min_h(Pixels::ZERO)
+        .bg(cx.theme().background)
+        .p(metrics.space_xl())
+        .gap(metrics.space_lg())
+        .child(
+            div()
+                .text_size(metrics.text_title())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(crate::tr!(AddStatus)),
+        )
+        .child(render_status_media(post, entity.clone(), editable, metrics))
+        .child(Input::new(&post.text).w_full().disabled(!editable))
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(crate::tr!(ChooseStatusAudience)),
+        )
+        .child(Input::new(&post.search).w_full().disabled(!editable))
+        .child(
+            div()
+                .id("status-audience")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(Pixels::ZERO)
+                .gap(metrics.space_sm())
+                .overflow_y_scroll()
+                .when(no_matches, |el| {
+                    el.child(crate::tr!(NoStatusRecipientsFound))
+                })
+                .children(recipients),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(metrics.space_md())
+                .child(
+                    ActionButton::new("status-post-cancel")
+                        .ghost()
+                        .label(crate::tr!(Cancel))
+                        .disabled(post.pending)
+                        .on_click(move |_, _, cx| {
+                            cancel.update(cx, |app, cx| app.cancel_status_post(cx));
+                        }),
+                )
+                .child(
+                    ActionButton::new("status-post-confirm")
+                        .primary()
+                        .label(if post.pending {
+                            crate::tr!(StatusPosting)
+                        } else {
+                            crate::tr!(PostStatus)
+                        })
+                        .disabled(
+                            !editable
+                                || (post.media.is_none()
+                                    && post.text.read(cx).value().trim().is_empty()),
+                        )
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |app, cx| app.publish_status(cx));
+                        }),
+                ),
+        )
+}
+
+fn render_status_media(
+    post: &StatusPost,
+    entity: Entity<WhatsAppApp>,
+    editable: bool,
+    metrics: Metrics,
+) -> impl IntoElement + use<> {
+    let remove = entity.clone();
+    let Some(media) = &post.media else {
+        return ActionButton::new("status-media-add")
+            .ghost()
+            .label(crate::tr!(AddPhotoOrVideo))
+            .disabled(!editable)
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |app, cx| app.choose_status_media(cx));
+            })
+            .into_any_element();
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(metrics.space_md())
+        .children(media.preview.clone().map(|image| {
+            use gpui::StyledImage as _;
+            gpui::img(image)
+                .h(metrics.icon_button() * 3.0)
+                .object_fit(gpui::ObjectFit::Contain)
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(Pixels::ZERO)
+                .child(media.file.file_name.clone()),
+        )
+        .child(
+            ActionButton::new("status-media-remove")
+                .ghost()
+                .label(crate::tr!(RemoveStatusMedia))
+                .disabled(!editable)
+                .on_click(move |_, _, cx| {
+                    remove.update(cx, |app, cx| app.clear_status_media(cx));
+                }),
+        )
+        .into_any_element()
+}
+
+struct ChatAreaProps<'a> {
+    selected_chat: Option<&'a Chat>,
+    message_cache: Option<MessageListCache>,
+    banner: Option<(String, String)>,
+    typing: Option<&'a oxidezap_core::TypingSummary>,
+    availability: Option<&'a oxidezap_core::Availability>,
+    members: Option<&'a oxidezap_core::GroupRoster>,
+    search_bar: Option<AnyElement>,
+    input_area: Option<gpui::AnyView>,
+    can_send: bool,
+    offline_recovery: Option<OfflineRecovery>,
+    is_own_number: bool,
+    plugin_actions: Vec<AnyElement>,
+    plugin_composer: Option<AnyElement>,
+    selection_bar: Option<AnyElement>,
+    media: Option<std::sync::Arc<dyn crate::session::MediaCache>>,
+}
+
+fn render_chat_area(
+    props: ChatAreaProps<'_>,
+    message_list: &gpui::ListState,
+    entity: Entity<WhatsAppApp>,
+    layout: ResponsiveLayout,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let ChatAreaProps {
+        selected_chat,
+        message_cache,
+        banner,
+        typing,
+        availability,
+        members,
+        search_bar,
+        input_area,
+        can_send,
+        offline_recovery,
+        is_own_number,
+        plugin_actions,
+        plugin_composer,
+        selection_bar,
+        media,
+    } = props;
+    let metrics = *layout.metrics();
+    let base = if layout.is_mobile() {
+        div().w_full()
+    } else {
+        div().flex_1().min_w(Pixels::ZERO)
+    };
+
+    base.flex()
+        .flex_col()
+        .h_full()
+        .bg(cx.theme().background)
+        .map(|el| match selected_chat {
+            None => el.child(
+                CenteredStage::new(metrics)
+                    .id("empty-conversation")
+                    .surface(SurfaceRole::Background)
+                    .padding(SpacingScale::Xxxl)
+                    .gap(SpacingScale::Xxxl)
+                    .child(
+                        EmptyState::new(crate::tr!(PickAConversation))
+                            .icon(ProductIcon::MessageSquare)
+                            .description(crate::tr!(
+                                ChooseAChatOnTheLeftOrSearchForOneByNameOrMessage
+                            ))
+                            .shortcut(
+                                if cfg!(target_os = "macos") {
+                                    "⌘K"
+                                } else {
+                                    "Ctrl K"
+                                },
+                                crate::tr!(Search),
+                            )
+                            .shortcut("↑ ↓", crate::tr!(MoveBetweenChats)),
+                    ),
+            ),
+            Some(chat) => {
+                let is_group = chat.is_group;
+                el.child(render_chat_header(
+                    chat,
+                    typing,
+                    availability,
+                    members,
+                    is_own_number,
+                    can_send,
+                    entity.clone(),
+                    plugin_actions,
+                    layout,
+                    media,
+                    cx,
+                ))
+                .children(search_bar)
+                .children(banner.map(|(name, elapsed)| {
+                    render_return_banner(name, elapsed, entity.clone(), metrics, cx)
+                }))
+                .children(message_cache.map(|cache| {
+                    render_message_list(
+                        cache,
+                        message_list,
+                        entity.clone(),
+                        SharedString::from(chat.jid.clone()),
+                        is_group,
+                        is_own_number,
+                        layout,
+                        cx,
+                    )
+                }))
+                .map(|el| {
+                    if let Some(bar) = selection_bar {
+                        el.child(bar)
+                    } else if let Some(recovery) = offline_recovery {
+                        el.child(render_offline_strip(entity.clone(), recovery, metrics, cx))
+                    } else {
+                        el.children(plugin_composer).children(input_area)
+                    }
+                })
+                .on_drop({
+                    let entity = entity.clone();
+                    move |paths: &gpui::ExternalPaths, _window, cx| {
+                        entity.update(cx, |app, cx| {
+                            app.drop_paths(paths.paths().to_vec(), cx);
+                        });
+                    }
+                })
+            }
+        })
+}
+
+fn render_return_banner(
+    name: String,
+    elapsed: String,
+    entity: Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    BannerStrip::new(metrics)
+        .tone(SurfaceRole::Secondary)
+        .bordered(true)
+        .leading(
+            Icon::new(ProductIcon::Phone)
+                .size(metrics.icon_small())
+                .text_color(cx.theme().primary),
+        )
+        .child(
+            parts::one_line()
+                .flex_1()
+                .min_w(Pixels::ZERO)
+                .text_size(metrics.text_small())
+                .text_color(cx.theme().foreground)
+                .child(crate::tr!(on_call_with, name)),
+        )
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(metrics.text_meta())
+                .text_color(cx.theme().primary)
+                .child(elapsed),
+        )
+        .trailing(
+            ActionButton::new("return-to-call")
+                .ghost()
+                .icon(IconName::ArrowRight)
+                .label(crate::tr!(ReturnToCall))
+                .on_click(move |_, _window, cx| {
+                    entity.update(cx, |app, cx| app.return_to_call(cx));
+                }),
+        )
+}

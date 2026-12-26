@@ -4,7 +4,7 @@
 //! `Theme` and does not persist a custom one, so a product that wants its own
 //! scale has to own the snapshot and pass it to its components. [`Metrics`] is
 //! that snapshot: it is threaded through render code on
-//! [`crate::responsive::ResponsiveLayout`], next to the viewport facts, so a
+//! `crate::ui::responsive::ResponsiveLayout`, next to the viewport facts, so a
 //! component receives one value and reads both.
 //!
 //! Every dimension resolves from `rem`, never from a literal. The numbers in
@@ -537,6 +537,15 @@ tokens! {
     /// A sticker's square canvas, independent of encoded or declared size.
     /// Retains the existing 300px nominal media size at the reference rem.
     sticker_size = scaled(300.0);
+
+    // ---- motion -------------------------------------------------------
+
+    /// Page-level directional slide displacement, scaled with base font only.
+    #[allow(dead_code, reason = "consumed by crate::ui::motion once wired in main.rs")]
+    motion_page_offset = scaled(12.0);
+    /// Detail/pane directional slide displacement, scaled with base font only.
+    #[allow(dead_code, reason = "consumed by crate::ui::motion once wired in main.rs")]
+    motion_detail_offset = scaled(14.0);
 
     // ---- other --------------------------------------------------------
 

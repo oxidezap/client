@@ -7,6 +7,22 @@ use waproto::whatsapp as wa;
 
 use crate::types::MessageKind;
 
+/// Whether a pin-in-chat message pins or unpins its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PinOpKind {
+    Pin,
+    Unpin,
+}
+
+/// Payload extracted from a `pinInChatMessage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PinInChatOp {
+    pub(crate) target_msg_id: String,
+    pub(crate) pin_type: PinOpKind,
+    pub(crate) sender_ts_ms: Option<i64>,
+    pub(crate) duration_secs: Option<u32>,
+}
+
 /// What the writer should do with one inbound message.
 #[derive(Debug)]
 pub(crate) enum MessageOp {
@@ -17,6 +33,8 @@ pub(crate) enum MessageOp {
     },
     /// A reaction to another message. `emoji` empty means "remove my reaction".
     Reaction { target_id: String, emoji: String },
+    /// A pin or unpin of another message in this chat.
+    PinInChat(PinInChatOp),
     /// An edit of another message: replace its content in place.
     Edit {
         target_id: String,
@@ -281,7 +299,6 @@ pub(crate) fn is_control_carrier(base: &wa::Message) -> bool {
         || base.enc_comment_message.is_set()
         || base.enc_event_response_message.is_set()
         || base.keep_in_chat_message.is_set()
-        || base.pin_in_chat_message.is_set()
         || base.sticker_sync_rmr_message.is_set()
         || base.placeholder_message.is_set()
         || base.status_notification_message.is_set()
@@ -290,6 +307,36 @@ pub(crate) fn is_control_carrier(base: &wa::Message) -> bool {
 /// Classify one decrypted message into its materialization op.
 pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
     let base = normalized_message(msg);
+
+    if let Some(pin) = base.pin_in_chat_message.as_option() {
+        let target_msg_id = pin
+            .key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .filter(|id| !id.is_empty());
+        let pin_type = match pin.r#type {
+            Some(wa::message::pin_in_chat_message::Type::PIN_FOR_ALL) => Some(PinOpKind::Pin),
+            Some(wa::message::pin_in_chat_message::Type::UNPIN_FOR_ALL) => Some(PinOpKind::Unpin),
+            _ => None,
+        };
+        if let (Some(target_msg_id), Some(pin_type)) = (target_msg_id, pin_type) {
+            let duration_secs = message_layers(msg)
+                .filter_map(|layer| {
+                    layer
+                        .message_context_info
+                        .as_option()?
+                        .message_add_on_duration_in_secs
+                })
+                .last();
+            return MessageOp::PinInChat(PinInChatOp {
+                target_msg_id,
+                pin_type,
+                sender_ts_ms: pin.sender_timestamp_ms,
+                duration_secs,
+            });
+        }
+        return MessageOp::Ignore;
+    }
 
     if let Some(reaction) = base.reaction_message.as_option() {
         let Some(target_id) = reaction.key.as_option().and_then(|k| k.id.clone()) else {
@@ -414,6 +461,7 @@ fn has_any_content(base: &wa::Message) -> bool {
 pub fn is_control_only(msg: &wa::Message) -> bool {
     let base = normalized_message(msg);
     is_control_carrier(base)
+        || base.pin_in_chat_message.is_set()
         || base.message_history_bundle.is_set()
         || rendition_parent_key(msg).is_some()
 }
@@ -1256,6 +1304,55 @@ mod tests {
             });
             assert_eq!(message_kind(&msg), "unknown");
             assert!(matches!(classify(&msg), MessageOp::Ignore));
+        }
+    }
+
+    #[test]
+    fn classifies_pin_in_chat_and_keeps_it_control_only() {
+        use wa::message::pin_in_chat_message::Type as PinType;
+
+        let mut pin = wa::Message::default();
+        pin.pin_in_chat_message = MessageField::some({
+            let mut p = wa::message::PinInChatMessage::default();
+            p.key = key_for("TARGET-1");
+            p.r#type = Some(PinType::PIN_FOR_ALL);
+            p.sender_timestamp_ms = Some(1_700_000_000_500);
+            p
+        });
+        pin.message_context_info = MessageField::some({
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_add_on_duration_in_secs = Some(604_800);
+            ctx
+        });
+
+        assert!(is_control_only(&pin));
+        match classify(&pin) {
+            MessageOp::PinInChat(op) => {
+                assert_eq!(op.target_msg_id, "TARGET-1");
+                assert_eq!(op.pin_type, PinOpKind::Pin);
+                assert_eq!(op.sender_ts_ms, Some(1_700_000_000_500));
+                assert_eq!(op.duration_secs, Some(604_800));
+            }
+            other => panic!("expected PinInChat, got {other:?}"),
+        }
+
+        let mut unpin = wa::Message::default();
+        unpin.pin_in_chat_message = MessageField::some({
+            let mut p = wa::message::PinInChatMessage::default();
+            p.key = key_for("TARGET-1");
+            p.r#type = Some(PinType::UNPIN_FOR_ALL);
+            p.sender_timestamp_ms = Some(1_700_000_001_000);
+            p
+        });
+        assert!(is_control_only(&unpin));
+        match classify(&unpin) {
+            MessageOp::PinInChat(op) => {
+                assert_eq!(op.target_msg_id, "TARGET-1");
+                assert_eq!(op.pin_type, PinOpKind::Unpin);
+                assert_eq!(op.sender_ts_ms, Some(1_700_000_001_000));
+                assert_eq!(op.duration_secs, None);
+            }
+            other => panic!("expected PinInChat unpin, got {other:?}"),
         }
     }
 }

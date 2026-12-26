@@ -140,6 +140,10 @@ struct Inner {
     /// happen. Held whole rather than per plugin, because a set of some
     /// plugins is not a snapshot of the set.
     plugins: Vec<oxidezap_core::PluginSurface>,
+    /// Ordered list of favorite chat JIDs from WhatsApp App State.
+    favorites: Vec<String>,
+    /// Synced WhatsApp App State label catalog.
+    labels: Vec<oxidezap_core::ChatLabel>,
     /// Chats keyed by JID. A map, not a Vec: every update is a lookup by JID,
     /// and a Vec would make a rename or a receipt O(n) over every chat.
     chats: std::collections::HashMap<String, ChatEntry>,
@@ -203,6 +207,8 @@ impl StateStore {
                 calls: oxidezap_core::CallState::default(),
                 account: None,
                 plugins: Vec::new(),
+                favorites: Vec::new(),
+                labels: Vec::new(),
                 chats: std::collections::HashMap::new(),
                 inactive_chats: std::collections::HashSet::new(),
                 account_generation: 0,
@@ -238,6 +244,8 @@ impl StateStore {
             calls: inner.calls.clone(),
             account: inner.account.clone(),
             plugins: inner.plugins.clone(),
+            favorites: inner.favorites.clone(),
+            labels: inner.labels.clone(),
         }
     }
 
@@ -264,6 +272,8 @@ impl StateStore {
     pub(super) fn forget_account(&self) {
         let mut inner = self.lock();
         inner.chats.clear();
+        inner.favorites.clear();
+        inner.labels.clear();
         inner.attention = Attention::new(i64::MIN);
         inner.inactive_chats.clear();
         inner.account = None;
@@ -387,6 +397,23 @@ impl StateStore {
                         if updated.group_hierarchy.is_none() {
                             updated.group_hierarchy = entry.summary.group_hierarchy.clone();
                         }
+                        if !from_store {
+                            if !updated.is_saved_contact {
+                                updated.is_saved_contact = entry.summary.is_saved_contact;
+                            }
+                            if !updated.is_favorite {
+                                updated.is_favorite = entry.summary.is_favorite;
+                            }
+                            if updated.label_ids.is_empty() && !entry.summary.label_ids.is_empty() {
+                                updated.label_ids = entry.summary.label_ids.clone();
+                            }
+                            if updated.ephemeral_expiration.is_none() {
+                                updated.ephemeral_expiration = entry.summary.ephemeral_expiration;
+                            }
+                            if updated.channel_info.is_none() {
+                                updated.channel_info = entry.summary.channel_info.clone();
+                            }
+                        }
                         attention.remove(&entry.summary);
                         attention.add(&updated);
                         entry.summary = updated;
@@ -419,6 +446,24 @@ impl StateStore {
                 inner.account = Some(account.clone());
             }
             DaemonEvent::PluginsChanged { plugins } => inner.plugins = plugins.clone(),
+            DaemonEvent::PinnedMessagesUpdated { .. } | DaemonEvent::MessageStarred { .. } => {}
+            DaemonEvent::FavoritesUpdated { jids } => {
+                inner.favorites = jids.clone();
+                for entry in inner.chats.values_mut() {
+                    entry.summary.is_favorite = jids.iter().any(|j| j == &entry.summary.jid);
+                }
+            }
+            DaemonEvent::LabelsUpdated { labels } => {
+                inner.labels = labels.clone();
+            }
+            DaemonEvent::ChatLabelsChanged {
+                chat_jid,
+                label_ids,
+            } => {
+                if let Some(entry) = inner.chats.get_mut(chat_jid) {
+                    entry.summary.label_ids = label_ids.clone();
+                }
+            }
         }
 
         Some(Published {
@@ -772,6 +817,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
         }))
     }
 
@@ -784,6 +835,12 @@ mod tests {
             pinned_at_ms: Some(pinned_at_ms),
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 id: None,
                 text: "t".into(),
@@ -802,6 +859,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 id: None,
                 text: "t".into(),
@@ -829,6 +892,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: Some(hierarchy.clone()),
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
             })),
             None,
             || (),
@@ -852,6 +921,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: Some(explicit.clone()),
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
             })),
             None,
             || (),
@@ -1051,5 +1126,79 @@ mod tests {
             tray(true, 4).single_line(),
             "oxidezap (4) — 4 unread messages"
         );
+    }
+
+    #[test]
+    fn partial_live_chat_updates_preserve_durable_metadata_fields() {
+        let store = store();
+        let jid = "120363000000000002@newsletter";
+        let channel_info = oxidezap_core::ChannelInfo {
+            role: oxidezap_core::ChannelRole::Subscriber,
+            verified: true,
+            subscriber_count: 42,
+            description: Some("News".into()),
+            invite_code: Some("abc".into()),
+            picture_url: None,
+            following: true,
+            category: Some("Tech".into()),
+        };
+        store.apply_unless_stale(
+            Change::from_store(DaemonEvent::ChatUpdated(ChatSummary {
+                jid: jid.into(),
+                name: "Channel".into(),
+                unread: 0,
+                manually_unread: false,
+                last_message: None,
+                pinned_at_ms: None,
+                muted_until_ms: None,
+                group_hierarchy: None,
+                archived: false,
+                is_saved_contact: true,
+                is_favorite: true,
+                label_ids: vec!["lbl-1".into()],
+                ephemeral_expiration: Some(86_400),
+                channel_info: Some(channel_info.clone()),
+            })),
+            None,
+            || (),
+        );
+
+        // A live ChatUpdated (from MessageReceived) carries defaults for durable metadata.
+        store.apply_unless_stale(chat(jid, 1), None, || ());
+        let held = store.chat(jid).unwrap();
+        assert_eq!(held.unread, 1);
+        assert!(held.is_saved_contact);
+        assert!(held.is_favorite);
+        assert_eq!(held.label_ids, vec!["lbl-1"]);
+        assert_eq!(held.ephemeral_expiration, Some(86_400));
+        assert_eq!(held.channel_info, Some(channel_info));
+
+        // An authoritative store update clears those fields when removed.
+        store.apply_unless_stale(
+            Change::from_store(DaemonEvent::ChatUpdated(ChatSummary {
+                jid: jid.into(),
+                name: "Channel".into(),
+                unread: 1,
+                manually_unread: false,
+                last_message: None,
+                pinned_at_ms: None,
+                muted_until_ms: None,
+                group_hierarchy: None,
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
+            })),
+            None,
+            || (),
+        );
+        let cleared = store.chat(jid).unwrap();
+        assert!(!cleared.is_saved_contact);
+        assert!(!cleared.is_favorite);
+        assert!(cleared.label_ids.is_empty());
+        assert_eq!(cleared.ephemeral_expiration, None);
+        assert_eq!(cleared.channel_info, None);
     }
 }

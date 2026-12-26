@@ -15,7 +15,9 @@
 //! event by the time it answers — so this half answers nothing and the event
 //! listener owns web pastes outright.
 
-use crate::platform::picker::{Chosen, Picked};
+use crate::platform::picker::Chosen;
+#[cfg(not(target_family = "wasm"))]
+use crate::platform::picker::Picked;
 
 /// Read clipboard media, if the clipboard holds any.
 ///
@@ -35,6 +37,7 @@ pub fn reads_composer_paste() -> bool {
 }
 
 /// An image entry as a file that can be sent.
+#[cfg(not(target_family = "wasm"))]
 fn image_as_picked(image: gpui::Image) -> Result<Picked, String> {
     let file_name = format!("pasted.{}", image.format.extension());
     if let Some(reason) = crate::platform::picker::unsendable(&file_name, image.bytes.len() as u64)
@@ -53,6 +56,7 @@ fn image_as_picked(image: gpui::Image) -> Result<Picked, String> {
 /// Text entries are skipped, not refused: pasting text is the composer's own
 /// job, and a clipboard holding both words and a picture pastes the words
 /// through the field while the picture waits in the confirmation modal.
+#[cfg(not(target_family = "wasm"))]
 fn split_entries(item: gpui::ClipboardItem) -> (Vec<Picked>, Vec<std::path::PathBuf>, Vec<String>) {
     let mut images = Vec::new();
     let mut paths = Vec::new();
@@ -78,6 +82,7 @@ fn split_entries(item: gpui::ClipboardItem) -> (Vec<Picked>, Vec<std::path::Path
 /// Images arrive as bytes, so unlike chooser files there is no read to skip
 /// — but the ceiling they share with copied files still holds, or a
 /// near-limit image beside a near-limit file would ride out as twice it.
+#[cfg(not(target_family = "wasm"))]
 fn fit_images(
     images: Vec<Picked>,
     budget: &mut crate::platform::picker::Budget,

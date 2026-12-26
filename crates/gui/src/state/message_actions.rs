@@ -1,0 +1,204 @@
+//! Sent-message actions, scoped to the chat and row the menu named.
+
+use super::*;
+
+/// A deletion choice captured from one message's context menu. The request is
+/// not made until the user confirms this exact target and scope.
+pub struct DeleteConfirmation {
+    pub jid: String,
+    pub message_id: String,
+    pub for_everyone: bool,
+    pub chat_name: String,
+    pub message_preview: String,
+    pub message_time: String,
+}
+
+pub fn can_delete_sent(message: &ChatMessage, for_everyone: bool, now_ms: i64) -> bool {
+    message.is_from_me
+        && !message.revoked
+        && message.system.is_none()
+        && message.status.has_left_this_device()
+        && (!for_everyone
+            || now_ms.saturating_sub(message.timestamp.timestamp_millis())
+                <= 2 * 24 * 60 * 60 * 1_000)
+}
+
+impl WhatsAppApp {
+    pub fn delete_confirmation(&self) -> Option<&DeleteConfirmation> {
+        self.delete_confirmation.as_ref()
+    }
+
+    pub fn message_delete_focus(&self) -> &FocusHandle {
+        &self.message_delete_focus
+    }
+
+    pub(super) fn delete_sent_message(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        for_everyone: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (jid.to_owned(), message_id.to_owned());
+        if self.pending_message_actions.contains(&key) || self.pending_edits.contains(&key) {
+            return;
+        }
+        let eligible = self
+            .find_chat(jid)
+            .filter(|_| self.selected_chat.as_deref() == Some(jid))
+            .and_then(|chat| {
+                chat.messages
+                    .iter()
+                    .find(|message| message.id == message_id)
+            })
+            .is_some_and(|message| {
+                can_delete_sent(message, for_everyone, wacore::time::now_millis())
+            });
+        if !self.can_send() || !eligible {
+            self.notify_user(
+                crate::tr!(ThisMessageCanNoLongerBeDeleted),
+                notices::Tone::Problem,
+                cx,
+            );
+            return;
+        }
+        let Some(client) = self.client.as_ref() else {
+            self.notify_user(
+                crate::tr!(ThisMessageCanNoLongerBeDeleted),
+                notices::Tone::Problem,
+                cx,
+            );
+            return;
+        };
+        let answer = client.revoke_message(jid.to_owned(), message_id.to_owned(), for_everyone);
+        self.pending_message_actions.insert(key.clone());
+        let generation = self.edit_generation;
+        let jid_owned = jid.to_owned();
+        let id_owned = message_id.to_owned();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let result = answer.await.unwrap_or_else(|_| {
+                Err(crate::session::Failure::worth_retrying(
+                    "The daemon disconnected before confirming deletion.",
+                ))
+            });
+            let _ = entity.update(cx, |app, cx| {
+                if app.edit_generation != generation {
+                    return;
+                }
+                app.pending_message_actions.remove(&key);
+                match result {
+                    Ok(()) => {
+                        if let Some(chat) = app.find_chat_mut(&jid_owned) {
+                            if for_everyone {
+                                let last_id = chat.messages.last().map(|m| m.id.clone());
+                                if let Some(message) =
+                                    chat.messages.iter_mut().find(|m| m.id == id_owned)
+                                {
+                                    message.mark_revoked();
+                                    if last_id.as_deref() == Some(id_owned.as_str()) {
+                                        chat.last_message = Some(message.preview_text());
+                                    }
+                                }
+                            } else {
+                                chat.remove_message_for_me(&id_owned);
+                            }
+                        }
+                        if app.forward_selection_source.as_deref() == Some(&jid_owned)
+                            && let Some(selection) = &mut app.forward_selection
+                        {
+                            selection.remove(&id_owned);
+                        }
+                        app.invalidate_message_cache(&jid_owned, cx);
+                        app.invalidate_chat_cache();
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        app.notify_user(error.detail, notices::Tone::Problem, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn begin_message_delete(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        for_everyone: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.delete_confirmation.is_some()
+            || self.edit_draft.is_some()
+            || self.paste_preview.is_some()
+        {
+            return;
+        }
+        let Some(chat) = self
+            .find_chat(jid)
+            .filter(|_| self.selected_chat.as_deref() == Some(jid))
+        else {
+            return;
+        };
+        let Some(message) = chat
+            .messages
+            .iter()
+            .find(|message| message.id == message_id)
+        else {
+            return;
+        };
+        if !self.can_send()
+            || !can_delete_sent(message, for_everyone, wacore::time::now_millis())
+            || self
+                .pending_message_actions
+                .contains(&(jid.to_owned(), message_id.to_owned()))
+            || self
+                .pending_edits
+                .contains(&(jid.to_owned(), message_id.to_owned()))
+        {
+            self.notify_user(
+                crate::tr!(ThisMessageCanNoLongerBeDeleted),
+                notices::Tone::Problem,
+                cx,
+            );
+            return;
+        }
+        let preview = message.preview_text();
+        let message_preview: String = preview.chars().take(120).collect();
+        self.delete_confirmation = Some(DeleteConfirmation {
+            jid: jid.to_owned(),
+            message_id: message_id.to_owned(),
+            for_everyone,
+            chat_name: if chat.name.trim().is_empty() {
+                jid.to_owned()
+            } else {
+                chat.name.clone()
+            },
+            message_preview,
+            message_time: crate::utils::format_time_local(&message.timestamp),
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_message_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.delete_confirmation.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn confirm_message_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(confirmation) = self.delete_confirmation.take() else {
+            return;
+        };
+        cx.notify();
+        self.delete_sent_message(
+            &confirmation.jid,
+            &confirmation.message_id,
+            confirmation.for_everyone,
+            cx,
+        );
+    }
+}

@@ -67,6 +67,7 @@ pub(super) struct Attached {
 /// The hello could not be written, which means the connection was gone before
 /// it began.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) fn begin(
     link: Link,
     media: Arc<dyn MediaCache>,
@@ -350,7 +351,7 @@ mod page {
         // it is there so a sequence of keys cannot multiply one stall, and
         // this frame names exactly one.
         let budget = if answering_a_request {
-            std::time::Duration::from_secs(crate::app::DOWNLOAD_TIMEOUT_SECS)
+            std::time::Duration::from_secs(crate::state::DOWNLOAD_TIMEOUT_SECS)
         } else {
             FRAME_MEDIA_BUDGET
         };

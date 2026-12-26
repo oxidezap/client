@@ -712,6 +712,178 @@ pub(super) async fn handle_request(
             }
             acted(dispatch(hub, commands, Action::EnsureAvatars(request.items)).await)
         }
+        ClientRequest::DiscoverChannels(request) => {
+            let id = match addressed(id, "discovering channels needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::DiscoverChannels {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::GetChannelByInvite { invite_code } => {
+            let id = match addressed(id, "a channel invite lookup needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetChannelByInvite {
+                    id,
+                    invite_code,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::CreateChannel(request) => {
+            let id = match addressed(id, "creating a channel needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::CreateChannel {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::DeleteChannel { jid } => {
+            acted(dispatch(hub, commands, Action::DeleteChannel { jid }).await)
+        }
+        ClientRequest::JoinChannel { jid } => {
+            acted(dispatch(hub, commands, Action::JoinChannel { jid }).await)
+        }
+        ClientRequest::LeaveChannel { jid } => {
+            acted(dispatch(hub, commands, Action::LeaveChannel { jid }).await)
+        }
+        ClientRequest::SetChannelMute { jid, muted } => {
+            acted(dispatch(hub, commands, Action::SetChannelMute { jid, muted }).await)
+        }
+        ClientRequest::LoadChannelMessages(request) => {
+            let id = match addressed(id, "loading channel messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadChannelMessages {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::PinChat { jid, pin } => {
+            acted(dispatch(hub, commands, Action::PinChat { jid, pin }).await)
+        }
+        ClientRequest::MuteChat { jid, duration_secs } => {
+            acted(dispatch(hub, commands, Action::MuteChat { jid, duration_secs }).await)
+        }
+        ClientRequest::ArchiveChat { jid, archive } => {
+            acted(dispatch(hub, commands, Action::ArchiveChat { jid, archive }).await)
+        }
+        ClientRequest::MarkUnread { jid } => {
+            acted(dispatch(hub, commands, Action::MarkUnread { jid }).await)
+        }
+        ClientRequest::PinMessage(request) => {
+            acted(dispatch(hub, commands, Action::PinMessage(*request)).await)
+        }
+        ClientRequest::UnpinMessage(request) => {
+            acted(dispatch(hub, commands, Action::UnpinMessage(*request)).await)
+        }
+        ClientRequest::StarMessage(request) => {
+            acted(dispatch(hub, commands, Action::StarMessage(*request)).await)
+        }
+        ClientRequest::LoadPinnedMessages { chat_jid } => {
+            let id = match addressed(id, "loading pinned messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadPinnedMessages {
+                    id,
+                    chat_jid,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadStarredMessages(request) => {
+            let id = match addressed(id, "loading starred messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadStarredMessages {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadSharedMedia(request) => {
+            let id = match addressed(id, "loading shared media needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadSharedMedia {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadChatInfo { chat_jid } => {
+            let id = match addressed(id, "loading chat info needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadChatInfo {
+                    id,
+                    chat_jid,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LeaveGroup { chat_jid } => {
+            acted(dispatch(hub, commands, Action::LeaveGroup { chat_jid }).await)
+        }
     }
 }
 
@@ -1072,8 +1244,14 @@ pub(super) async fn handle_wire_request(
         | WireRequest::ManageGroupJoinRequest { .. }
         | WireRequest::ListChannels
         | WireRequest::GetChannelInfo { .. }
+        | WireRequest::DiscoverChannels { .. }
+        | WireRequest::GetChannelByInvite { .. }
         | WireRequest::JoinChannel { .. }
         | WireRequest::LeaveChannel { .. }
+        | WireRequest::CreateChannel { .. }
+        | WireRequest::DeleteChannel { .. }
+        | WireRequest::SetChannelMute { .. }
+        | WireRequest::LoadChannelMessages { .. }
         | WireRequest::GetProfile { .. }
         | WireRequest::GetBusinessProfile { .. }
         | WireRequest::SetProfileAbout { .. }

@@ -512,6 +512,153 @@ pub(super) fn apply_event(
             cs.message_chats.insert(chat);
             Ok(())
         }
+        Event::FavoritesUpdate(update) => {
+            use schema::app_favorites::dsl;
+            let updated_ms = update.timestamp.as_millis();
+            let mut desired: Vec<String> = Vec::with_capacity(update.action.favorites.len());
+            for fav in &update.action.favorites {
+                let Some(raw_jid) = fav.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let routed = crate::lid::route_chat_key(conn, device_id, raw_jid, cs)?;
+                if !desired.contains(&routed) {
+                    desired.push(routed);
+                }
+            }
+            let existing: Vec<(String, i32)> = dsl::app_favorites
+                .filter(dsl::device_id.eq(device_id))
+                .order(dsl::position.asc())
+                .select((dsl::chat_jid, dsl::position))
+                .load(conn)?;
+            let matches_existing = existing.len() == desired.len()
+                && existing
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, (jid, pos))| *pos == idx as i32 && jid == &desired[idx]);
+            if matches_existing {
+                return Ok(());
+            }
+            diesel::delete(dsl::app_favorites.filter(dsl::device_id.eq(device_id)))
+                .execute(conn)?;
+            for (idx, chat_jid) in desired.into_iter().enumerate() {
+                diesel::insert_into(dsl::app_favorites)
+                    .values((
+                        dsl::device_id.eq(device_id),
+                        dsl::chat_jid.eq(chat_jid),
+                        dsl::position.eq(idx as i32),
+                        dsl::updated_ms.eq(updated_ms),
+                    ))
+                    .execute(conn)?;
+            }
+            cs.chats = true;
+            Ok(())
+        }
+        Event::LabelEditUpdate(update) => {
+            use schema::app_labels::dsl;
+            let updated_ms = update.timestamp.as_millis();
+            let existing: Option<(String, i32, Option<i32>, i32)> = dsl::app_labels
+                .filter(
+                    dsl::device_id
+                        .eq(device_id)
+                        .and(dsl::label_id.eq(&update.label_id)),
+                )
+                .select((dsl::name, dsl::color, dsl::predefined_id, dsl::deleted))
+                .first(conn)
+                .optional()?;
+
+            let name = update
+                .action
+                .name
+                .clone()
+                .or_else(|| existing.as_ref().map(|e| e.0.clone()))
+                .unwrap_or_default();
+            let color = update
+                .action
+                .color
+                .or_else(|| existing.as_ref().map(|e| e.1))
+                .unwrap_or(0);
+            let predefined_id = update
+                .action
+                .predefined_id
+                .or_else(|| existing.as_ref().and_then(|e| e.2));
+            let deleted = i32::from(
+                update
+                    .action
+                    .deleted
+                    .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.3 != 0)),
+            );
+
+            if existing.as_ref().is_some_and(|(n, c, p, d)| {
+                n == &name && *c == color && *p == predefined_id && *d == deleted
+            }) {
+                return Ok(());
+            }
+
+            diesel::insert_into(dsl::app_labels)
+                .values((
+                    dsl::device_id.eq(device_id),
+                    dsl::label_id.eq(&update.label_id),
+                    dsl::name.eq(&name),
+                    dsl::color.eq(color),
+                    dsl::predefined_id.eq(predefined_id),
+                    dsl::deleted.eq(deleted),
+                    dsl::updated_ms.eq(updated_ms),
+                ))
+                .on_conflict((dsl::device_id, dsl::label_id))
+                .do_update()
+                .set((
+                    dsl::name.eq(&name),
+                    dsl::color.eq(color),
+                    dsl::predefined_id.eq(predefined_id),
+                    dsl::deleted.eq(deleted),
+                    dsl::updated_ms.eq(updated_ms),
+                ))
+                .execute(conn)?;
+            cs.chats = true;
+            Ok(())
+        }
+        Event::LabelAssociationUpdate(update) => {
+            use schema::chat_label_associations::dsl;
+            let Some(labeled) = update.action.labeled else {
+                return Ok(());
+            };
+            let updated_ms = update.timestamp.as_millis();
+            let chat =
+                crate::lid::route_chat_key(conn, device_id, &update.chat_jid.to_string(), cs)?;
+            if labeled {
+                let inserted = diesel::insert_into(dsl::chat_label_associations)
+                    .values((
+                        dsl::device_id.eq(device_id),
+                        dsl::label_id.eq(&update.label_id),
+                        dsl::chat_jid.eq(&chat),
+                        dsl::updated_ms.eq(updated_ms),
+                    ))
+                    .on_conflict((dsl::device_id, dsl::label_id, dsl::chat_jid))
+                    .do_nothing()
+                    .execute(conn)?;
+                if inserted > 0 {
+                    cs.chats = true;
+                    cs.message_chats.insert(chat);
+                }
+            } else {
+                let keys = crate::lid::chat_key_candidates(conn, device_id, &chat)?;
+                let deleted = diesel::delete(
+                    dsl::chat_label_associations.filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::label_id.eq(&update.label_id))
+                            .and(dsl::chat_jid.eq_any(keys)),
+                    ),
+                )
+                .execute(conn)?;
+                if deleted > 0 {
+                    cs.chats = true;
+                    cs.message_chats.insert(chat);
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

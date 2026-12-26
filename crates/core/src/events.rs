@@ -337,6 +337,30 @@ pub enum UiEvent {
     /// Control events were lost. The daemon must replace this session while
     /// retaining its credentials and durable history.
     SessionResyncRequired(String),
+    /// Active pinned messages in a conversation changed.
+    ChatPinnedMessages {
+        chat_jid: String,
+        pins: Vec<crate::PinnedMessage>,
+    },
+    /// A message's starred flag changed.
+    MessageStarred {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    /// The ordered list of favorite chat JIDs changed.
+    FavoritesUpdated {
+        jids: Vec<String>,
+    },
+    /// The synced WhatsApp App State label catalog changed.
+    LabelsUpdated {
+        labels: Vec<crate::ChatLabel>,
+    },
+    /// The synced WhatsApp App State label IDs assigned to a chat changed.
+    ChatLabelsChanged {
+        chat_jid: String,
+        label_ids: Vec<String>,
+    },
 }
 
 /// One chat's resolved profile picture, inside [`UiEvent::AvatarsResolved`].

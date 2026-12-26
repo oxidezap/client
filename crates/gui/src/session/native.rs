@@ -189,6 +189,7 @@ fn relay_over(endpoint: Endpoint, intent: &oxidezap_core::SendIntent) -> bool {
 /// The alternative is asserting that `Drop` was called, which is the one
 /// thing that was never in doubt.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 fn connect_over(endpoint: Endpoint) -> std::io::Result<(Session, Events)> {
     connect_over_account(endpoint, oxidezap_core::AccountId::LEGACY)
 }

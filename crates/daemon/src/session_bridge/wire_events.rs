@@ -73,7 +73,7 @@ pub(crate) fn connection_status_of(state: &ConnectionState, hub: &StateHub) -> C
     }
 }
 
-/// A chat summary as the protocol's chat. Archive state still requires a full chat.
+/// A chat summary as the protocol's chat.
 pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
     let is_muted = summary.is_muted(wacore::time::now_millis());
     let is_group = summary.jid.parse::<Jid>().is_ok_and(|jid| jid.is_group());
@@ -85,7 +85,7 @@ pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
         is_group,
         is_pinned: summary.pinned_at_ms.is_some(),
         is_muted,
-        is_archived: false,
+        is_archived: summary.archived,
         last_message_ts: summary.last_message.as_ref().map(|p| p.timestamp_ms),
         last_message_preview: summary.last_message.map(|p| p.text),
     }
@@ -208,7 +208,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         },
         kind: kind.to_string(),
         status: status.to_string(),
-        is_starred: false,
+        is_starred: msg.starred,
         reply_to_id: msg.quoted.map(|q| q.message_id),
         media,
         reactions,
@@ -354,6 +354,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: None,
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
             })),
         })
         .unwrap();
@@ -435,5 +441,34 @@ mod tests {
             &hub,
         );
         assert_eq!(out.state, "logged_out");
+    }
+
+    #[test]
+    fn wire_dtos_preserve_archived_and_starred_flags() {
+        let archived_summary = ChatSummary {
+            jid: "559900000001@s.whatsapp.net".into(),
+            name: "Maria".into(),
+            unread: 0,
+            manually_unread: false,
+            last_message: None,
+            pinned_at_ms: None,
+            muted_until_ms: None,
+            group_hierarchy: None,
+            archived: true,
+            is_saved_contact: true,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
+        };
+        assert!(chat_summary_to_dto(archived_summary).is_archived);
+
+        let mut unarchived_msg = ChatMessage::new_incoming(
+            "m-star".into(),
+            "559900000001@s.whatsapp.net".into(),
+            "starred".into(),
+        );
+        unarchived_msg.starred = true;
+        assert!(chat_message_to_dto("559900000001@s.whatsapp.net", unarchived_msg).is_starred);
     }
 }

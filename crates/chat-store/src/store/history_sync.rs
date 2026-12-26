@@ -439,6 +439,21 @@ pub(super) fn apply_history_message(
             MessageOp::Reaction { target_id, emoji } => {
                 apply_reaction(conn, device_id, chat, &target_id, sender, &emoji, ts_ms)?;
             }
+            MessageOp::PinInChat(pin_op) => {
+                let pin_sender = if from_me { "" } else { sender };
+                super::pins::apply_pin_in_chat(
+                    conn,
+                    device_id,
+                    super::pins::PinInChatRowWrite {
+                        chat_jid: chat,
+                        pin_msg_id: msg_id,
+                        sender_jid: pin_sender,
+                        fallback_ts_ms: ts_ms,
+                        op: &pin_op,
+                    },
+                    cs,
+                )?;
+            }
             MessageOp::Edit {
                 target_id,
                 new_text,

@@ -191,3 +191,78 @@ diesel::table! {
         received_at_ms -> BigInt,
     }
 }
+
+diesel::table! {
+    channel_metadata (device_id, jid) {
+        device_id -> Integer,
+        jid -> Text,
+        role -> Text,
+        verified -> Integer,
+        subscriber_count -> BigInt,
+        description -> Nullable<Text>,
+        invite_code -> Nullable<Text>,
+        picture_url -> Nullable<Text>,
+        following -> Integer,
+        category -> Nullable<Text>,
+        updated_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    channel_post_meta (device_id, chat_jid, message_id) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        message_id -> Text,
+        server_id -> BigInt,
+        views_count -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    pin_in_chat_message (device_id, chat_jid, target_msg_id) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        target_msg_id -> Text,
+        pin_msg_id -> Text,
+        sender_jid -> Text,
+        pinned -> Integer,
+        pinned_at_ms -> BigInt,
+        expires_at_ms -> Nullable<BigInt>,
+    }
+}
+
+diesel::table! {
+    app_favorites (device_id, chat_jid) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        position -> Integer,
+        updated_ms -> BigInt,
+    }
+}
+
+diesel::table! {
+    app_labels (device_id, label_id) {
+        device_id -> Integer,
+        label_id -> Text,
+        name -> Text,
+        color -> Integer,
+        predefined_id -> Nullable<Integer>,
+        deleted -> Integer,
+        updated_ms -> BigInt,
+    }
+}
+
+diesel::table! {
+    chat_label_associations (device_id, label_id, chat_jid) {
+        device_id -> Integer,
+        label_id -> Text,
+        chat_jid -> Text,
+        updated_ms -> BigInt,
+    }
+}
+
+diesel::allow_tables_to_appear_in_same_query!(
+    app_labels,
+    chat_label_associations,
+    pin_in_chat_message
+);
