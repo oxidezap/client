@@ -1167,19 +1167,20 @@ impl WhatsAppClient {
                 (chat, message_id)
             };
             let participant = (!from_me && super::participant_keyed_chat(&chat)).then_some(sender);
+            let target = whatsapp_rust::MessageRef::new(
+                &chat,
+                whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
+                participant.as_ref(),
+                from_me,
+            )
+            .map_err(|e| e.to_string())?;
+            let media_key = whatsapp_rust::wacore::download::MediaKey::try_from(
+                downloadable.media_key.as_slice(),
+            )
+            .map_err(|_| "media key must contain 32 bytes".to_string())?;
             let request = whatsapp_rust::features::MediaReuploadRequest {
-                target: whatsapp_rust::MessageRef::new(
-                    &chat,
-                    whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
-                    participant.as_ref(),
-                    from_me,
-                )
-                .map_err(|e| e.to_string())?,
-                media_key: downloadable
-                    .media_key
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| "media key must contain 32 bytes".to_string())?,
+                target,
+                media_key: &media_key,
             };
             live.client
                 .media_reupload()
