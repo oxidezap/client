@@ -24,6 +24,7 @@ pub(crate) mod rich_text_selection;
 mod status;
 mod status_ticks;
 mod sticker;
+mod window_title_bar;
 
 pub use avatar::Avatar;
 pub use call_card::render_call_card;
@@ -47,3 +48,4 @@ pub use status::{
     StatusListProps, StatusSelection, StatusViewProps, render_status_list, render_status_view,
 };
 pub use status_ticks::{bubble_status_ticks, status_ticks};
+pub use window_title_bar::render_window_title_bar;

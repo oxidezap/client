@@ -4684,44 +4684,56 @@ impl Render for WhatsAppApp {
                         cx,
                     )
                 });
-        root.child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(body.cached(gpui::StyleRefinement::default().size_full())),
-                )
-                .children(offline_banner),
-        )
-        .children(paste_preview)
-        .children(message_delete)
-        .children(call_overlay)
-        .child(self.notices().clone())
-        // Cached views report their surfaces in prepaint. Move focus after
-        // drawing, when focus can schedule the frame that delivers blur/focus.
-        .child(
-            gpui::canvas(
-                move |_, window, cx| {
-                    entity.update(cx, |app, _| {
-                        app.keyboard_surfaces.call_card = call_card;
-                        app.keyboard_surfaces.paste_preview = paste_preview_open;
-                        app.keyboard_surfaces.message_delete = message_delete_open;
-                    });
-                    let entity = entity.downgrade();
-                    window.defer(cx, move |window, cx| {
-                        let _ = entity.update(cx, |app, cx| {
-                            app.sync_overlay_focus(window, cx);
-                        });
-                    });
-                },
-                |_, (), _, _| {},
+        let title_bar = crate::components::render_window_title_bar(entity.clone(), window, cx);
+
+        let root = root
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(body.cached(gpui::StyleRefinement::default().size_full())),
+                    )
+                    .children(offline_banner),
             )
-            .absolute(),
-        )
+            .children(paste_preview)
+            .children(message_delete)
+            .children(call_overlay)
+            .child(self.notices().clone())
+            // Cached views report their surfaces in prepaint. Move focus after
+            // drawing, when focus can schedule the frame that delivers blur/focus.
+            .child(
+                gpui::canvas(
+                    move |_, window, cx| {
+                        entity.update(cx, |app, _| {
+                            app.keyboard_surfaces.call_card = call_card;
+                            app.keyboard_surfaces.paste_preview = paste_preview_open;
+                            app.keyboard_surfaces.message_delete = message_delete_open;
+                        });
+                        let entity = entity.downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let _ = entity.update(cx, |app, cx| {
+                                app.sync_overlay_focus(window, cx);
+                            });
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute(),
+            );
+
+        // Above the root rather than inside it, so that nothing the root lays
+        // over itself (the viewer, a confirmation) can cover the window's buttons.
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .children(title_bar)
+            .child(div().flex_1().min_h_0().child(root))
     }
 }
 
