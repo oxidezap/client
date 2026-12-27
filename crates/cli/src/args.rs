@@ -700,7 +700,7 @@ pub struct GroupJoinArgs {
 pub struct GroupSetPictureArgs {
     /// Group or community JID (@g.us)
     pub jid: String,
-    /// Path to image file (JPEG or PNG)
+    /// Path to image file (JPEG, PNG, WebP or GIF; converted to JPEG)
     pub file: String,
 }
 
@@ -882,7 +882,7 @@ pub struct ProfileSetNameArgs {
 
 #[derive(Args)]
 pub struct ProfileSetPictureArgs {
-    /// Path to image file (JPEG or PNG)
+    /// Path to image file (JPEG, PNG, WebP or GIF; converted to JPEG)
     pub file: String,
 }
 

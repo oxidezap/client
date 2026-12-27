@@ -27,7 +27,7 @@ use crate::store::edit::apply_edit;
 use crate::store::event::apply_event;
 use crate::store::message_identity::authors_match;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message, message_row};
-use crate::store::reaction::apply_reaction;
+use crate::store::reaction::apply_reaction_with_origin;
 use crate::store::revoke::apply_revoke;
 use crate::store::{BarrierOutcome, QueuedWrite, WriterHealth, WriterMsg};
 use crate::types::StoreChange;
@@ -605,6 +605,7 @@ fn apply_writer_msg(
             target_id,
             target_from_me,
             target_participant,
+            sender,
             emoji,
             timestamp_ms,
         } => {
@@ -616,19 +617,44 @@ fn apply_writer_msg(
                 target_id,
                 *target_from_me,
                 target_participant.as_deref(),
-            )? && apply_reaction(
+            )? && apply_reaction_with_origin(
                 conn,
                 device_id,
                 &chat_str,
                 target_id,
                 // Own reactors are stored as the empty JID, the same sentinel
-                // used by history sync for key.from_me reactions.
-                "",
+                // used by history sync for key.from_me reactions; another
+                // sender's upgrade lands under their own key only.
+                sender,
+                sender.is_empty(),
                 emoji,
                 *timestamp_ms,
             )? {
                 cs.message_chats.insert(chat_str);
             }
+            Ok(())
+        }
+        WriterMsg::Unschedule {
+            chat,
+            target_id,
+            timestamp_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            if crate::store::scheduled::apply_unschedule(
+                conn,
+                device_id,
+                &chat_str,
+                target_id,
+                "",
+                true,
+                *timestamp_ms,
+                true,
+                false,
+                cs,
+            )? {
+                cs.chats = true;
+            }
+            cs.message_chats.insert(chat_str);
             Ok(())
         }
         WriterMsg::Avatar {
@@ -863,14 +889,19 @@ fn apply_writer_msg(
             let chat_str = crate::lid::route_chat_key(conn, device_id, &wire, cs)?;
             // Same guard as the nack path: a row past PENDING already got its
             // positive answer, so a late local failure must not regress it.
-            let updated =
-                diesel::update(message_row(device_id, &chat_str, msg_id).filter(
-                    schema::messages::from_me.eq(true).and(
-                        schema::messages::status.eq(wa::web_message_info::Status::PENDING as i32),
-                    ),
-                ))
-                .set(schema::messages::status.eq(wa::web_message_info::Status::ERROR as i32))
-                .execute(conn)?;
+            let updated = diesel::update(
+                message_row(device_id, &chat_str, msg_id).filter(
+                    schema::messages::from_me
+                        .eq(true)
+                        .and(
+                            schema::messages::status
+                                .eq(wa::web_message_info::Status::PENDING as i32),
+                        )
+                        .and(schema::messages::kind.ne(crate::materialize::KIND_SCHEDULED_MESSAGE)),
+                ),
+            )
+            .set(schema::messages::status.eq(wa::web_message_info::Status::ERROR as i32))
+            .execute(conn)?;
             // A no-op update (row already acked, or unknown id) must not
             // broadcast an invalidation and re-hydrate the UI for nothing.
             if updated > 0 {

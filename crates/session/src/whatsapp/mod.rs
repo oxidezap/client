@@ -2418,17 +2418,21 @@ impl WhatsAppClient {
                     Some(data) => format!("webp:{}", oxidezap_core::base64::encode(data)),
                     None => "[sticker]".to_string(),
                 };
-                // `record_reaction` writes under this account's own key:
-                // recording somebody else's sticker there overwrites the
-                // owner's real reaction. The inbound writer already holds
-                // the other sender's placeholder; upgrading it needs a
-                // sender-keyed store API.
-                if info.source.is_from_me
-                    && emoji.starts_with("webp:")
+                // Upgrade the placeholder/thumbnail the inbound writer
+                // stored under this sender's own key with the downloaded
+                // sticker; another sender's row and this account's own
+                // reaction stay untouched.
+                if emoji.starts_with("webp:")
                     && let Some(store) = names.chat_store()
                 {
-                    let ts = oxidezap_core::time::now_utc();
-                    let _ = store.record_reaction(&chat, parent_key, &emoji, ts);
+                    let ts = oxidezap_core::time::from_sdk(info.timestamp);
+                    let _ = store.record_reaction_from(
+                        &chat,
+                        parent_key,
+                        &info.source.sender,
+                        &emoji,
+                        ts,
+                    );
                 }
                 let reactor = names.identity(client, &info.source.sender).await;
                 let _ = ui_tx.send(UiEvent::ReactionReceived {

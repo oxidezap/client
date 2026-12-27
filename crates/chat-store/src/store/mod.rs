@@ -237,7 +237,15 @@ pub(crate) enum WriterMsg {
         target_id: String,
         target_from_me: bool,
         target_participant: Option<String>,
+        /// Reactor key: empty for this account, else the sender JID
+        /// exactly as the inbound writer stores it.
+        sender: String,
         emoji: String,
+        timestamp_ms: i64,
+    },
+    Unschedule {
+        chat: Jid,
+        target_id: String,
         timestamp_ms: i64,
     },
     SharedHistoryAttempt(crate::PendingHistoryBundle),
@@ -1167,6 +1175,33 @@ impl ChatStore {
         emoji: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<()> {
+        self.record_reaction_keyed(chat, target, String::new(), emoji, timestamp)
+    }
+
+    /// Record a reaction under its sender's key, upgrading what the
+    /// inbound writer stored for that sender (a sticker placeholder or
+    /// thumbnail) without touching this account's own reaction. `sender`
+    /// is the reactor exactly as the inbound event named them; an empty
+    /// `emoji` removes that sender's reaction.
+    pub fn record_reaction_from(
+        &self,
+        chat: &Jid,
+        target: &wa::MessageKey,
+        sender: &Jid,
+        emoji: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        self.record_reaction_keyed(chat, target, sender.to_string(), emoji, timestamp)
+    }
+
+    fn record_reaction_keyed(
+        &self,
+        chat: &Jid,
+        target: &wa::MessageKey,
+        sender: String,
+        emoji: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
         let target_id = target.id.clone().ok_or_else(|| {
             ChatStoreError::Store(StoreError::Validation(
                 "reaction target key missing id".into(),
@@ -1178,7 +1213,34 @@ impl ChatStore {
                 target_id,
                 target_from_me: target.from_me.unwrap_or(false),
                 target_participant: target.participant.clone(),
+                sender,
                 emoji: emoji.to_owned(),
+                timestamp_ms: timestamp.timestamp_millis(),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Record a scheduled-message cancel this client just sent for one of
+    /// its own envelopes: the pending row retires in place (or a tombstone
+    /// lands when it was never stored), so neither a redelivered envelope
+    /// nor its reveal can resurrect a cancelled schedule. A row already
+    /// revealed is a posted message and is left alone. Goes through the
+    /// writer queue; use [`flush`](Self::flush) to await completion.
+    pub fn record_unschedule(
+        &self,
+        chat: &Jid,
+        target_id: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        if target_id.is_empty() {
+            return Err(ChatStoreError::Store(StoreError::Validation(
+                "unschedule target id missing".into(),
+            )));
+        }
+        self.tx
+            .send(WriterMsg::Unschedule {
+                chat: chat.clone(),
+                target_id: target_id.to_owned(),
                 timestamp_ms: timestamp.timestamp_millis(),
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))

@@ -454,3 +454,61 @@ async fn removing_older_reaction_keeps_newer_reaction_preview() {
     let entry = chat_store.chat(&chat).await.unwrap().unwrap();
     assert_eq!(entry.last_message_preview.as_deref(), Some("second"));
 }
+
+#[tokio::test]
+async fn record_reaction_from_upgrades_only_that_senders_row() {
+    let (_store, chat_store) = test_store().await;
+    let chat = jid(GROUP);
+    let alice = "559900000002@s.whatsapp.net";
+
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("target"),
+            incoming_info(GROUP, PEER, "MSG-STICKER", 1_700_000_000),
+        )],
+    )
+    .await;
+
+    // Alice's sticker placeholder and this account's own reaction.
+    let target = {
+        let mut constructed: wa::MessageKey = Default::default();
+        constructed.remote_jid = Some(GROUP.into());
+        constructed.from_me = Some(false);
+        constructed.id = Some("MSG-STICKER".into());
+        constructed.participant = Some(PEER.into());
+        constructed
+    };
+    chat_store
+        .record_reaction_from(&chat, &target, &jid(alice), "[sticker]", ts(1_700_000_010))
+        .unwrap();
+    chat_store
+        .record_reaction(&chat, &target, "👍", ts(1_700_000_011))
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    // The downloaded sticker upgrades Alice's row under her key; the
+    // account's own reaction is untouched.
+    chat_store
+        .record_reaction_from(
+            &chat,
+            &target,
+            &jid(alice),
+            "webp:UklGRg==",
+            ts(1_700_000_010),
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    let reactions = chat_store.reactions(&chat, "MSG-STICKER").await.unwrap();
+    assert_eq!(reactions.len(), 2, "reactions: {reactions:?}");
+    let alice_row = reactions
+        .iter()
+        .find(|r| r.sender_jid == jid(alice))
+        .expect("alice row");
+    assert_eq!(alice_row.emoji, "webp:UklGRg==");
+    assert!(
+        reactions.iter().any(|r| r.emoji == "👍"),
+        "own reaction overwritten: {reactions:?}"
+    );
+}

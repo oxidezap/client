@@ -520,12 +520,8 @@ impl WhatsAppClient {
                 return Err("image file is empty".to_string());
             }
             // The SDK sends these bytes as a JPEG profile picture without
-            // checking; a PNG would go out mislabeled.
-            if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-                return Err(
-                    "group picture must be a JPEG image; convert PNG/WebP first".to_string()
-                );
-            }
+            // checking; convert PNG/WebP/GIF instead of mislabeling them.
+            let bytes = crate::media::jpeg_picture_bytes(bytes)?;
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };

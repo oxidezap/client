@@ -138,6 +138,13 @@ pub(super) async fn sync_subscribed_channels(
         .channel_mute_snapshot()
         .await
         .map_err(|e| e.to_string())?;
+    // Follow decisions made while the list (and the enrichment reads
+    // below) are in flight are newer than this response; the checked
+    // applies preserve them instead of undoing a follow/unfollow.
+    let follow_snapshot = chat_store
+        .channel_follow_snapshot()
+        .await
+        .map_err(|e| e.to_string())?;
     let subscribed = client
         .newsletter()
         .list_subscribed()
@@ -154,7 +161,7 @@ pub(super) async fn sync_subscribed_channels(
         .map_err(|e| e.to_string())?;
     let subscribed_jids: Vec<String> = subscribed.iter().map(|m| m.jid.to_string()).collect();
     chat_store
-        .reconcile_subscribed_channels(subscribed_jids)
+        .apply_subscribed_channels(subscribed_jids, follow_snapshot.clone())
         .map_err(|e| e.to_string())?;
     let mut views: Vec<ChannelView> = subscribed
         .into_iter()
@@ -190,7 +197,7 @@ pub(super) async fn sync_subscribed_channels(
     }
     let metadata_writes: Vec<_> = views.iter().map(store_tuple).collect();
     chat_store
-        .upsert_channel_metadata(metadata_writes)
+        .apply_channel_metadata(metadata_writes, follow_snapshot)
         .map_err(|e| e.to_string())?;
     chat_store.flush().await.map_err(|e| e.to_string())?;
     Ok(views)
