@@ -385,7 +385,7 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
     if let Some(target_id) = sticker_annotation_target_id(msg) {
         return MessageOp::Reaction {
             target_id,
-            emoji: "[sticker]".to_string(),
+            emoji: sticker_reaction_emoji(base),
         };
     }
 
@@ -587,6 +587,26 @@ fn sticker_annotation_target_id(msg: &wa::Message) -> Option<String> {
         .id
         .clone()
         .filter(|id| !id.is_empty())
+}
+
+/// The stored form of a sticker reaction: the sticker's thumbnail bytes in
+/// the `webp:<base64>` spelling front ends already render (they sniff the
+/// actual image format), falling back to the `[sticker]` placeholder only
+/// when the payload carries no thumbnail. Storing just the placeholder —
+/// the old behavior — threw the sticker away permanently on every path
+/// that cannot download it first, history sync above all: the live session
+/// downloads the full WebP and records it over this with a newer timestamp,
+/// so the thumbnail is the floor, not the ceiling.
+fn sticker_reaction_emoji(base: &wa::Message) -> String {
+    match base
+        .sticker_message
+        .as_option()
+        .and_then(|sticker| sticker.png_thumbnail.as_deref())
+        .filter(|thumb| !thumb.is_empty())
+    {
+        Some(thumb) => format!("webp:{}", oxidezap_core::base64::encode(thumb)),
+        None => "[sticker]".to_string(),
+    }
 }
 
 /// Whether the live session should suppress a standalone bubble. Control
@@ -1512,6 +1532,27 @@ mod tests {
             MessageOp::Reaction { target_id, emoji } => {
                 assert_eq!(target_id, "PARENT-STICKER");
                 assert_eq!(emoji, "[sticker]");
+            }
+            other => panic!("expected Reaction for StickerAnnotation, got {other:?}"),
+        }
+
+        // With a thumbnail the sticker itself is stored, in the spelling
+        // front ends render, instead of a permanent text placeholder.
+        let mut with_thumb = msg.clone();
+        with_thumb.sticker_message = MessageField::some({
+            let mut sticker = wa::message::StickerMessage::default();
+            sticker.png_thumbnail = Some(vec![0x89, b'P', b'N', b'G']);
+            sticker
+        });
+        match classify(&with_thumb) {
+            MessageOp::Reaction { emoji, .. } => {
+                assert_eq!(
+                    emoji,
+                    format!(
+                        "webp:{}",
+                        oxidezap_core::base64::encode(&[0x89, b'P', b'N', b'G'])
+                    )
+                );
             }
             other => panic!("expected Reaction for StickerAnnotation, got {other:?}"),
         }

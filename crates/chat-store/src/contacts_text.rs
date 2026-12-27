@@ -116,7 +116,7 @@ fn parse_contact(contact: &wa::message::ContactMessage) -> ParsedContact {
         match property.to_ascii_uppercase().as_str() {
             "FN" => formatted_name = label(Some(&unescape(value))),
             "N" => {
-                let fields = split_name(value);
+                let fields = split_structured(value);
                 // N is family;given;additional;prefix;suffix, not display order.
                 structured_name = label(Some(
                     &[3, 1, 2, 0, 4]
@@ -129,9 +129,10 @@ fn parse_contact(contact: &wa::message::ContactMessage) -> ParsedContact {
                 ));
             }
             "ORG" => {
-                let org_parts: Vec<String> = value
-                    .split(';')
-                    .map(unescape)
+                // Structured like `N`: an escaped `\;` is part of the
+                // organization name, not a unit separator.
+                let org_parts: Vec<String> = split_structured(value)
+                    .into_iter()
                     .filter_map(|p| label(Some(&p)))
                     .collect();
                 if !org_parts.is_empty() {
@@ -239,7 +240,10 @@ fn unescape(value: &str) -> String {
     text
 }
 
-fn split_name(value: &str) -> Vec<String> {
+/// Split a structured vCard value (`N`, `ORG`) on unescaped semicolons,
+/// unescaping each field. `Research\; Development;Lab` is the organization
+/// "Research; Development" with unit "Lab", not three fields.
+fn split_structured(value: &str) -> Vec<String> {
     let mut fields = vec![String::new()];
     let mut escaped = false;
     for ch in value.chars() {
@@ -352,6 +356,25 @@ mod tests {
         assert_eq!(
             parsed[0].organization.as_deref(),
             Some("Analytical Engines - R&D")
+        );
+    }
+
+    #[test]
+    fn organization_escaped_semicolon_is_not_a_unit_separator() {
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some({
+            let mut c = wa::message::ContactMessage::default();
+            c.display_name = Some("Ada Lovelace".into());
+            c.vcard = Some(
+                "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nORG:Research\\; Development;Lab\nEND:VCARD"
+                    .into(),
+            );
+            c
+        });
+        let parsed = parse_shared_contacts(&msg);
+        assert_eq!(
+            parsed[0].organization.as_deref(),
+            Some("Research; Development - Lab")
         );
     }
 }

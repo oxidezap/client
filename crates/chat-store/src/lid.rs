@@ -730,6 +730,57 @@ pub(crate) fn merge_split_chat(
         .bind::<Text, _>(src)
         .execute(conn)?;
 
+    // Poll votes: the creation message moves with the merge, so its votes
+    // must too — left under the retiring key they survive a clear of the
+    // surviving chat and a later vote skips the monotonic timestamp check
+    // against them. Newest `sender_ts_ms` per (poll, voter) wins, with the
+    // peer's two identities counting as one voter, as with reactions.
+    // `?1` device_id, `?2` src, `?3` dest.
+    diesel::sql_query(
+        "DELETE FROM poll_votes \
+         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) \
+           AND EXISTS (SELECT 1 FROM poll_votes s \
+                        WHERE s.device_id = ?1 AND s.chat_jid IN (?2, ?3) \
+                          AND s.poll_msg_id = poll_votes.poll_msg_id \
+                          AND (CASE WHEN s.voter_jid IN (?2, ?3) THEN ?3 ELSE s.voter_jid END) \
+                              = (CASE WHEN poll_votes.voter_jid IN (?2, ?3) THEN ?3 \
+                                      ELSE poll_votes.voter_jid END) \
+                          AND (s.sender_ts_ms, s.chat_jid, s.voter_jid) \
+                              > (poll_votes.sender_ts_ms, poll_votes.chat_jid, \
+                                 poll_votes.voter_jid))",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE poll_votes SET voter_jid = ?3 \
+         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) AND voter_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "DELETE FROM poll_votes \
+         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) AND voter_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE poll_votes SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM poll_votes WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
     // Favorites & label associations: move without duplicating primary keys.
     diesel::sql_query(
         "UPDATE OR IGNORE app_favorites SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",

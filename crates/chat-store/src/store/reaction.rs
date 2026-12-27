@@ -107,8 +107,6 @@ fn update_chat_preview_for_reaction(
     ts_ms: i64,
 ) -> QueryResult<()> {
     use schema::chats::dsl as chats;
-    use schema::contacts::dsl as contacts;
-    use schema::messages::dsl as msgs;
 
     let current: Option<(i64, Option<String>)> = chats::chats
         .filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat)))
@@ -121,30 +119,13 @@ fn update_chat_preview_for_reaction(
     };
 
     if emoji.is_empty() {
-        // Reaction removed: if the chat preview was showing a reaction, restore it
-        // from the latest non-revoked message row.
+        // Reaction removed. Only a reaction preview can be stale, and what
+        // replaces it is re-derived from what remains — the newest surviving
+        // reaction, or the newest message — never assumed to be the message:
+        // removing Alice's older reaction must not erase Bob's newer one
+        // from the chat list.
         if current_kind.as_deref() == Some("reaction") {
-            let latest: Option<(Option<String>, String)> = msgs::messages
-                .filter(msgs::device_id.eq(device_id).and(msgs::chat_jid.eq(chat)))
-                .order((msgs::timestamp_ms.desc(), msgs::id.desc()))
-                .select((msgs::text_content, msgs::kind))
-                .first(conn)
-                .optional()?;
-            let (preview, kind) = match latest {
-                Some((text, k)) => {
-                    let p = snippet_for_target(text.as_deref(), &k);
-                    (Some(p), Some(k))
-                }
-                None => (None, None),
-            };
-            diesel::update(
-                chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))),
-            )
-            .set((
-                chats::last_message_preview.eq(preview),
-                chats::last_message_kind.eq(kind),
-            ))
-            .execute(conn)?;
+            recompute_reaction_preview(conn, device_id, chat)?;
         }
         return Ok(());
     }
@@ -152,6 +133,92 @@ fn update_chat_preview_for_reaction(
     if ts_ms < current_ts {
         return Ok(());
     }
+
+    let preview = reaction_preview_text(conn, device_id, chat, target_id, sender, from_me, emoji)?;
+    diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))
+        .set((
+            chats::last_message_ts.eq(ts_ms),
+            chats::last_message_preview.eq(Some(preview)),
+            chats::last_message_kind.eq(Some("reaction")),
+        ))
+        .execute(conn)?;
+    Ok(())
+}
+
+/// Re-derive a reaction preview after a removal: the newest surviving
+/// reaction wins over the newest message only when it is at least as new,
+/// mirroring the add path's `ts >= current` rule. The activity timestamp is
+/// left alone, like a delete-for-me: the chat keeps its list position.
+fn recompute_reaction_preview(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<()> {
+    use schema::chats::dsl as chats;
+    use schema::reactions::dsl as reactions;
+
+    let head = super::chat_rows::newest_chat_head(conn, device_id, chat)?;
+    // Aggregate channel counts (`count:<N>:<emoji>`) are post metadata, not
+    // a person's reaction, and never owned the preview.
+    let newest: Option<(String, String, String, i64)> = reactions::reactions
+        .filter(
+            reactions::device_id
+                .eq(device_id)
+                .and(reactions::chat_jid.eq(chat))
+                .and(reactions::emoji.ne(""))
+                .and(reactions::sender_jid.not_like("count:%")),
+        )
+        .order((
+            reactions::ts_ms.desc(),
+            reactions::sender_jid.desc(),
+            reactions::msg_id.desc(),
+        ))
+        .select((
+            reactions::msg_id,
+            reactions::sender_jid,
+            reactions::emoji,
+            reactions::ts_ms,
+        ))
+        .first(conn)
+        .optional()?;
+
+    let (preview, kind) = match newest {
+        Some((target_id, sender, emoji, ts_ms))
+            if head.as_ref().is_none_or(|head| ts_ms >= head.timestamp_ms) =>
+        {
+            let from_me = sender.is_empty();
+            (
+                Some(reaction_preview_text(
+                    conn, device_id, chat, &target_id, &sender, from_me, &emoji,
+                )?),
+                Some("reaction".to_string()),
+            )
+        }
+        _ => match head {
+            Some(head) => (head.preview, head.kind),
+            None => (None, None),
+        },
+    };
+    diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))
+        .set((
+            chats::last_message_preview.eq(preview),
+            chats::last_message_kind.eq(kind),
+        ))
+        .execute(conn)?;
+    Ok(())
+}
+
+fn reaction_preview_text(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    target_id: &str,
+    sender: &str,
+    from_me: bool,
+    emoji: &str,
+) -> QueryResult<String> {
+    use schema::contacts::dsl as contacts;
+    use schema::messages::dsl as msgs;
 
     let target: Option<(Option<String>, String)> = msgs::messages
         .filter(
@@ -195,20 +262,11 @@ fn update_chat_preview_for_reaction(
     } else {
         emoji
     };
-    let preview = if snippet.is_empty() {
+    Ok(if snippet.is_empty() {
         format!("{actor} reacted {display_emoji}")
     } else {
         format!("{actor} reacted {display_emoji} to: \"{snippet}\"")
-    };
-
-    diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))
-        .set((
-            chats::last_message_ts.eq(ts_ms),
-            chats::last_message_preview.eq(Some(preview)),
-            chats::last_message_kind.eq(Some("reaction")),
-        ))
-        .execute(conn)?;
-    Ok(())
+    })
 }
 
 fn snippet_for_target(text: Option<&str>, kind: &str) -> String {

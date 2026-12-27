@@ -545,7 +545,10 @@ pub(super) fn apply_history_message(
             }
             MessageOp::HistoryBundle | MessageOp::Ignore => {}
         }
-    } else if let Some((stub_kind, stub_text)) = format_stub_message(wmi) {
+    } else if let Some((stub_kind, stub_text)) = format_stub_message(
+        wmi,
+        &super::message_identity::own_participant_jids(conn, device_id).unwrap_or_default(),
+    ) {
         insert_message(
             conn,
             device_id,
@@ -596,10 +599,31 @@ pub(super) fn apply_history_message(
 
 /// Convert a `WebMessageInfo::message_stub_type` (system / call / group event
 /// carrying no `message` payload) into `(kind, human-readable preview text)`.
-fn format_stub_message(wmi: &wa::WebMessageInfo) -> Option<(&'static str, String)> {
+fn format_stub_message(
+    wmi: &wa::WebMessageInfo,
+    own_jids: &[String],
+) -> Option<(&'static str, String)> {
     use wa::web_message_info::StubType;
     let stub = wmi.message_stub_type?;
     let param0 = wmi.message_stub_parameters.first().map(String::as_str);
+    // Participant stubs name the affected members in their parameters; they
+    // describe whoever changed, not necessarily the person reading. Only a
+    // parameter matching this account earns second-person wording — with no
+    // parameter there is no proof it was us, so the neutral form wins.
+    let affects_me = wmi.message_stub_parameters.iter().any(|param| {
+        let normalized = super::message_identity::stored_sender(param, false);
+        own_jids.iter().any(|own| {
+            normalized == *own
+                || (!param.contains('@') && own.split('@').next() == Some(param.trim()))
+        })
+    });
+    let member = |you: &str, other: &str| {
+        if affects_me {
+            you.to_string()
+        } else {
+            other.to_string()
+        }
+    };
     let (kind, text) = match stub {
         StubType::REVOKE => ("system", "This message was deleted".to_string()),
         StubType::GROUP_CREATE => (
@@ -627,11 +651,27 @@ fn format_stub_message(wmi: &wa::WebMessageInfo) -> Option<(&'static str, String
         }
         StubType::GROUP_PARTICIPANT_ADD
         | StubType::GROUP_PARTICIPANT_INVITE
-        | StubType::GROUP_PARTICIPANT_ADD_REQUEST_JOIN => ("system", "You were added".to_string()),
-        StubType::GROUP_PARTICIPANT_REMOVE => ("system", "Removed a member".to_string()),
-        StubType::GROUP_PARTICIPANT_LEAVE => ("system", "Left the group".to_string()),
-        StubType::GROUP_PARTICIPANT_PROMOTE => ("system", "You're now an admin".to_string()),
-        StubType::GROUP_PARTICIPANT_DEMOTE => ("system", "You're no longer an admin".to_string()),
+        | StubType::GROUP_PARTICIPANT_ADD_REQUEST_JOIN => {
+            ("system", member("You were added", "A member was added"))
+        }
+        StubType::GROUP_PARTICIPANT_REMOVE => {
+            ("system", member("You were removed", "A member was removed"))
+        }
+        StubType::GROUP_PARTICIPANT_LEAVE => (
+            "system",
+            member("You left the group", "A member left the group"),
+        ),
+        StubType::GROUP_PARTICIPANT_PROMOTE => (
+            "system",
+            member("You're now an admin", "A member is now an admin"),
+        ),
+        StubType::GROUP_PARTICIPANT_DEMOTE => (
+            "system",
+            member(
+                "You're no longer an admin",
+                "A member is no longer an admin",
+            ),
+        ),
         StubType::CALL_MISSED_VOICE | StubType::CALL_MISSED_GROUP_VOICE => {
             ("call", "Missed voice call".to_string())
         }
