@@ -7,12 +7,13 @@ pub enum Language {
     #[default]
     English,
     Portuguese,
+    Spanish,
 }
 
 static LANGUAGE: AtomicU8 = AtomicU8::new(Language::English as u8);
 
 impl Language {
-    pub const ALL: [Self; 2] = [Self::English, Self::Portuguese];
+    pub const ALL: [Self; 3] = [Self::English, Self::Portuguese, Self::Spanish];
     pub fn parse(code: &str) -> Self {
         match code
             .split(['-', '_'])
@@ -22,6 +23,7 @@ impl Language {
             .as_str()
         {
             "pt" => Self::Portuguese,
+            "es" => Self::Spanish,
             _ => Self::English,
         }
     }
@@ -29,17 +31,20 @@ impl Language {
         match self {
             Self::English => "en",
             Self::Portuguese => "pt",
+            Self::Spanish => "es",
         }
     }
     pub const fn name(self) -> &'static str {
         match self {
             Self::English => "English",
             Self::Portuguese => "Português",
+            Self::Spanish => "Español",
         }
     }
     pub fn current() -> Self {
         match LANGUAGE.load(Ordering::Relaxed) {
             1 => Self::Portuguese,
+            2 => Self::Spanish,
             _ => Self::English,
         }
     }
@@ -49,7 +54,7 @@ impl Language {
 }
 
 macro_rules! catalog {
-    ($($key:ident => ($en:literal, $pt:literal);)*) => {
+    ($($key:ident => ($en:literal, $pt:literal, $es:literal);)*) => {
         #[derive(Debug, Clone, Copy)]
         #[allow(dead_code, reason = "the shared catalog also includes web-only messages")]
         pub enum TextKey { $($key,)* }
@@ -58,6 +63,7 @@ macro_rules! catalog {
                 match self {
                     Self::English => match message { $(TextKey::$key => $en,)* },
                     Self::Portuguese => match message { $(TextKey::$key => $pt,)* },
+                    Self::Spanish => match message { $(TextKey::$key => $es,)* },
                 }
             }
         }
@@ -76,12 +82,13 @@ macro_rules! catalog {
 include!("catalog.rs");
 
 macro_rules! formatted_catalog {
-    ($($key:ident($($arg:ident),*) => ($en:literal, $pt:literal);)*) => {
+    ($($key:ident($($arg:ident),*) => ($en:literal, $pt:literal, $es:literal);)*) => {
         impl Language {
             $(pub fn $key(self, $($arg: impl std::fmt::Display),*) -> String {
                 match self {
                     Self::English => format!($en, $($arg = $arg),*),
                     Self::Portuguese => format!($pt, $($arg = $arg),*),
+                    Self::Spanish => format!($es, $($arg = $arg),*),
                 }
             })*
         }
@@ -112,6 +119,9 @@ mod tests {
         for tag in ["pt", "pt-BR", "pt-PT", "PT_br"] {
             assert_eq!(Language::parse(tag), Language::Portuguese, "{tag}");
         }
+        for tag in ["es", "es-CL", "es-ES", "ES_mx"] {
+            assert_eq!(Language::parse(tag), Language::Spanish, "{tag}");
+        }
         for language in Language::ALL {
             assert_eq!(Language::parse(language.code()), language);
         }
@@ -122,6 +132,7 @@ mod tests {
         for (language, document, photos) in [
             (Language::English, "Document", "Photos and videos"),
             (Language::Portuguese, "Documento", "Fotos e vídeos"),
+            (Language::Spanish, "Documento", "Fotos y videos"),
         ] {
             assert_eq!(language.text(TextKey::Document), document);
             assert_eq!(language.text(TextKey::PhotosAndVideos), photos);
@@ -150,5 +161,7 @@ mod tests {
         assert_eq!(Language::Portuguese.match_count(2, 5), "2 de 5");
         assert_eq!(Language::Portuguese.send_files(2), "Enviar 2 arquivos?");
         assert_eq!(Language::Portuguese.files(0), "0 arquivos");
+        assert_eq!(Language::Spanish.match_count(2, 5), "2 de 5");
+        assert_eq!(Language::Spanish.send_files(2), "¿Enviar 2 archivos?");
     }
 }

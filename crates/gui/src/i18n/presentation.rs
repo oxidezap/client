@@ -67,14 +67,19 @@ impl Language {
     }
 
     pub fn typing(self, summary: &TypingSummary, is_group: bool, compact: bool) -> String {
-        if self != Language::Portuguese {
+        if self == Language::English {
             return if compact {
                 summary.compact_label(is_group)
             } else {
                 summary.label()
             };
         }
+        let spanish = self == Language::Spanish;
         let verb = match (summary.kind, summary.total == 1) {
+            (ComposingKind::Text, true) if spanish => "está escribiendo",
+            (ComposingKind::Text, false) if spanish => "están escribiendo",
+            (ComposingKind::Audio, true) if spanish => "está grabando audio",
+            (ComposingKind::Audio, false) if spanish => "están grabando audio",
             (ComposingKind::Text, true) => "está digitando",
             (ComposingKind::Text, false) => "estão digitando",
             (ComposingKind::Audio, true) => "está gravando áudio",
@@ -91,8 +96,19 @@ impl Language {
     }
 
     pub fn call_title(self, record: &CallRecord) -> String {
-        if self != Language::Portuguese {
+        if self == Language::English {
             return record.title();
+        }
+        if self == Language::Spanish {
+            return match (record.is_video, record.outcome, record.is_outgoing) {
+                (true, CallOutcome::Missed, false) => "Videollamada perdida",
+                (false, CallOutcome::Missed, false) => "Llamada de voz perdida",
+                (true, CallOutcome::Missed, true) => "Videollamada sin respuesta",
+                (false, CallOutcome::Missed, true) => "Llamada de voz sin respuesta",
+                (true, _, _) => "Videollamada",
+                (false, _, _) => "Llamada de voz",
+            }
+            .to_owned();
         }
         match (record.is_video, record.outcome, record.is_outgoing) {
             (true, CallOutcome::Missed, false) => "Chamada de vídeo perdida",
@@ -114,8 +130,20 @@ impl Language {
     }
 
     pub fn call_detail(self, record: &CallRecord) -> String {
-        if self != Language::Portuguese {
+        if self == Language::English {
             return record.detail();
+        }
+        if self == Language::Spanish {
+            let direction = if record.is_outgoing {
+                "realizada"
+            } else {
+                "recibida"
+            };
+            return match record.outcome {
+                CallOutcome::Completed(secs) => format!("{direction} · {}", format_duration(secs)),
+                CallOutcome::Missed => "toca para devolver la llamada".to_owned(),
+                CallOutcome::Declined => format!("{direction} · rechazada"),
+            };
         }
         let direction = if record.is_outgoing {
             "realizada"
@@ -151,7 +179,11 @@ impl Language {
 
     fn participant(self, person: &NoticeParticipant) -> String {
         if person.is_self {
-            return "você".to_owned();
+            return if self == Language::Spanish {
+                "ti".to_owned()
+            } else {
+                "você".to_owned()
+            };
         }
         if let Some(name) = person
             .label
@@ -170,8 +202,10 @@ impl Language {
     }
 
     pub fn membership(self, event: &GroupMembership) -> String {
-        if self != Language::Portuguese {
-            return event.summary();
+        match self {
+            Language::English => return event.summary(),
+            Language::Spanish => return self.spanish_membership(event),
+            Language::Portuguese => {}
         }
         let who = event
             .actor
@@ -213,6 +247,86 @@ impl Language {
             MembershipAction::Demote => {
                 format!("{who} removeu a função de administrador de {names}")
             }
+        }
+    }
+
+    /// Spanish has its own shape: the viewer as actor changes the verb, and the
+    /// viewer as object needs a clitic ("te añadió"), not a noun.
+    fn spanish_membership(self, event: &GroupMembership) -> String {
+        let actor = event.actor.as_ref();
+        let by_self = actor.is_some_and(|person| person.is_self);
+        let who = match actor {
+            Some(person) if person.is_self => None,
+            Some(person) => Some(self.participant(person)),
+            None => Some("Alguien".to_owned()),
+        };
+        if event.action == MembershipAction::Remove
+            && event.participants.len() == 1
+            && actor.is_some_and(|actor| actor.same_person(&event.participants[0]))
+        {
+            return match who {
+                Some(who) => format!("{who} salió"),
+                None => "Saliste".to_owned(),
+            };
+        }
+        let object_is_self = matches!(event.participants.as_slice(), [one] if one.is_self);
+        let names = match event.participants.as_slice() {
+            [] => "alguien".to_owned(),
+            [one] => self.participant(one),
+            [one, two] => {
+                // A pronoun needs the preposition repeated: "a Ana y a ti".
+                let joiner = if one.is_self || two.is_self {
+                    "y a"
+                } else {
+                    "y"
+                };
+                format!(
+                    "{} {joiner} {}",
+                    self.participant(one),
+                    self.participant(two)
+                )
+            }
+            [one, rest @ ..] => format!("{} y {} personas más", self.participant(one), rest.len()),
+        };
+        let verb = match (event.action, by_self) {
+            (MembershipAction::Add, false) => "añadió",
+            (MembershipAction::Add, true) => "Añadiste",
+            (MembershipAction::Remove, false) => "eliminó",
+            (MembershipAction::Remove, true) => "Eliminaste",
+            (MembershipAction::Promote, false) => "nombró",
+            (MembershipAction::Promote, true) => "Nombraste",
+            (MembershipAction::Demote, false) => "quitó",
+            (MembershipAction::Demote, true) => "Quitaste",
+        };
+        let subject = match &who {
+            Some(who) if object_is_self => format!("{who} te {verb}"),
+            Some(who) => format!("{who} {verb}"),
+            None => verb.to_owned(),
+        };
+        let object = if object_is_self && who.is_some() {
+            None
+        } else {
+            Some(names)
+        };
+        let plural = event.participants.len() > 1;
+        match (event.action, object) {
+            (MembershipAction::Add | MembershipAction::Remove, Some(names)) => {
+                format!("{subject} a {names}")
+            }
+            (MembershipAction::Add | MembershipAction::Remove, None) => subject,
+            (MembershipAction::Promote, Some(names)) => {
+                let role = if plural {
+                    "administradores"
+                } else {
+                    "administrador"
+                };
+                format!("{subject} {role} a {names}")
+            }
+            (MembershipAction::Promote, None) => format!("{subject} administrador"),
+            (MembershipAction::Demote, Some(names)) => {
+                format!("{subject} el rol de administrador a {names}")
+            }
+            (MembershipAction::Demote, None) => format!("{subject} el rol de administrador"),
         }
     }
 }
@@ -268,9 +382,11 @@ mod tests {
                 Language::English.fault_labels(&fault),
                 (fault.headline, fault.body)
             );
-            let (headline, body) = Language::Portuguese.fault_labels(&fault);
-            assert_ne!(headline, fault.headline);
-            assert_ne!(body, fault.body);
+            for language in [Language::Portuguese, Language::Spanish] {
+                let (headline, body) = language.fault_labels(&fault);
+                assert_ne!(headline, fault.headline);
+                assert_ne!(body, fault.body);
+            }
         }
         let unknown = Fault {
             headline: "A future failure",
@@ -285,10 +401,51 @@ mod tests {
     }
 
     #[test]
+    fn spanish_membership_agrees_with_the_viewer() {
+        let person = |name: &str, number: u32, is_self: bool| NoticeParticipant {
+            jid: format!("{number}@s.whatsapp.net"),
+            phone_jid: None,
+            lid: None,
+            label: Some(name.into()),
+            offered_name: None,
+            canonical_jid: None,
+            is_self,
+        };
+        let line = |action, actor, participants| {
+            Language::Spanish.membership(&GroupMembership {
+                action,
+                actor: Some(actor),
+                participants,
+            })
+        };
+        let me = person("me", 1, true);
+        let ana = person("Ana", 2, false);
+        let beto = person("Beto", 3, false);
+        use MembershipAction::{Add, Demote, Promote, Remove};
+        assert_eq!(line(Add, ana.clone(), vec![me.clone()]), "Ana te añadió");
+        assert_eq!(line(Add, me.clone(), vec![ana.clone()]), "Añadiste a Ana");
+        assert_eq!(line(Remove, me.clone(), vec![me.clone()]), "Saliste");
+        assert_eq!(line(Remove, ana.clone(), vec![ana.clone()]), "Ana salió");
+        assert_eq!(
+            line(Add, ana.clone(), vec![beto.clone(), me.clone()]),
+            "Ana añadió a Beto y a ti"
+        );
+        assert_eq!(
+            line(Promote, ana.clone(), vec![me.clone()]),
+            "Ana te nombró administrador"
+        );
+        assert_eq!(
+            line(Demote, ana, vec![beto]),
+            "Ana quitó el rol de administrador a Beto"
+        );
+    }
+
+    #[test]
     fn diagnostic_guidance_tracks_every_log_level() {
         for level in oxidezap_core::LogLevel::ALL {
             assert_eq!(Language::English.log_note(level), level.note());
             assert_ne!(Language::Portuguese.log_note(level), level.note());
+            assert_ne!(Language::Spanish.log_note(level), level.note());
         }
     }
 
