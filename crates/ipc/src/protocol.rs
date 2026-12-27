@@ -1148,6 +1148,12 @@ pub struct LoadSharedMediaRequest {
     pub before_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_id: Option<String>,
+    /// Boundary row's arrival sequence (from the last item's `seq`),
+    /// paired with `before_ms` for exact paging. Optional so older
+    /// clients keep the legacy `(before_ms, before_id)` boundary, which
+    /// re-includes rather than skips when that row was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<i64>,
     pub limit: u32,
 }
 
@@ -1645,6 +1651,30 @@ pub enum ClientRequest {
     /// Exit a group chat.
     LeaveGroup {
         chat_jid: String,
+    },
+    /// Create a community (parent group) with an announcement group.
+    CreateCommunity {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// Clear a chat's messages, keeping the chat row. Starred messages
+    /// are kept unless `delete_starred` says otherwise.
+    ClearChat {
+        chat_jid: String,
+        #[serde(default)]
+        delete_starred: bool,
+    },
+    /// Delete a chat across linked devices.
+    DeleteChat {
+        chat_jid: String,
+    },
+    /// Join a sticker reaction with the WebP payload the front end
+    /// already renders, base64-encoded. Bounded by the session (1 MiB).
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        webp_base64: String,
     },
     /// Create a custom WhatsApp App State chat list.
     CreateChatList {
@@ -3065,6 +3095,7 @@ mod tests {
                 tab: SharedMediaTab::Links,
                 before_ms: Some(1_700_000_000_000),
                 before_id: Some("3EB0LINK".into()),
+                before_seq: Some(42),
                 limit: 40,
             })),
             ClientRequest::LoadChatInfo {
@@ -3152,6 +3183,7 @@ mod tests {
                 tab: SharedMediaTab::Links,
                 items: vec![SharedMediaItem {
                     message_id: "3EB0LINK".into(),
+                    seq: Some(42),
                     chat_jid: "559900000001@s.whatsapp.net".into(),
                     sender_name: Some("Alice".into()),
                     timestamp_ms: 1_700_000_000_000,

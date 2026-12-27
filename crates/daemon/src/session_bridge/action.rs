@@ -250,6 +250,22 @@ pub enum Action {
     LeaveGroup {
         chat_jid: String,
     },
+    CreateCommunity {
+        name: String,
+        description: Option<String>,
+    },
+    ClearChat {
+        chat_jid: String,
+        delete_starred: bool,
+    },
+    DeleteChat {
+        chat_jid: String,
+    },
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        webp: Vec<u8>,
+    },
     /// Create a custom WhatsApp App State chat list.
     CreateChatList {
         name: String,

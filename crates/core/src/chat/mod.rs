@@ -157,6 +157,11 @@ pub enum SharedMediaTab {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedMediaItem {
     pub message_id: String,
+    /// Arrival sequence of the boundary row, for exact `(timestamp, seq)`
+    /// paging: naming the boundary by message id cannot recover it once
+    /// that row is deleted. `None` from a daemon predating the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
     pub chat_jid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,

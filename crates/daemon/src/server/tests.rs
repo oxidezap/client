@@ -2946,6 +2946,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
             tab: oxidezap_core::SharedMediaTab::Media,
             before_ms: None,
             before_id: None,
+            before_seq: None,
             limit: 30,
         })),
         ClientRequest::LoadChatInfo {

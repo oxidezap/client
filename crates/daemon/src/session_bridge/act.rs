@@ -1094,6 +1094,7 @@ impl Bridge {
                     request.tab,
                     request.before_ms,
                     request.before_id,
+                    request.before_seq,
                     request.limit,
                 );
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
@@ -1180,6 +1181,87 @@ impl Bridge {
                             }
                             CommandOutcome::Accepted
                         }
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::CreateCommunity { name, description } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.create_community(name, description);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(_jid)) => CommandOutcome::Accepted,
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::ClearChat {
+                chat_jid,
+                delete_starred,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                run_command_ack(reply, permit, client.clear_chat(chat_jid, delete_starred));
+                None
+            }
+            Action::DeleteChat { chat_jid } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.delete_chat(chat_jid.clone());
+                let reads = Arc::clone(&self.reads);
+                let hub = Arc::clone(&self.hub);
+                let asked_as = hub.account_generation();
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(())) => {
+                            if hub.apply_for(
+                                asked_as,
+                                Change::live(DaemonEvent::ChatRemoved {
+                                    jid: chat_jid.clone(),
+                                }),
+                            ) {
+                                let mut reads =
+                                    reads.lock().unwrap_or_else(|held| held.into_inner());
+                                reads.forget(&chat_jid);
+                            }
+                            CommandOutcome::Accepted
+                        }
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::SendStickerReaction {
+                chat_jid,
+                message_id,
+                webp,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.send_sticker_reaction_bytes(chat_jid, message_id, webp);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(_)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
                         Err(error) => CommandOutcome::NoSession(error.to_string()),
                     };
@@ -3079,6 +3161,10 @@ impl Bridge {
             | Action::LoadSharedMedia { .. }
             | Action::LoadChatInfo { .. }
             | Action::LeaveGroup { .. }
+            | Action::CreateCommunity { .. }
+            | Action::ClearChat { .. }
+            | Action::DeleteChat { .. }
+            | Action::SendStickerReaction { .. }
             | Action::CreateChatList { .. }
             | Action::SetChatListMember { .. } => {
                 unreachable!("addressed actions are handled in begin_slow")

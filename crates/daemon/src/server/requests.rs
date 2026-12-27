@@ -884,6 +884,51 @@ pub(super) async fn handle_request(
         ClientRequest::LeaveGroup { chat_jid } => {
             acted(dispatch(hub, commands, Action::LeaveGroup { chat_jid }).await)
         }
+        ClientRequest::CreateCommunity { name, description } => {
+            acted(dispatch(hub, commands, Action::CreateCommunity { name, description }).await)
+        }
+        ClientRequest::ClearChat {
+            chat_jid,
+            delete_starred,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::ClearChat {
+                    chat_jid,
+                    delete_starred,
+                },
+            )
+            .await,
+        ),
+        ClientRequest::DeleteChat { chat_jid } => {
+            acted(dispatch(hub, commands, Action::DeleteChat { chat_jid }).await)
+        }
+        ClientRequest::SendStickerReaction {
+            chat_jid,
+            message_id,
+            webp_base64,
+        } => {
+            // Decode here so a malformed payload is refused before it
+            // occupies the session; the session bounds the size.
+            let Some(webp) = oxidezap_core::base64::decode(&webp_base64) else {
+                return acted(Err(ProtocolError::Malformed {
+                    detail: "sticker reaction payload is not base64".into(),
+                }));
+            };
+            acted(
+                dispatch(
+                    hub,
+                    commands,
+                    Action::SendStickerReaction {
+                        chat_jid,
+                        message_id,
+                        webp,
+                    },
+                )
+                .await,
+            )
+        }
         ClientRequest::CreateChatList { name, color } => {
             acted(dispatch(hub, commands, Action::CreateChatList { name, color }).await)
         }

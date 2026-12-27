@@ -323,7 +323,10 @@ use std::path::PathBuf;
 /// `LoadSharedMedia`, `LoadChatInfo`, `LeaveGroup`), extended `ChatSummary`
 /// and `StateSnapshot` fields, and `DaemonEvent` updates for pins, stars,
 /// favorites, and labels.
-pub const PROTOCOL_VERSION: u32 = 50;
+///
+/// 51 adds `CreateCommunity`, `ClearChat`, `DeleteChat` and
+/// `SendStickerReaction`, which an older daemon would refuse as malformed.
+pub const PROTOCOL_VERSION: u32 = 51;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///
