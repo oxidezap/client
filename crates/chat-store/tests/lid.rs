@@ -1296,3 +1296,83 @@ async fn a_collapsed_duplicate_does_not_shorten_a_batched_page() {
         "and it is the row behind the duplicates that fills the slot"
     );
 }
+
+/// Poll votes move with the merge: left under the retiring key they would
+/// survive a clear of the surviving chat and shadow later votes.
+#[tokio::test]
+async fn merge_moves_poll_votes_to_surviving_chat() {
+    let (store, chat_store) = test_store().await;
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("poll via pn"),
+                incoming_info(PEER, PEER, "POLL-MERGE", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("via lid"),
+                incoming_info(PEER_LID, PEER_LID, "MSG-LID", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    // Same voter under both identities; the LID-side vote is newer.
+    chat_store
+        .record_poll_vote(
+            jid(PEER),
+            "POLL-MERGE".into(),
+            jid(PEER),
+            vec![1],
+            vec![1],
+            1_700_000_010_000,
+        )
+        .unwrap();
+    chat_store
+        .record_poll_vote(
+            jid(PEER_LID),
+            "POLL-MERGE".into(),
+            jid(PEER_LID),
+            vec![2],
+            vec![2],
+            1_700_000_020_000,
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    add_lid_mapping(&store).await;
+    chat_store.reconcile_chat(&jid(PEER)).unwrap();
+    chat_store.flush().await.unwrap();
+
+    let votes = chat_store
+        .poll_votes(&jid(PEER_LID), "POLL-MERGE")
+        .await
+        .unwrap();
+    assert_eq!(votes.len(), 1, "one voter, one vote after the merge");
+    assert_eq!(votes[0].voter_jid, jid(PEER_LID));
+    assert_eq!(votes[0].enc_payload, vec![2], "newest vote wins");
+
+    // Clearing the surviving chat clears the vote: nothing is left behind
+    // under the retiring key for the alias-aware query to resurrect.
+    feed(
+        &chat_store,
+        [Event::ClearChatUpdate(
+            wacore::types::events::ClearChatUpdate::builder()
+                .jid(jid(PEER_LID))
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(sdk_timestamp(ts(1_700_000_200)))
+                .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
+                .from_full_sync(false)
+                .build(),
+        )],
+    )
+    .await;
+    assert!(
+        chat_store
+            .poll_votes(&jid(PEER_LID), "POLL-MERGE")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

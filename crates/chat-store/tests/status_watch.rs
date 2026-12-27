@@ -539,3 +539,52 @@ async fn status_revoke_uses_the_original_feed_key_across_proven_aliases() {
     assert_eq!(ordinary.text.as_deref(), Some("chat"));
     assert_eq!(store.unread_total().await.unwrap(), 1);
 }
+
+/// Filtered statuses must not be crowded out by newer rows the filter
+/// excludes: the per-source cap bounds returned statuses, not scanned rows.
+#[tokio::test]
+async fn filtered_group_status_survives_newer_crowd() {
+    let (_store, chat_store) = test_store().await;
+    let other_group = "120363000000000002@g.us";
+
+    let group_status = {
+        let mut msg: wa::Message = Default::default();
+        msg.group_status_message = MessageField::some({
+            let mut wrapper: wa::message::FutureProofMessage = Default::default();
+            wrapper.message = MessageField::from_box(Box::new(wa::Message::text("group status")));
+            wrapper
+        });
+        msg
+    };
+    chat_store
+        .record_outgoing(&jid(GROUP), "GS-1", &group_status, ts(1_700_000_000))
+        .unwrap();
+
+    // 201 newer proto-bearing ordinary messages in the same group and 201
+    // in another group: either crowd used to exhaust the scan limit.
+    let crowd: Vec<Event> = (0..201)
+        .flat_map(|i| {
+            [
+                message_event(
+                    wa::Message::text("crowd"),
+                    incoming_info(GROUP, PEER, &format!("CROWD-{i}"), 1_700_000_100 + i),
+                ),
+                message_event(
+                    wa::Message::text("elsewhere"),
+                    incoming_info(other_group, PEER, &format!("ELSE-{i}"), 1_700_000_100 + i),
+                ),
+            ]
+        })
+        .collect();
+    feed(&chat_store, crowd).await;
+
+    let rows = chat_store
+        .active_statuses(1_699_000_000_000, Some(GROUP.into()))
+        .await
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|(origin, msg)| origin == GROUP && msg.id == "GS-1"),
+        "filtered group status crowded out: {rows:?}"
+    );
+}

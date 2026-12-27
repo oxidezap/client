@@ -371,3 +371,86 @@ async fn stale_reaction_timestamp_does_not_replace_newer() {
             .is_empty()
     );
 }
+
+/// Removing an older reaction must not replace a newer reaction's chat-list
+/// preview with the plain message preview.
+#[tokio::test]
+async fn removing_older_reaction_keeps_newer_reaction_preview() {
+    let (_store, chat_store) = test_store().await;
+    let chat = jid(GROUP);
+    let alice = "559900000002@s.whatsapp.net";
+    let bob = "559900000003@s.whatsapp.net";
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("first"),
+                incoming_info(GROUP, PEER, "MSG-A", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("second"),
+                incoming_info(GROUP, PEER, "MSG-B", 1_700_000_001),
+            ),
+        ],
+    )
+    .await;
+
+    let react = |sender: &str, target: &str, emoji: &str, id: &str, ts: i64| {
+        message_event(
+            {
+                let mut constructed: wa::Message = Default::default();
+                constructed.reaction_message = MessageField::some({
+                    let mut constructed: wa::message::ReactionMessage = Default::default();
+                    constructed.key = MessageField::some({
+                        let mut constructed: wa::MessageKey = Default::default();
+                        constructed.id = Some(target.into());
+                        constructed
+                    });
+                    constructed.text = Some(emoji.into());
+                    constructed
+                });
+                constructed
+            },
+            incoming_info(GROUP, sender, id, ts),
+        )
+    };
+
+    feed(
+        &chat_store,
+        [react(alice, "MSG-A", "👍", "RA1", 1_700_000_010)],
+    )
+    .await;
+    feed(
+        &chat_store,
+        [react(bob, "MSG-B", "🔥", "RB1", 1_700_000_020)],
+    )
+    .await;
+    let entry = chat_store.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(
+        entry.last_message_preview.as_deref(),
+        Some("Someone reacted 🔥 to: \"second\"")
+    );
+
+    // Alice withdraws her older reaction: Bob's preview survives.
+    feed(
+        &chat_store,
+        [react(alice, "MSG-A", "", "RA2", 1_700_000_030)],
+    )
+    .await;
+    let entry = chat_store.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(
+        entry.last_message_preview.as_deref(),
+        Some("Someone reacted 🔥 to: \"second\""),
+        "removing the older reaction erased the newer preview"
+    );
+    assert_eq!(
+        entry.last_message_kind.as_ref().map(|k| k.as_str()),
+        Some("reaction")
+    );
+
+    // Bob withdraws too: the preview falls back to the newest message.
+    feed(&chat_store, [react(bob, "MSG-B", "", "RB2", 1_700_000_040)]).await;
+    let entry = chat_store.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(entry.last_message_preview.as_deref(), Some("second"));
+}

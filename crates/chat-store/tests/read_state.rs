@@ -1428,3 +1428,134 @@ async fn offline_sync_completed_recounts_a_drifted_badge() {
     .await;
     assert_eq!(chat_store.unread_total().await.unwrap(), 0);
 }
+
+/// A ranged clear deletes satellites of the messages it covers, but a pin or
+/// vote that synced ahead of its (newer) message body is outside the range
+/// and must survive for when that message loads.
+#[tokio::test]
+async fn ranged_clear_keeps_pins_and_votes_for_unloaded_newer_messages() {
+    let (_store, chat_store) = test_store().await;
+    let chat = jid(PEER);
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("old"),
+                incoming_info(PEER, PEER, "MSG-OLD", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("newer"),
+                incoming_info(PEER, PEER, "MSG-NEW", 1_700_001_000),
+            ),
+        ],
+    )
+    .await;
+
+    // Pin and vote for messages that have not loaded yet, both newer than
+    // the clear boundary below; plus covered ones on the old message.
+    for (target, pin_id, at) in [
+        ("MSG-OLD", "PIN-OLD", 1_700_000_010),
+        ("MSG-FUTURE", "PIN-FUTURE", 1_700_000_900),
+    ] {
+        chat_store
+            .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+                chat: chat.clone(),
+                target_msg_id: target.into(),
+                pin_msg_id: pin_id.into(),
+                sender: PEER.into(),
+                pinned: true,
+                duration_secs: None,
+                timestamp: ts(at),
+            })
+            .unwrap();
+    }
+    for (poll, at_ms) in [
+        ("MSG-OLD", 1_700_000_010_000),
+        ("POLL-FUTURE", 1_700_000_900_000),
+    ] {
+        chat_store
+            .record_poll_vote(
+                chat.clone(),
+                poll.into(),
+                chat.clone(),
+                vec![1],
+                vec![2],
+                at_ms,
+            )
+            .unwrap();
+    }
+    chat_store.flush().await.unwrap();
+
+    feed(
+        &chat_store,
+        [Event::ClearChatUpdate(
+            wacore::types::events::ClearChatUpdate::builder()
+                .jid(chat.clone())
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(sdk_timestamp(ts(1_700_000_100)))
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::ClearChatAction =
+                        Default::default();
+                    constructed.message_range = range_up_to(1_700_000_100);
+                    constructed
+                }))
+                .from_full_sync(false)
+                .build(),
+        )],
+    )
+    .await;
+
+    assert!(
+        chat_store
+            .message(&chat, "MSG-OLD")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        chat_store
+            .message(&chat, "MSG-NEW")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        chat_store
+            .poll_votes(&chat, "MSG-OLD")
+            .await
+            .unwrap()
+            .is_empty(),
+        "covered vote should be cleared"
+    );
+    assert_eq!(
+        chat_store
+            .poll_votes(&chat, "POLL-FUTURE")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "vote for an unloaded newer poll must survive a ranged clear"
+    );
+
+    // The future message loads: its pin is still there, the old pin is not.
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("future"),
+            incoming_info(PEER, PEER, "MSG-FUTURE", 1_700_000_800),
+        )],
+    )
+    .await;
+    let pins = chat_store
+        .pinned_messages(PEER, 1_700_001_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        pins.iter()
+            .map(|p| p.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["MSG-FUTURE"]
+    );
+}
