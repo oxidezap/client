@@ -48,4 +48,4 @@ pub use status::{
     StatusListProps, StatusSelection, StatusViewProps, render_status_list, render_status_view,
 };
 pub use status_ticks::{bubble_status_ticks, status_ticks};
-pub use window_title_bar::render_window_title_bar;
+pub use window_title_bar::{render_window_title_bar, size_below_title_bar, title_bar_height};

@@ -680,7 +680,11 @@ pub fn render_call_overlay(
     window: &mut Window,
     cx: &mut Context<WhatsAppApp>,
 ) -> Option<AnyElement> {
-    let layout = app.responsive_layout(window, cx);
+    // The card lives below the title bar, so that is the room it is sized and
+    // dragged within.
+    let layout = app
+        .responsive_layout(window, cx)
+        .with_viewport(crate::components::size_below_title_bar(window));
     let call_focus = app.call_focus().clone();
     render_call_card(
         app.call_state(cx),

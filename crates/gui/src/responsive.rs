@@ -97,6 +97,12 @@ impl ResponsiveLayout {
         }
     }
 
+    /// The same layout over another area, for what is placed within only part
+    /// of the window.
+    pub fn with_viewport(self, viewport: Size<Pixels>) -> Self {
+        Self { viewport, ..self }
+    }
+
     /// The window this layout describes.
     pub fn viewport(&self) -> Size<Pixels> {
         self.viewport

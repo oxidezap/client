@@ -18,7 +18,8 @@ impl WhatsAppApp {
         {
             return;
         }
-        let distance = crate::platform::keyboard::page_scroll_distance(window);
+        let distance = crate::platform::keyboard::page_scroll_distance(window)
+            - crate::components::title_bar_height(window);
         self.message_list
             .scroll_by(if forward { distance } else { -distance });
         cx.notify();
