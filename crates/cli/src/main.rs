@@ -2473,6 +2473,7 @@ fn execute_command(
                 let resp = client.request(ClientRequest::CreateChannel {
                     name: c.name,
                     description: c.description,
+                    picture: None,
                 })?;
                 if let DaemonResponse::Channel(ch) = resp {
                     print_result(output_mode, &ch, |channel| {

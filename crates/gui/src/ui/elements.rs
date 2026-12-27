@@ -587,30 +587,47 @@ impl ParentElement for ScrollPane {
 }
 
 impl RenderOnce for ScrollPane {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let pad = self.padding.resolve(&self.metrics);
         let gap = self.gap.resolve(&self.metrics);
+        let bar_id = SharedString::from(format!("scrollpane-handle-{}", self.id));
+        let scroll = window
+            .use_keyed_state(bar_id, cx, |_, _| gpui::ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let scrollbar = if self.horizontal {
+            gpui_component::scroll::Scrollbar::horizontal(&scroll)
+        } else {
+            gpui_component::scroll::Scrollbar::vertical(&scroll)
+        };
 
         div()
-            .id(self.id)
+            .relative()
             .flex_1()
             .h_full()
             .min_w(Pixels::ZERO)
             .min_h(Pixels::ZERO)
-            .when(self.horizontal, |el| el.overflow_x_scroll())
-            .when(!self.horizontal, |el| el.overflow_y_scroll())
-            .when(pad > Pixels::ZERO, |el| el.p(pad))
-            .bg(self.surface.bg(cx))
-            .text_color(self.surface.fg(cx))
-            .when(self.radius != RadiusRole::None, |el| match self.radius {
-                RadiusRole::Full => el.rounded_full(),
-                role => el.rounded(role.resolve(&self.metrics)),
-            })
-            .flex()
-            .when(self.horizontal, |el| el.flex_row())
-            .when(!self.horizontal, |el| el.flex_col())
-            .when(gap > Pixels::ZERO, |el| el.gap(gap))
-            .children(self.children)
+            .child(
+                div()
+                    .id(self.id)
+                    .size_full()
+                    .track_scroll(&scroll)
+                    .when(self.horizontal, |el| el.overflow_x_scroll())
+                    .when(!self.horizontal, |el| el.overflow_y_scroll())
+                    .when(pad > Pixels::ZERO, |el| el.p(pad))
+                    .bg(self.surface.bg(cx))
+                    .text_color(self.surface.fg(cx))
+                    .when(self.radius != RadiusRole::None, |el| match self.radius {
+                        RadiusRole::Full => el.rounded_full(),
+                        role => el.rounded(role.resolve(&self.metrics)),
+                    })
+                    .flex()
+                    .when(self.horizontal, |el| el.flex_row())
+                    .when(!self.horizontal, |el| el.flex_col())
+                    .when(gap > Pixels::ZERO, |el| el.gap(gap))
+                    .children(self.children),
+            )
+            .child(div().absolute().inset_0().child(scrollbar))
     }
 }
 
@@ -1188,28 +1205,15 @@ impl RenderOnce for AvatarNode {
             Some((count, unseen)) => {
                 let lit = theme.primary;
                 let spent = parts::faint(cx);
-                let waiting = count.clamp(1, STATUS_RING_FULL_AT);
-                let intensity = 0.55 + 0.45 / waiting as f32;
-                let border_color = if unseen > 0 {
-                    if waiting > 1 {
-                        lit.opacity(intensity)
-                    } else {
-                        lit
-                    }
-                } else if waiting > 1 {
-                    spent.opacity(0.7)
-                } else {
-                    spent
-                };
+                let ring_layer = render_segmented_status_ring(count, unseen, thickness, lit, spent);
                 div()
+                    .relative()
                     .flex_shrink_0()
                     .size(self.size)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
-                    .border(thickness)
-                    .border_color(border_color)
+                    .child(ring_layer)
                     .child(surface)
             }
             None => div()
@@ -1226,6 +1230,77 @@ impl RenderOnce for AvatarNode {
             )
             .children(self.children)
     }
+}
+
+/// Paints WhatsApp-style circular arc segments around an avatar: a single
+/// continuous ring for 1 update, separated arcs for 2–20 updates, and crisp
+/// fine dashes for high counts.
+fn render_segmented_status_ring(
+    count: usize,
+    unseen: usize,
+    thickness: Pixels,
+    lit: Hsla,
+    spent: Hsla,
+) -> AnyElement {
+    use gpui::{Bounds, PathBuilder, canvas, point, px};
+    use std::f32::consts::{PI, TAU};
+
+    gpui::IntoElement::into_any_element(
+        canvas(
+            |_bounds, _window, _cx| {},
+            move |bounds: Bounds<Pixels>, (), window: &mut Window, _cx: &mut App| {
+                let stroke = f32::from(thickness).max(2.0);
+                let cx_pt = f32::from(bounds.origin.x) + f32::from(bounds.size.width) * 0.5;
+                let cy_pt = f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5;
+                let radius = (f32::from(bounds.size.width).min(f32::from(bounds.size.height))
+                    * 0.5
+                    - stroke * 0.5)
+                    .max(2.0);
+                let segments = count.clamp(1, 20);
+                let unseen_segs = unseen.min(segments);
+                let gap_rad = if segments == 1 {
+                    0.0
+                } else if segments <= 4 {
+                    0.18
+                } else if segments <= 8 {
+                    0.14
+                } else {
+                    0.11
+                };
+                let seg_span = (TAU / segments as f32 - gap_rad).max(0.05);
+                let step = TAU / segments as f32;
+                // Start just right of 12 o'clock, matching WhatsApp Desktop.
+                let start_base = -PI * 0.5 + gap_rad * 0.5;
+
+                for i in 0..segments {
+                    let a0 = start_base + i as f32 * step;
+                    let a1 = a0 + seg_span;
+                    let steps = ((seg_span * radius / 2.2).ceil() as usize).clamp(4, 36);
+                    let mut builder = PathBuilder::stroke(px(stroke));
+                    for s in 0..=steps {
+                        let t = s as f32 / steps as f32;
+                        let angle = a0 + (a1 - a0) * t;
+                        let pt = point(
+                            px(cx_pt + radius * angle.cos()),
+                            px(cy_pt + radius * angle.sin()),
+                        );
+                        if s == 0 {
+                            builder.move_to(pt);
+                        } else {
+                            builder.line_to(pt);
+                        }
+                    }
+                    let color = if i < unseen_segs { lit } else { spent };
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full(),
+    )
 }
 
 fn render_avatar_badge(badge: AvatarBadge, size: Pixels, ground: Hsla, cx: &App) -> AnyElement {
@@ -1607,9 +1682,8 @@ impl RenderOnce for ActionButton {
             .selected(self.selected)
             .disabled(self.disabled)
             .when(!self.disabled, |b| {
-                b.when_some(self.on_click, |b, cb| {
-                    b.cursor_pointer()
-                        .on_click(move |ev, window, cx| cb(ev, window, cx))
+                b.cursor_pointer().when_some(self.on_click, |b, cb| {
+                    b.on_click(move |ev, window, cx| cb(ev, window, cx))
                 })
             })
             .children(self.children)

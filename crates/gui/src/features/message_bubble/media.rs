@@ -15,11 +15,11 @@ use gpui_component::{Disableable as _, Icon, IconName};
 use image::{AnimationDecoder as _, ImageDecoder as _};
 use oxidezap_core::{DownloadableMedia, MediaType};
 
-use crate::retained_image::RetainedImage;
+use crate::retained_image::{RetainedImage, blurred_preview_image};
 use crate::state::WhatsAppApp;
 use crate::theme::ActiveProductTheme as _;
 use crate::ui::{MediaFrame, ProductIcon, RadiusRole, SurfaceRole, parts, sticker};
-use crate::utils::{mime_to_image_format, scale_media_dimensions};
+use crate::utils::{mime_to_image_format, scale_media_dimensions_in_bounds};
 use crate::video::VideoPlayerState;
 
 pub(super) struct MediaProps {
@@ -35,7 +35,91 @@ pub(super) struct MediaProps {
     pub is_preparing: bool,
     pub saved_document_path: Option<std::path::PathBuf>,
     pub max_media_size: f32,
+    pub max_media_height: f32,
     pub sticker_size: f32,
+    pub fill_width: bool,
+}
+
+/// Resolve natural pixel dimensions for an image or video attachment from
+/// metadata first, then header-only sniffing of cached/inline bytes.
+pub(super) fn resolve_media_dimensions(
+    media: &oxidezap_core::MediaContent,
+    decoded: Option<&RetainedImage>,
+    fallback: (u32, u32),
+) -> (u32, u32) {
+    if let (Some(w), Some(h)) = (media.width, media.height)
+        && w > 0
+        && h > 0
+    {
+        return (w, h);
+    }
+    let sniff = |bytes: &[u8]| {
+        image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+            .filter(|&(w, h)| w > 0 && h > 0)
+    };
+    if let Some(cached) = decoded
+        && let Some(dims) = sniff(&cached.bytes)
+    {
+        return dims;
+    }
+    if !media.data.is_empty()
+        && let Some(dims) = sniff(&media.data)
+    {
+        return dims;
+    }
+    fallback
+}
+
+/// Animated translucent water-movement shimmer rendered over blurred media
+/// previews while high-quality images, link previews, or videos load.
+pub(super) fn render_water_blur_veil(id: SharedString, cx: &App) -> impl IntoElement + use<> {
+    use gpui::{Animation, AnimationExt as _, relative};
+    use std::time::Duration;
+
+    let scrim = parts::scrim(cx);
+    let sheen = parts::on_scrim(cx);
+
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .bg(scrim.opacity(0.18))
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(relative(0.55))
+                .bg(sheen.opacity(0.16))
+                .with_animation(
+                    SharedString::from(format!("water-wave-a-{id}")),
+                    Animation::new(Duration::from_millis(1650))
+                        .repeat()
+                        .with_easing(gpui::ease_in_out),
+                    move |el, delta| el.left(relative(-0.6 + delta * 1.8)),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(relative(0.28))
+                .bg(sheen.opacity(0.22))
+                .with_animation(
+                    SharedString::from(format!("water-wave-b-{id}")),
+                    Animation::new(Duration::from_millis(1650))
+                        .repeat()
+                        .with_easing(gpui::ease_in_out),
+                    move |el, delta| {
+                        let shifted = (delta + 0.35).fract();
+                        el.left(relative(-0.4 + shifted * 1.7))
+                    },
+                ),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,56 +146,109 @@ pub(super) fn render_media_content(
         is_preparing,
         saved_document_path,
         max_media_size,
+        max_media_height,
         sticker_size,
+        fill_width,
     } = props;
     let metrics = cx.product().metrics;
 
     match media_content.media_type {
         MediaType::Image => {
-            let (display_w, display_h) = scale_media_dimensions(
-                media_content.width.unwrap_or(300),
-                media_content.height.unwrap_or(300),
-                max_media_size,
-            );
+            let (nat_w, nat_h) =
+                resolve_media_dimensions(&media_content, decoded_image.as_ref(), (300, 225));
+            let (display_w, display_h) = if fill_width {
+                let w = max_media_size.max(120.0);
+                let h = (w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
+                    .clamp(120.0, max_media_height.max(160.0));
+                (w, h)
+            } else {
+                scale_media_dimensions_in_bounds(nat_w, nat_h, max_media_size, max_media_height)
+            };
+            let img_fit = ObjectFit::Contain;
             let w_px = Pixels::from(display_w);
             let h_px = Pixels::from(display_h);
+            let max_w_px = Pixels::from(max_media_size);
+            let max_h_px = Pixels::from(max_media_height);
 
             if let Some(format) = still_image_format(&media_content) {
-                let image = match decoded_image.clone() {
-                    Some(cached) => MediaFrame::new(
-                        SharedString::from(format!("media-reveal-img-{message_id}")),
-                        metrics,
-                    )
-                    .already_settled(media_settled)
-                    .width(w_px)
-                    .height(h_px)
-                    .radius(RadiusRole::Sm)
-                    .child(
-                        img(cached.source(false))
-                            .w(w_px)
-                            .h(h_px)
-                            .object_fit(ObjectFit::Contain)
-                            .rounded(metrics.radius_sm()),
-                    )
-                    .into_any_element(),
-                    None => render_image_from_bytes(
-                        media_content.data,
-                        format,
-                        w_px,
-                        h_px,
-                        metrics.radius_lg(),
-                        true,
-                    )
-                    .into_any_element(),
-                };
-                if media_content.data_is_preview
-                    && let Some(dl) = media_content.downloadable.clone()
+                let is_preview =
+                    media_content.data_is_preview && !media_content.data_is_server_preview;
+                let preview_bytes = is_preview.then(|| media_content.data.clone());
+                let image = if is_preview
+                    && let Some(blurred) = preview_bytes
+                        .as_deref()
+                        .and_then(|b| blurred_preview_image(b))
                 {
+                    img(blurred)
+                        .w(w_px)
+                        .h(h_px)
+                        .max_w(max_w_px)
+                        .max_h(max_h_px)
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(metrics.radius_sm())
+                        .into_any_element()
+                } else {
+                    match decoded_image.clone() {
+                        Some(cached) if !is_preview && is_webp_bytes(&media_content.data) => {
+                            let webp_id = SharedString::from(format!("webp-img-{message_id}"));
+                            div()
+                                .w(w_px)
+                                .h(h_px)
+                                .max_w(max_w_px)
+                                .max_h(max_h_px)
+                                .overflow_hidden()
+                                .rounded(metrics.radius_sm())
+                                .child(sticker(webp_id, cached))
+                                .into_any_element()
+                        }
+                        Some(cached) => MediaFrame::new(
+                            SharedString::from(format!("media-reveal-img-{message_id}")),
+                            metrics,
+                        )
+                        .already_settled(media_settled)
+                        .width(w_px)
+                        .height(h_px)
+                        .radius(RadiusRole::Sm)
+                        .child(
+                            img(cached.source(false))
+                                .w(w_px)
+                                .h(h_px)
+                                .max_w(max_w_px)
+                                .max_h(max_h_px)
+                                .object_fit(img_fit)
+                                .rounded(metrics.radius_sm()),
+                        )
+                        .into_any_element(),
+                        None => render_image_from_bytes(
+                            media_content.data,
+                            format,
+                            w_px,
+                            h_px,
+                            metrics.radius_lg(),
+                            true,
+                        )
+                        .max_w(max_w_px)
+                        .max_h(max_h_px)
+                        .into_any_element(),
+                    }
+                };
+                if is_preview && let Some(dl) = media_content.downloadable.clone() {
                     let preview_id: SharedString = format!("img-preview-{}", message_id).into();
+                    let hide_dl_icon = fill_width || is_downloading;
+                    let scrim = parts::scrim(cx);
+                    let on_scrim = parts::on_scrim(cx);
+                    let veil_id = SharedString::from(format!("img-{message_id}"));
                     el.child(
                         div()
                             .id(preview_id)
-                            .cursor_pointer()
+                            .relative()
+                            .w(w_px)
+                            .h(h_px)
+                            .max_w(max_w_px)
+                            .max_h(max_h_px)
+                            .overflow_hidden()
+                            .rounded(metrics.radius_sm())
+                            .when(!is_downloading, |d| d.cursor_pointer())
                             .on_click(move |_, _window, cx| {
                                 let msg_id = message_id.clone();
                                 let dl = dl.clone();
@@ -119,7 +256,33 @@ pub(super) fn render_media_content(
                                     app.download_image(chat_jid.to_string(), msg_id, dl, cx);
                                 });
                             })
-                            .child(image),
+                            .child(image)
+                            .child(if hide_dl_icon {
+                                render_water_blur_veil(veil_id, cx).into_any_element()
+                            } else {
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(scrim.opacity(0.28))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(metrics.icon_button())
+                                            .rounded_full()
+                                            .bg(scrim.opacity(0.62))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                Icon::new(IconName::ArrowDown)
+                                                    .size(metrics.icon())
+                                                    .text_color(on_scrim),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }),
                     )
                 } else {
                     let open_id: SharedString = format!("img-open-{message_id}").into();
@@ -275,6 +438,8 @@ pub(super) fn render_media_content(
                 settled: media_settled,
             },
             max_media_size,
+            max_media_height,
+            fill_width,
             cx,
         )),
         MediaType::Audio => el.child(super::audio::render_audio_player(
@@ -458,9 +623,14 @@ enum StickerRenderKind {
     Animated,
 }
 
+fn is_webp_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
 fn sticker_render_kind(media: &oxidezap_core::MediaContent) -> Option<StickerRenderKind> {
     if media.data.is_empty()
-        || mime_to_image_format(&media.mime_type) != Some(gpui::ImageFormat::Webp)
+        || (mime_to_image_format(&media.mime_type) != Some(gpui::ImageFormat::Webp)
+            && !is_webp_bytes(&media.data))
     {
         return None;
     }
@@ -724,12 +894,15 @@ struct VideoProps {
     settled: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_video_player(
     media_content: oxidezap_core::MediaContent,
     message_id: String,
     entity: Entity<WhatsAppApp>,
     video: VideoProps,
     max_media_size: f32,
+    max_media_height: f32,
+    fill_width: bool,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let VideoProps {
@@ -738,11 +911,15 @@ fn render_video_player(
         poster,
         settled,
     } = video;
-    let (display_w, display_h) = scale_media_dimensions(
-        media_content.width.unwrap_or(300),
-        media_content.height.unwrap_or(200),
-        max_media_size,
-    );
+    let (nat_w, nat_h) = resolve_media_dimensions(&media_content, poster.as_ref(), (300, 200));
+    let (display_w, display_h) = if fill_width {
+        let w = max_media_size.max(120.0);
+        let h = (w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
+            .clamp(120.0, max_media_height.max(160.0));
+        (w, h)
+    } else {
+        scale_media_dimensions_in_bounds(nat_w, nat_h, max_media_size, max_media_height)
+    };
     let w_px = Pixels::from(display_w);
     let h_px = Pixels::from(display_h);
 
@@ -770,6 +947,21 @@ fn render_video_player(
     .child(
         if let Some(frame) = video_frame.clone().filter(|_| is_playing || is_paused) {
             render_video_frame(frame, w_px, h_px)
+        } else if media_content.data_is_preview
+            && !media_content.data.is_empty()
+            && let Some(blurred) = blurred_preview_image(&media_content.data)
+        {
+            div()
+                .w_full()
+                .h_full()
+                .child(
+                    img(blurred)
+                        .w(w_px)
+                        .h(h_px)
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(metrics.radius_lg()),
+                )
+                .into_any_element()
         } else if let Some(cached) = poster {
             div()
                 .w_full()
@@ -814,106 +1006,121 @@ fn render_video_player(
         },
     )
     .child(
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .items_center()
-            .bg(scrim.opacity(0.4))
-            .when(is_playing, |el| el.bg(scrim.opacity(0.)))
-            .child(if is_loading {
-                div()
-                    .size(metrics.media_control())
-                    .rounded_full()
-                    .bg(scrim.opacity(0.55))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(div().text_color(on_scrim).text_sm().child(
-                        if state == VideoPlayerState::Downloading {
-                            "↓"
-                        } else {
-                            "⏳"
-                        },
-                    ))
-                    .into_any_element()
-            } else if is_error {
-                div()
-                    .size(metrics.media_control())
-                    .rounded_full()
-                    .bg(cx.theme().danger.opacity(0.65))
-                    .flex()
-                    .justify_center()
-                    .items_center()
-                    .child(
-                        Button::new(button_id)
-                            .icon(
-                                Icon::new(IconName::Redo)
-                                    .text_color(on_scrim)
-                                    .size(metrics.icon_media()),
-                            )
-                            .ghost()
-                            .disabled(downloadable.is_none())
-                            .when(downloadable.is_some(), |button| button.cursor_pointer())
-                            .on_click({
-                                let downloadable = downloadable.clone();
-                                move |_, _window, cx| {
-                                    if let Some(dl) = downloadable.clone() {
-                                        let msg_id = message_id.clone();
-                                        entity.update(cx, |app, cx| {
-                                            app.toggle_video(msg_id, dl, cx);
-                                        });
+        if is_loading
+            || (fill_width
+                && media_content.data_is_preview
+                && !media_content.data_is_server_preview
+                && !is_playing)
+        {
+            // Water-movement blur reveal: no download/hourglass icon.
+            let dl_click = downloadable.clone();
+            let vid_id = message_id.clone();
+            let veil_id = SharedString::from(format!("vid-{message_id}"));
+            let click_entity = entity;
+            div()
+                .id(button_id)
+                .absolute()
+                .inset_0()
+                .when(!is_loading && can_download, |d| d.cursor_pointer())
+                .when(!is_loading && can_download, |d| {
+                    d.on_click(move |_, _window, cx| {
+                        if let Some(dl) = dl_click.clone() {
+                            let msg_id = vid_id.clone();
+                            click_entity.update(cx, |app, cx| {
+                                app.toggle_video(msg_id, dl, cx);
+                            });
+                        }
+                    })
+                })
+                .child(render_water_blur_veil(veil_id, cx))
+                .into_any_element()
+        } else {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(scrim.opacity(0.4))
+                .when(is_playing, |el| el.bg(scrim.opacity(0.)))
+                .child(if is_error {
+                    div()
+                        .size(metrics.media_control())
+                        .rounded_full()
+                        .bg(cx.theme().danger.opacity(0.65))
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .child(
+                            Button::new(button_id)
+                                .icon(
+                                    Icon::new(IconName::Redo)
+                                        .text_color(on_scrim)
+                                        .size(metrics.icon_media()),
+                                )
+                                .ghost()
+                                .disabled(downloadable.is_none())
+                                .when(downloadable.is_some(), |button| button.cursor_pointer())
+                                .on_click({
+                                    let downloadable = downloadable.clone();
+                                    move |_, _window, cx| {
+                                        if let Some(dl) = downloadable.clone() {
+                                            let msg_id = message_id.clone();
+                                            entity.update(cx, |app, cx| {
+                                                app.toggle_video(msg_id, dl, cx);
+                                            });
+                                        }
                                     }
+                                }),
+                        )
+                        .into_any_element()
+                } else if !is_playing {
+                    Button::new(button_id)
+                        .icon(
+                            Icon::default()
+                                .path("icons/play.svg")
+                                .text_color(on_scrim)
+                                .size(metrics.icon_media_large()),
+                        )
+                        .ghost()
+                        .disabled(!can_download)
+                        .when(can_download, |button| button.cursor_pointer())
+                        .on_click({
+                            let downloadable = downloadable.clone();
+                            move |_, _window, cx| {
+                                if let Some(dl) = downloadable.clone() {
+                                    let msg_id = message_id.clone();
+                                    entity.update(cx, |app, cx| {
+                                        app.toggle_video(msg_id, dl, cx);
+                                    });
                                 }
-                            }),
-                    )
-                    .into_any_element()
-            } else if !is_playing {
-                Button::new(button_id)
-                    .icon(
-                        Icon::default()
-                            .path("icons/play.svg")
-                            .text_color(on_scrim)
-                            .size(metrics.icon_media_large()),
-                    )
-                    .ghost()
-                    .disabled(!can_download)
-                    .when(can_download, |button| button.cursor_pointer())
-                    .on_click({
-                        let downloadable = downloadable.clone();
-                        move |_, _window, cx| {
-                            if let Some(dl) = downloadable.clone() {
-                                let msg_id = message_id.clone();
-                                entity.update(cx, |app, cx| {
-                                    app.toggle_video(msg_id, dl, cx);
-                                });
                             }
-                        }
-                    })
-                    .into_any_element()
-            } else {
-                Button::new(button_id)
-                    .icon(
-                        Icon::default()
-                            .path("icons/pause.svg")
-                            .text_color(on_scrim.opacity(0.6))
-                            .size(metrics.icon_media_playing()),
-                    )
-                    .ghost()
-                    .cursor_pointer()
-                    .on_click({
-                        let downloadable = downloadable.clone();
-                        move |_, _window, cx| {
-                            if let Some(dl) = downloadable.clone() {
-                                let msg_id = message_id.clone();
-                                entity.update(cx, |app, cx| {
-                                    app.toggle_video(msg_id, dl, cx);
-                                });
+                        })
+                        .into_any_element()
+                } else {
+                    Button::new(button_id)
+                        .icon(
+                            Icon::default()
+                                .path("icons/pause.svg")
+                                .text_color(on_scrim.opacity(0.6))
+                                .size(metrics.icon_media_playing()),
+                        )
+                        .ghost()
+                        .cursor_pointer()
+                        .on_click({
+                            let downloadable = downloadable.clone();
+                            move |_, _window, cx| {
+                                if let Some(dl) = downloadable.clone() {
+                                    let msg_id = message_id.clone();
+                                    entity.update(cx, |app, cx| {
+                                        app.toggle_video(msg_id, dl, cx);
+                                    });
+                                }
                             }
-                        }
-                    })
-                    .into_any_element()
-            }),
+                        })
+                        .into_any_element()
+                })
+                .into_any_element()
+        },
     )
 }

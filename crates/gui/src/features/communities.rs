@@ -14,7 +14,8 @@ use crate::state::{ChatOpen, WhatsAppApp};
 use crate::theme::Metrics;
 use crate::ui::{
     ActionButton, AvatarNode, CenteredStage, EmptyState, ListRow, PageHeader, Panel, ProductIcon,
-    RadiusRole, ResponsiveLayout, SpacingScale, SurfaceRole, TransitionKind, animate_layer, parts,
+    RadiusRole, ResponsiveLayout, ScrollPane, SpacingScale, SurfaceRole, TransitionKind,
+    animate_layer, parts,
 };
 use crate::utils::format_list_time;
 
@@ -69,7 +70,7 @@ pub fn render_communities_sidebar(
                     .surface(SurfaceRole::Sidebar)
                     .height(metrics.sidebar_header_height())
                     .padding_x(SpacingScale::Xl)
-                    .bordered(true)
+                    .bordered(false)
                     .trailing(
                         ActionButton::new("new-community-header")
                             .ghost()
@@ -82,67 +83,71 @@ pub fn render_communities_sidebar(
                     ),
             )
             .child(
-                div()
-                    .id("communities-scroll")
-                    .flex_1()
-                    .min_h(Pixels::ZERO)
-                    .overflow_y_scroll()
-                    .px(metrics.space_md())
-                    .py(metrics.space_sm())
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space_sm())
-                    // "New community" top action row
+                ScrollPane::new("communities-scroll", metrics)
+                    .surface(SurfaceRole::Sidebar)
+                    .padding(SpacingScale::Zero)
+                    .gap(SpacingScale::Zero)
                     .child(
                         div()
-                            .id("new-community-row")
                             .w_full()
-                            .px(metrics.space_sm())
+                            .px(metrics.space_md())
                             .py(metrics.space_sm())
-                            .rounded(metrics.radius_lg())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
                             .flex()
-                            .items_center()
-                            .gap(metrics.space_md())
-                            .on_click(move |_, _window, cx| {
-                                new_row_entity.update(cx, |app, cx| app.open_new_community(cx));
-                            })
+                            .flex_col()
+                            .gap(metrics.space_sm())
+                            // "New community" top action row
                             .child(
                                 div()
-                                    .size(layout.avatar_size())
+                                    .id("new-community-row")
+                                    .w_full()
+                                    .px(metrics.space_sm())
+                                    .py(metrics.space_sm())
                                     .rounded(metrics.radius_lg())
-                                    .bg(theme.primary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.list_hover))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .flex_shrink_0()
+                                    .gap(metrics.space_md())
+                                    .on_click(move |_, _window, cx| {
+                                        new_row_entity
+                                            .update(cx, |app, cx| app.open_new_community(cx));
+                                    })
                                     .child(
-                                        Icon::new(ProductIcon::Users)
-                                            .size(metrics.icon())
-                                            .text_color(theme.primary_foreground),
+                                        div()
+                                            .size(layout.avatar_size())
+                                            .rounded(metrics.radius_lg())
+                                            .bg(theme.primary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(ProductIcon::Users)
+                                                    .size(metrics.icon())
+                                                    .text_color(theme.primary_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(metrics.text_body())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("New community"),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(metrics.text_body())
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(theme.foreground)
-                                    .child("New community"),
-                            ),
-                    )
-                    // Grouped community sections
-                    .children(groups.into_iter().map(|group| {
-                        render_community_section(
-                            app,
-                            group,
-                            selected_jid,
-                            entity.clone(),
-                            layout,
-                            metrics,
-                            cx,
-                        )
-                    })),
+                            // Grouped community sections
+                            .children(groups.into_iter().map(|group| {
+                                render_community_section(
+                                    app,
+                                    group,
+                                    selected_jid,
+                                    entity.clone(),
+                                    layout,
+                                    metrics,
+                                    cx,
+                                )
+                            })),
+                    ),
             ),
     )
 }

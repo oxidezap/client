@@ -59,8 +59,8 @@ pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
 pub use chat::STATUS_BROADCAST_JID;
 pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
-    DownloadableMedia, EventContent, GroupHierarchy, MediaContent, MediaType, OutgoingMedia,
-    PickerSticker, PinDuration, PinnedMessage, PollContent, ReleasedMedia, Resend,
+    DownloadableMedia, EventContent, GroupHierarchy, LinkPreview, MediaContent, MediaType,
+    OutgoingMedia, PickerSticker, PinDuration, PinnedMessage, PollContent, ReleasedMedia, Resend,
     ScheduledContent, SharedContact, SharedMediaItem, SharedMediaTab, StickerPackContent,
     SubgroupKind,
 };

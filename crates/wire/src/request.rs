@@ -484,6 +484,9 @@ pub enum ClientRequest {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        /// Optional base64-encoded image bytes to upload as the channel picture right after creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<String>,
     },
     UpdateChannel {
         channel_jid: String,

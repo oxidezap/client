@@ -73,6 +73,8 @@ pub struct MessageListCache {
     pub ids: Arc<[BubbleIds]>,
     /// Each message's text with its markup already resolved.
     pub text: Arc<[BubbleText]>,
+    /// Indices of album child messages keyed by their parent album message ID.
+    pub album_children: Arc<std::collections::HashMap<String, Vec<usize>>>,
 }
 
 /// The element ids for one message's row, formatted once.
@@ -169,16 +171,41 @@ impl MessageListCache {
     /// Build the timeline for `messages`.
     pub fn new(messages: &[ChatMessage], is_group: bool, typing: Option<TypingSummary>) -> Self {
         static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let parent_ids: std::collections::HashSet<&str> = messages
+            .iter()
+            .filter(|m| {
+                m.album
+                    .as_ref()
+                    .is_some_and(|a| a.parent_album_id.is_none())
+            })
+            .map(|m| m.id.as_str())
+            .collect();
+        let mut album_children: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (ix, m) in messages.iter().enumerate() {
+            if let Some(parent_id) = m
+                .album
+                .as_ref()
+                .and_then(|a| a.parent_album_id.as_deref())
+                .filter(|pid| parent_ids.contains(pid))
+            {
+                album_children
+                    .entry(parent_id.to_owned())
+                    .or_default()
+                    .push(ix);
+            }
+        }
         Self {
             build: BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             message_count: messages.len(),
             language: crate::i18n::Language::current(),
             is_group,
-            items: build_items(messages, typing.clone()).into(),
+            items: build_items(messages, typing.clone(), &parent_ids).into(),
             typing,
             ids: messages.iter().map(BubbleIds::of).collect(),
             text: messages.iter().map(BubbleText::of_message).collect(),
             messages: messages.iter().cloned().map(Arc::new).collect(),
+            album_children: Arc::new(album_children),
         }
     }
 
@@ -197,14 +224,27 @@ impl MessageListCache {
 }
 
 /// Weave dividers and the typing row into the message sequence.
-fn build_items(messages: &[ChatMessage], typing: Option<TypingSummary>) -> Vec<TimelineItem> {
+fn build_items(
+    messages: &[ChatMessage],
+    typing: Option<TypingSummary>,
+    album_parents: &std::collections::HashSet<&str>,
+) -> Vec<TimelineItem> {
     let mut items = Vec::with_capacity(messages.len() + 5);
     if !messages.is_empty() {
         items.push(TimelineItem::Encryption);
     }
 
+    let mut previous_ix: Option<usize> = None;
     for (ix, message) in messages.iter().enumerate() {
-        let previous = ix.checked_sub(1).map(|prev| &messages[prev]);
+        if message
+            .album
+            .as_ref()
+            .and_then(|a| a.parent_album_id.as_deref())
+            .is_some_and(|pid| album_parents.contains(pid))
+        {
+            continue;
+        }
+        let previous = previous_ix.map(|prev| &messages[prev]);
         let needs_divider = previous
             .map(|prev| crosses_day(&prev.timestamp, &message.timestamp))
             .unwrap_or(true);
@@ -218,6 +258,7 @@ fn build_items(messages: &[ChatMessage], typing: Option<TypingSummary>) -> Vec<T
                 .unwrap_or(true);
 
         items.push(TimelineItem::Message { ix, starts_run });
+        previous_ix = Some(ix);
     }
 
     if let Some(summary) = typing {

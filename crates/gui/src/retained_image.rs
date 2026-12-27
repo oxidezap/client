@@ -175,6 +175,64 @@ impl RetainedImage {
     }
 }
 
+const MAX_BLURRED_PREVIEW_CACHE: usize = 24;
+
+thread_local! {
+    static BLURRED_PREVIEW_CACHE: RefCell<indexmap::IndexMap<(usize, u64), Arc<Image>>> =
+        RefCell::new(indexmap::IndexMap::new());
+}
+
+/// Produce a bounded Gaussian-blurred preview image for undownloaded photo/video
+/// thumbnails so they appear softly blurred until the full bytes arrive.
+pub(crate) fn blurred_preview_image(bytes: &[u8]) -> Option<Arc<Image>> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = (bytes.len(), hasher.finish());
+
+    if let Some(cached) = BLURRED_PREVIEW_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(at) = map.get_index_of(&key) {
+            let last = map.len() - 1;
+            map.move_index(at, last);
+            return map.get_index(last).map(|(_, img)| Arc::clone(img));
+        }
+        None
+    }) {
+        return Some(cached);
+    }
+
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let blurred = image::imageops::blur(&decoded.to_rgba8(), 6.0);
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(blurred)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .ok()?;
+    let image = Arc::new(Image::from_bytes(gpui::ImageFormat::Png, out));
+    BLURRED_PREVIEW_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        while map.len() >= MAX_BLURRED_PREVIEW_CACHE {
+            map.shift_remove_index(0);
+        }
+        map.insert(key, Arc::clone(&image));
+    });
+    Some(image)
+}
+
+/// Drop cached blurred preview images when media rows are swept from memory.
+pub(crate) fn clear_blurred_preview_cache() -> usize {
+    BLURRED_PREVIEW_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        let len = map.len();
+        map.clear();
+        len
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

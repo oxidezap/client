@@ -272,10 +272,16 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
                         .px(px(8.0))
                         .flex()
                         .items_center()
+                        .gap(px(6.0))
                         .text_size(px(11.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child("WhatsApp"),
+                        .child(
+                            gpui::img("icons/oxidezap-logo.png")
+                                .size(px(16.0))
+                                .rounded(px(4.0)),
+                        )
+                        .child("OxideZap"),
                 )
                 .child(
                     div()

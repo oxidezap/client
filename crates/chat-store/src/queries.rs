@@ -1445,19 +1445,26 @@ impl ChatStore {
 
                 let mut counts: HashMap<String, u32> = HashMap::new();
 
-                // 1) 1:1 participant statuses in status@broadcast
-                let broadcast_senders: Vec<String> = m::messages
+                // 1) 1:1 participant statuses in status@broadcast (and legacy channel status keys)
+                let broadcast_rows: Vec<(String, String)> = m::messages
                     .filter(m::device_id.eq(device_id))
                     .filter(m::chat_jid.eq("status@broadcast"))
                     .filter(m::revoked.eq(false))
                     .filter(m::timestamp_ms.ge(since_ms))
-                    .select(m::sender_jid)
-                    .load::<String>(conn)
+                    .select((m::sender_jid, m::msg_id))
+                    .load::<(String, String)>(conn)
                     .map_err(db_err)?;
 
                 let mut raw_counts: HashMap<String, u32> = HashMap::new();
-                for sender in broadcast_senders {
-                    if !sender.is_empty() {
+                for (sender, msg_id) in broadcast_rows {
+                    let unwrapped = msg_id.strip_prefix("~status/broadcast/").unwrap_or(&msg_id);
+                    if let Some(json_str) = unwrapped.strip_prefix("~status/post/")
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+                        && let Some(origin) = val.get("origin").and_then(|v| v.as_str())
+                        && origin.ends_with("@newsletter")
+                    {
+                        *counts.entry(origin.to_string()).or_insert(0) += 1;
+                    } else if !sender.is_empty() {
                         *raw_counts.entry(sender).or_insert(0) += 1;
                     }
                 }
@@ -2915,6 +2922,59 @@ impl ChatStore {
                 },
             )
             .collect())
+    }
+
+    /// Batched lookup of stored poll vote envelopes for multiple poll creation
+    /// messages in `chat`, grouped by `poll_msg_id` and ordered by `sender_ts_ms ASC`.
+    pub async fn poll_votes_for_messages(
+        &self,
+        chat: &Jid,
+        poll_msg_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredPollVote>>> {
+        if poll_msg_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        use schema::poll_votes::dsl;
+        let device_id = self.device_id();
+        let chat_key = chat.to_non_ad_string();
+        let ids: Vec<String> = poll_msg_ids.to_vec();
+        let rows: Vec<(String, String, Vec<u8>, Vec<u8>, i64)> = self
+            .db()
+            .read(move |conn| {
+                let keys =
+                    crate::lid::chat_key_candidates(conn, device_id, &chat_key).map_err(db_err)?;
+                dsl::poll_votes
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq_any(keys))
+                            .and(dsl::poll_msg_id.eq_any(&ids)),
+                    )
+                    .select((
+                        dsl::poll_msg_id,
+                        dsl::voter_jid,
+                        dsl::enc_payload,
+                        dsl::enc_iv,
+                        dsl::sender_ts_ms,
+                    ))
+                    .order(dsl::sender_ts_ms.asc())
+                    .load(conn)
+                    .map_err(db_err)
+            })
+            .await?;
+        let mut grouped: HashMap<String, Vec<StoredPollVote>> = HashMap::new();
+        for (poll_msg_id, voter, enc_payload, enc_iv, sender_ts_ms) in rows {
+            grouped
+                .entry(poll_msg_id)
+                .or_default()
+                .push(StoredPollVote {
+                    voter_jid: parse_jid(&voter),
+                    enc_payload,
+                    enc_iv,
+                    sender_ts_ms,
+                });
+        }
+        Ok(grouped)
     }
 
     pub async fn poll_secret(

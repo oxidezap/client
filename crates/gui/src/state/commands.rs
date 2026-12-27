@@ -70,6 +70,17 @@ impl WhatsAppApp {
         let Some(jid) = self.selected_chat.clone() else {
             return;
         };
+        self.open_media_viewer_in_chat(jid, message_id, window, cx);
+    }
+
+    /// Open a picture full screen for an explicit chat JID (used by the Media Hub modal).
+    pub fn open_media_viewer_in_chat(
+        &mut self,
+        jid: String,
+        message_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(chat) = self.find_chat(&jid) else {
             return;
         };
@@ -195,6 +206,51 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    pub fn toggle_search_calendar(&mut self, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.toggle_calendar(cx));
+        cx.notify();
+    }
+
+    pub fn step_search_calendar_month(&mut self, delta: i32, cx: &mut Context<Self>) {
+        self.search
+            .update(cx, |search, cx| search.step_calendar_month(delta, cx));
+        cx.notify();
+    }
+
+    pub fn select_search_date(&mut self, year: i32, month: u32, day: u32, cx: &mut Context<Self>) {
+        let Some(jid) = self.search.read(cx).conversation_jid().map(str::to_string) else {
+            return;
+        };
+        let messages = self
+            .find_chat(&jid)
+            .map(|c| c.messages.clone())
+            .unwrap_or_default();
+        self.search.update(cx, |search, cx| {
+            search.select_date(year, month, day, &messages, cx)
+        });
+        cx.notify();
+    }
+
+    pub fn clear_search_date(&mut self, cx: &mut Context<Self>) {
+        let Some(jid) = self.search.read(cx).conversation_jid().map(str::to_string) else {
+            return;
+        };
+        let messages = self
+            .find_chat(&jid)
+            .map(|c| c.messages.clone())
+            .unwrap_or_default();
+        self.search
+            .update(cx, |search, cx| search.clear_date(&messages, cx));
+        cx.notify();
+    }
+
+    pub fn select_search_result(&mut self, message_id: String, cx: &mut Context<Self>) {
+        self.close_conversation_search(cx);
+        self.jump_to_message(&message_id, cx);
+        cx.notify();
+    }
+
     /// Empty the search field and restore the full list.
     pub fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
@@ -278,6 +334,14 @@ impl WhatsAppApp {
         }
         if self.forward_pick.is_some() {
             self.cancel_forward(cx);
+            return;
+        }
+        if self.sticker_pack_info().is_some() {
+            self.close_sticker_pack_info(cx);
+            return;
+        }
+        if self.is_media_hub_open() {
+            self.close_media_hub(cx);
             return;
         }
         if self.forward_selection.is_some() {

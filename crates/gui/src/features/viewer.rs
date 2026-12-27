@@ -40,6 +40,7 @@ pub fn render_media_viewer(
     props: ViewerProps,
     entity: Entity<WhatsAppApp>,
     focus_handle: &FocusHandle,
+    viewport: gpui::Size<Pixels>,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -159,6 +160,8 @@ pub fn render_media_viewer(
                                             props.frame,
                                             is_video,
                                             props.is_loading,
+                                            viewport,
+                                            caption.is_some(),
                                             metrics,
                                             cx,
                                         )),
@@ -282,44 +285,81 @@ fn render_bar(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_frame(
     message_id: &str,
     image: Option<RetainedImage>,
     frame: Option<Arc<RenderImage>>,
     is_video: bool,
     is_loading: bool,
+    viewport: gpui::Size<Pixels>,
+    has_caption: bool,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let chrome_w = f32::from(
+        metrics.icon_button() * 2.0 + metrics.space_xl() * 2.0 + metrics.space_lg() * 2.0,
+    );
+    let caption_h = if has_caption {
+        f32::from(metrics.text_secondary() * CAPTION_LINES + metrics.space_xl() * 2.0)
+    } else {
+        0.0
+    };
+    let chrome_h = f32::from(metrics.header_height() + metrics.space_xl() * 2.0) + caption_h;
+    let avail_w = (f32::from(viewport.width) - chrome_w).max(160.0);
+    let avail_h = (f32::from(viewport.height) - chrome_h).max(160.0);
+
+    let fit_size = |nat_w: u32, nat_h: u32| -> (Pixels, Pixels) {
+        let w = nat_w.max(1) as f32;
+        let h = nat_h.max(1) as f32;
+        let scale = (avail_w / w).min(avail_h / h);
+        (Pixels::from(w * scale), Pixels::from(h * scale))
+    };
+
     if let Some(frame) = frame {
+        let size = frame.size(0);
+        let (fit_w, fit_h) = fit_size(
+            u32::try_from(size.width.0.max(1)).unwrap_or(1),
+            u32::try_from(size.height.0.max(1)).unwrap_or(1),
+        );
         return MediaFrame::new(
             SharedString::from(format!("viewer-video-{message_id}")),
             metrics,
         )
+        .width(fit_w)
+        .height(fit_h)
         .surface(SurfaceRole::Scrim)
         .radius(RadiusRole::Md)
         .already_settled(true)
         .child(
             img(crate::video::video_image(frame))
-                .max_w_full()
-                .max_h_full()
+                .w(fit_w)
+                .h(fit_h)
                 .object_fit(gpui::ObjectFit::Contain)
                 .rounded(metrics.radius_md()),
         )
         .into_any_element();
     }
     if let Some(image) = image {
+        let (nat_w, nat_h) = image::ImageReader::new(std::io::Cursor::new(&image.bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+            .unwrap_or((1280, 720));
+        let (fit_w, fit_h) = fit_size(nat_w, nat_h);
         return MediaFrame::new(
             SharedString::from(format!("viewer-img-{message_id}")),
             metrics,
         )
+        .width(fit_w)
+        .height(fit_h)
         .surface(SurfaceRole::Scrim)
         .radius(RadiusRole::Md)
         .already_settled(true)
         .child(
             img(image.source(false))
-                .max_w_full()
-                .max_h_full()
+                .w(fit_w)
+                .h(fit_h)
                 .object_fit(gpui::ObjectFit::Contain)
                 .rounded(metrics.radius_md()),
         )

@@ -623,6 +623,32 @@ fn timeline_sync(
 }
 
 /// Main application state and controllers.
+/// Inline sub-panel opened by the sidebar `+` action button or discovery CTA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarActionPanel {
+    CreateChannel,
+    NewChat,
+    FindChannels,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateChannelEmojiTarget {
+    Name,
+    Description,
+}
+
+#[derive(Clone)]
+pub enum CreateChannelAvatar {
+    Photo {
+        bytes: Vec<u8>,
+        image: std::sync::Arc<gpui::Image>,
+    },
+    Emoji {
+        emoji: String,
+        color_hex: u32,
+    },
+}
+
 pub struct WhatsAppApp {
     /// Cached screen body view populated by `features::root::WhatsAppApp::render`.
     pub body: Option<AnyView>,
@@ -723,17 +749,55 @@ pub struct WhatsAppApp {
     edit_generation: u64,
     pending_edits: HashSet<(String, String)>,
     reaction_picker_for: Option<String>,
+    reaction_details_for: Option<String>,
     delete_confirmation: Option<message_actions::DeleteConfirmation>,
     pending_message_actions: HashSet<(String, String)>,
     presence: PresenceRegistry,
     account_name: Option<String>,
     account_jid: Option<String>,
     account_lid: Option<String>,
+    self_avatar_key: Option<String>,
     plugins: Entity<plugins_ctl::Plugins>,
     settings: Entity<settings::Settings>,
     destination: Destination,
     channel_info_open: bool,
+    channel_info_desc_expanded: bool,
     new_community_open: bool,
+    sidebar_action_panel: Option<SidebarActionPanel>,
+    create_channel_name_input: Option<Entity<InputState>>,
+    create_channel_desc_input: Option<Entity<InputState>>,
+    create_channel_name_sub: Option<gpui::Subscription>,
+    create_channel_status: Option<String>,
+    create_channel_busy: bool,
+    create_channel_avatar: Option<CreateChannelAvatar>,
+    create_channel_emoji_for: Option<CreateChannelEmojiTarget>,
+    create_channel_emoji_modal_open: bool,
+    create_channel_emoji_draft: (Option<String>, usize),
+    new_chat_phone_input: Option<Entity<InputState>>,
+    new_chat_status: Option<String>,
+    new_chat_busy: bool,
+    recommended_channels: Vec<Chat>,
+    discover_channels_loading: bool,
+    discover_search_input: Option<Entity<InputState>>,
+    discover_search_sub: Option<gpui::Subscription>,
+    discover_search_debounce: Option<Task<()>>,
+    discover_results: Vec<Chat>,
+    discover_searching: bool,
+    loading_channel_messages: HashSet<String>,
+    preview_channel: Option<Arc<Chat>>,
+    sidebar_width_override: Option<f32>,
+    sidebar_resize_drag: Option<(f32, f32)>,
+    media_hub_open: bool,
+    media_hub_tab: MediaHubTab,
+    media_hub_sent_by: MediaSentBy,
+    media_hub_sort_by: MediaSortBy,
+    media_hub_search_open: bool,
+    media_hub_search_input: Option<Entity<InputState>>,
+    media_hub_search_sub: Option<gpui::Subscription>,
+    media_hub_filter_open: bool,
+    media_hub_selecting: bool,
+    media_hub_selected: std::collections::BTreeSet<(String, String)>,
+    media_hub_scroll: gpui::ScrollHandle,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -743,6 +807,7 @@ pub struct WhatsAppApp {
     forward_selection_source: Option<String>,
     forward_selection_focus: FocusHandle,
     forward_pick: Option<forward::ForwardPick>,
+    sticker_pack_info: Option<StickerPackInfoModal>,
     status_feed_cache: RefCell<Option<(usize, oxidezap_core::StatusFeed)>>,
     status_tick: Option<Task<()>>,
     heartbeat: Option<Task<()>>,
@@ -1070,6 +1135,50 @@ impl WhatsAppApp {
         }
     }
 
+    pub fn self_avatar_key(&self) -> Option<&str> {
+        self.self_avatar_key.as_deref()
+    }
+
+    pub fn demand_self_avatar(&mut self) {
+        let mut demanded = false;
+        let own_chat = self
+            .chats
+            .iter()
+            .find(|c| self.is_own_number(&c.jid))
+            .cloned();
+        if let Some(chat) = &own_chat {
+            self.avatar_manager
+                .demand_chat(&crate::session::avatar::ChatDemand {
+                    jid: chat.jid.clone(),
+                    picture_id: chat.avatar_picture_id.clone(),
+                    cache_key: chat.avatar_cache_key.clone(),
+                });
+            if self.self_avatar_key.is_none() && chat.avatar_cache_key.is_some() {
+                self.self_avatar_key = chat.avatar_cache_key.clone();
+            }
+            demanded = true;
+        }
+        let own_jid_str = own_chat.as_ref().map(|c| c.jid.as_str());
+        for raw in [self.account_jid.clone(), self.account_lid.clone()]
+            .into_iter()
+            .flatten()
+        {
+            let bare = bare_jid(&raw);
+            if own_jid_str != Some(bare.as_str()) {
+                self.avatar_manager
+                    .demand_chat(&crate::session::avatar::ChatDemand {
+                        jid: bare,
+                        picture_id: None,
+                        cache_key: None,
+                    });
+                demanded = true;
+            }
+        }
+        if demanded && let Some(session) = &self.client {
+            self.avatar_manager.flush_demands(session);
+        }
+    }
+
     fn spawn_control_reader(mut ui_rx: crate::session::Events, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             while let Some(event) = ui_rx.recv().await {
@@ -1131,17 +1240,47 @@ impl WhatsAppApp {
                                 clear_window_message_selection(window, cx);
                             });
                         }
+                        if app.account_jid != jid || app.account_lid != lid {
+                            app.self_avatar_key = None;
+                        }
                         app.account_name = account.as_ref().and_then(|a| a.name.clone());
                         app.account_jid = jid;
                         app.account_lid = lid;
+                        app.demand_self_avatar();
                         cx.notify();
                     }),
                     FromDaemon::Avatar { jid, key } => entity.update(cx, |app, cx| {
                         app.last_avatar_window_fingerprint = None;
                         app.avatar_manager.on_avatar_ready(&jid, &key);
+                        let mut changed = false;
+                        if app.is_own_number(&jid)
+                            && app.self_avatar_key.as_deref() != Some(key.as_str())
+                        {
+                            info!(target: "gpui_diag", "self_avatar resolved: jid={jid} key={key}");
+                            app.self_avatar_key = Some(key.clone());
+                            changed = true;
+                        }
                         if let Some(chat) = app.find_chat_mut(&jid) {
-                            chat.ready_avatar(key);
+                            chat.ready_avatar(key.clone());
                             app.invalidate_chat_cache();
+                            changed = true;
+                        }
+                        for chat in app
+                            .recommended_channels
+                            .iter_mut()
+                            .chain(app.discover_results.iter_mut())
+                            .filter(|c| c.jid == jid)
+                        {
+                            chat.ready_avatar(key.clone());
+                            changed = true;
+                        }
+                        if let Some(preview) = app.preview_channel.as_mut()
+                            && preview.jid == jid
+                        {
+                            Arc::make_mut(preview).ready_avatar(key.clone());
+                            changed = true;
+                        }
+                        if changed {
                             cx.notify();
                         }
                     }),
@@ -1323,17 +1462,55 @@ impl WhatsAppApp {
             edit_generation: 0,
             pending_edits: HashSet::new(),
             reaction_picker_for: None,
+            reaction_details_for: None,
             delete_confirmation: None,
             pending_message_actions: HashSet::new(),
             presence: PresenceRegistry::new(),
             account_name: None,
             account_jid: None,
             account_lid: None,
+            self_avatar_key: None,
             plugins: cx.new(|_| plugins_ctl::Plugins::new()),
             settings: cx.new(|_| settings::Settings::new()),
             destination: Destination::default(),
             channel_info_open: false,
+            channel_info_desc_expanded: false,
             new_community_open: false,
+            sidebar_action_panel: None,
+            create_channel_name_input: None,
+            create_channel_desc_input: None,
+            create_channel_name_sub: None,
+            create_channel_status: None,
+            create_channel_busy: false,
+            create_channel_avatar: None,
+            create_channel_emoji_for: None,
+            create_channel_emoji_modal_open: false,
+            create_channel_emoji_draft: (None, 0),
+            new_chat_phone_input: None,
+            new_chat_status: None,
+            new_chat_busy: false,
+            recommended_channels: Vec::new(),
+            discover_channels_loading: false,
+            discover_search_input: None,
+            discover_search_sub: None,
+            discover_search_debounce: None,
+            discover_results: Vec::new(),
+            discover_searching: false,
+            loading_channel_messages: HashSet::new(),
+            preview_channel: None,
+            sidebar_width_override: None,
+            sidebar_resize_drag: None,
+            media_hub_open: false,
+            media_hub_tab: MediaHubTab::Media,
+            media_hub_sent_by: MediaSentBy::All,
+            media_hub_sort_by: MediaSortBy::Newest,
+            media_hub_search_open: false,
+            media_hub_search_input: None,
+            media_hub_search_sub: None,
+            media_hub_filter_open: false,
+            media_hub_selecting: false,
+            media_hub_selected: std::collections::BTreeSet::new(),
+            media_hub_scroll: gpui::ScrollHandle::new(),
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -1343,6 +1520,7 @@ impl WhatsAppApp {
             forward_selection_source: None,
             forward_selection_focus: cx.focus_handle(),
             forward_pick: None,
+            sticker_pack_info: None,
             status_feed_cache: RefCell::new(None),
             status_tick: None,
             heartbeat: None,
@@ -1395,6 +1573,44 @@ impl WhatsAppApp {
             self.visible_panel(),
             cx.product().metrics,
         )
+        .with_sidebar_width(self.sidebar_width_override.map(Pixels::from))
+    }
+
+    pub fn is_resizing_sidebar(&self) -> bool {
+        self.sidebar_resize_drag.is_some()
+    }
+
+    pub fn begin_sidebar_resize(
+        &mut self,
+        start_x: Pixels,
+        current_width: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar_resize_drag = Some((f32::from(start_x), f32::from(current_width)));
+        cx.notify();
+    }
+
+    pub fn update_sidebar_resize(
+        &mut self,
+        current_x: Pixels,
+        min_w: f32,
+        max_w: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((start_x, start_w)) = self.sidebar_resize_drag else {
+            return;
+        };
+        let next = (start_w + (f32::from(current_x) - start_x)).clamp(min_w, max_w);
+        if self.sidebar_width_override != Some(next) {
+            self.sidebar_width_override = Some(next);
+            cx.notify();
+        }
+    }
+
+    pub fn end_sidebar_resize(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_resize_drag.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn visible_panel(&self) -> MobilePanel {
@@ -1437,12 +1653,892 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    pub fn sidebar_action_panel(&self) -> Option<SidebarActionPanel> {
+        self.sidebar_action_panel
+    }
+
+    pub fn create_channel_name_input(&self) -> Option<&Entity<InputState>> {
+        self.create_channel_name_input.as_ref()
+    }
+
+    pub fn create_channel_desc_input(&self) -> Option<&Entity<InputState>> {
+        self.create_channel_desc_input.as_ref()
+    }
+
+    pub fn create_channel_status(&self) -> Option<&str> {
+        self.create_channel_status.as_deref()
+    }
+
+    pub fn is_create_channel_busy(&self) -> bool {
+        self.create_channel_busy
+    }
+
+    pub fn create_channel_avatar(&self) -> Option<&CreateChannelAvatar> {
+        self.create_channel_avatar.as_ref()
+    }
+
+    pub fn create_channel_emoji_for(&self) -> Option<CreateChannelEmojiTarget> {
+        self.create_channel_emoji_for
+    }
+
+    pub fn is_create_channel_emoji_modal_open(&self) -> bool {
+        self.create_channel_emoji_modal_open
+    }
+
+    pub fn create_channel_emoji_draft(&self) -> (Option<&str>, usize) {
+        (
+            self.create_channel_emoji_draft.0.as_deref(),
+            self.create_channel_emoji_draft.1,
+        )
+    }
+
+    pub fn toggle_create_channel_emoji_picker(
+        &mut self,
+        target: CreateChannelEmojiTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_channel_emoji_for = if self.create_channel_emoji_for == Some(target) {
+            None
+        } else {
+            Some(target)
+        };
+        cx.notify();
+    }
+
+    pub fn insert_create_channel_emoji(
+        &mut self,
+        target: CreateChannelEmojiTarget,
+        emoji: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = match target {
+            CreateChannelEmojiTarget::Name => self.create_channel_name_input.clone(),
+            CreateChannelEmojiTarget::Description => self.create_channel_desc_input.clone(),
+        };
+        if let Some(input) = input {
+            input.update(cx, |state, cx| {
+                let current = state.value().to_string();
+                state.set_value(format!("{current}{emoji}"), window, cx);
+                state.focus(window, cx);
+            });
+        }
+        self.create_channel_emoji_for = None;
+        cx.notify();
+    }
+
+    pub fn open_create_channel_emoji_modal(&mut self, cx: &mut Context<Self>) {
+        self.create_channel_emoji_for = None;
+        self.create_channel_emoji_modal_open = true;
+        if let Some(CreateChannelAvatar::Emoji { emoji, .. }) = &self.create_channel_avatar {
+            self.create_channel_emoji_draft.0 = Some(emoji.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn close_create_channel_emoji_modal(&mut self, cx: &mut Context<Self>) {
+        self.create_channel_emoji_modal_open = false;
+        cx.notify();
+    }
+
+    pub fn set_create_channel_emoji_draft_color(
+        &mut self,
+        color_ix: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_channel_emoji_draft.1 = color_ix;
+        cx.notify();
+    }
+
+    pub fn set_create_channel_emoji_draft_emoji(&mut self, emoji: String, cx: &mut Context<Self>) {
+        self.create_channel_emoji_draft.0 = Some(emoji);
+        cx.notify();
+    }
+
+    pub fn confirm_create_channel_emoji_modal(&mut self, color_hex: u32, cx: &mut Context<Self>) {
+        if let Some(emoji) = self.create_channel_emoji_draft.0.clone() {
+            self.create_channel_avatar = Some(CreateChannelAvatar::Emoji { emoji, color_hex });
+            self.create_channel_emoji_modal_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn choose_create_channel_photo(&mut self, cx: &mut Context<Self>) {
+        let chosen = crate::platform::picker::choose_category(
+            cx,
+            crate::platform::picker::AttachmentCategory::PhotosVideos,
+        );
+        cx.spawn(async move |app, cx| {
+            let chosen = chosen.await;
+            let _ = app.update(cx, |this, cx| {
+                if let Ok(chosen) = chosen
+                    && let Some(file) = chosen
+                        .files
+                        .into_iter()
+                        .find(|f| matches!(f.kind, oxidezap_core::OutgoingMedia::Image))
+                    && let Some(fmt) = crate::utils::mime_to_image_format(&file.mime_type)
+                {
+                    let image = Arc::new(gpui::Image::from_bytes(fmt, file.bytes.clone()));
+                    this.create_channel_avatar = Some(CreateChannelAvatar::Photo {
+                        bytes: file.bytes,
+                        image,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn new_chat_phone_input(&self) -> Option<&Entity<InputState>> {
+        self.new_chat_phone_input.as_ref()
+    }
+
+    pub fn new_chat_status(&self) -> Option<&str> {
+        self.new_chat_status.as_deref()
+    }
+
+    pub fn is_new_chat_busy(&self) -> bool {
+        self.new_chat_busy
+    }
+
+    pub fn open_create_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name_input = self
+            .create_channel_name_input
+            .get_or_insert_with(|| {
+                cx.new(|cx| InputState::new(window, cx).placeholder("Channel name"))
+            })
+            .clone();
+        if self.create_channel_name_sub.is_none() {
+            let sub = cx.subscribe(
+                &name_input,
+                |_, _, _: &gpui_component::input::InputEvent, cx| {
+                    cx.notify();
+                },
+            );
+            self.create_channel_name_sub = Some(sub);
+        }
+        self.create_channel_desc_input.get_or_insert_with(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx).placeholder(
+                    "Describe your channel. Include information to help people understand what your channel is about.",
+                )
+            })
+        });
+        name_input.update(cx, |input, cx| input.set_value("", window, cx));
+        if let Some(desc) = &self.create_channel_desc_input {
+            desc.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.create_channel_status = None;
+        self.create_channel_busy = false;
+        self.create_channel_avatar = None;
+        self.create_channel_emoji_for = None;
+        self.create_channel_emoji_modal_open = false;
+        self.create_channel_emoji_draft = (None, 0);
+        self.sidebar_action_panel = Some(SidebarActionPanel::CreateChannel);
+        name_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let phone_input = self
+            .new_chat_phone_input
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("Phone number with country code")
+                })
+            })
+            .clone();
+        phone_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.new_chat_status = None;
+        self.new_chat_busy = false;
+        self.sidebar_action_panel = Some(SidebarActionPanel::NewChat);
+        phone_input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Direct conversations suitable for quick selection in the New Chat panel.
+    pub fn direct_contact_choices(&self) -> Vec<(String, String, Option<String>)> {
+        self.chats
+            .iter()
+            .filter(|chat| {
+                !chat.is_group
+                    && !chat.is_status
+                    && !chat.jid.ends_with("@newsletter")
+                    && !self.is_own_number(&chat.jid)
+            })
+            .take(30)
+            .map(|chat| {
+                (
+                    chat.jid.clone(),
+                    chat.name.clone(),
+                    chat.avatar_cache_key.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn close_sidebar_action_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_action_panel = None;
+        self.create_channel_status = None;
+        self.create_channel_busy = false;
+        self.create_channel_emoji_for = None;
+        self.create_channel_emoji_modal_open = false;
+        self.new_chat_status = None;
+        self.new_chat_busy = false;
+        self.discover_searching = false;
+        cx.notify();
+    }
+
+    pub fn recommended_channels(&self) -> &[Chat] {
+        &self.recommended_channels
+    }
+
+    pub fn discover_channels_loading(&self) -> bool {
+        self.discover_channels_loading
+    }
+
+    pub fn discover_results(&self) -> &[Chat] {
+        &self.discover_results
+    }
+
+    pub fn discover_search_input(&self) -> Option<&Entity<InputState>> {
+        self.discover_search_input.as_ref()
+    }
+
+    pub fn is_discover_searching(&self) -> bool {
+        self.discover_searching
+    }
+
+    pub fn demand_avatars_for_channels(&mut self) {
+        let demands: Vec<crate::session::avatar::ChatDemand> = self
+            .chats
+            .iter()
+            .map(std::sync::Arc::as_ref)
+            .filter(|c| c.jid.ends_with("@newsletter"))
+            .chain(self.recommended_channels.iter())
+            .chain(self.discover_results.iter())
+            .map(|chat| crate::session::avatar::ChatDemand {
+                jid: chat.jid.clone(),
+                picture_id: chat.avatar_picture_id.clone(),
+                cache_key: chat.avatar_cache_key.clone(),
+            })
+            .collect();
+        if demands.is_empty() {
+            return;
+        }
+        self.avatar_manager.demand_chats_windowed(&demands, &[]);
+        if let Some(session) = &self.client {
+            self.avatar_manager.flush_demands(session);
+        }
+    }
+
+    pub fn load_recommended_channels(&mut self, cx: &mut Context<Self>) {
+        if self.discover_channels_loading {
+            return;
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.discover_channels_loading = true;
+        let reply = client.discover_channels(None, None, 20);
+        cx.notify();
+        cx.spawn(async move |app, cx| {
+            let outcome = reply.await;
+            let _ = app.update(cx, |this, cx| {
+                this.discover_channels_loading = false;
+                if let Ok(Ok(channels)) = outcome {
+                    this.recommended_channels = channels;
+                    this.demand_avatars_for_channels();
+                    let top: Vec<oxidezap_core::Chat> =
+                        this.recommended_channels.iter().take(15).cloned().collect();
+                    for ch in &top {
+                        this.demand_avatar_for_chat(ch);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_find_channels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_component::input::InputEvent;
+        let input = match self.discover_search_input.clone() {
+            Some(existing) => existing,
+            None => {
+                let entity = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+                self.discover_search_sub = Some(cx.subscribe(
+                    &entity,
+                    |this: &mut Self, input: Entity<InputState>, event: &InputEvent, cx| match event
+                    {
+                        InputEvent::Change => {
+                            let empty = input.read(cx).value().trim().is_empty();
+                            if empty {
+                                this.discover_search_debounce = None;
+                                this.discover_results.clear();
+                                this.discover_searching = false;
+                                cx.notify();
+                                return;
+                            }
+                            this.discover_search_debounce =
+                                Some(cx.spawn(async move |app: WeakEntity<Self>, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(250))
+                                        .await;
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.search_discover_channels(cx);
+                                    });
+                                }));
+                        }
+                        InputEvent::PressEnter { .. } => {
+                            this.discover_search_debounce = None;
+                            this.search_discover_channels(cx);
+                        }
+                        _ => {}
+                    },
+                ));
+                self.discover_search_input = Some(entity.clone());
+                entity
+            }
+        };
+        input.update(cx, |state, cx| state.set_value("", window, cx));
+        self.discover_results.clear();
+        self.discover_searching = false;
+        self.discover_search_debounce = None;
+        self.sidebar_action_panel = Some(SidebarActionPanel::FindChannels);
+        if self.recommended_channels.is_empty() && !self.discover_channels_loading {
+            self.load_recommended_channels(cx);
+        } else {
+            self.demand_avatars_for_channels();
+        }
+        input.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn search_discover_channels(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .discover_search_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .filter(|q| !q.is_empty());
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.discover_searching = true;
+        let reply = client.discover_channels(query, None, 25);
+        cx.notify();
+        cx.spawn(async move |app, cx| {
+            let outcome = reply.await;
+            let _ = app.update(cx, |this, cx| {
+                this.discover_searching = false;
+                if let Ok(Ok(channels)) = outcome {
+                    this.discover_results = channels;
+                    this.demand_avatars_for_channels();
+                    let top: Vec<oxidezap_core::Chat> =
+                        this.discover_results.iter().take(15).cloned().collect();
+                    for ch in &top {
+                        this.demand_avatar_for_chat(ch);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn follow_channel(&mut self, mut chat: Chat, cx: &mut Context<Self>) {
+        let jid = chat.jid.clone();
+        if let Some(client) = &self.client {
+            let _ = client.join_channel(jid.clone());
+        }
+        if let Some(info) = chat.channel_info.as_mut() {
+            info.following = true;
+        } else {
+            chat.channel_info = Some(oxidezap_core::ChannelInfo {
+                following: true,
+                ..Default::default()
+            });
+        }
+        if self.preview_channel.as_ref().is_some_and(|p| p.jid == jid) {
+            self.preview_channel = None;
+        }
+        self.recommended_channels.retain(|c| c.jid != jid);
+        self.discover_results.retain(|c| c.jid != jid);
+        self.merge_chats(vec![chat], cx);
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
+    pub fn is_loading_channel_messages(&self, jid: &str) -> bool {
+        self.loading_channel_messages.contains(jid)
+    }
+
+    pub fn open_unfollowed_channel(
+        &mut self,
+        channel: Chat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let jid = channel.jid.clone();
+        self.demand_avatar_for_chat(&channel);
+        self.preview_channel = Some(Arc::new(channel));
+        self.selected_chat = Some(jid.clone());
+        self.destination_selections
+            .insert(Destination::Channels.id(), Some(jid.clone()));
+        self.channel_info_open = false;
+        self.search
+            .update(cx, |search, cx| search.close_unless_about(&jid, cx));
+        self.viewer
+            .update(cx, |viewer, cx| viewer.close_unless_about(&jid, cx));
+        self.navigate_to_chat();
+        self.invalidate_message_cache(&jid, cx);
+        cx.notify();
+
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.loading_channel_messages.insert(jid.clone());
+        let reply = client.load_channel_messages(jid.clone(), 30, None);
+        cx.spawn_in(window, async move |app, cx| {
+            let outcome = reply.await;
+            let _ = app.update_in(cx, |this, _window, cx| {
+                this.loading_channel_messages.remove(&jid);
+                if let Ok(Ok(messages)) = outcome {
+                    if let Some(preview) = this.preview_channel.as_mut()
+                        && preview.jid == jid
+                    {
+                        let ch = Arc::make_mut(preview);
+                        for msg in messages {
+                            ch.add_message(msg);
+                        }
+                        this.invalidate_message_cache(&jid, cx);
+                        this.scroll_to_last_message();
+                        cx.notify();
+                    } else if let Some(chat) = this.find_chat_mut(&jid) {
+                        for msg in messages {
+                            chat.add_message(msg);
+                        }
+                        this.invalidate_message_cache(&jid, cx);
+                        cx.notify();
+                    }
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn scroll_to_last_message_and_notify(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to_last_message();
+        cx.notify();
+    }
+
+    pub fn submit_create_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.create_channel_busy {
+            return;
+        }
+        let name = self
+            .create_channel_name_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            self.create_channel_status = Some("Enter a channel name.".to_string());
+            cx.notify();
+            return;
+        }
+        let description = self
+            .create_channel_desc_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .filter(|text| !text.is_empty());
+        let Some(client) = &self.client else {
+            self.create_channel_status = Some("Not connected to the daemon.".to_string());
+            cx.notify();
+            return;
+        };
+        let picture = match &self.create_channel_avatar {
+            Some(CreateChannelAvatar::Photo { bytes, .. }) if !bytes.is_empty() => {
+                Some(bytes.clone())
+            }
+            _ => None,
+        };
+        self.create_channel_busy = true;
+        self.create_channel_status = Some("Creating channel...".to_string());
+        let reply = client.create_channel(name, description, picture);
+        cx.notify();
+        cx.spawn_in(window, async move |app, cx| {
+            let outcome = reply.await;
+            let _ = app.update_in(cx, |this, window, cx| {
+                this.create_channel_busy = false;
+                match outcome {
+                    Ok(Ok(channel)) => {
+                        let jid = channel.jid.clone();
+                        this.merge_chats(vec![channel], cx);
+                        this.sidebar_action_panel = None;
+                        this.create_channel_status = None;
+                        this.create_channel_avatar = None;
+                        this.create_channel_emoji_for = None;
+                        this.create_channel_emoji_modal_open = false;
+                        this.invalidate_chat_cache();
+                        this.set_destination(Destination::Channels, window, cx);
+                        this.select_chat(jid, ChatOpen::ToCompose, window, cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.create_channel_status = Some(err.detail);
+                    }
+                    Err(_) => {
+                        this.create_channel_status =
+                            Some("The daemon did not respond.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn submit_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.new_chat_busy {
+            return;
+        }
+        let raw_phone = self
+            .new_chat_phone_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let digits: String = raw_phone.chars().filter(char::is_ascii_digit).collect();
+        if digits.len() < oxidezap_core::MIN_PHONE_DIGITS
+            || digits.len() > oxidezap_core::MAX_PHONE_DIGITS
+        {
+            self.new_chat_status =
+                Some("Enter a valid phone number with country code.".to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(jid) = oxidezap_core::existing_chat_for_phone(&self.chats, &digits) {
+            self.close_sidebar_action_panel(cx);
+            self.set_destination(Destination::Chats, window, cx);
+            self.select_chat(jid, ChatOpen::ToCompose, window, cx);
+            return;
+        }
+        let Some(client) = &self.client else {
+            self.new_chat_status = Some("Not connected to the daemon.".to_string());
+            cx.notify();
+            return;
+        };
+        self.new_chat_busy = true;
+        self.new_chat_status = Some("Checking number...".to_string());
+        let reply = client.check_contact(digits.clone());
+        cx.notify();
+        cx.spawn_in(window, async move |app, cx| {
+            let outcome = reply.await;
+            let _ = app.update_in(cx, |this, window, cx| {
+                this.new_chat_busy = false;
+                match outcome {
+                    Ok(Ok(checked)) if checked.registered => {
+                        let jid = checked
+                            .jid
+                            .unwrap_or_else(|| oxidezap_core::pn_jid(&digits));
+                        let name = format!("+{}", checked.phone);
+                        if this.chat_named(&jid).is_none() {
+                            let chat = Chat::with_name(jid.clone(), name);
+                            this.merge_chats(vec![chat], cx);
+                            this.invalidate_chat_cache();
+                        }
+                        this.sidebar_action_panel = None;
+                        this.new_chat_status = None;
+                        this.set_destination(Destination::Chats, window, cx);
+                        this.select_chat(jid, ChatOpen::ToCompose, window, cx);
+                    }
+                    Ok(Ok(_)) => {
+                        this.new_chat_status =
+                            Some("That number is not registered on WhatsApp.".to_string());
+                    }
+                    Ok(Err(err)) => {
+                        this.new_chat_status = Some(err.detail);
+                    }
+                    Err(_) => {
+                        this.new_chat_status = Some("The daemon did not respond.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn has_archived_chats(&self) -> bool {
         self.chats
             .iter()
             .any(|chat| chat.archived && !chat.is_status && !chat.jid.ends_with("@newsletter"))
     }
 
+    pub fn is_media_hub_open(&self) -> bool {
+        self.media_hub_open
+    }
+
+    pub fn media_hub_tab(&self) -> MediaHubTab {
+        self.media_hub_tab
+    }
+
+    pub fn media_hub_sent_by(&self) -> MediaSentBy {
+        self.media_hub_sent_by
+    }
+
+    pub fn media_hub_sort_by(&self) -> MediaSortBy {
+        self.media_hub_sort_by
+    }
+
+    pub fn is_media_hub_search_open(&self) -> bool {
+        self.media_hub_search_open
+    }
+
+    pub fn media_hub_search_input(&self) -> Option<&Entity<InputState>> {
+        self.media_hub_search_input.as_ref()
+    }
+
+    pub fn is_media_hub_filter_open(&self) -> bool {
+        self.media_hub_filter_open
+    }
+
+    pub fn is_media_hub_selecting(&self) -> bool {
+        self.media_hub_selecting
+    }
+
+    pub fn media_hub_selected(&self) -> &std::collections::BTreeSet<(String, String)> {
+        &self.media_hub_selected
+    }
+
+    pub fn media_hub_scroll(&self) -> &gpui::ScrollHandle {
+        &self.media_hub_scroll
+    }
+
+    pub fn open_media_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.media_hub_open = true;
+        self.media_hub_filter_open = false;
+        if self.media_hub_search_input.is_none() {
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Search media, docs or links"));
+            let sub = cx.subscribe(
+                &input,
+                |_, _, event: &gpui_component::input::InputEvent, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            );
+            self.media_hub_search_input = Some(input);
+            self.media_hub_search_sub = Some(sub);
+        }
+        // Demand avatars and hydrate recent non-newsletter chats so Docs/Media/Links populate.
+        let top_chats: Vec<oxidezap_core::Chat> = self
+            .chats
+            .iter()
+            .filter(|c| !c.is_status && !c.jid.ends_with("@newsletter"))
+            .take(25)
+            .map(|c| c.as_ref().clone())
+            .collect();
+        let mut to_hydrate = Vec::new();
+        for chat in &top_chats {
+            self.demand_avatar_for_chat(chat);
+            if chat.messages.len() < 30 && to_hydrate.len() < 20 {
+                to_hydrate.push(chat.jid.clone());
+            }
+        }
+        for jid in to_hydrate {
+            self.ensure_timeline_page(&jid, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_media_hub(&mut self, cx: &mut Context<Self>) {
+        if self.media_hub_open {
+            self.media_hub_open = false;
+            self.media_hub_filter_open = false;
+            self.media_hub_selecting = false;
+            self.media_hub_selected.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_media_hub_tab(&mut self, tab: MediaHubTab, cx: &mut Context<Self>) {
+        if self.media_hub_tab != tab {
+            self.media_hub_tab = tab;
+            self.media_hub_filter_open = false;
+            self.media_hub_selected.clear();
+            self.media_hub_scroll
+                .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
+            cx.notify();
+        }
+    }
+
+    pub fn set_media_hub_sent_by(&mut self, sent_by: MediaSentBy, cx: &mut Context<Self>) {
+        self.media_hub_sent_by = sent_by;
+        self.media_hub_filter_open = false;
+        cx.notify();
+    }
+
+    pub fn set_media_hub_sort_by(&mut self, sort_by: MediaSortBy, cx: &mut Context<Self>) {
+        self.media_hub_sort_by = sort_by;
+        self.media_hub_filter_open = false;
+        cx.notify();
+    }
+
+    pub fn toggle_media_hub_filter(&mut self, cx: &mut Context<Self>) {
+        self.media_hub_filter_open = !self.media_hub_filter_open;
+        cx.notify();
+    }
+
+    pub fn close_media_hub_filter(&mut self, cx: &mut Context<Self>) {
+        if self.media_hub_filter_open {
+            self.media_hub_filter_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_media_hub_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.media_hub_filter_open = false;
+        if self.media_hub_search_open {
+            self.media_hub_search_open = false;
+            if let Some(input) = self.media_hub_search_input.clone() {
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+            }
+        } else {
+            self.media_hub_search_open = true;
+            if self.media_hub_search_input.is_none() {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("Search media, docs or links")
+                });
+                let sub = cx.subscribe(
+                    &input,
+                    |_, _, event: &gpui_component::input::InputEvent, cx| {
+                        if matches!(event, gpui_component::input::InputEvent::Change) {
+                            cx.notify();
+                        }
+                    },
+                );
+                self.media_hub_search_input = Some(input);
+                self.media_hub_search_sub = Some(sub);
+            }
+            if let Some(input) = self.media_hub_search_input.clone() {
+                input.update(cx, |s, cx| s.focus(window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_media_hub_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.media_hub_search_input.clone() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.media_hub_search_open = false;
+        cx.notify();
+    }
+
+    pub fn toggle_media_hub_selecting(&mut self, cx: &mut Context<Self>) {
+        self.media_hub_filter_open = false;
+        self.media_hub_selecting = !self.media_hub_selecting;
+        if !self.media_hub_selecting {
+            self.media_hub_selected.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn enter_media_hub_selecting_with(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_hub_selecting = true;
+        self.media_hub_selected.insert((chat_jid, message_id));
+        cx.notify();
+    }
+
+    pub fn toggle_media_hub_item(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (chat_jid, message_id);
+        if !self.media_hub_selected.remove(&key) {
+            self.media_hub_selected.insert(key);
+        }
+        cx.notify();
+    }
+
+    pub fn media_hub_star_selected(&mut self, cx: &mut Context<Self>) {
+        let selected: Vec<(String, String)> = self.media_hub_selected.iter().cloned().collect();
+        for (jid, msg_id) in selected {
+            self.toggle_star_message(&jid, &msg_id, cx);
+        }
+        self.media_hub_selecting = false;
+        self.media_hub_selected.clear();
+        cx.notify();
+    }
+
+    pub fn media_hub_forward_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, _)) = self.media_hub_selected.iter().next().cloned() else {
+            return;
+        };
+        let ids: Vec<String> = self
+            .media_hub_selected
+            .iter()
+            .filter(|(jid, _)| jid == &source)
+            .map(|(_, id)| id.clone())
+            .collect();
+        self.media_hub_selecting = false;
+        self.media_hub_selected.clear();
+        self.begin_forward_from(source, ids, window, cx);
+    }
+
+    pub fn sticker_pack_info(&self) -> Option<&StickerPackInfoModal> {
+        self.sticker_pack_info.as_ref()
+    }
+
+    pub fn open_sticker_pack_info(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        pack: oxidezap_core::StickerPackContent,
+        cover: Option<RetainedImage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sticker_pack_info = Some(StickerPackInfoModal {
+            chat_jid,
+            message_id,
+            pack,
+            cover,
+        });
+        cx.notify();
+    }
+
+    pub fn close_sticker_pack_info(&mut self, cx: &mut Context<Self>) {
+        if self.sticker_pack_info.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn media_hub_jump_to_message(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_hub_open = false;
+        self.media_hub_filter_open = false;
+        self.media_hub_selecting = false;
+        self.media_hub_selected.clear();
+        self.select_chat(chat_jid, ChatOpen::Restore, window, cx);
+        self.jump_to_message(&message_id, cx);
+    }
+
+    #[allow(dead_code)]
     pub fn loaded_media_count(&self, kind: oxidezap_core::MediaType) -> usize {
         self.chats
             .iter()
@@ -1451,6 +2547,7 @@ impl WhatsAppApp {
             .count()
     }
 
+    #[allow(dead_code)]
     pub fn loaded_photo_tiles(&self) -> Vec<(String, String, String, Option<String>)> {
         let mut tiles = Vec::new();
         for chat in &self.chats {
@@ -1509,17 +2606,40 @@ impl WhatsAppApp {
             })
             .collect();
 
+        let feed = self.status_feed();
         let mut rows: Vec<ChatRow> = filtered
             .into_iter()
             .map(|chat| {
-                ChatRow::new(
+                let mut row = ChatRow::new(
                     chat,
                     self.presence.typing(&chat.jid),
                     (self.selected_chat.as_deref() != Some(chat.jid.as_str()))
                         .then(|| self.drafts.get(&chat.jid).map(String::as_str))
                         .flatten(),
                     self.is_own_number(&chat.jid),
-                )
+                );
+                if let Some(author) = feed.author(&chat.jid) {
+                    row.status_count = author.count();
+                    row.status_unseen = author.unseen;
+                }
+                if let Some(last) = chat.messages.last()
+                    && let Some(poll) = &last.poll
+                    && self
+                        .attempted_poll_votes
+                        .contains_key(&(chat.jid.clone(), last.id.clone()))
+                {
+                    let question = poll
+                        .question
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    row.preview = chat_row::Preview::Stub {
+                        glyph: Some(chat_row::PreviewGlyph::Poll),
+                        text: format!("You voted in: \"{question}\""),
+                        tone: chat_row::StubTone::Neutral,
+                    };
+                }
+                row
             })
             .collect();
         let mut rows = if self.destination == Destination::Communities {
@@ -1545,6 +2665,25 @@ impl WhatsAppApp {
             chats_len: self.chats.len(),
             rows,
         };
+
+        let with_status: Vec<String> = new_cache
+            .rows
+            .iter()
+            .filter(|r| r.status_count > 0)
+            .map(|r| {
+                format!(
+                    "{}({}:c={},u={})",
+                    r.name, r.jid, r.status_count, r.status_unseen
+                )
+            })
+            .collect();
+        info!(
+            target: "gpui_diag",
+            "chat_list_cache: dest={} rows={} with_status=[{}]",
+            self.destination.id(),
+            new_cache.rows.len(),
+            with_status.join(", "),
+        );
 
         *cache = Some(new_cache.clone());
         new_cache
@@ -1575,8 +2714,15 @@ impl WhatsAppApp {
         self.selected_chat
             .as_ref()
             .filter(|jid| {
-                self.chat_named(jid)
-                    .is_some_and(|chat| self.destination.matches(chat))
+                let is_preview = self.destination == Destination::Channels
+                    && self
+                        .preview_channel
+                        .as_ref()
+                        .is_some_and(|p| p.jid == jid.as_str());
+                (is_preview
+                    || self
+                        .chat_named(jid)
+                        .is_some_and(|chat| self.destination.matches(chat)))
                     && self
                         .destination_selections
                         .get(self.destination.id())
@@ -1693,7 +2839,24 @@ impl WhatsAppApp {
             let Some(chat) = self.find_chat(chat_jid) else {
                 return MessageListCache::new(&[], false, typing);
             };
-            let (messages, is_group) = (chat.messages.as_slice(), chat.is_group);
+            let filtered_channel_msgs: Option<Vec<ChatMessage>> =
+                chat_jid.ends_with("@newsletter").then(|| {
+                    chat.messages
+                        .iter()
+                        .filter(|m| {
+                            !(m.channel_server_id.is_none()
+                                && m.is_from_me
+                                && m.status == oxidezap_core::MessageStatus::Pending)
+                        })
+                        .cloned()
+                        .collect()
+                });
+            let (messages, is_group) = (
+                filtered_channel_msgs
+                    .as_deref()
+                    .unwrap_or(chat.messages.as_slice()),
+                chat.is_group,
+            );
             let cached = {
                 let cache = self.message_list_cache.borrow();
                 cache
@@ -2089,6 +3252,10 @@ impl WhatsAppApp {
         self.reaction_picker_for.as_deref()
     }
 
+    pub fn reaction_details_for(&self) -> Option<&str> {
+        self.reaction_details_for.as_deref()
+    }
+
     pub fn chat_named(&self, jid: &str) -> Option<&Chat> {
         self.find_chat(jid).map(std::convert::AsRef::as_ref)
     }
@@ -2115,13 +3282,32 @@ impl WhatsAppApp {
     }
 
     fn find_chat(&self, jid: &str) -> Option<&Arc<Chat>> {
-        self.chats.iter().find(|c| c.jid == jid)
+        let from_list = self.chats.iter().find(|c| c.jid == jid);
+        let from_preview = self.preview_channel.as_ref().filter(|p| p.jid == jid);
+        match (from_list, from_preview) {
+            (Some(listed), Some(preview))
+                if listed.name.is_empty()
+                    || listed.name == "Channel"
+                    || listed
+                        .channel_info
+                        .as_ref()
+                        .is_none_or(|info| info.subscriber_count == 0 && !info.following) =>
+            {
+                Some(preview)
+            }
+            (Some(listed), _) => Some(listed),
+            (None, Some(preview)) => Some(preview),
+            (None, None) => None,
+        }
     }
 
     fn find_chat_mut(&mut self, jid: &str) -> Option<&mut Chat> {
-        self.chats
-            .iter_mut()
-            .find(|c| c.jid == jid)
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            return Some(Arc::make_mut(chat));
+        }
+        self.preview_channel
+            .as_mut()
+            .filter(|p| p.jid == jid)
             .map(Arc::make_mut)
     }
 
@@ -2441,6 +3627,23 @@ impl WhatsAppApp {
             }
         }
 
+        let first_unread_id: Option<String> = self.find_chat(&jid).and_then(|chat| {
+            if chat.unread_count == 0 || chat.messages.is_empty() {
+                return None;
+            }
+            chat.messages
+                .iter()
+                .find(|m| !m.is_from_me && !m.is_read)
+                .or_else(|| {
+                    chat.messages.get(
+                        chat.messages
+                            .len()
+                            .saturating_sub(chat.unread_count as usize),
+                    )
+                })
+                .map(|m| m.id.clone())
+        });
+
         if mark_locally && let Some(chat) = self.find_chat_mut(&jid) {
             chat.mark_as_read();
             self.invalidate_chat_cache();
@@ -2448,7 +3651,138 @@ impl WhatsAppApp {
         }
 
         self.request_group_members(&jid);
-        self.scroll_to_last_message();
+        if let Some(chat) = self.find_chat(&jid) {
+            let msgs = chat.messages.len();
+            let msgs_with_reactions = chat
+                .messages
+                .iter()
+                .filter(|m| !m.reactions.is_empty())
+                .count();
+            let total_reactions: u64 = chat
+                .messages
+                .iter()
+                .flat_map(|m| m.reactions.values())
+                .flat_map(|v| v.iter())
+                .map(|s| {
+                    s.strip_prefix("count:")
+                        .and_then(|rest| rest.split(':').next())
+                        .and_then(|d| d.parse::<u64>().ok())
+                        .unwrap_or(1)
+                })
+                .sum();
+            let media_full = chat
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.media
+                        .as_ref()
+                        .is_some_and(|md| !md.data.is_empty() && !md.data_is_preview)
+                })
+                .count();
+            let media_preview = chat
+                .messages
+                .iter()
+                .filter(|m| m.media.as_ref().is_some_and(|md| md.data_is_preview))
+                .count();
+            let link_previews = chat
+                .messages
+                .iter()
+                .filter(|m| m.link_preview.is_some())
+                .count();
+            info!(
+                target: "gpui_diag",
+                "select_chat: jid={} msgs={} with_reactions={} total_reactions={} media_full={} media_preview={} link_previews={} status_count={}",
+                jid,
+                msgs,
+                msgs_with_reactions,
+                total_reactions,
+                media_full,
+                media_preview,
+                link_previews,
+                chat.status_count,
+            );
+        }
+        if jid.ends_with("@newsletter")
+            && let Some(client) = &self.client
+        {
+            let refresh_jid = jid.clone();
+            self.loading_channel_messages.insert(refresh_jid.clone());
+            let reply = client.load_channel_messages(refresh_jid.clone(), 30, None);
+            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let outcome = reply.await;
+                let _ = entity.update(cx, |this, cx| {
+                    this.loading_channel_messages.remove(&refresh_jid);
+                    match outcome {
+                        Ok(Ok(live_msgs)) => {
+                            let fetched = live_msgs.len();
+                            let mut merged_reactions = 0usize;
+                            let mut added = 0usize;
+                            if let Some(chat) = this.find_chat_mut(&refresh_jid) {
+                                for msg in live_msgs {
+                                    if let Some(existing) =
+                                        chat.messages.iter_mut().find(|m| m.id == msg.id)
+                                    {
+                                        if !msg.reactions.is_empty() {
+                                            existing.reactions = msg.reactions;
+                                            merged_reactions += 1;
+                                        }
+                                        if msg.views_count.is_some() {
+                                            existing.views_count = msg.views_count;
+                                        }
+                                        if existing.link_preview.is_none()
+                                            && msg.link_preview.is_some()
+                                        {
+                                            existing.link_preview = msg.link_preview;
+                                        }
+                                        existing.edited |= msg.edited;
+                                    } else {
+                                        chat.add_message(msg);
+                                        added += 1;
+                                    }
+                                }
+                                let total_rx: u64 = chat
+                                    .messages
+                                    .iter()
+                                    .flat_map(|m| m.reactions.values())
+                                    .flat_map(|v| v.iter())
+                                    .map(|s| {
+                                        s.strip_prefix("count:")
+                                            .and_then(|rest| rest.split(':').next())
+                                            .and_then(|d| d.parse::<u64>().ok())
+                                            .unwrap_or(1)
+                                    })
+                                    .sum();
+                                info!(
+                                    target: "gpui_diag",
+                                    "channel_refresh: jid={} fetched={} added={} merged_reactions={} total_reactions={}",
+                                    refresh_jid,
+                                    fetched,
+                                    added,
+                                    merged_reactions,
+                                    total_rx,
+                                );
+                                this.invalidate_message_cache(&refresh_jid, cx);
+                                cx.notify();
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            warn!(target: "gpui_diag", "channel_refresh failed for {refresh_jid}: {err}");
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            warn!(target: "gpui_diag", "channel_refresh cancelled for {refresh_jid}");
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+        if let Some(unread_id) = first_unread_id {
+            self.jump_to_message(&unread_id, cx);
+        } else {
+            self.scroll_to_last_message();
+        }
         cx.notify();
     }
 
@@ -3427,6 +4761,45 @@ pub struct Cached {
 }
 
 type StickerValidation = (Cached, bool, Arc<Vec<u8>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaHubTab {
+    #[default]
+    Media,
+    Docs,
+    Links,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaSentBy {
+    #[default]
+    All,
+    You,
+    Others,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MediaSortBy {
+    #[default]
+    Newest,
+    Oldest,
+}
+
+#[derive(Clone)]
+pub struct StickerPackInfoModal {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub pack: oxidezap_core::StickerPackContent,
+    pub cover: Option<RetainedImage>,
+}
+
+fn bare_jid(raw: &str) -> String {
+    let Some((user, domain)) = raw.split_once('@') else {
+        return raw.to_string();
+    };
+    let base_user = user.split(':').next().unwrap_or(user);
+    format!("{base_user}@{domain}")
+}
 
 fn timeline_may_page(visible: Option<&str>, anchored: Option<&str>, chat_jid: &str) -> bool {
     visible == Some(chat_jid) && anchored == Some(chat_jid)

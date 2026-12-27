@@ -22,7 +22,9 @@ use super::palette::{Palette, Preset, Rgb, ThemeMode};
 
 /// Base font size in logical pixels, which `Root` turns into the window's
 /// `rem` — so this is the application's zoom control, not just body type.
-pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+/// Set 25% above the 16px reference so the whole app breathes cleanly across
+/// displays while `viewport_fit` scales down automatically on smaller viewports.
+pub const DEFAULT_FONT_SIZE: f32 = 20.0;
 /// Bounds on the base font. Below the floor the 1px hairlines and focus rings
 /// stop resolving; above the ceiling a 1200px window can no longer show both
 /// panes.

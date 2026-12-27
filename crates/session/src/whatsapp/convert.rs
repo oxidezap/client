@@ -73,6 +73,7 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         .flatten()
         .and_then(album_of);
     let sticker_pack = base_message.and_then(sticker_pack_of);
+    let link_preview = base_message.and_then(link_preview_of);
     let pack = base_message.and_then(oxidezap_chat_store::sticker_pack_text);
     let content = match (&stored.text, stored.revoked) {
         (_, true) => "[Message deleted]".to_string(),
@@ -153,7 +154,47 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         scheduled,
         album,
         sticker_pack,
+        link_preview,
     }
+}
+
+/// Extract link preview metadata from an `ExtendedTextMessage`, requiring at
+/// least a title, description, or thumbnail so plain URLs stay clean.
+pub(super) fn link_preview_of(proto: &wa::Message) -> Option<oxidezap_core::LinkPreview> {
+    let base = oxidezap_chat_store::normalized_message(proto);
+    let ext = base.extended_text_message.as_option()?;
+    let url = ext
+        .matched_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let title = ext
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let description = ext
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let thumbnail = ext
+        .jpeg_thumbnail
+        .as_ref()
+        .filter(|bytes| !bytes.is_empty())
+        .cloned();
+    if title.is_none() && description.is_none() && thumbnail.is_none() {
+        return None;
+    }
+    Some(oxidezap_core::LinkPreview {
+        url,
+        title,
+        description,
+        thumbnail,
+    })
 }
 
 /// Extract album header counts or child-to-parent link from a message proto.
@@ -254,7 +295,159 @@ pub(super) fn poll_of(message: &wa::Message) -> Option<PollContent> {
             .collect(),
         selectable_count: creation.selectable_options_count.unwrap_or(1).max(1),
         is_quiz: creation.poll_type == Some(wa::message::PollType::QUIZ),
+        my_votes: Vec::new(),
+        my_voted: false,
     })
+}
+
+/// Minimal metadata retained from stored poll rows before consuming the page,
+/// used to decrypt the current account's own poll ballots.
+pub(super) struct PollHydrationMeta {
+    pub(super) id: String,
+    pub(super) sender_jid: whatsapp_rust::wacore_binary::jid::Jid,
+    pub(super) from_me: bool,
+    pub(super) secret: Option<Vec<u8>>,
+}
+
+pub(super) fn poll_hydration_meta_of(
+    rows: &[oxidezap_chat_store::StoredMessage],
+) -> Vec<PollHydrationMeta> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+    rows.iter()
+        .filter_map(|row| {
+            let proto = row.message.as_deref()?;
+            let base = proto.get_base_message();
+            poll_creation_of(base)?;
+            let secret = base
+                .message_context_info
+                .as_option()
+                .and_then(|info| info.message_secret.clone());
+            Some(PollHydrationMeta {
+                id: row.id.clone(),
+                sender_jid: row.sender_jid.clone(),
+                from_me: row.from_me,
+                secret,
+            })
+        })
+        .collect()
+}
+
+/// Hydrate `poll.my_voted` and (when decryptable locally) `poll.my_votes` on
+/// any poll messages in `messages` using stored `poll_votes` envelopes.
+pub(super) async fn hydrate_my_poll_votes(
+    client: &Client,
+    chat_store: &oxidezap_chat_store::ChatStore,
+    chat_jid: &whatsapp_rust::wacore_binary::jid::Jid,
+    poll_meta: &[PollHydrationMeta],
+    messages: &mut [ChatMessage],
+) {
+    let poll_ids: Vec<String> = messages
+        .iter()
+        .filter(|m| m.poll.is_some())
+        .map(|m| m.id.clone())
+        .collect();
+    if poll_ids.is_empty() {
+        return;
+    }
+    let Ok(votes_by_msg) = chat_store
+        .poll_votes_for_messages(chat_jid, &poll_ids)
+        .await
+    else {
+        return;
+    };
+    if votes_by_msg.is_empty() {
+        return;
+    }
+
+    let own_pn = client.pn();
+    let own_lid = client.lid();
+    let own_pn_str = own_pn.as_ref().map(|j| j.to_non_ad_string());
+    let own_lid_str = own_lid.as_ref().map(|j| j.to_non_ad_string());
+    let own_pn_user = own_pn.as_ref().map(|j| j.user.as_str());
+    let own_lid_user = own_lid.as_ref().map(|j| j.user.as_str());
+
+    let is_self_voter = |voter: &whatsapp_rust::wacore_binary::jid::Jid| -> bool {
+        let non_ad = voter.to_non_ad_string();
+        if non_ad == "me" {
+            return true;
+        }
+        if own_pn_str.as_deref() == Some(non_ad.as_str())
+            || own_lid_str.as_deref() == Some(non_ad.as_str())
+        {
+            return true;
+        }
+        let user = voter.user.as_str();
+        own_pn_user == Some(user) || own_lid_user == Some(user)
+    };
+
+    for msg in messages.iter_mut() {
+        let Some(poll) = msg.poll.as_mut() else {
+            continue;
+        };
+        let Some(votes) = votes_by_msg.get(&msg.id) else {
+            continue;
+        };
+        let my_vote_rows: Vec<&oxidezap_chat_store::StoredPollVote> = votes
+            .iter()
+            .filter(|v| is_self_voter(&v.voter_jid))
+            .collect();
+        if my_vote_rows.is_empty() {
+            continue;
+        }
+        poll.my_voted = true;
+
+        let meta = poll_meta.iter().find(|m| m.id == msg.id);
+        let creator = match meta {
+            Some(m) if m.from_me && !chat_jid.is_group() => {
+                if chat_jid.is_lid() {
+                    own_lid.clone().or_else(|| own_pn.clone())
+                } else {
+                    own_pn.clone()
+                }
+            }
+            Some(m) => Some(m.sender_jid.clone()),
+            None => None,
+        };
+        let Some(creator) = creator else {
+            continue;
+        };
+        let secret = match meta.and_then(|m| m.secret.clone()) {
+            Some(secret) => secret,
+            None => match chat_store.poll_secret(chat_jid, &creator, &msg.id).await {
+                Ok(Some(secret)) => secret,
+                _ => continue,
+            },
+        };
+        let vote_refs: Vec<(
+            &whatsapp_rust::wacore_binary::jid::Jid,
+            whatsapp_rust::features::PollVoteCiphertext<'_>,
+        )> = my_vote_rows
+            .iter()
+            .map(|v| {
+                (
+                    &v.voter_jid,
+                    whatsapp_rust::features::PollVoteCiphertext {
+                        enc_payload: &v.enc_payload,
+                        enc_iv: &v.enc_iv,
+                    },
+                )
+            })
+            .collect();
+        if let Ok(results) = client
+            .polls()
+            .aggregate_votes(&poll.options, &vote_refs, &secret, &msg.id, &creator)
+            .await
+        {
+            let selected: Vec<u32> = results
+                .into_iter()
+                .enumerate()
+                .filter_map(|(ix, r)| (!r.voters.is_empty()).then_some(ix as u32))
+                .collect();
+            if !selected.is_empty() {
+                poll.my_votes = selected;
+            }
+        }
+    }
 }
 
 /// The poll creation a message carries, in any version the store files as

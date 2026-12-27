@@ -1076,6 +1076,9 @@ pub struct CreateChannel {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional base64-encoded image bytes to upload as the channel picture right after creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
 }
 
 /// Load messages for a channel. See [`ClientRequest::LoadChannelMessages`].
@@ -2984,6 +2987,7 @@ mod tests {
             ClientRequest::CreateChannel(Box::new(CreateChannel {
                 name: "Release Notes".into(),
                 description: Some("Updates".into()),
+                picture: None,
             })),
             ClientRequest::DeleteChannel {
                 jid: "120363000000000001@newsletter".into(),

@@ -80,6 +80,7 @@ fn weekday(day: chrono::Weekday, short: bool) -> &'static str {
 /// factors so aspect ratio is always preserved; the floor yields to the
 /// `max_size` cap, so a pathological ratio (e.g. 200x20) keeps its shape and
 /// accepts a sub-50px short side instead of stretching or overflowing.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn scale_media_dimensions(width: u32, height: u32, max_size: f32) -> (f32, f32) {
     let w = width.max(1) as f32;
     let h = height.max(1) as f32;
@@ -88,6 +89,26 @@ pub fn scale_media_dimensions(width: u32, height: u32, max_size: f32) -> (f32, f
     let cap = (max_size / (w.max(h) * fit)).max(1.0);
     let scale = fit * floor.clamp(1.0, cap);
     (w * scale, h * scale)
+}
+
+/// Scale media dimensions to follow natural size while staying strictly inside
+/// `(max_width, max_height)`. Preserves aspect ratio and applies a ~64px short-
+/// side floor that yields whenever a bound would be exceeded.
+pub fn scale_media_dimensions_in_bounds(
+    width: u32,
+    height: u32,
+    max_width: f32,
+    max_height: f32,
+) -> (f32, f32) {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    let max_w = max_width.max(64.0);
+    let max_h = max_height.max(64.0);
+    let fit = (max_w / w).min(max_h / h).min(1.0);
+    let floor = 64.0 / (w.min(h) * fit);
+    let cap = (max_w / (w * fit)).min(max_h / (h * fit)).max(1.0);
+    let scale = fit * floor.clamp(1.0, cap);
+    ((w * scale).min(max_w), (h * scale).min(max_h))
 }
 
 /// How a timestamp reads in a conversation list.

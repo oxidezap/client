@@ -2923,6 +2923,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
         ClientRequest::CreateChannel(Box::new(oxidezap_ipc::CreateChannel {
             name: "Updates".into(),
             description: Some("News".into()),
+            picture: None,
         })),
         ClientRequest::LoadChannelMessages(Box::new(oxidezap_ipc::LoadChannelMessages {
             channel_jid: "120363000000000002@newsletter".into(),

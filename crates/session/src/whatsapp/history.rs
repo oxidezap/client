@@ -15,12 +15,12 @@ use log::warn;
 use oxidezap_chat_store::{ChatEntry, ChatStore, StoreChange};
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::client::Client;
-use whatsapp_rust::wacore_binary::jid::{Jid, observe_str};
+use whatsapp_rust::wacore_binary::jid::{Jid, JidExt, observe_str};
 
 use oxidezap_core::{Chat, ChatMessage, UiEvent};
 
 use super::WhatsAppClient;
-use super::convert::stored_with_unread_tail;
+use super::convert::{hydrate_my_poll_votes, poll_hydration_meta_of, stored_with_unread_tail};
 use super::paging::chat_cursor;
 use super::ui_queue::Sender as UiEventSender;
 use crate::names::NameBook;
@@ -598,8 +598,17 @@ impl WhatsAppClient {
                 }
                 let mention_lists = crate::mentions::mention_lists_of(&page);
                 let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+                let poll_meta = poll_hydration_meta_of(&page);
                 let mut msgs: Vec<ChatMessage> =
                     stored_with_unread_tail(page, entry.unread_count.max(0) as u32);
+                if entry.jid.is_newsletter() {
+                    msgs.retain(|m| {
+                        !(m.channel_server_id.is_none()
+                            && m.is_from_me
+                            && m.status == oxidezap_core::MessageStatus::Pending)
+                    });
+                }
+                hydrate_my_poll_votes(client, chat_store, &entry.jid, &poll_meta, &mut msgs).await;
                 crate::mentions::hydrate_mention_lists(client, names, &mention_lists, &mut msgs)
                     .await;
                 crate::mentions::hydrate_quoted_mention_lists(
@@ -716,7 +725,23 @@ impl WhatsAppClient {
             }
             let mention_lists = crate::mentions::mention_lists_of(&page);
             let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+            let poll_meta = poll_hydration_meta_of(&page);
             chat.messages = stored_with_unread_tail(page, chat.unread_count);
+            if entry.jid.is_newsletter() {
+                chat.messages.retain(|m| {
+                    !(m.channel_server_id.is_none()
+                        && m.is_from_me
+                        && m.status == oxidezap_core::MessageStatus::Pending)
+                });
+            }
+            hydrate_my_poll_votes(
+                client,
+                chat_store,
+                &entry.jid,
+                &poll_meta,
+                &mut chat.messages,
+            )
+            .await;
             crate::mentions::hydrate_mention_lists(
                 client,
                 names,
@@ -750,7 +775,9 @@ impl WhatsAppClient {
             // neighbour, and it has only just been named.
             chat.name_quoted_authors();
             chat.ephemeral_expiration = entry.ephemeral_expiration;
-            chat.last_message = if entry
+            chat.last_message = if entry.jid.is_newsletter() {
+                history_preview(None, chat.messages.last())
+            } else if entry
                 .last_message_kind
                 .as_ref()
                 .is_some_and(|k| k.as_str() == "reaction")
@@ -924,7 +951,7 @@ impl WhatsAppClient {
             let mut latest: Vec<(String, String)> = Vec::new();
             for entry in entries {
                 let canonical = if let Some(n) = entry.count {
-                    format!("count:{n}")
+                    format!("count:{n}:{}", entry.emoji)
                 } else {
                     names
                         .identity(client, &entry.sender_jid)

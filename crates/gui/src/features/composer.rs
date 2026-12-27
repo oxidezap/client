@@ -507,6 +507,7 @@ impl InputAreaView {
                 }
             })
             .w_full()
+            .min_h(gpui::px(48.0))
             .flex()
             .items_center()
             .gap(metrics.space_xs())
@@ -515,8 +516,8 @@ impl InputAreaView {
             .shadow_md()
             .border_1()
             .border_color(parts::border_subtle(cx))
-            .px(metrics.space_sm())
-            .py(metrics.space_xxs())
+            .px(metrics.space_md())
+            .py(metrics.space_xs())
             .child(
                 parts::icon_button(
                     "attach",

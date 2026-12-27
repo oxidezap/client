@@ -2478,6 +2478,7 @@ impl WhatsAppClient {
             scheduled: convert::scheduled_of(msg),
             album: convert::album_of(msg),
             sticker_pack: convert::sticker_pack_of(base_msg),
+            link_preview: convert::link_preview_of(base_msg),
         };
 
         if let Some(media) = media_result {

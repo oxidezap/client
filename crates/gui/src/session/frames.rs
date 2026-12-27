@@ -426,6 +426,33 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("a contact check arrived for a cancelled request"),
             },
+            DaemonMessage::Channel { id, channel } => match take_pending(self.pending, id) {
+                Some(Awaiting::Channel(tx)) => {
+                    let _ = tx.send(Ok(*channel));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channel answer"))
+                }
+                None => debug!("a channel answer arrived for a cancelled request"),
+            },
+            DaemonMessage::Channels(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::Channels(tx)) => {
+                    let _ = tx.send(Ok(result.channels));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channels listing"))
+                }
+                None => debug!("a channels listing arrived for a cancelled request"),
+            },
+            DaemonMessage::ChannelMessages(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::ChannelMessages(tx)) => {
+                    let _ = tx.send(Ok(result.messages));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channel messages"))
+                }
+                None => debug!("channel messages arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));

@@ -95,6 +95,21 @@ pub struct ChatMessage {
     /// Sticker pack metadata when this is a `sticker_pack_message`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sticker_pack: Option<StickerPackContent>,
+    /// Link preview metadata carried by an `ExtendedTextMessage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<LinkPreview>,
+}
+
+/// Link preview metadata carried by an `ExtendedTextMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<Vec<u8>>,
 }
 
 /// Album metadata carried by an `album_message` header or its child media items.
@@ -185,6 +200,13 @@ pub struct PollContent {
     /// Whether this poll is a quiz (`PollType::QUIZ`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_quiz: bool,
+    /// Option indices selected by the current user, when decrypted locally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub my_votes: Vec<u32>,
+    /// Whether the current user has voted in this poll (true even if the
+    /// encrypted ballot could not be decrypted locally).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub my_voted: bool,
 }
 
 impl ChatMessage {
@@ -234,6 +256,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            link_preview: None,
         }
     }
 
@@ -276,6 +299,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            link_preview: None,
         }
     }
 
@@ -478,6 +502,8 @@ mod tests {
             options: vec!["Centro".into(), "Praia".into()],
             selectable_count: 1,
             is_quiz: false,
+            my_votes: Vec::new(),
+            my_voted: false,
         });
         assert_eq!(message.preview_text(), "\u{1f4ca} Onde jantamos?");
     }

@@ -1926,9 +1926,20 @@ impl WhatsAppClient {
                 .await
                 .map_err(|e| e.to_string())?;
             let now = oxidezap_core::time::now_utc();
+            // Record channel statuses under `#status-posts` (via StatusPostKey) so the
+            // channel avatar gets its green status ring without polluting the `@newsletter`
+            // post timeline.
+            let feed_id = oxidezap_core::StatusPostKey {
+                origin: channel_jid.clone(),
+                sender: channel_jid.clone(),
+                from_me: true,
+                id: request_id.to_string(),
+            }
+            .feed_id();
+            let status_jid = Jid::status_broadcast();
             if let Err(error) =
                 live.chat_store
-                    .record_outgoing(&channel, request_id.as_str(), &message, now)
+                    .record_outgoing(&status_jid, &feed_id, &message, now)
             {
                 log::warn!("published channel status could not be cached: {error}");
             }
@@ -3291,23 +3302,54 @@ impl WhatsAppClient {
         })
     }
 
-    /// Create a new channel owned by this account.
+    /// Create a new channel owned by this account, optionally uploading a picture.
     pub fn create_channel(
         &self,
         name: String,
         description: Option<String>,
+        picture: Option<Vec<u8>>,
     ) -> Task<Result<ChannelView, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let meta = live
+            let mut meta = live
                 .client
                 .newsletter()
                 .create(&name, description.as_deref())
                 .await
                 .map_err(|e| e.to_string())?;
+            if let Some(bytes) = picture.filter(|b| !b.is_empty()) {
+                let jpeg = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                    bytes
+                } else {
+                    match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let mut out = std::io::Cursor::new(Vec::new());
+                            if img
+                                .to_rgb8()
+                                .write_to(&mut out, image::ImageFormat::Jpeg)
+                                .is_ok()
+                            {
+                                out.into_inner()
+                            } else {
+                                bytes
+                            }
+                        }
+                        Err(_) => bytes,
+                    }
+                };
+                match live.client.newsletter().set_picture(&meta.jid, &jpeg).await {
+                    Ok(updated) => meta = updated,
+                    Err(err) => {
+                        log::warn!(
+                            "failed to set picture on newly created channel {}: {err}",
+                            meta.jid
+                        );
+                    }
+                }
+            }
             let view = super::channels::channel_view_of(meta, true);
             live.chat_store
                 .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])

@@ -113,9 +113,9 @@ fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
     apply_semantic_family(c, palette);
     apply_button_family(c, palette);
 
-    c.scrollbar = p(palette.background.mix(palette.foreground, 0.02));
-    c.scrollbar_thumb = p(palette.border);
-    c.scrollbar_thumb_hover = p(palette.faint_foreground);
+    c.scrollbar = p(palette.background).opacity(0.0);
+    c.scrollbar_thumb = p(palette.faint_foreground.mix(palette.background, 0.35));
+    c.scrollbar_thumb_hover = p(palette.subtle_foreground);
     c.progress_bar = p(palette.primary);
     c.slider_bar = p(palette.primary);
     c.slider_thumb = p(palette.foreground);

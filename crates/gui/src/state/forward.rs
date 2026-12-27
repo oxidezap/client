@@ -15,9 +15,22 @@ pub struct ForwardPick {
     /// What is being forwarded, in the order it was written.
     pub ids: Vec<String>,
     pub search: Entity<InputState>,
+    #[allow(dead_code)]
     pub scroll: UniformListScrollHandle,
+    pub selected_targets: BTreeSet<String>,
+    #[allow(dead_code)]
     pub retry_target: Option<String>,
     pub pending: bool,
+}
+
+/// One candidate destination row in the universal forward modal.
+#[derive(Clone, Debug)]
+pub struct ForwardTarget {
+    pub jid: String,
+    pub name: String,
+    pub subtitle: String,
+    pub is_group: bool,
+    pub avatar_key: Option<String>,
 }
 
 impl WhatsAppApp {
@@ -132,19 +145,61 @@ impl WhatsAppApp {
             .filter(|m| wanted.contains(&m.id) && Self::can_forward(m))
             .map(|m| m.id.clone())
             .collect();
+        let source = chat.jid.clone();
+        self.begin_forward_from(source, ids, window, cx);
+    }
+
+    /// Open the forward modal for messages from an explicit chat JID.
+    pub fn begin_forward_from(
+        &mut self,
+        source: String,
+        ids: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send() || self.forward_pick.is_some() {
+            return;
+        }
+        let ids: Vec<String> = self
+            .find_chat(&source)
+            .map(|chat| {
+                ids.into_iter()
+                    .filter(|id| {
+                        chat.messages
+                            .iter()
+                            .find(|m| &m.id == id)
+                            .is_some_and(Self::can_forward)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if ids.is_empty() {
             return;
         }
-        let source = chat.jid.clone();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder(crate::tr!(SearchChats)));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search name or number"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
         search.update(cx, |input, cx| input.focus(window, cx));
+        let top_chats: Vec<oxidezap_core::Chat> = self
+            .chats
+            .iter()
+            .filter(|c| {
+                c.jid.ends_with("@s.whatsapp.net")
+                    || c.jid.ends_with("@lid")
+                    || c.jid.ends_with("@g.us")
+            })
+            .take(25)
+            .map(|c| c.as_ref().clone())
+            .collect();
+        for c in &top_chats {
+            self.demand_avatar_for_chat(c);
+        }
         self.forward_pick = Some(ForwardPick {
             source,
             ids,
             search,
             scroll: UniformListScrollHandle::new(),
+            selected_targets: BTreeSet::new(),
             retry_target: None,
             pending: false,
         });
@@ -161,9 +216,9 @@ impl WhatsAppApp {
     }
 
     /// Chats a forward can go to, filtered by what was typed.
-    pub fn forward_targets(&self, query: &str) -> Vec<(String, String)> {
+    pub fn forward_targets(&self, query: &str) -> Vec<ForwardTarget> {
         let query = query.trim().to_lowercase();
-        let mut targets: Vec<(bool, String, String)> = self
+        let mut targets: Vec<(bool, ForwardTarget)> = self
             .chats
             .iter()
             .filter(|chat| {
@@ -173,26 +228,121 @@ impl WhatsAppApp {
             })
             .map(|chat| {
                 let own = self.is_own_number(&chat.jid);
+                let name = super::chat_row::display_name(&chat.name, own);
+                let subtitle = if own {
+                    "Message yourself".to_string()
+                } else if chat.is_group {
+                    "Group".to_string()
+                } else if chat.jid.ends_with("@s.whatsapp.net") {
+                    chat.jid
+                        .split('@')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(|phone| format!("+{phone}"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 (
                     own,
-                    chat.jid.clone(),
-                    super::chat_row::display_name(&chat.name, own),
+                    ForwardTarget {
+                        jid: chat.jid.clone(),
+                        name,
+                        subtitle,
+                        is_group: chat.is_group,
+                        avatar_key: chat.avatar_cache_key.clone(),
+                    },
                 )
             })
-            .filter(|(own, _, name)| {
+            .filter(|(own, target)| {
                 query.is_empty()
-                    || name.to_lowercase().contains(&query)
+                    || target.name.to_lowercase().contains(&query)
+                    || target.jid.to_lowercase().contains(&query)
                     || (*own && Self::is_own_alias(&query))
             })
             .collect();
-        targets.sort_by_key(|(own, _, _)| !own);
-        targets
-            .into_iter()
-            .map(|(_, jid, name)| (jid, name))
-            .collect()
+        targets.sort_by_key(|(own, _)| !own);
+        targets.into_iter().map(|(_, t)| t).collect()
+    }
+
+    pub fn toggle_forward_target(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if let Some(pick) = &mut self.forward_pick
+            && !pick.pending
+        {
+            if !pick.selected_targets.remove(jid) {
+                pick.selected_targets.insert(jid.to_owned());
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn confirm_forward_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.can_send() {
+            return;
+        }
+        let Some(client) = self.client.as_ref() else {
+            return;
+        };
+        let Some(pick) = &mut self.forward_pick else {
+            return;
+        };
+        if pick.pending || pick.selected_targets.is_empty() {
+            return;
+        }
+        pick.pending = true;
+        let source = pick.source.clone();
+        let ids = pick.ids.clone();
+        let replies: Vec<_> = pick
+            .selected_targets
+            .iter()
+            .cloned()
+            .map(|target| client.forward_messages(source.clone(), ids.clone(), target))
+            .collect();
+        let marker = pick.search.downgrade();
+        cx.spawn(async move |app, cx| {
+            let mut first_err: Option<String> = None;
+            for reply in replies {
+                let res = reply
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(|inner| inner.map_err(|f| f.to_string()));
+                if let Err(err) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            let _ = app.update(cx, |app, cx| {
+                let Some(pick) = &mut app.forward_pick else {
+                    return;
+                };
+                if marker.upgrade().as_ref() != Some(&pick.search) {
+                    return;
+                }
+                match first_err {
+                    None => {
+                        app.forward_pick = None;
+                        app.forward_selection = None;
+                        app.forward_selection_source = None;
+                        app.notify_user(crate::tr!(Forwarded), Tone::Info, cx);
+                        if let Some(jid) = app.selected_chat_jid() {
+                            app.invalidate_message_cache(&jid, cx);
+                        }
+                    }
+                    Some(err) => {
+                        pick.pending = false;
+                        app.notify_user(err, Tone::Problem, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Send the picked messages to `target`.
+    #[allow(dead_code)]
     pub fn forward_to(&mut self, target: &str, cx: &mut Context<Self>) {
         if !self.can_send() {
             return;
@@ -272,6 +422,7 @@ impl WhatsAppApp {
     }
 }
 
+#[allow(dead_code)]
 fn remove_sent_prefix(ids: &mut Vec<String>, selection: &mut BTreeSet<String>, sent: usize) {
     for id in ids.drain(..sent) {
         selection.remove(&id);

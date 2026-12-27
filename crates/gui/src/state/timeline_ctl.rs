@@ -178,6 +178,21 @@ impl WhatsAppApp {
     pub fn toggle_reaction_picker(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let open = self.reaction_picker_for.as_deref() == Some(message_id);
         self.reaction_picker_for = (!open).then(|| message_id.to_string());
+        if !open {
+            self.reaction_details_for = None;
+        }
+        if let Some(jid) = self.selected_chat_jid() {
+            self.invalidate_message_cache(&jid, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_reaction_details(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        let open = self.reaction_details_for.as_deref() == Some(message_id);
+        self.reaction_details_for = (!open).then(|| message_id.to_string());
+        if !open {
+            self.reaction_picker_for = None;
+        }
         if let Some(jid) = self.selected_chat_jid() {
             self.invalidate_message_cache(&jid, cx);
         }
@@ -229,6 +244,7 @@ impl WhatsAppApp {
             self.invalidate_message_cache(&chat_jid, cx);
         }
         self.reaction_picker_for = None;
+        self.reaction_details_for = None;
         cx.notify();
     }
 }

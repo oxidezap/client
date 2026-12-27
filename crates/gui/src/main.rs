@@ -93,12 +93,13 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
 
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(min_window_size(cx)),
             #[cfg(not(target_family = "wasm"))]
             window_decorations: Some(gpui::WindowDecorations::Client),
             #[cfg(not(target_family = "wasm"))]
             window_background: gpui::WindowBackgroundAppearance::Transparent,
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from("WhatsApp")),
+                title: Some(SharedString::from("OxideZap")),
                 appears_transparent: true,
                 traffic_light_position: Some(gpui::point(px(12.0), px(10.0))),
             }),
@@ -249,6 +250,15 @@ fn install_menus(cx: &mut App) {
 /// no keyboard shortcut to tile with, so it simply loses whatever fell off
 /// the edges. Nothing here decides how the interface *looks* at that size —
 /// that is `theme::fit_to_viewport`, from whatever size the window ends up.
+fn min_window_size(cx: &App) -> Size<Pixels> {
+    const MIN: Size<Pixels> = Size {
+        width: px(475.0),
+        height: px(800.0),
+    };
+    let opening = opening_size(cx);
+    size(MIN.width.min(opening.width), MIN.height.min(opening.height))
+}
+
 fn opening_size(cx: &App) -> Size<Pixels> {
     const DESIGN: Size<Pixels> = Size {
         width: px(1200.0),

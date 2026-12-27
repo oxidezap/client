@@ -768,7 +768,7 @@ fn render_nav_item(
     let id = item.id;
     let is_current = item.selected;
     let badge = item.badge;
-    let glyph_size = metrics.icon().min(target * 0.55);
+    let glyph_size = (metrics.icon() * 1.28).min(target * 0.66);
     let label = item.label;
     let on_click = item.on_click;
 
@@ -816,17 +816,15 @@ fn render_nav_item(
                     .whitespace_nowrap()
                     .top(metrics.space_xs())
                     .right(metrics.space_xs())
-                    .min_w(metrics.space_lg())
-                    .min_h(metrics.space_lg())
-                    .py(metrics.space_xxs())
-                    .line_height(relative(1.0))
-                    .px(metrics.space_xxs())
+                    .min_w(metrics.space_lg() * 1.35)
+                    .h(metrics.space_lg() * 1.35)
+                    .px(metrics.space_xs())
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded_full()
                     .bg(product.unread_badge())
-                    .font_family(theme.mono_font_family.clone())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(metrics.text_micro())
                     .text_color(product.on_unread_badge())
                     .child(

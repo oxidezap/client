@@ -1,13 +1,16 @@
-//! Status sidebar: mine at the top, recent contacts below.
+//! Status sidebar matching WhatsApp Desktop: bold header with overflow menu +
+//! circled `+`, `My status` & `Add channel status` rows with green `+` badges,
+//! clean `Recent` list with segmented arc status rings, and UI font typography.
 
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::prelude::*;
-use gpui::{App, Entity, IntoElement, Pixels, SharedString, Size, div, size};
+use gpui::{App, Entity, FontWeight, IntoElement, Pixels, SharedString, Size, div, px, size};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::scroll::Scrollbar;
-use gpui_component::{IconName, Selectable as _};
+use gpui_component::{Disableable as _, Icon, IconName, Selectable as _};
 use gpui_component::{VirtualListScrollHandle, v_virtual_list};
 use oxidezap_core::{StatusAuthor, StatusFeed};
 
@@ -15,13 +18,15 @@ use super::status_ring;
 use crate::state::WhatsAppApp;
 use crate::theme::Metrics;
 use crate::ui::{
-    ActionButton, EmptyState, PageHeader, Panel, ProductIcon, ResponsiveLayout, SpacingScale,
-    SurfaceRole, parts,
+    ActionButton, AvatarNode, EmptyState, PageHeader, Panel, ProductIcon, ResponsiveLayout,
+    SpacingScale, SurfaceRole, parts,
 };
 use crate::utils::format_status_time;
 
 pub struct StatusListProps {
     pub feed: StatusFeed,
+    pub author_avatars: std::collections::HashMap<String, String>,
+    pub self_avatar_key: Option<String>,
     pub can_load_more: bool,
     pub selected: StatusSelection,
     pub scroll: gpui::ScrollHandle,
@@ -88,8 +93,6 @@ impl gpui::RenderOnce for StatusList {
             || focus.contains_focused(window, cx);
         let metrics = *layout.metrics();
         let scroll = props.scroll.clone();
-        let can_load_more = props.can_load_more;
-        let paging_entity = entity.clone();
 
         let mut panel = Panel::new(metrics).surface(SurfaceRole::Sidebar);
         if !layout.is_mobile() {
@@ -117,17 +120,7 @@ impl gpui::RenderOnce for StatusList {
                                 .inset_0()
                                 .child(Scrollbar::vertical(&scroll)),
                         ),
-                )
-                .when(can_load_more, |el| {
-                    el.child(
-                        ActionButton::new("status-load-more")
-                            .ghost()
-                            .label(crate::tr!(LoadMoreUpdates))
-                            .on_click(move |_, _, cx| {
-                                paging_entity.update(cx, |app, cx| app.load_more_status(cx));
-                            }),
-                    )
-                }),
+                ),
         )
     }
 }
@@ -141,13 +134,16 @@ fn render_rows(
 ) -> gpui::AnyElement {
     let metrics = *layout.metrics();
     let authors = props.feed.authors().len();
-    let content_height = layout.chat_item_height() * (authors as f32 + 1.)
+    let can_load_more = props.can_load_more;
+    let footer_slot = usize::from(can_load_more);
+    let content_height = layout.chat_item_height() * (authors as f32 + 2.0)
         + metrics.space_sm()
         + metrics.space_lg() * 2.
         + section_height(metrics);
     let long_list =
         authors > 0 && content_height > layout.viewport().height - metrics.sidebar_header_height();
     if eager || !long_list {
+        let paging_entity = entity.clone();
         return div()
             .id("status-list")
             .size_full()
@@ -159,12 +155,17 @@ fn render_rows(
                     .flex_col()
                     .px(metrics.space_md())
                     .pb(metrics.space_lg())
-                    .child(render_mine(&props, entity.clone(), layout, long_list, cx))
-                    .children(render_recent(&props, entity, layout, cx)),
+                    .child(render_mine(&props, entity.clone(), layout, false, cx))
+                    .child(render_add_channel_status(entity.clone(), layout, cx))
+                    .children(render_recent(&props, entity, layout, cx))
+                    .when(can_load_more, |el| {
+                        el.child(render_load_more(paging_entity, metrics))
+                    }),
             )
             .into_any_element();
     }
-    let sizes = status_row_sizes(props.feed.authors().len(), layout);
+    let total_rows = authors + 3 + footer_slot;
+    let sizes = status_row_sizes(authors, can_load_more, layout);
     let scroll = VirtualListScrollHandle::from(props.scroll.clone());
     let rows_entity = entity.clone();
     v_virtual_list(entity, "status-list", sizes, move |_, range, _, cx| {
@@ -173,11 +174,18 @@ fn render_rows(
                 let row = match ix {
                     0 => render_mine(&props, rows_entity.clone(), layout, true, cx)
                         .into_any_element(),
-                    1 => section_label(crate::tr!(Recent), metrics, cx).into_any_element(),
+                    1 => render_add_channel_status(rows_entity.clone(), layout, cx)
+                        .into_any_element(),
+                    2 => section_label(crate::tr!(Recent), metrics, cx).into_any_element(),
+                    _ if can_load_more && ix == total_rows - 1 => {
+                        render_load_more(rows_entity.clone(), metrics).into_any_element()
+                    }
                     _ => {
-                        let author = &props.feed.authors()[ix - 2];
+                        let author = &props.feed.authors()[ix - 3];
+                        let avatar_key = props.author_avatars.get(&author.jid).map(String::as_str);
                         render_author_row(
                             author,
+                            avatar_key,
                             props.selected.is(&author.jid),
                             None,
                             rows_entity.clone(),
@@ -189,9 +197,7 @@ fn render_rows(
                 };
                 div()
                     .px(metrics.space_md())
-                    .when(ix == props.feed.authors().len() + 1, |el| {
-                        el.pb(metrics.space_lg())
-                    })
+                    .when(ix == total_rows - 1, |el| el.pb(metrics.space_lg()))
                     .child(row)
             })
             .collect()
@@ -201,30 +207,53 @@ fn render_rows(
     .into_any_element()
 }
 
-fn section_height(metrics: Metrics) -> Pixels {
-    metrics.text_meta() * 1.5 + metrics.space_sm()
+fn render_load_more(entity: Entity<WhatsAppApp>, metrics: Metrics) -> impl IntoElement + use<> {
+    div().w_full().py(metrics.space_sm()).child(
+        ActionButton::new("status-load-more")
+            .ghost()
+            .label(crate::tr!(LoadMoreUpdates))
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |app, cx| app.load_more_status(cx));
+            }),
+    )
 }
 
-fn status_row_sizes(authors: usize, layout: ResponsiveLayout) -> Rc<Vec<Size<Pixels>>> {
-    type Cached = (usize, Pixels, Metrics, Rc<Vec<Size<Pixels>>>);
+fn section_height(metrics: Metrics) -> Pixels {
+    metrics.text_secondary() * 1.5 + metrics.space_md()
+}
+
+fn status_row_sizes(
+    authors: usize,
+    can_load_more: bool,
+    layout: ResponsiveLayout,
+) -> Rc<Vec<Size<Pixels>>> {
+    type Cached = (usize, bool, Pixels, Metrics, Rc<Vec<Size<Pixels>>>);
     thread_local! { static SIZES: RefCell<Option<Cached>> = const { RefCell::new(None) }; }
     let width = layout.sidebar_width();
     let metrics = *layout.metrics();
     SIZES.with(|held| {
         let mut held = held.borrow_mut();
-        if let Some((count, old_width, old_metrics, sizes)) = held.as_ref()
+        if let Some((count, more, old_width, old_metrics, sizes)) = held.as_ref()
             && *count == authors
+            && *more == can_load_more
             && *old_width == width
             && *old_metrics == metrics
         {
             return Rc::clone(sizes);
         }
-        let mut sizes = vec![size(width, layout.chat_item_height()); authors + 2];
-        sizes[0].height += metrics.space_sm() + metrics.space_lg();
-        sizes[1].height = section_height(metrics);
-        sizes[authors + 1].height += metrics.space_lg();
+        let footer = usize::from(can_load_more);
+        let mut sizes = vec![size(width, layout.chat_item_height()); authors + 3 + footer];
+        sizes[0].height += metrics.space_xs();
+        sizes[1].height += metrics.space_sm();
+        sizes[2].height = section_height(metrics);
+        if can_load_more {
+            let last = sizes.len() - 1;
+            sizes[last].height = metrics.icon_button() + metrics.space_md();
+        }
+        let last = sizes.len() - 1;
+        sizes[last].height += metrics.space_lg();
         let sizes = Rc::new(sizes);
-        *held = Some((authors, width, metrics, Rc::clone(&sizes)));
+        *held = Some((authors, can_load_more, width, metrics, Rc::clone(&sizes)));
         sizes
     })
 }
@@ -235,21 +264,86 @@ fn render_title_bar(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let can_post = entity.read(cx).can_send();
+    let menu_entity = entity.clone();
+    let add_entity = entity;
 
     PageHeader::new(crate::tr!(Status), metrics)
         .surface(SurfaceRole::Sidebar)
         .height(metrics.sidebar_header_height())
         .padding_x(SpacingScale::Xl)
-        .bordered(true)
+        .bordered(false)
         .trailing(
-            ActionButton::new("status-add")
-                .ghost()
-                .icon(IconName::Plus)
-                .tooltip(crate::tr!(AddStatus))
-                .disabled(!can_post)
-                .on_click(move |_, window, cx| {
-                    entity.update(cx, |app, cx| app.begin_status_post(window, cx));
-                }),
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space_xxs())
+                .child(
+                    parts::icon_button(
+                        "status-menu",
+                        Icon::new(IconName::EllipsisVertical),
+                        crate::tr!(More),
+                        metrics.icon_button(),
+                    )
+                    .rounded_full()
+                    .cursor_pointer()
+                    .dropdown_menu(move |menu, _, _| {
+                        let e_status = menu_entity.clone();
+                        let e_channel = menu_entity.clone();
+                        menu.item(
+                            PopupMenuItem::new("Add status")
+                                .icon(Icon::from(ProductIcon::CirclePlus))
+                                .disabled(!can_post)
+                                .on_click(move |_, window, cx| {
+                                    e_status
+                                        .update(cx, |app, cx| app.begin_status_post(window, cx));
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Add channel status")
+                                .icon(Icon::from(ProductIcon::Channels))
+                                .disabled(!can_post)
+                                .on_click(move |_, window, cx| {
+                                    e_channel
+                                        .update(cx, |app, cx| app.begin_status_post(window, cx));
+                                }),
+                        )
+                    }),
+                )
+                .child(
+                    parts::icon_button(
+                        "status-add",
+                        Icon::new(ProductIcon::CirclePlus),
+                        crate::tr!(AddStatus),
+                        metrics.icon_button(),
+                    )
+                    .rounded_full()
+                    .cursor_pointer()
+                    .disabled(!can_post)
+                    .on_click(move |_, window, cx| {
+                        add_entity.update(cx, |app, cx| app.begin_status_post(window, cx));
+                    }),
+                ),
+        )
+}
+
+fn render_plus_badge(ground: gpui::Hsla, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
+    let badge_sz = (metrics.icon() * 1.05).max(px(16.0));
+    div()
+        .absolute()
+        .bottom(-px(1.0))
+        .right(-px(1.0))
+        .size(badge_sz)
+        .rounded_full()
+        .bg(cx.theme().primary)
+        .border_2()
+        .border_color(ground)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            Icon::new(IconName::Plus)
+                .size(badge_sz * 0.62)
+                .text_color(cx.theme().primary_foreground),
         )
 }
 
@@ -262,38 +356,156 @@ fn render_mine(
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
     let mine = props.feed.mine();
-    let subtitle: SharedString = match mine {
-        Some(author) => format!(
-            "{} · {}",
-            update_count(author.count()),
-            format_status_time(&author.latest)
-        )
-        .into(),
-        None => crate::tr!(NoStatusUpdates).into(),
+    let is_selected = props.selected == StatusSelection::Mine;
+    let ground = if is_selected {
+        cx.theme().list_active
+    } else {
+        cx.theme().sidebar
     };
-
-    div()
+    let avatar_sz = layout.avatar_size() - metrics.space_xs();
+    let subtitle: SharedString = match mine {
+        Some(author) => format_status_time(&author.latest).into(),
+        None => "Click to add status update".into(),
+    };
+    let avatar_src = props
+        .self_avatar_key
+        .as_deref()
+        .and_then(crate::session::get_avatar_image);
+    let avatar = div()
+        .relative()
         .flex_shrink_0()
-        .pt(metrics.space_sm())
-        .pb(metrics.space_lg())
+        .size(avatar_sz)
         .child(match mine {
-            Some(author) => render_author_row(
-                author,
-                props.selected == StatusSelection::Mine,
-                Some(subtitle.clone()),
-                entity,
-                layout,
+            Some(author) => status_ring(
+                "my-status",
+                "Me",
+                avatar_sz,
+                author.count(),
+                author.unseen,
+                avatar_src,
+                ground,
                 cx,
             )
             .into_any_element(),
-            None => render_placeholder_row(
-                subtitle,
-                metrics,
-                bounded.then(|| layout.chat_item_height()),
-                cx,
-            )
-            .into_any_element(),
+            None => AvatarNode::new("my-status", "Me", avatar_sz)
+                .image(avatar_src)
+                .on(ground)
+                .into_any_element(),
         })
+        .child(render_plus_badge(ground, metrics, cx));
+
+    let open_mine = mine.is_some();
+    div().flex_shrink_0().pt(metrics.space_xs()).child(
+        Button::new("status-mine")
+            .debug_selector(|| {
+                if open_mine {
+                    "status-".into()
+                } else {
+                    "status-placeholder".into()
+                }
+            })
+            .ghost()
+            .selected(is_selected)
+            .when(bounded, |el| el.h(layout.chat_item_height()))
+            .w_full()
+            .h(layout.chat_item_height())
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap(metrics.space_lg())
+            .px(metrics.chat_row_padding_x())
+            .rounded(metrics.radius_lg())
+            .when(is_selected, |el| el.bg(cx.theme().list_active))
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| {
+                    if open_mine {
+                        app.open_status(String::new(), cx);
+                    } else {
+                        app.begin_status_post(window, cx);
+                    }
+                });
+            })
+            .child(avatar)
+            .child(
+                parts::detail_stack()
+                    .gap(metrics.space_xxs())
+                    .child(
+                        parts::one_line()
+                            .text_size(metrics.text_body())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("My status"),
+                    )
+                    .child(
+                        parts::one_line()
+                            .text_size(metrics.text_secondary())
+                            .text_color(parts::subtle(cx))
+                            .child(subtitle),
+                    ),
+            ),
+    )
+}
+
+fn render_add_channel_status(
+    entity: Entity<WhatsAppApp>,
+    layout: ResponsiveLayout,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let metrics = *layout.metrics();
+    let ground = cx.theme().sidebar;
+    let avatar_sz = layout.avatar_size() - metrics.space_xs();
+
+    div().flex_shrink_0().pb(metrics.space_sm()).child(
+        Button::new("status-add-channel")
+            .ghost()
+            .w_full()
+            .h(layout.chat_item_height())
+            .flex()
+            .items_center()
+            .justify_start()
+            .gap(metrics.space_lg())
+            .px(metrics.chat_row_padding_x())
+            .rounded(metrics.radius_lg())
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                entity.update(cx, |app, cx| app.begin_status_post(window, cx));
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .size(avatar_sz)
+                    .rounded_full()
+                    .bg(parts::primary_soft(cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(ProductIcon::Channels)
+                            .size(metrics.icon() * 1.1)
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(render_plus_badge(ground, metrics, cx)),
+            )
+            .child(
+                parts::detail_stack()
+                    .gap(metrics.space_xxs())
+                    .child(
+                        parts::one_line()
+                            .text_size(metrics.text_body())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("Add channel status"),
+                    )
+                    .child(
+                        parts::one_line()
+                            .text_size(metrics.text_secondary())
+                            .text_color(parts::subtle(cx))
+                            .child("Click to add status update"),
+                    ),
+            ),
+    )
 }
 
 fn render_recent(
@@ -324,7 +536,17 @@ fn render_recent(
     rows.push(section_label(crate::tr!(Recent), metrics, cx).into_any_element());
     rows.extend(authors.iter().map(|author| {
         let is_selected = props.selected.is(&author.jid);
-        render_author_row(author, is_selected, None, entity.clone(), layout, cx).into_any_element()
+        let avatar_key = props.author_avatars.get(&author.jid).map(String::as_str);
+        render_author_row(
+            author,
+            avatar_key,
+            is_selected,
+            None,
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
     }));
     rows
 }
@@ -332,17 +554,20 @@ fn render_recent(
 fn section_label(label: &'static str, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
     div()
         .h(section_height(metrics))
-        .line_height(metrics.text_meta() * 1.5)
-        .px(metrics.space_md())
-        .pb(metrics.space_sm())
-        .text_size(metrics.text_meta())
-        .font_weight(gpui::FontWeight::MEDIUM)
+        .px(metrics.chat_row_padding_x())
+        .pt(metrics.space_md())
+        .pb(metrics.space_xs())
+        .flex()
+        .items_center()
+        .text_size(metrics.text_secondary())
+        .font_weight(FontWeight::MEDIUM)
         .text_color(parts::subtle(cx))
         .child(label)
 }
 
 fn render_author_row(
     author: &StatusAuthor,
+    avatar_key: Option<&str>,
     is_selected: bool,
     subtitle: Option<SharedString>,
     entity: Entity<WhatsAppApp>,
@@ -356,20 +581,14 @@ fn render_author_row(
     } else {
         author.name.clone().into()
     };
-    let subtitle: SharedString = subtitle.unwrap_or_else(|| {
-        format!(
-            "{} · {}",
-            update_count(author.count()),
-            format_status_time(&author.latest)
-        )
-        .into()
-    });
+    let subtitle: SharedString =
+        subtitle.unwrap_or_else(|| format_status_time(&author.latest).into());
     let ground = if is_selected {
         cx.theme().list_active
     } else {
         cx.theme().sidebar
     };
-    let avatar = layout.avatar_size() - metrics.space_sm();
+    let avatar = layout.avatar_size() - metrics.space_xs();
 
     Button::new(SharedString::from(format!("status-{jid}")))
         .debug_selector(|| format!("status-{jid}"))
@@ -394,81 +613,29 @@ fn render_author_row(
             avatar,
             author.count(),
             author.unseen,
+            avatar_key.and_then(crate::session::get_avatar_image),
             ground,
             cx,
         ))
         .child(
             parts::detail_stack()
-                .gap(metrics.space_xs())
+                .gap(metrics.space_xxs())
                 .child(
                     parts::one_line()
                         .text_size(metrics.text_body())
                         .text_color(cx.theme().foreground)
                         .font_weight(if author.has_unseen() {
-                            gpui::FontWeight::SEMIBOLD
+                            FontWeight::SEMIBOLD
                         } else {
-                            gpui::FontWeight::MEDIUM
+                            FontWeight::MEDIUM
                         })
                         .child(name),
                 )
                 .child(
                     parts::one_line()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(metrics.text_meta())
-                        .text_color(if author.has_unseen() {
-                            cx.theme().primary
-                        } else {
-                            parts::subtle(cx)
-                        })
-                        .child(subtitle),
-                ),
-        )
-}
-
-fn render_placeholder_row(
-    subtitle: SharedString,
-    metrics: Metrics,
-    row_height: Option<Pixels>,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    div()
-        .debug_selector(|| "status-placeholder".into())
-        .when_some(row_height, |el, height| el.h(height).overflow_hidden())
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(metrics.space_lg())
-        .px(metrics.chat_row_padding_x())
-        .py(metrics.space_md())
-        .child(
-            parts::detail_stack()
-                .gap(metrics.space_xs())
-                .child(
-                    div()
-                        .when(row_height.is_some(), |el| {
-                            el.whitespace_nowrap().overflow_hidden().text_ellipsis()
-                        })
-                        .text_size(metrics.text_body())
-                        .text_color(cx.theme().foreground)
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .child("My status"),
-                )
-                .child(
-                    div()
-                        .when(row_height.is_some(), |el| {
-                            el.whitespace_nowrap().overflow_hidden().text_ellipsis()
-                        })
-                        .text_size(metrics.text_small())
+                        .text_size(metrics.text_secondary())
                         .text_color(parts::subtle(cx))
                         .child(subtitle),
                 ),
         )
-}
-
-fn update_count(count: usize) -> String {
-    if count == 1 {
-        "1 update".to_string()
-    } else {
-        format!("{count} updates")
-    }
 }

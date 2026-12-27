@@ -12,7 +12,7 @@ use gpui_component::{Icon, IconName};
 use oxidezap_core::{Availability, Chat, GroupRoster, TypingSummary};
 
 use crate::state::{WhatsAppApp, display_name};
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{AvatarNode, Presence, ProductIcon, ResponsiveLayout, SurfaceRole, parts};
 
 fn is_callable_user(jid: &str) -> bool {
@@ -110,6 +110,7 @@ pub fn render_chat_header(
     typing: Option<&TypingSummary>,
     availability: Option<&Availability>,
     members: Option<&GroupRoster>,
+    status_ring: (usize, usize),
     is_own_number: bool,
     can_send: bool,
     entity: Entity<WhatsAppApp>,
@@ -170,13 +171,32 @@ pub fn render_chat_header(
                 }),
             )
         })
-        .child(
-            AvatarNode::new(chat.jid.clone(), &chat.name, metrics.avatar_header())
+        .child({
+            let mut av = AvatarNode::new(chat.jid.clone(), &chat.name, metrics.avatar_header())
                 .group(chat.is_group)
                 .image(avatar_source)
                 .presence(presence)
-                .on(cx.theme().sidebar),
-        );
+                .on(cx.theme().sidebar);
+            if status_ring.0 > 0 {
+                av = av.status_ring(status_ring.0, status_ring.1);
+                let status_entity = info_entity.clone();
+                let status_jid = chat.jid.clone();
+                div()
+                    .id("chat-header-status-ring")
+                    .cursor_pointer()
+                    .rounded_full()
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        status_entity.update(cx, |app, cx| {
+                            app.open_author_status(&status_jid, window, cx);
+                        });
+                    })
+                    .child(av)
+                    .into_any_element()
+            } else {
+                av.into_any_element()
+            }
+        });
 
     let title_col = parts::detail_stack()
         .id("chat-header-title")
@@ -213,9 +233,9 @@ pub fn render_chat_header(
                 )
                 .when(channel_verified, |el| {
                     el.child(
-                        Icon::new(IconName::CircleCheck)
+                        Icon::new(ProductIcon::VerifiedBadge)
                             .size(metrics.icon_small())
-                            .text_color(cx.theme().primary),
+                            .text_color(cx.product().verified_badge()),
                     )
                 }),
         )
@@ -263,6 +283,7 @@ pub fn render_chat_header(
             entity,
             layout,
             metrics,
+            cx,
         ))
 }
 
@@ -273,15 +294,27 @@ fn render_actions(
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     metrics: Metrics,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let callable = is_callable_user(&chat.jid) && can_send;
     let is_channel = chat.jid.ends_with("@newsletter");
+    let is_channel_admin = is_channel
+        && matches!(
+            chat.channel_info.as_ref().map(|i| i.role),
+            Some(oxidezap_core::ChannelRole::Owner | oxidezap_core::ChannelRole::Admin)
+        );
+    let is_unfollowed_channel =
+        is_channel && !is_channel_admin && !chat.channel_info.as_ref().is_some_and(|i| i.following);
+    let follow_chat = is_unfollowed_channel.then(|| chat.clone());
+    let follow_entity = entity.clone();
     let channel_muted = chat.muted_until.is_some();
     let mute_jid = chat.jid.clone();
+    let link_jid = chat.jid.clone();
     let call_jid = chat.jid.clone();
     let video_jid = chat.jid.clone();
     let overflow_jid = chat.jid.clone();
     let mute_entity = entity.clone();
+    let link_entity = entity.clone();
     let call_entity = entity.clone();
     let video_entity = entity.clone();
     let overflow_entity = entity.clone();
@@ -301,34 +334,75 @@ fn render_actions(
                 .overflow_hidden()
                 .children(plugin_actions),
         )
-        .when(is_channel, |el| {
-            let icon = if channel_muted {
-                Icon::new(ProductIcon::BellOff)
-            } else {
-                Icon::new(IconName::Bell)
-            };
-            let tooltip = if channel_muted {
-                crate::tr!(UnmuteChannel)
-            } else {
-                crate::tr!(MuteChannel)
-            };
+        .when_some(follow_chat, |el, ch| {
+            el.child(
+                div()
+                    .id("channel-header-follow")
+                    .px(metrics.space_lg())
+                    .py(metrics.space_xs())
+                    .mr(metrics.space_xs())
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(cx.theme().primary)
+                    .text_size(metrics.text_small())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().primary_foreground)
+                    .on_click(move |_, _window, cx| {
+                        follow_entity.update(cx, |app, cx| {
+                            app.follow_channel(ch.clone(), cx);
+                        });
+                    })
+                    .child("Follow"),
+            )
+        })
+        .when(
+            is_channel && !is_channel_admin && !is_unfollowed_channel,
+            |el| {
+                let icon = if channel_muted {
+                    Icon::new(ProductIcon::BellOff)
+                } else {
+                    Icon::new(IconName::Bell)
+                };
+                let tooltip = if channel_muted {
+                    crate::tr!(UnmuteChannel)
+                } else {
+                    crate::tr!(MuteChannel)
+                };
+                el.child(
+                    parts::icon_button(
+                        "channel-mute-toggle",
+                        icon,
+                        tooltip,
+                        layout.icon_button_size(),
+                    )
+                    .rounded_full()
+                    .cursor_pointer()
+                    .on_click(move |_, _window, cx| {
+                        mute_entity.update(cx, |app, cx| {
+                            app.toggle_channel_mute(mute_jid.clone(), !channel_muted, cx);
+                        });
+                    }),
+                )
+            },
+        )
+        .when(is_channel_admin, |el| {
             el.child(
                 parts::icon_button(
-                    "channel-mute-toggle",
-                    icon,
-                    tooltip,
+                    "channel-copy-link",
+                    Icon::new(IconName::Copy),
+                    "Copy channel link",
                     layout.icon_button_size(),
                 )
                 .rounded_full()
                 .cursor_pointer()
                 .on_click(move |_, _window, cx| {
-                    mute_entity.update(cx, |app, cx| {
-                        app.toggle_channel_mute(mute_jid.clone(), !channel_muted, cx);
+                    link_entity.update(cx, |app, cx| {
+                        app.copy_channel_link(&link_jid, cx);
                     });
                 }),
             )
         })
-        .when(!is_channel && layout.show_call_buttons(), |el| {
+        .when(is_channel || layout.show_call_buttons(), |el| {
             el.child(
                 parts::icon_button(
                     "search-in-chat",
@@ -440,7 +514,7 @@ fn render_overflow_menu(
                 .separator()
                 .item(
                     PopupMenuItem::new("Unfollow")
-                        .icon(Icon::from(ProductIcon::Trash))
+                        .icon(Icon::from(ProductIcon::Unfollow))
                         .on_click(move |_, _window, cx| {
                             unfollow_entity.update(cx, |app, cx| {
                                 app.unfollow_channel(unfollow_jid.clone(), cx);

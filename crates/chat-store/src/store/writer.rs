@@ -472,17 +472,27 @@ fn apply_writer_msg(
             timestamp_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let is_status_post = chat_str == oxidezap_core::STATUS_BROADCAST_JID
+                && oxidezap_core::StatusPostKey::from_feed_id(msg_id).is_some();
+            let (storage_chat, storage_id) = if is_status_post {
+                super::status_posts::storage_key(conn, device_id, &chat_str, msg_id)?
+            } else {
+                (
+                    chat_str.as_str(),
+                    std::borrow::Cow::Borrowed(msg_id.as_str()),
+                )
+            };
             // Same compaction as inbound (a reply sent from here embeds the
             // parent the same way); undecodable input is kept as-is.
             let (proto_bytes, proto_codec, rendition_parent_id) =
-                crate::storage_proto::compact_encoded_proto(conn, device_id, &chat_str, proto)?;
+                crate::storage_proto::compact_encoded_proto(conn, device_id, storage_chat, proto)?;
             let stored = insert_message(
                 conn,
                 device_id,
                 NewMessage {
                     rendition_parent_id: rendition_parent_id.as_deref(),
-                    chat_jid: &chat_str,
-                    msg_id,
+                    chat_jid: storage_chat,
+                    msg_id: storage_id.as_ref(),
                     sender_jid: "",
                     from_me: true,
                     timestamp_ms: *timestamp_ms,
@@ -498,7 +508,9 @@ fn apply_writer_msg(
                 cs,
             )?;
             if stored != StoredRow::Skipped {
-                if rendition_parent_id.is_none() {
+                if is_status_post {
+                    super::status_posts::touch_feed(conn, device_id, *timestamp_ms, cs)?;
+                } else if rendition_parent_id.is_none() {
                     bump_chat(
                         conn,
                         device_id,

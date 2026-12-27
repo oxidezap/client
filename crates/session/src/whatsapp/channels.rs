@@ -296,8 +296,8 @@ pub(super) async fn fetch_and_store_channel_messages(
             .last_edit_timestamp_ms
             .and_then(|v| i64::try_from(v).ok());
 
-        let (kind, text, proto, media, poll, business) = if revoked {
-            ("text".to_string(), None, None, None, None, None)
+        let (kind, text, proto, media, poll, business, link_preview) = if revoked {
+            ("text".to_string(), None, None, None, None, None, None)
         } else if let Some(wa_msg) = msg.message.as_ref() {
             let base = oxidezap_chat_store::normalized_message(wa_msg);
             let kind = oxidezap_chat_store::message_kind(base).to_string();
@@ -327,6 +327,7 @@ pub(super) async fn fetch_and_store_channel_messages(
             let media = super::media::media_of(base, None);
             let poll = super::convert::poll_of(base);
             let business = oxidezap_chat_store::business_content(base);
+            let link_preview = super::convert::link_preview_of(base);
             (
                 kind,
                 text,
@@ -334,9 +335,10 @@ pub(super) async fn fetch_and_store_channel_messages(
                 media,
                 poll,
                 business,
+                link_preview,
             )
         } else {
-            ("text".to_string(), None, None, None, None, None)
+            ("text".to_string(), None, None, None, None, None, None)
         };
 
         let content = if revoked {
@@ -410,14 +412,30 @@ pub(super) async fn fetch_and_store_channel_messages(
             scheduled: None,
             album: None,
             sticker_pack: None,
+            link_preview,
         });
     }
 
     if !stored_posts.is_empty() {
-        chat_store
-            .store_channel_messages(channel_jid.to_owned(), stored_posts)
-            .map_err(|e| e.to_string())?;
-        chat_store.flush().await.map_err(|e| e.to_string())?;
+        let should_persist = chat_store
+            .chat(&jid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|entry| entry.channel_info)
+            .is_some_and(|info| {
+                info.following
+                    || matches!(
+                        info.role,
+                        oxidezap_core::ChannelRole::Owner | oxidezap_core::ChannelRole::Admin
+                    )
+            });
+        if should_persist {
+            chat_store
+                .store_channel_messages(channel_jid.to_owned(), stored_posts)
+                .map_err(|e| e.to_string())?;
+            chat_store.flush().await.map_err(|e| e.to_string())?;
+        }
     }
 
     out_messages.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));

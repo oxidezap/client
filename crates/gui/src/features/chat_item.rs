@@ -12,7 +12,8 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{Icon, IconName};
 
-use crate::state::{ChatOpen, ChatRow, Preview, PreviewGlyph, Unread, WhatsAppApp};
+use crate::state::chat_row::StubTone;
+use crate::state::{ChatKind, ChatOpen, ChatRow, Preview, PreviewGlyph, Unread, WhatsAppApp};
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
     AvatarNode, ListRow, ProductIcon, RadiusRole, ResponsiveLayout, parts, status_ticks,
@@ -62,6 +63,9 @@ pub fn render_chat_item_with_reveal(
         .group(row.is_group)
         .image(avatar_source.clone())
         .on(ground);
+    if row.status_count > 0 {
+        avatar = avatar.status_ring(row.status_count, row.status_unseen);
+    }
     if let Some(key) = &row.avatar_key {
         avatar = avatar.reveal_key(SharedString::from(format!("chat-av-{key}")), avatar_settled);
     }
@@ -110,6 +114,21 @@ pub fn render_chat_item_with_reveal(
                             .on(ground),
                     ),
             )
+            .into_any_element()
+    } else if row.status_count > 0 {
+        let status_entity = entity.clone();
+        let status_jid = row.jid.clone();
+        div()
+            .id(SharedString::from(format!("row-status-ring-{status_jid}")))
+            .cursor_pointer()
+            .rounded_full()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                status_entity.update(cx, |app, cx| {
+                    app.open_author_status(&status_jid, window, cx);
+                });
+            })
+            .child(avatar)
             .into_any_element()
     } else {
         avatar.into_any_element()
@@ -161,16 +180,103 @@ pub fn render_chat_item_with_reveal(
         .id(SharedString::from(format!("chat-ctx-{jid}")))
         .w_full()
         .context_menu(move |menu, _window, cx| {
-            let (ctx_archived, ctx_muted) = ctx_entity
+            let (ctx_archived, ctx_muted, ctx_pinned) = ctx_entity
                 .read(cx)
                 .chat_named(&ctx_jid)
-                .map_or((false, false), |c| (c.archived, c.muted_until.is_some()));
+                .map_or((false, false, false), |c| {
+                    (c.archived, c.muted_until.is_some(), c.pinned_at.is_some())
+                });
+            let is_channel = ctx_jid.ends_with("@newsletter");
+            let info_entity = ctx_entity.clone();
+            let info_jid = ctx_jid.clone();
+            let pin_entity = ctx_entity.clone();
+            let pin_jid = ctx_jid.clone();
             let arch_entity = ctx_entity.clone();
             let arch_jid = ctx_jid.clone();
             let mute_entity = ctx_entity.clone();
             let mute_jid = ctx_jid.clone();
             let unread_entity = ctx_entity.clone();
             let unread_jid = ctx_jid.clone();
+            let copy_entity = ctx_entity.clone();
+            let copy_jid = ctx_jid.clone();
+            let unfollow_entity = ctx_entity.clone();
+            let unfollow_jid = ctx_jid.clone();
+
+            if is_channel {
+                let mute_label = if ctx_muted {
+                    "Unmute notifications (Muted always)"
+                } else {
+                    "Mute notifications"
+                };
+                return menu
+                    .item(
+                        PopupMenuItem::new("Channel info")
+                            .icon(IconName::Info)
+                            .on_click(move |_, _window, cx| {
+                                info_entity.update(cx, |app, cx| {
+                                    app.open_channel_info_for(info_jid.clone(), cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(if ctx_pinned {
+                            "Unpin channel"
+                        } else {
+                            "Pin channel"
+                        })
+                        .icon(Icon::from(ProductIcon::Pin))
+                        .on_click(move |_, _window, cx| {
+                            pin_entity.update(cx, |app, cx| {
+                                app.toggle_chat_pin(pin_jid.clone(), cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(mute_label)
+                            .icon(if ctx_muted {
+                                Icon::from(ProductIcon::BellOff)
+                            } else {
+                                Icon::new(IconName::Bell)
+                            })
+                            .on_click(move |_, _window, cx| {
+                                mute_entity.update(cx, |app, cx| {
+                                    app.toggle_channel_mute(mute_jid.clone(), !ctx_muted, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(if ctx_unread {
+                            "Mark as read"
+                        } else {
+                            "Mark as unread"
+                        })
+                        .icon(Icon::from(ProductIcon::MessageSquare))
+                        .on_click(move |_, _window, cx| {
+                            unread_entity.update(cx, |app, cx| {
+                                app.toggle_chat_unread(unread_jid.clone(), cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Copy link")
+                            .icon(IconName::Copy)
+                            .on_click(move |_, _window, cx| {
+                                copy_entity.update(cx, |app, cx| {
+                                    app.copy_channel_link(&copy_jid, cx);
+                                });
+                            }),
+                    )
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Unfollow")
+                            .icon(Icon::from(ProductIcon::Unfollow))
+                            .on_click(move |_, _window, cx| {
+                                unfollow_entity.update(cx, |app, cx| {
+                                    app.unfollow_channel(unfollow_jid.clone(), cx);
+                                });
+                            }),
+                    );
+            }
 
             menu.item(
                 PopupMenuItem::new(if ctx_archived {
@@ -252,31 +358,48 @@ fn render_name_row(
         .gap(metrics.space_md())
         .min_w(Pixels::ZERO)
         .child(
-            parts::one_line()
+            div()
                 .flex_1()
                 .min_w(Pixels::ZERO)
-                .text_size(metrics.text_body())
-                .text_color(if row.hierarchy_context {
-                    cx.theme().muted_foreground
-                } else {
-                    cx.theme().foreground
-                })
-                .font_weight(if has_unread {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .children(row.disambiguator.as_ref().map(|ordinal| {
-                    div()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().primary)
-                        .child(format!("#{ordinal}"))
-                }))
-                .child(name),
+                .flex()
+                .items_center()
+                .gap(metrics.space_xs())
+                .child(
+                    parts::one_line()
+                        .min_w(Pixels::ZERO)
+                        .text_size(metrics.text_body())
+                        .text_color(if row.hierarchy_context {
+                            cx.theme().muted_foreground
+                        } else {
+                            cx.theme().foreground
+                        })
+                        .font_weight(if has_unread {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
+                        .children(row.disambiguator.as_ref().map(|ordinal| {
+                            div()
+                                .flex_shrink_0()
+                                .text_color(cx.theme().primary)
+                                .child(format!("#{ordinal}"))
+                        }))
+                        .child(name),
+                )
+                .when(row.verified, |el| {
+                    el.child(
+                        Icon::new(ProductIcon::VerifiedBadge)
+                            .size(metrics.icon_small())
+                            .flex_shrink_0()
+                            .text_color(cx.product().verified_badge()),
+                    )
+                }),
         )
         .children(
             row.muted_until
-                .filter(|until| *until > oxidezap_core::time::now_utc())
+                .filter(|until| {
+                    row.kind != ChatKind::Channel && *until > oxidezap_core::time::now_utc()
+                })
                 .map(|_| {
                     div()
                         .flex_shrink_0()
@@ -288,7 +411,6 @@ fn render_name_row(
         .children(row.timestamp.map(|timestamp| {
             div()
                 .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
                 .text_size(metrics.text_meta())
                 .text_color(if has_unread {
                     cx.theme().primary
@@ -337,12 +459,6 @@ fn render_preview(preview: &Preview, is_group: bool, metrics: Metrics, cx: &App)
             .min_w(Pixels::ZERO)
             .text_size(metrics.text_secondary())
     };
-    let text = |content: String| {
-        parts::one_line()
-            .flex_1()
-            .min_w(Pixels::ZERO)
-            .child(content)
-    };
 
     match preview {
         Preview::Empty => line()
@@ -353,8 +469,9 @@ fn render_preview(preview: &Preview, is_group: bool, metrics: Metrics, cx: &App)
 
         Preview::Typing(summary) => line()
             .text_color(cx.theme().primary)
-            .child(text(
+            .child(render_preview_text_with_emoji(
                 crate::i18n::Language::current().typing(summary, is_group, true),
+                metrics,
             ))
             .into_any_element(),
 
@@ -366,8 +483,30 @@ fn render_preview(preview: &Preview, is_group: bool, metrics: Metrics, cx: &App)
                     .child(crate::tr!(Draft)),
             )
             .text_color(cx.theme().muted_foreground)
-            .child(text(draft.clone()))
+            .child(render_preview_text_with_emoji(draft.clone(), metrics))
             .into_any_element(),
+
+        Preview::Stub {
+            glyph,
+            text: body,
+            tone,
+        } => {
+            let (text_color, glyph_color) = match tone {
+                StubTone::Active => (cx.theme().primary, cx.theme().primary),
+                StubTone::Danger => (cx.theme().danger, cx.theme().danger),
+                StubTone::Neutral => (cx.theme().muted_foreground, parts::subtle(cx)),
+            };
+            line()
+                .text_color(text_color)
+                .children(glyph.map(|glyph| {
+                    icon_for(glyph)
+                        .size(metrics.icon_small())
+                        .flex_shrink_0()
+                        .text_color(glyph_color)
+                }))
+                .child(render_preview_text_with_emoji(body.clone(), metrics))
+                .into_any_element()
+        }
 
         Preview::Message {
             prefix,
@@ -384,12 +523,12 @@ fn render_preview(preview: &Preview, is_group: bool, metrics: Metrics, cx: &App)
                     .child(format!("{prefix}:"))
             }))
             .children(glyph.map(|glyph| {
-                Icon::new(icon_for(glyph))
+                icon_for(glyph)
                     .size(metrics.icon_small())
                     .flex_shrink_0()
                     .text_color(parts::subtle(cx))
             }))
-            .child(text(body.clone()))
+            .child(render_preview_text_with_emoji(body.clone(), metrics))
             .into_any_element(),
     }
 }
@@ -447,12 +586,69 @@ fn format_count(count: u32) -> String {
     }
 }
 
-fn icon_for(glyph: PreviewGlyph) -> ProductIcon {
+fn render_preview_text_with_emoji(content: String, metrics: Metrics) -> impl IntoElement + use<> {
+    let ranges = crate::emoji::ranges(&content);
+    if ranges.is_empty() {
+        return parts::one_line()
+            .flex_1()
+            .min_w(Pixels::ZERO)
+            .child(content)
+            .into_any_element();
+    }
+    let mut parts_el: Vec<AnyElement> = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for range in ranges {
+        if range.start > cursor {
+            parts_el.push(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(content[cursor..range.start].to_string())
+                    .into_any_element(),
+            );
+        }
+        parts_el.push(
+            crate::emoji::Artwork::new(
+                SharedString::from(content[range.clone()].to_string()),
+                metrics.text_secondary(),
+            )
+            .into_any_element(),
+        );
+        cursor = range.end;
+    }
+    if cursor < content.len() {
+        parts_el.push(
+            div()
+                .min_w(Pixels::ZERO)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(content[cursor..].to_string())
+                .into_any_element(),
+        );
+    }
+    div()
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w(Pixels::ZERO)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .children(parts_el)
+        .into_any_element()
+}
+
+fn icon_for(glyph: PreviewGlyph) -> Icon {
     match glyph {
-        PreviewGlyph::Image => ProductIcon::Image,
-        PreviewGlyph::Video => ProductIcon::Film,
-        PreviewGlyph::Audio => ProductIcon::Mic,
-        PreviewGlyph::Document => ProductIcon::FileText,
-        PreviewGlyph::Sticker => ProductIcon::Sticker,
+        PreviewGlyph::Image => Icon::new(ProductIcon::Image),
+        PreviewGlyph::Video => Icon::new(ProductIcon::Film),
+        PreviewGlyph::Audio => Icon::new(ProductIcon::Mic),
+        PreviewGlyph::Document => Icon::new(ProductIcon::FileText),
+        PreviewGlyph::Sticker => Icon::new(ProductIcon::Sticker),
+        PreviewGlyph::Call => Icon::new(ProductIcon::Phone),
+        PreviewGlyph::Poll => Icon::new(IconName::ChartPie),
+        PreviewGlyph::Contact => Icon::new(ProductIcon::Users),
+        PreviewGlyph::Event => Icon::new(IconName::Calendar),
+        PreviewGlyph::StickerPack => Icon::new(ProductIcon::Sticker),
     }
 }

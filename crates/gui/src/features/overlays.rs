@@ -3,19 +3,22 @@
 use gpui::{
     AnyElement, App, Entity, FocusHandle, ImageSource, InteractiveElement as _, IntoElement,
     ObjectFit, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, uniform_list,
+    Styled as _, StyledImage as _, div, img,
 };
 use gpui_component::ActiveTheme as _;
+use gpui_component::Disableable as _;
 use gpui_component::FocusTrapElement as _;
 use gpui_component::Icon;
+use gpui_component::IconName;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState};
 use oxidezap_core::OutgoingMedia;
 
 use crate::state::{DeleteConfirmation, OfflineRecovery, PreviewFile, WhatsAppApp};
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
-    ActionButton, BannerStrip, Card, OverlayLayer, ProductIcon, RadiusRole, SpacingScale,
-    SurfaceRole, TransitionKind, animate_layer, parts,
+    ActionButton, AvatarNode, BannerStrip, Card, OverlayLayer, ProductIcon, RadiusRole, ScrollPane,
+    SpacingScale, SurfaceRole, TransitionKind, animate_layer, parts,
 };
 
 /// What the send-confirmation modal draws, borrowed for the frame.
@@ -415,87 +418,504 @@ pub fn render_selection_bar(
 pub fn render_forward_pick(
     app: &mut WhatsAppApp,
     entity: Entity<WhatsAppApp>,
+    viewport: gpui::Size<Pixels>,
     metrics: Metrics,
     cx: &mut gpui::Context<WhatsAppApp>,
 ) -> impl IntoElement + use<> {
+    use gpui::prelude::FluentBuilder as _;
     let pick = app.forward_pick().expect("the forward picker is open");
+    let title = if pick.source.ends_with("@newsletter") {
+        "Forward update to"
+    } else {
+        "Forward message to"
+    };
     let query = pick.search.read(cx).value();
     let targets = app.forward_targets(&query);
     let search = pick.search.clone();
-    let scroll = pick.scroll.clone();
+    let selected = pick.selected_targets.clone();
+    let selected_count = selected.len();
     let pending = pick.pending;
-    let retry_target = pick.retry_target.clone();
-    let cancel = entity.clone();
-    let row_height = metrics.touch_target();
+    let cancel_entity = entity.clone();
+    let backdrop_entity = entity.clone();
+    let send_entity = entity.clone();
+    let theme = cx.theme();
+    let modal_w = Pixels::from((f32::from(viewport.width) * 0.90).clamp(360.0, 440.0));
+    let modal_h = Pixels::from((f32::from(viewport.height) * 0.80).clamp(400.0, 620.0));
+    let row_h = metrics.chat_row_height() * 0.86;
+    let primary_fg = theme.primary_foreground;
+    let border_col = theme.border;
+    let primary_col = theme.primary;
 
-    let targets_list = uniform_list(
-        "forward-targets",
-        targets.len(),
-        cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
-            range
-                .map(|ix| {
-                    let (jid, name) = targets[ix].clone();
-                    let entity = entity.clone();
-                    let target = jid.clone();
-                    ActionButton::new(SharedString::from(format!("forward-to-{jid}")))
-                        .ghost()
-                        .label(name)
-                        .disabled(
-                            pending
-                                || retry_target
-                                    .as_deref()
-                                    .is_some_and(|retry_target| retry_target != jid),
+    let rows = targets.into_iter().map(|target| {
+        let is_selected = selected.contains(&target.jid);
+        let row_entity = entity.clone();
+        let row_jid = target.jid.clone();
+        let avatar_source = target
+            .avatar_key
+            .as_deref()
+            .and_then(crate::session::get_avatar_image);
+        let has_sub = !target.subtitle.is_empty();
+        let ground = theme.popover;
+
+        div()
+            .id(SharedString::from(format!("fwd-row-{}", target.jid)))
+            .mx(metrics.space_md())
+            .px(metrics.space_md())
+            .py(metrics.space_sm())
+            .min_h(row_h)
+            .rounded(metrics.radius_md())
+            .cursor_pointer()
+            .when(is_selected, |el| el.bg(parts::primary_soft(cx)))
+            .hover(|s| s.bg(theme.list_hover))
+            .flex()
+            .items_center()
+            .gap(metrics.space_md())
+            .on_click(move |_, _, cx| {
+                row_entity.update(cx, |app, cx| app.toggle_forward_target(&row_jid, cx));
+            })
+            .child(
+                div()
+                    .size(gpui::px(18.0))
+                    .flex_shrink_0()
+                    .rounded(gpui::px(4.0))
+                    .border_2()
+                    .border_color(if is_selected { primary_col } else { border_col })
+                    .when(is_selected, |el| el.bg(primary_col))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(is_selected, |el| {
+                        el.child(
+                            Icon::new(IconName::Check)
+                                .size(gpui::px(12.0))
+                                .text_color(primary_fg),
                         )
-                        .size(row_height)
-                        .on_click(move |_, _, cx| {
-                            entity.update(cx, |app, cx| app.forward_to(&target, cx));
-                        })
-                })
-                .collect::<Vec<_>>()
-        }),
-    );
+                    }),
+            )
+            .child(
+                AvatarNode::new(
+                    target.jid.clone(),
+                    &target.name,
+                    metrics.avatar_row() * 0.88,
+                )
+                .group(target.is_group)
+                .image(avatar_source)
+                .on(ground),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(Pixels::ZERO)
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xxs())
+                    .child(
+                        parts::one_line()
+                            .text_size(metrics.text_body())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child(target.name),
+                    )
+                    .when(has_sub, |el| {
+                        el.child(
+                            parts::one_line()
+                                .text_size(metrics.text_meta())
+                                .text_color(parts::subtle(cx))
+                                .child(target.subtitle),
+                        )
+                    }),
+            )
+    });
 
-    let panel = div()
+    let modal_card = div()
+        .id("forward-modal-card")
+        .w(modal_w)
+        .h(modal_h)
+        .max_w_full()
+        .max_h_full()
+        .rounded(metrics.radius_lg())
+        .bg(theme.popover)
+        .border_1()
+        .border_color(parts::border_subtle(cx))
+        .shadow_lg()
+        .overflow_hidden()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
-        .flex_1()
-        .min_w(Pixels::ZERO)
-        .min_h(Pixels::ZERO)
-        .bg(cx.theme().sidebar)
-        .p(metrics.space_xl())
-        .gap(metrics.space_lg())
         .child(
             div()
-                .text_size(metrics.text_title())
-                .font_weight(gpui::FontWeight::BOLD)
-                .text_color(cx.theme().foreground)
-                .child(crate::tr!(ForwardTo)),
+                .flex_shrink_0()
+                .h(metrics.header_height())
+                .px(metrics.space_xl())
+                .flex()
+                .items_center()
+                .gap(metrics.space_md())
+                .child(
+                    parts::icon_button(
+                        "forward-close-btn",
+                        Icon::new(IconName::Close),
+                        crate::tr!(Cancel),
+                        metrics.icon_button(),
+                    )
+                    .rounded_full()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cancel_entity.update(cx, |app, cx| app.cancel_forward(cx));
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.text_title())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(title),
+                ),
         )
-        .child(Input::new(&search).w_full().disabled(pending))
         .child(
-            targets_list
+            div()
+                .flex_shrink_0()
+                .px(metrics.space_xl())
+                .pb(metrics.space_md())
+                .child(
+                    div()
+                        .h(metrics.search_field_height())
+                        .w_full()
+                        .px(metrics.space_md())
+                        .rounded_full()
+                        .bg(cx.product().input())
+                        .border_1()
+                        .border_color(theme.border)
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_sm())
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(metrics.icon_small())
+                                .text_color(parts::subtle(cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(Pixels::ZERO)
+                                .child(Input::new(&search).appearance(false).cleanable(true)),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(metrics.space_xl())
+                .pb(metrics.space_xs())
+                .text_size(metrics.text_meta())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(parts::subtle(cx))
+                .child("Recent chats"),
+        )
+        .child(
+            div()
                 .flex_1()
                 .min_h(Pixels::ZERO)
-                .track_scroll(&scroll),
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    ScrollPane::new("forward-targets-scroll", metrics)
+                        .surface(SurfaceRole::Background)
+                        .padding(SpacingScale::Zero)
+                        .gap(SpacingScale::Zero)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(metrics.space_xxs())
+                                .pb(metrics.space_md())
+                                .children(rows),
+                        ),
+                ),
         )
         .child(
-            div().flex().justify_end().child(
-                ActionButton::new("forward-cancel")
-                    .ghost()
-                    .label(crate::tr!(Cancel))
-                    .disabled(pending)
-                    .on_click(move |_, _, cx| {
-                        cancel.update(cx, |app, cx| app.cancel_forward(cx));
-                    }),
-            ),
+            div()
+                .flex_shrink_0()
+                .w_full()
+                .px(metrics.space_xl())
+                .py(metrics.space_md())
+                .border_t_1()
+                .border_color(parts::border_subtle(cx))
+                .bg(theme.sidebar)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if selected_count > 0 {
+                            theme.foreground
+                        } else {
+                            parts::subtle(cx)
+                        })
+                        .child(if selected_count > 0 {
+                            format!("{selected_count} selected")
+                        } else {
+                            "Select chats".to_string()
+                        }),
+                )
+                .child(
+                    Button::new("forward-send-btn")
+                        .primary()
+                        .rounded_full()
+                        .disabled(selected_count == 0 || pending)
+                        .label(if pending { "Sending..." } else { "Forward" })
+                        .on_click(move |_, _, cx| {
+                            send_entity.update(cx, |app, cx| {
+                                app.confirm_forward_selected(cx);
+                            });
+                        }),
+                ),
         );
 
-    animate_layer(
-        "forward-picker-anim",
-        TransitionKind::Overlay,
-        metrics,
-        panel,
-    )
+    div()
+        .id("forward-modal-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(parts::scrim(cx).opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            backdrop_entity.update(cx, |app, cx| app.cancel_forward(cx));
+        })
+        .child(animate_layer(
+            "forward-picker-anim",
+            TransitionKind::Overlay,
+            metrics,
+            modal_card,
+        ))
+}
+
+/// WhatsApp Desktop–style Sticker pack info modal.
+pub fn render_sticker_pack_info_modal(
+    modal: &crate::state::StickerPackInfoModal,
+    entity: Entity<WhatsAppApp>,
+    viewport: gpui::Size<Pixels>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use gpui::prelude::FluentBuilder as _;
+    let theme = cx.theme();
+    let modal_w = Pixels::from((f32::from(viewport.width) * 0.60).clamp(380.0, 560.0));
+    let modal_h = Pixels::from((f32::from(viewport.height) * 0.68).clamp(360.0, 520.0));
+    let close_entity = entity.clone();
+    let backdrop_entity = entity.clone();
+    let share_entity = entity;
+    let share_jid = modal.chat_jid.clone();
+    let share_msg_id = modal.message_id.clone();
+    let subtitle = if modal.pack.publisher.trim().is_empty() {
+        format!("{} stickers", modal.pack.sticker_count)
+    } else {
+        format!(
+            "Created by {} · {} stickers",
+            modal.pack.publisher, modal.pack.sticker_count
+        )
+    };
+    let tiles_count = (modal.pack.sticker_count as usize).clamp(1, 12);
+    let cover = modal.cover.clone();
+
+    let card = div()
+        .id("sticker-pack-info-card")
+        .w(modal_w)
+        .h(modal_h)
+        .max_w_full()
+        .max_h_full()
+        .rounded(metrics.radius_lg())
+        .bg(theme.popover)
+        .border_1()
+        .border_color(parts::border_subtle(cx))
+        .shadow_lg()
+        .overflow_hidden()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(metrics.header_height())
+                .px(metrics.space_xl())
+                .flex()
+                .items_center()
+                .gap(metrics.space_md())
+                .child(
+                    div()
+                        .id("sticker-pack-back")
+                        .size(metrics.icon_button())
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.primary)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.list_hover))
+                        .on_click(move |_, _, cx| {
+                            close_entity.update(cx, |app, cx| app.close_sticker_pack_info(cx));
+                        })
+                        .child(
+                            Icon::new(IconName::ArrowLeft)
+                                .size(metrics.icon_small())
+                                .text_color(theme.foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.text_title())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("Sticker pack info"),
+                ),
+        )
+        .child(
+            ScrollPane::new("sticker-pack-info-scroll", metrics)
+                .surface(SurfaceRole::Background)
+                .padding(SpacingScale::Zero)
+                .gap(SpacingScale::Zero)
+                .child(
+                    div()
+                        .w_full()
+                        .px(metrics.space_xl())
+                        .py(metrics.space_md())
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.space_md())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(gpui::px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_title())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(modal.pack.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_small())
+                                        .text_color(parts::subtle(cx))
+                                        .child(subtitle),
+                                ),
+                        )
+                        .when_some(modal.pack.description.clone(), |el, desc| {
+                            el.child(
+                                div()
+                                    .text_size(metrics.text_small())
+                                    .text_color(theme.muted_foreground)
+                                    .child(desc),
+                            )
+                        })
+                        .child(div().flex().flex_wrap().gap(metrics.space_md()).children(
+                            (0..tiles_count).map(|ix| {
+                                div()
+                                    .size(gpui::px(84.0))
+                                    .rounded(metrics.radius_md())
+                                    .bg(theme.secondary)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if ix == 0 && cover.is_some() {
+                                        img(cover.as_ref().unwrap().source(false))
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover)
+                                            .into_any_element()
+                                    } else {
+                                        Icon::new(ProductIcon::Sticker)
+                                            .size(metrics.icon() * 1.6)
+                                            .text_color(parts::subtle(cx))
+                                            .into_any_element()
+                                    })
+                            }),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .py(metrics.space_lg())
+                .border_t_1()
+                .border_color(parts::border_subtle(cx))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("sticker-pack-share-btn")
+                        .px(metrics.space_xl())
+                        .py(metrics.space_sm())
+                        .rounded_full()
+                        .bg(parts::primary_soft(cx))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover))
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_sm())
+                        .on_click(move |_, window, cx| {
+                            share_entity.update(cx, |app, cx| {
+                                app.close_sticker_pack_info(cx);
+                                app.begin_forward_from(
+                                    share_jid.clone(),
+                                    vec![share_msg_id.clone()],
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            Icon::new(ProductIcon::Forward)
+                                .size(metrics.icon_small())
+                                .text_color(theme.foreground),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.text_small())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Share this pack"),
+                        ),
+                ),
+        );
+
+    div()
+        .id("sticker-pack-info-backdrop")
+        .occlude()
+        .absolute()
+        .inset_0()
+        .bg(parts::scrim(cx).opacity(0.45))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            backdrop_entity.update(cx, |app, cx| app.close_sticker_pack_info(cx));
+        })
+        .child(animate_layer(
+            "sticker-pack-info-anim",
+            TransitionKind::Overlay,
+            metrics,
+            card,
+        ))
 }
 
 /// Read-only offline strip replacing the composer or pinned beneath the shell.

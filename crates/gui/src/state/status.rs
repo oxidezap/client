@@ -93,7 +93,17 @@ impl Destination {
         }
         let channel = chat.jid.ends_with("@newsletter");
         match self {
-            Self::Channels => channel,
+            Self::Channels => {
+                channel
+                    && chat.channel_info.as_ref().is_some_and(|info| {
+                        info.following
+                            || matches!(
+                                info.role,
+                                oxidezap_core::ChannelRole::Owner
+                                    | oxidezap_core::ChannelRole::Admin
+                            )
+                    })
+            }
             Self::Communities => {
                 !channel
                     && matches!(
@@ -212,14 +222,173 @@ impl WhatsAppApp {
         self.channel_info_open
     }
 
+    pub fn is_channel_info_desc_expanded(&self) -> bool {
+        self.channel_info_desc_expanded
+    }
+
+    pub fn toggle_channel_info_desc(&mut self, cx: &mut Context<Self>) {
+        self.channel_info_desc_expanded = !self.channel_info_desc_expanded;
+        cx.notify();
+    }
+
     pub fn open_channel_info(&mut self, cx: &mut Context<Self>) {
+        self.close_conversation_search(cx);
         self.channel_info_open = true;
+        self.channel_info_desc_expanded = false;
+        if let Some(jid) = self.selected_chat.clone()
+            && jid.ends_with("@newsletter")
+            && let Some(client) = &self.client
+        {
+            let _ = client.load_channel_messages(jid, 1, None);
+        }
+        cx.notify();
+    }
+
+    pub fn open_channel_info_for(&mut self, jid: String, cx: &mut Context<Self>) {
+        self.close_conversation_search(cx);
+        self.destination_selections
+            .insert(Destination::Channels.id(), Some(jid.clone()));
+        self.selected_chat = Some(jid.clone());
+        self.navigate_to_chat();
+        self.channel_info_open = true;
+        self.channel_info_desc_expanded = false;
+        if jid.ends_with("@newsletter")
+            && let Some(client) = &self.client
+        {
+            let _ = client.load_channel_messages(jid, 1, None);
+        }
         cx.notify();
     }
 
     pub fn close_channel_info(&mut self, cx: &mut Context<Self>) {
         self.channel_info_open = false;
+        self.channel_info_desc_expanded = false;
         cx.notify();
+    }
+
+    pub fn toggle_chat_pin(&mut self, jid: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let previous = chat.pinned_at;
+        let new_pinned = chat.pinned_at.is_none();
+        chat.pinned_at = if new_pinned {
+            Some(oxidezap_core::time::now_utc())
+        } else {
+            None
+        };
+        self.invalidate_chat_cache();
+        cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.pin_chat(jid.clone(), new_pinned);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| match res {
+                    Ok(Ok(())) => {
+                        log::info!(target: "gpui_diag", "pin_chat ok: jid={jid} pin={new_pinned}");
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(target: "gpui_diag", "pin_chat failed: jid={jid} err={err}");
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).pinned_at = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong("Could not update pin", &err),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        log::warn!(target: "gpui_diag", "pin_chat cancelled: jid={jid}");
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn copy_channel_link(&mut self, jid: &str, cx: &mut Context<Self>) {
+        self.copy_channel_message_link(jid, None, cx);
+    }
+
+    pub fn copy_channel_message_link(
+        &mut self,
+        jid: &str,
+        server_id: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let code = self
+            .chats
+            .iter()
+            .find(|c| c.jid == jid)
+            .and_then(|c| c.channel_info.as_ref())
+            .and_then(|info| info.invite_code.as_deref());
+        if let Some(code) = code.filter(|c| !c.is_empty()) {
+            let url = match server_id {
+                Some(sid) => format!("https://whatsapp.com/channel/{code}/{sid}"),
+                None => format!("https://whatsapp.com/channel/{code}"),
+            };
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+        }
+    }
+
+    pub fn toggle_star_message(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        let (previous, new_starred) = {
+            let Some(chat) = self.find_chat_mut(jid) else {
+                return;
+            };
+            let Some(msg) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
+                return;
+            };
+            let previous = msg.starred;
+            let new_starred = !msg.starred;
+            msg.starred = new_starred;
+            (previous, new_starred)
+        };
+        self.invalidate_message_cache(jid, cx);
+        cx.notify();
+        if let Some(client) = &self.client {
+            let jid_owned = jid.to_owned();
+            let id_owned = message_id.to_owned();
+            let reply = client.star_message(jid_owned.clone(), id_owned.clone(), new_starred);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| match res {
+                    Ok(Ok(())) => {
+                        log::info!(
+                            target: "gpui_diag",
+                            "star_message ok: jid={jid_owned} msg={id_owned} starred={new_starred}"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            target: "gpui_diag",
+                            "star_message failed: jid={jid_owned} msg={id_owned} err={err}"
+                        );
+                        if let Some(chat) = app.find_chat_mut(&jid_owned)
+                            && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == id_owned)
+                        {
+                            msg.starred = previous;
+                            app.invalidate_message_cache(&jid_owned, cx);
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong("Could not update star", &err),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        log::warn!(target: "gpui_diag", "star_message cancelled: jid={jid_owned}");
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn close_selected_chat(&mut self, cx: &mut Context<Self>) {
@@ -229,6 +398,9 @@ impl WhatsAppApp {
     }
 
     pub fn unfollow_channel(&mut self, jid: String, cx: &mut Context<Self>) {
+        if let Some(client) = &self.client {
+            let _ = client.leave_channel(jid.clone());
+        }
         self.channel_info_open = false;
         self.chats.retain(|c| c.jid != jid);
         if self.selected_chat.as_deref() == Some(jid.as_str()) {
@@ -239,37 +411,159 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_chat_archive(&mut self, jid: String, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
-            let chat = std::sync::Arc::make_mut(chat);
-            chat.archived = !chat.archived;
-        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let previous = chat.archived;
+        let new_archived = !chat.archived;
+        chat.archived = new_archived;
         self.invalidate_chat_cache();
         cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.archive_chat(jid.clone(), new_archived);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| match res {
+                    Ok(Ok(())) => {
+                        log::info!(target: "gpui_diag", "archive_chat ok: jid={jid} archive={new_archived}");
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(target: "gpui_diag", "archive_chat failed: jid={jid} err={err}");
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).archived = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong("Could not update archive", &err),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        log::warn!(target: "gpui_diag", "archive_chat cancelled: jid={jid}");
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn toggle_chat_unread(&mut self, jid: String, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
-            let chat = std::sync::Arc::make_mut(chat);
-            if chat.unread_count > 0 {
-                chat.unread_count = 0;
-            } else {
-                chat.unread_count = 1;
-            }
-        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let previous_unread = chat.unread_count;
+        let previous_manual = chat.manually_unread;
+        let newest = chat.messages.last().map(|m| m.id.clone());
+        let mark_unread = if chat.unread_count > 0 || chat.manually_unread {
+            chat.unread_count = 0;
+            chat.manually_unread = false;
+            false
+        } else {
+            chat.unread_count = 1;
+            chat.manually_unread = true;
+            true
+        };
         self.invalidate_chat_cache();
         cx.notify();
+
+        if let Some(client) = &self.client {
+            if mark_unread {
+                let reply = client.mark_chat_unread(jid.clone());
+                cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                    let res = reply.await;
+                    let _ = entity.update(cx, |app, cx| match res {
+                        Ok(Ok(())) => {
+                            log::info!(target: "gpui_diag", "mark_unread ok: jid={jid}");
+                        }
+                        Ok(Err(err)) => {
+                            log::warn!(target: "gpui_diag", "mark_unread failed: jid={jid} err={err}");
+                            if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                                let c = std::sync::Arc::make_mut(chat);
+                                c.unread_count = previous_unread;
+                                c.manually_unread = previous_manual;
+                                app.invalidate_chat_cache();
+                            }
+                            app.notify_user(
+                                super::notices::what_went_wrong("Could not mark chat unread", &err),
+                                super::notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            log::warn!(target: "gpui_diag", "mark_unread cancelled: jid={jid}");
+                        }
+                    });
+                })
+                .detach();
+            } else if let Some(msg_id) = newest {
+                client.mark_chat_read(&jid, Some(msg_id));
+                log::info!(target: "gpui_diag", "mark_read sent: jid={jid}");
+            }
+        }
     }
 
     pub fn toggle_channel_mute(&mut self, jid: String, muted: bool, cx: &mut Context<Self>) {
-        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
-            std::sync::Arc::make_mut(chat).muted_until = if muted {
-                Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)
-            } else {
-                None
-            };
-        }
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let previous = chat.muted_until;
+        chat.muted_until = if muted {
+            Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+        } else {
+            None
+        };
         self.invalidate_chat_cache();
         cx.notify();
+
+        if let Some(client) = &self.client {
+            let is_newsletter = jid.ends_with("@newsletter");
+            let reply = client.mute_chat(jid.clone(), if muted { None } else { Some(0) });
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| match res {
+                    Ok(Ok(())) => {
+                        log::info!(
+                            target: "gpui_diag",
+                            "mute ok: jid={jid} newsletter={is_newsletter} muted={muted}"
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!(
+                            target: "gpui_diag",
+                            "mute failed: jid={jid} newsletter={is_newsletter} muted={muted} err={err}"
+                        );
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).muted_until = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong(
+                                if muted {
+                                    "Could not mute"
+                                } else {
+                                    "Could not unmute"
+                                },
+                                &err,
+                            ),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        log::warn!(target: "gpui_diag", "mute cancelled: jid={jid}");
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn set_destination(
@@ -299,8 +593,15 @@ impl WhatsAppApp {
         self.destination = destination;
         self.channel_info_open = false;
         self.new_community_open = false;
+        self.sidebar_action_panel = None;
         if destination == Destination::Status {
             self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
+        }
+        if destination == Destination::Channels {
+            self.demand_avatars_for_channels();
+            if self.recommended_channels.is_empty() && !self.discover_channels_loading {
+                self.load_recommended_channels(cx);
+            }
         }
         if destination == Destination::Archived {
             self.set_chat_filter(super::ChatFilter::Archived, cx);
@@ -756,6 +1057,17 @@ impl WhatsAppApp {
         self.navigate_to_chat();
         self.shown_status_changed(leaving, cx);
         cx.notify();
+    }
+
+    pub fn open_author_status(
+        &mut self,
+        jid: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
+        self.set_destination(Destination::Status, window, cx);
+        self.open_status(jid.to_string(), cx);
     }
 
     pub fn close_status(&mut self, cx: &mut Context<Self>) {

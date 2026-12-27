@@ -50,8 +50,8 @@ impl ChatKind {
     }
 }
 
-/// The glyph in front of a media preview, so `Photo` is recognisable before
-/// the word is read.
+/// The glyph in front of a media or stub preview, so the kind is recognisable
+/// before the word is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewGlyph {
     Image,
@@ -59,6 +59,19 @@ pub enum PreviewGlyph {
     Audio,
     Document,
     Sticker,
+    Call,
+    Poll,
+    Contact,
+    Event,
+    StickerPack,
+}
+
+/// Visual tone for a [`Preview::Stub`] row in the conversation list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StubTone {
+    Neutral,
+    Active,
+    Danger,
 }
 
 impl PreviewGlyph {
@@ -79,6 +92,11 @@ impl PreviewGlyph {
             Self::Audio => crate::tr!(VoiceMessage),
             Self::Document => crate::tr!(Document),
             Self::Sticker => crate::tr!(StickerText),
+            Self::Call => "Call",
+            Self::Poll => "Poll",
+            Self::Contact => "Contact",
+            Self::Event => "Event",
+            Self::StickerPack => "Sticker pack",
         }
     }
 }
@@ -94,6 +112,12 @@ pub enum Preview {
     /// An unsent draft, which outranks the last message because it is what the
     /// user will want to come back to.
     Draft(String),
+    /// A system/stub line (call status, channel created, group notice, poll vote).
+    Stub {
+        glyph: Option<PreviewGlyph>,
+        text: String,
+        tone: StubTone,
+    },
     Message {
         /// `Ana:` in a group, `You:` for our own last message.
         prefix: Option<String>,
@@ -126,6 +150,9 @@ pub struct ChatRow {
     pub preview: Preview,
     pub pinned: bool,
     pub muted_until: Option<DateTime<Utc>>,
+    pub verified: bool,
+    pub status_count: usize,
+    pub status_unseen: usize,
 }
 
 impl ChatRow {
@@ -163,6 +190,9 @@ impl ChatRow {
             preview: preview_for(chat, typing, draft, is_own_number),
             pinned: chat.pinned_at.is_some(),
             muted_until: chat.muted_until,
+            verified: chat.channel_info.as_ref().is_some_and(|i| i.verified),
+            status_count: chat.status_count as usize,
+            status_unseen: chat.status_count as usize,
         }
     }
 
@@ -229,21 +259,85 @@ fn preview_for(
             // The markers come out here too: this is the other way a
             // preview's text is produced, and the row that draws it takes
             // what it is given.
-            Some(text) if !text.is_empty() => Preview::Message {
-                prefix: None,
-                glyph: None,
-                text: single_line(&plain_message_text(text)),
-                status: None,
-            },
+            Some(text) if !text.is_empty() => {
+                let clean = single_line(&plain_message_text(text));
+                if let Some(tone) = call_stub_tone(&clean) {
+                    Preview::Stub {
+                        glyph: Some(PreviewGlyph::Call),
+                        text: clean,
+                        tone,
+                    }
+                } else {
+                    Preview::Message {
+                        prefix: None,
+                        glyph: None,
+                        text: clean,
+                        status: None,
+                    }
+                }
+            }
+            _ if chat.jid.ends_with("@newsletter")
+                && chat
+                    .channel_info
+                    .as_ref()
+                    .is_some_and(|info| info.role == oxidezap_core::ChannelRole::Owner) =>
+            {
+                Preview::Stub {
+                    glyph: None,
+                    text: format!("You created this channel, \"{}\"", chat.name),
+                    tone: StubTone::Neutral,
+                }
+            }
             _ => Preview::Empty,
         };
     };
 
-    if let Some((emoji, senders)) = last
-        .reactions
-        .iter()
-        .find(|(emoji, senders)| !emoji.is_empty() && !senders.is_empty())
-    {
+    if let Some(notice) = &last.system {
+        return match notice {
+            SystemNotice::Call(record) => Preview::Stub {
+                glyph: Some(PreviewGlyph::Call),
+                text: crate::i18n::Language::current().call_summary(record),
+                tone: if record.is_missed() {
+                    StubTone::Danger
+                } else {
+                    StubTone::Neutral
+                },
+            },
+            SystemNotice::GroupChanged(text) => Preview::Stub {
+                glyph: None,
+                text: single_line(text),
+                tone: StubTone::Neutral,
+            },
+            SystemNotice::GroupMembership(event) => Preview::Stub {
+                glyph: None,
+                text: single_line(&crate::i18n::Language::current().membership(event)),
+                tone: StubTone::Neutral,
+            },
+        };
+    }
+
+    if let Some(poll) = &last.poll {
+        if poll.my_voted || !poll.my_votes.is_empty() {
+            return Preview::Stub {
+                glyph: Some(PreviewGlyph::Poll),
+                text: format!("You voted in: \"{}\"", single_line(&poll.question)),
+                tone: StubTone::Neutral,
+            };
+        }
+        return Preview::Message {
+            prefix: prefix_for(chat, last),
+            glyph: Some(PreviewGlyph::Poll),
+            text: single_line(&poll.question),
+            status: last.delivery_in(is_own_number),
+        };
+    }
+
+    let is_newsletter = chat.jid.ends_with("@newsletter");
+    if let Some((emoji, senders)) = last.reactions.iter().find(|(emoji, senders)| {
+        !emoji.is_empty()
+            && !senders.is_empty()
+            && (!is_newsletter || senders.iter().any(|s| s == "me"))
+    }) {
         let who = if is_own_number || senders.iter().any(|s| s == "me" || s == &chat.jid) {
             "You"
         } else {
@@ -263,11 +357,73 @@ fn preview_for(
         };
     }
 
+    if last.content.is_empty() && last.media.is_none() {
+        if last.sticker_pack.is_some() {
+            return Preview::Message {
+                prefix: prefix_for(chat, last),
+                glyph: Some(PreviewGlyph::StickerPack),
+                text: "Sticker pack".to_string(),
+                status: last.delivery_in(is_own_number),
+            };
+        }
+        if let Some(contact) = last.contacts.first() {
+            let label = if contact.display_name.trim().is_empty() {
+                "Contact".to_string()
+            } else {
+                single_line(&contact.display_name)
+            };
+            return Preview::Message {
+                prefix: prefix_for(chat, last),
+                glyph: Some(PreviewGlyph::Contact),
+                text: label,
+                status: last.delivery_in(is_own_number),
+            };
+        }
+        if let Some(event) = &last.event {
+            let label = if event.name.trim().is_empty() {
+                "Event".to_string()
+            } else {
+                single_line(&event.name)
+            };
+            return Preview::Message {
+                prefix: prefix_for(chat, last),
+                glyph: Some(PreviewGlyph::Event),
+                text: label,
+                status: last.delivery_in(is_own_number),
+            };
+        }
+        if last.album.is_some() {
+            return Preview::Message {
+                prefix: prefix_for(chat, last),
+                glyph: Some(PreviewGlyph::Image),
+                text: "Album".to_string(),
+                status: last.delivery_in(is_own_number),
+            };
+        }
+    }
+
     Preview::Message {
         prefix: prefix_for(chat, last),
         glyph: last.media.as_ref().map(|m| PreviewGlyph::of(&m.media_type)),
         text: body_for(last),
         status: last.delivery_in(is_own_number),
+    }
+}
+
+fn call_stub_tone(clean: &str) -> Option<StubTone> {
+    if clean.contains("Group call · In call") {
+        Some(StubTone::Active)
+    } else if clean.starts_with("Missed ")
+        && (clean.contains("voice call") || clean.contains("video call") || clean.contains("call"))
+    {
+        Some(StubTone::Danger)
+    } else if clean.starts_with("Voice call")
+        || clean.starts_with("Video call")
+        || clean.starts_with("Group call")
+    {
+        Some(StubTone::Neutral)
+    } else {
+        None
     }
 }
 

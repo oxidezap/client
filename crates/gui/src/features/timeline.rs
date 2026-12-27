@@ -5,11 +5,13 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Entity, IntoElement, ListState, ParentElement as _, Pixels, SharedString,
-    Styled as _, div, list, prelude::FluentBuilder as _,
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ListState, ParentElement as _,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div, list,
+    prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::scroll::Scrollbar;
+use gpui_component::{Icon, IconName};
 use oxidezap_core::{MediaType, TypingSummary};
 
 use super::message_bubble::{
@@ -31,12 +33,128 @@ pub fn render_message_list(
     chat_jid: SharedString,
     is_group: bool,
     is_own_number: bool,
+    has_composer: bool,
+    owned_channel_name: Option<String>,
+    is_loading_messages: bool,
     layout: ResponsiveLayout,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
 
     if cache.items.is_empty() {
+        if is_loading_messages {
+            return render_channel_ghost_skeleton(layout, metrics, cx).into_any_element();
+        }
+        if let Some(name) = owned_channel_name {
+            let share_entity = entity.clone();
+            let share_jid = chat_jid.to_string();
+            return div()
+                .flex_1()
+                .min_h(Pixels::ZERO)
+                .bg(cx.theme().background)
+                .relative()
+                .overflow_hidden()
+                .child(render_doodle_wallpaper(cx))
+                .child(
+                    div()
+                        .size_full()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(metrics.space_lg())
+                        .px(metrics.space_xl())
+                        .child(
+                            div()
+                                .max_w(layout.channel_feed_max_width())
+                                .px(metrics.space_xl())
+                                .py(metrics.space_md())
+                                .rounded(metrics.radius_lg())
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(parts::border_subtle(cx))
+                                .text_size(metrics.text_small())
+                                .text_color(cx.theme().muted_foreground)
+                                .text_center()
+                                .child(
+                                    "This channel is public and visible to anyone, including WhatsApp.",
+                                ),
+                        )
+                        .child(super::message_bubble::render_notice(
+                            format!("You created this channel, \"{name}\"."),
+                            metrics,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(layout.channel_feed_max_width().min(metrics.icon_button() * 14.0))
+                                .p(metrics.space_xxl())
+                                .rounded(metrics.radius_lg())
+                                .bg(cx.theme().popover)
+                                .border_1()
+                                .border_color(parts::border_subtle(cx))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(metrics.space_md())
+                                .text_center()
+                                .child(
+                                    div()
+                                        .size(metrics.icon_button() * 2.2)
+                                        .rounded_full()
+                                        .bg(parts::primary_soft(cx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(ProductIcon::Channels)
+                                                .size(metrics.icon() * 1.4)
+                                                .text_color(cx.theme().primary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_title())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .child(format!("Start growing \"{name}\"")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_small())
+                                        .text_color(parts::subtle(cx))
+                                        .child(
+                                            "Get started by adding an icon, description and your first update. Invite people by sharing your link.",
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("empty-channel-share-link")
+                                        .mt(metrics.space_xs())
+                                        .px(metrics.space_xl())
+                                        .py(metrics.space_sm())
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(parts::border_subtle(cx))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(cx.theme().list_hover))
+                                        .text_size(metrics.text_small())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(cx.theme().foreground)
+                                        .on_click(move |_, _window, cx| {
+                                            share_entity.update(cx, |app, cx| {
+                                                app.copy_channel_link(&share_jid, cx);
+                                            });
+                                        })
+                                        .child("Share channel link"),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
         return div()
             .flex_1()
             .min_h(Pixels::ZERO)
@@ -57,6 +175,7 @@ pub fn render_message_list(
     let ids = Arc::clone(&cache.ids);
     let text = Arc::clone(&cache.text);
     let items = Arc::clone(&cache.items);
+    let album_children = Arc::clone(&cache.album_children);
 
     let gutter = layout.conversation_padding();
     let media_state = state.clone();
@@ -64,6 +183,9 @@ pub fn render_message_list(
     let painted_media = std::rc::Rc::clone(&media_hits);
     let media_entity = entity.clone();
     let media_chat = chat_jid.clone();
+
+    let show_scroll_down = items.len() > 4 && state.logical_scroll_top().item_ix + 3 < items.len();
+    let scroll_down_entity = entity.clone();
 
     div()
         .flex_1()
@@ -98,29 +220,7 @@ pub fn render_message_list(
                 entity.update(cx, |app, cx| app.note_visible_media(jid, visible, cx))
             });
         })
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .overflow_hidden()
-                .opacity(0.22)
-                .flex()
-                .flex_col()
-                .children((0..2).map(|_| {
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .children((0..2).map(|_| {
-                            gpui::svg()
-                                .path("icons/chat-doodle-wallpaper.svg")
-                                .w(gpui::px(720.0))
-                                .h(gpui::px(960.0))
-                                .flex_shrink_0()
-                                .text_color(parts::faint(cx))
-                        }))
-                })),
-        )
+        .child(render_doodle_wallpaper(cx))
         .child(div().absolute().size_0().child(RetainedSelectionKeepalive))
         .child(
             list(state.clone(), move |ix, _window, cx| {
@@ -147,13 +247,14 @@ pub fn render_message_list(
                         div()
                             .w_full()
                             .when(is_channel_feed, |el| {
-                                el.max_w(metrics.icon_button() * 17.5).mx_auto()
+                                el.max_w(layout.channel_feed_max_width()).mx_auto()
                             })
                             .child(render_row(
                                 &items,
                                 &messages,
                                 &ids,
                                 &text,
+                                &album_children,
                                 ix,
                                 &entity,
                                 &chat_jid,
@@ -168,10 +269,164 @@ pub fn render_message_list(
             })
             .size_full()
             .pt(layout.conversation_gap())
-            .pb(metrics.icon_button() * 2.4),
+            .pb(if has_composer {
+                metrics.icon_button() * 2.4
+            } else {
+                metrics.space_lg()
+            }),
         )
         .child(div().absolute().inset_0().child(Scrollbar::vertical(state)))
+        .when(show_scroll_down, |el| {
+            el.child(
+                div()
+                    .id("timeline-scroll-down")
+                    .absolute()
+                    .right(metrics.space_xl())
+                    .bottom(if has_composer {
+                        metrics.icon_button() * 2.2
+                    } else {
+                        metrics.space_xl()
+                    })
+                    .size(metrics.icon_button())
+                    .rounded_full()
+                    .bg(cx.theme().popover)
+                    .border_1()
+                    .border_color(parts::border_subtle(cx))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(move |_, _window, cx| {
+                        scroll_down_entity.update(cx, |app, cx| {
+                            app.scroll_to_last_message_and_notify(cx);
+                        });
+                    })
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(metrics.icon())
+                            .text_color(cx.theme().foreground),
+                    ),
+            )
+        })
         .into_any_element()
+}
+
+fn render_channel_ghost_skeleton(
+    layout: ResponsiveLayout,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use gpui::{Animation, AnimationExt as _, relative};
+    use std::time::Duration;
+
+    let card_bg = cx.theme().popover;
+    let bar = cx.theme().secondary;
+    let border = parts::border_subtle(cx);
+    let max_w = layout.channel_feed_max_width();
+
+    let card = |ix: usize, show_media: bool| {
+        div()
+            .w_full()
+            .max_w(max_w)
+            .p(metrics.space_md())
+            .rounded(metrics.radius_lg())
+            .bg(card_bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .flex_col()
+            .gap(metrics.space_sm())
+            .when(show_media, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .h(gpui::px(180.0))
+                        .rounded(metrics.radius_md())
+                        .bg(bar),
+                )
+            })
+            .child(
+                div()
+                    .w(relative(if ix == 0 { 0.85 } else { 0.72 }))
+                    .h(gpui::px(14.0))
+                    .rounded_full()
+                    .bg(bar),
+            )
+            .child(
+                div()
+                    .w(relative(if ix == 1 { 0.55 } else { 0.42 }))
+                    .h(gpui::px(12.0))
+                    .rounded_full()
+                    .bg(bar),
+            )
+            .child(
+                div().w_full().flex().justify_end().child(
+                    div()
+                        .w(gpui::px(38.0))
+                        .h(gpui::px(10.0))
+                        .rounded_full()
+                        .bg(bar),
+                ),
+            )
+            .with_animation(
+                SharedString::from(format!("channel-ghost-{ix}")),
+                Animation::new(Duration::from_millis(1200))
+                    .repeat()
+                    .with_easing(gpui::ease_in_out),
+                |el, delta| {
+                    let wave = (delta * std::f32::consts::PI).sin();
+                    el.opacity(0.45 + 0.45 * wave)
+                },
+            )
+    };
+
+    div()
+        .id("channel-loading-skeleton")
+        .flex_1()
+        .min_h(Pixels::ZERO)
+        .bg(cx.theme().background)
+        .relative()
+        .overflow_hidden()
+        .child(render_doodle_wallpaper(cx))
+        .child(
+            div()
+                .size_full()
+                .relative()
+                .p(metrics.space_xl())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_end()
+                .gap(metrics.space_md())
+                .child(card(0, true))
+                .child(card(1, false))
+                .child(card(2, false)),
+        )
+}
+
+fn render_doodle_wallpaper(cx: &App) -> impl IntoElement + use<> {
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .opacity(0.22)
+        .flex()
+        .flex_col()
+        .children((0..2).map(|_| {
+            div()
+                .flex()
+                .flex_row()
+                .flex_shrink_0()
+                .children((0..2).map(|_| {
+                    gpui::svg()
+                        .path("icons/chat-doodle-wallpaper.svg")
+                        .w(gpui::px(720.0))
+                        .h(gpui::px(960.0))
+                        .flex_shrink_0()
+                        .text_color(parts::faint(cx))
+                }))
+        }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -180,6 +435,7 @@ fn render_row(
     messages: &[Arc<oxidezap_core::ChatMessage>],
     ids: &[BubbleIds],
     text: &[BubbleText],
+    album_children: &std::collections::HashMap<String, Vec<usize>>,
     ix: usize,
     entity: &Entity<WhatsAppApp>,
     chat_jid: &SharedString,
@@ -258,6 +514,23 @@ fn render_row(
                 fraction: app.audio_progress(),
                 elapsed_secs: app.audio_elapsed_secs(),
             });
+            let album_items = album_children
+                .get(message_id)
+                .map(|child_ixs| {
+                    child_ixs
+                        .iter()
+                        .filter_map(|&cix| {
+                            let child = messages.get(cix)?;
+                            let child_img = child.media.as_ref().and_then(|m| {
+                                (!m.data.is_empty())
+                                    .then(|| app.get_decoded_image(&child.id, m, cx))
+                                    .flatten()
+                            });
+                            Some((Arc::clone(child), child_img))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let props = BubbleProps {
                 ids: ids.clone(),
                 text: text.clone(),
@@ -283,11 +556,13 @@ fn render_row(
                     || app.is_document_downloading(message_id),
                 saved_document_path: app.saved_document_path(message_id),
                 reaction_picker_open: app.reaction_picker_for() == Some(message_id.as_str()),
+                reaction_details_open: app.reaction_details_for() == Some(message_id.as_str()),
                 selecting: app
                     .selection_in(chat_jid)
                     .filter(|_| WhatsAppApp::can_forward(msg))
                     .map(|selected| selected.contains(message_id)),
                 is_preparing: app.is_audio_preparing(message_id),
+                album_items,
             };
 
             render_message_bubble(props, entity.clone(), layout, cx).into_any_element()

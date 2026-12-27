@@ -12,7 +12,9 @@ use oxidezap_core::{ChannelRole, Chat};
 
 use crate::state::WhatsAppApp;
 use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{AvatarNode, ProductIcon, ResponsiveLayout, SurfaceRole, parts};
+use crate::ui::{
+    AvatarNode, ProductIcon, ResponsiveLayout, ScrollPane, SpacingScale, SurfaceRole, parts,
+};
 
 /// Compact follower count for headers (`18.3m followers`, `492k followers`, `0 followers`).
 pub fn format_followers_compact(count: u64) -> String {
@@ -53,6 +55,7 @@ fn format_followers_exact(count: u64) -> String {
 
 pub fn render_channel_info(
     chat: &Chat,
+    desc_expanded: bool,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     cx: &App,
@@ -64,6 +67,7 @@ pub fn render_channel_info(
         info.map(|i| i.role),
         Some(ChannelRole::Owner | ChannelRole::Admin)
     );
+    let is_following = info.is_some_and(|i| i.following) || is_owner;
     let verified = info.is_some_and(|i| i.verified);
     let followers = info.map_or(0, |i| i.subscriber_count);
     let description = info
@@ -84,17 +88,77 @@ pub fn render_channel_info(
         .and_then(crate::session::get_avatar_image);
 
     let back_entity = entity.clone();
+    let follow_entity = entity.clone();
+    let follow_chat = chat.clone();
+    let forward_entity = entity.clone();
+    let forward_link = invite_link.clone();
     let mute_entity = entity.clone();
     let mute_jid = jid.clone();
     let search_entity = entity.clone();
+    let toggle_desc_entity = entity.clone();
     let unfollow_entity = entity.clone();
     let unfollow_jid = jid.clone();
     let copy_link_url = invite_link.clone();
     let link_row_url = invite_link;
 
-    let hero_avatar = AvatarNode::new(jid, &name, metrics.icon_button() * 2.6)
+    let hero_avatar = AvatarNode::new(jid, &name, metrics.icon_button() * 3.1)
         .image(avatar_source)
         .on(theme.background);
+
+    let desc_block = if let Some(desc) = description {
+        let needs_truncate = desc.chars().count() > 140;
+        let shown = if needs_truncate && !desc_expanded {
+            let cut: String = desc.chars().take(132).collect();
+            format!("{}...", cut.trim_end())
+        } else {
+            desc
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(metrics.space_xs())
+            .child(
+                div()
+                    .text_size(metrics.text_body())
+                    .line_height(metrics.line_height_body())
+                    .text_color(theme.foreground)
+                    .child(shown),
+            )
+            .when(needs_truncate, |el| {
+                el.child(
+                    div()
+                        .id("ch-info-desc-toggle")
+                        .cursor_pointer()
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.primary)
+                        .hover(|s| s.opacity(0.75))
+                        .on_click(move |_, _window, cx| {
+                            toggle_desc_entity.update(cx, |app, cx| {
+                                app.toggle_channel_info_desc(cx);
+                            });
+                        })
+                        .child(if desc_expanded {
+                            "Show less"
+                        } else {
+                            "Read more"
+                        }),
+                )
+            })
+            .into_any_element()
+    } else if is_owner {
+        div()
+            .text_size(metrics.text_body())
+            .text_color(theme.primary)
+            .child("Add channel description")
+            .into_any_element()
+    } else {
+        div()
+            .text_size(metrics.text_small())
+            .text_color(parts::subtle(cx))
+            .child("No channel description.")
+            .into_any_element()
+    };
 
     div()
         .id("channel-info-panel")
@@ -104,7 +168,7 @@ pub fn render_channel_info(
         .flex()
         .flex_col()
         .bg(theme.background)
-        // Top header bar: "← Channel info"
+        // Top header bar: "← Channel info" (no bottom border)
         .child(
             div()
                 .h(metrics.header_height())
@@ -113,9 +177,7 @@ pub fn render_channel_info(
                 .flex()
                 .items_center()
                 .gap(metrics.space_md())
-                .bg(SurfaceRole::Sidebar.bg(cx))
-                .border_b_1()
-                .border_color(parts::border_subtle(cx))
+                .bg(theme.background)
                 .child(
                     parts::icon_button(
                         "channel-info-back",
@@ -137,124 +199,162 @@ pub fn render_channel_info(
                         .child("Channel info"),
                 ),
         )
-        // Scrollable body
+        // Scrollable body with universal scrollbar
         .child(
-            div()
-                .id("channel-info-scroll")
-                .flex_1()
-                .min_h(Pixels::ZERO)
-                .overflow_y_scroll()
-                .px(metrics.space_xxl())
-                .py(metrics.space_xxl())
-                .flex()
-                .flex_col()
-                .gap(metrics.space_xl())
-                // Hero: Avatar + Name + Verified + Follower count + Action buttons
+            ScrollPane::new("channel-info-scroll", metrics)
+                .surface(SurfaceRole::Background)
+                .padding(SpacingScale::Zero)
+                .gap(SpacingScale::Zero)
                 .child(
                     div()
                         .w_full()
+                        .max_w(metrics.icon_button() * 19.0)
+                        .mx_auto()
+                        .px(metrics.space_xxl())
+                        .pt(metrics.space_lg())
+                        .pb(metrics.space_xxxl())
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .gap(metrics.space_md())
-                        .child(hero_avatar)
+                        .gap(metrics.space_xl())
+                        // Hero: Avatar + Name + Verified + Follower count + Action buttons
                         .child(
                             div()
+                                .w_full()
                                 .flex()
+                                .flex_col()
                                 .items_center()
-                                .gap(metrics.space_xs())
+                                .gap(metrics.space_sm())
+                                .child(hero_avatar)
                                 .child(
                                     div()
-                                        .text_size(metrics.text_heading())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(name),
+                                        .pt(metrics.space_xs())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(metrics.space_xs())
+                                        .child(
+                                            div()
+                                                .text_size(metrics.text_heading() * 1.15)
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(name),
+                                        )
+                                        .when(verified, |el| {
+                                            el.child(
+                                                Icon::new(ProductIcon::VerifiedBadge)
+                                                    .size(metrics.icon_small())
+                                                    .text_color(cx.product().verified_badge()),
+                                            )
+                                        }),
                                 )
-                                .when(verified, |el| {
-                                    el.child(
-                                        Icon::new(IconName::CircleCheck)
-                                            .size(metrics.icon_small())
-                                            .text_color(theme.primary),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(metrics.text_small())
-                                .text_color(parts::subtle(cx))
-                                .child(format!("Channel · {}", format_followers_exact(followers))),
-                        )
-                        .child(
-                            div()
-                                .pt(metrics.space_sm())
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .gap(metrics.space_xl())
-                                .when(!is_owner, |el| {
-                                    el.child(render_circle_action(
-                                        "ch-info-following",
-                                        Icon::new(IconName::Check),
-                                        "Following",
-                                        metrics,
-                                        cx,
-                                        None,
-                                    ))
-                                })
-                                .child(render_circle_action(
-                                    "ch-info-copy-link",
-                                    Icon::new(IconName::ExternalLink),
-                                    "Copy link",
-                                    metrics,
-                                    cx,
-                                    copy_link_url.map(|url| {
-                                        Box::new(move |_window: &mut gpui::Window, cx: &mut App| {
-                                            cx.write_to_clipboard(
-                                                gpui::ClipboardItem::new_string(url.clone()),
-                                            );
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_body())
+                                        .text_color(parts::subtle(cx))
+                                        .child(format!(
+                                            "Channel · {}",
+                                            format_followers_exact(followers)
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .pt(metrics.space_md())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(metrics.space_lg())
+                                        .when(!is_owner, |el| {
+                                            el.child(render_circle_action(
+                                                "ch-info-following",
+                                                if is_following {
+                                                    Icon::new(IconName::Check)
+                                                } else {
+                                                    Icon::new(IconName::Plus)
+                                                },
+                                                if is_following { "Following" } else { "Follow" },
+                                                metrics,
+                                                cx,
+                                                (!is_following).then(|| {
+                                                    Box::new(
+                                                        move |_window: &mut gpui::Window,
+                                                              cx: &mut App| {
+                                                            follow_entity.update(cx, |app, cx| {
+                                                                app.follow_channel(
+                                                                    follow_chat.clone(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    )
+                                                        as CircleActionClick
+                                                }),
+                                            ))
                                         })
-                                            as Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>
-                                    }),
-                                ))
-                                .child(render_circle_action(
-                                    "ch-info-search",
-                                    Icon::new(IconName::Search),
-                                    "Search",
-                                    metrics,
-                                    cx,
-                                    Some(Box::new(move |window, cx| {
-                                        search_entity.update(cx, |app, cx| {
-                                            app.close_channel_info(cx);
-                                            app.toggle_conversation_search(window, cx);
-                                        });
-                                    })),
-                                )),
-                        ),
-                )
-                // Description
-                .child(
-                    div()
-                        .w_full()
-                        .py(metrics.space_md())
-                        .border_t_1()
-                        .border_color(parts::border_subtle(cx))
-                        .child(if let Some(desc) = description {
+                                        .child(render_circle_action(
+                                            "ch-info-forward",
+                                            Icon::new(ProductIcon::Forward),
+                                            "Forward",
+                                            metrics,
+                                            cx,
+                                            forward_link.map(|url| {
+                                                Box::new(
+                                                    move |_window: &mut gpui::Window,
+                                                          cx: &mut App| {
+                                                        let _ = &forward_entity;
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                url.clone(),
+                                                            ),
+                                                        );
+                                                    },
+                                                )
+                                                    as CircleActionClick
+                                            }),
+                                        ))
+                                        .child(render_circle_action(
+                                            "ch-info-copy-link",
+                                            Icon::new(IconName::ExternalLink),
+                                            "Copy link",
+                                            metrics,
+                                            cx,
+                                            copy_link_url.map(|url| {
+                                                Box::new(
+                                                    move |_window: &mut gpui::Window,
+                                                          cx: &mut App| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                url.clone(),
+                                                            ),
+                                                        );
+                                                    },
+                                                )
+                                                    as CircleActionClick
+                                            }),
+                                        ))
+                                        .child(render_circle_action(
+                                            "ch-info-search",
+                                            Icon::new(IconName::Search),
+                                            "Search",
+                                            metrics,
+                                            cx,
+                                            Some(Box::new(move |window, cx| {
+                                                search_entity.update(cx, |app, cx| {
+                                                    app.close_channel_info(cx);
+                                                    app.toggle_conversation_search(window, cx);
+                                                });
+                                            })),
+                                        )),
+                                ),
+                        )
+                        // Description
+                        .child(
                             div()
-                                .text_size(metrics.text_body())
-                                .text_color(theme.foreground)
-                                .child(desc)
-                        } else if is_owner {
-                            div()
-                                .text_size(metrics.text_body())
-                                .text_color(theme.primary)
-                                .child("Add channel description")
-                        } else {
-                            div()
-                                .text_size(metrics.text_small())
-                                .text_color(parts::subtle(cx))
-                                .child("No channel description.")
-                        }),
-                )
+                                .w_full()
+                                .pt(metrics.space_lg())
+                                .border_t_1()
+                                .border_color(parts::border_subtle(cx))
+                                .child(desc_block),
+                        )
                 // Owner-only: Insights cards
                 .when(is_owner, |el| {
                     el.child(
@@ -331,17 +431,19 @@ pub fn render_channel_info(
                                         ),
                                 )
                                 .child(
-                                    Switch::new("channel-info-mute-switch")
-                                        .checked(muted)
-                                        .on_click(move |checked, _window, cx| {
-                                            mute_entity.update(cx, |app, cx| {
-                                                app.toggle_channel_mute(
-                                                    mute_jid.clone(),
-                                                    *checked,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
+                                    div().cursor_pointer().child(
+                                        Switch::new("channel-info-mute-switch")
+                                            .checked(muted)
+                                            .on_click(move |checked, _window, cx| {
+                                                mute_entity.update(cx, |app, cx| {
+                                                    app.toggle_channel_mute(
+                                                        mute_jid.clone(),
+                                                        *checked,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
                                 ),
                         )
                         // Public channel
@@ -389,6 +491,10 @@ pub fn render_channel_info(
                                             div()
                                                 .id("channel-info-link-row")
                                                 .cursor_pointer()
+                                                .rounded(metrics.radius_md())
+                                                .px(metrics.space_sm())
+                                                .mx(-metrics.space_sm())
+                                                .hover(|s| s.bg(theme.list_hover))
                                                 .flex()
                                                 .items_center()
                                                 .gap(metrics.space_md())
@@ -472,25 +578,30 @@ pub fn render_channel_info(
                             )
                         })
                         // Follower-only: Unfollow channel
-                        .when(!is_owner, |el| {
+                        .when(!is_owner && is_following, |el| {
                             el.child(
                                 div()
                                     .id("channel-info-unfollow")
+                                    .mt(metrics.space_sm())
                                     .pt(metrics.space_md())
                                     .border_t_1()
                                     .border_color(parts::border_subtle(cx))
                                     .cursor_pointer()
+                                    .rounded(metrics.radius_md())
+                                    .px(metrics.space_sm())
+                                    .mx(-metrics.space_sm())
+                                    .hover(|s| s.bg(theme.danger.opacity(0.08)))
                                     .flex()
                                     .items_center()
                                     .gap(metrics.space_md())
-                                    .py(metrics.space_xs())
+                                    .py(metrics.space_sm())
                                     .on_click(move |_, _window, cx| {
                                         unfollow_entity.update(cx, |app, cx| {
                                             app.unfollow_channel(unfollow_jid.clone(), cx);
                                         });
                                     })
                                     .child(
-                                        Icon::new(ProductIcon::Trash)
+                                        Icon::new(ProductIcon::Unfollow)
                                             .size(metrics.icon())
                                             .text_color(theme.danger),
                                     )
@@ -504,6 +615,7 @@ pub fn render_channel_info(
                             )
                         }),
                 ),
+            ),
         )
 }
 
@@ -519,6 +631,8 @@ fn render_circle_action(
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let surface = cx.product().input();
+    let hover_bg = theme.list_hover;
+    let clickable = on_click.is_some();
     div()
         .id(SharedString::from(id))
         .flex()
@@ -534,6 +648,7 @@ fn render_circle_action(
                 .size(metrics.icon_button() * 1.25)
                 .rounded_full()
                 .bg(surface)
+                .when(clickable, |el| el.hover(move |s| s.bg(hover_bg)))
                 .flex()
                 .items_center()
                 .justify_center()

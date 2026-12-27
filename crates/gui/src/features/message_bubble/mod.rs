@@ -15,8 +15,8 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::menu::ContextMenuExt as _;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_component::{IconName, h_flex, v_flex};
 use oxidezap_core::ChatMessage;
 
 use crate::retained_image::RetainedImage;
@@ -33,12 +33,12 @@ use crate::video::VideoPlayerState;
 pub use media::decode_sticker;
 #[allow(unused_imports)]
 pub(crate) use media::sticker_payload_is_valid;
-pub use system::render_encryption_notice;
+pub use system::{render_encryption_notice, render_notice};
 
-use media::{MediaProps, render_media_content};
+use media::{MediaProps, render_media_content, resolve_media_dimensions};
 use poll::render_poll;
 use quote::render_quote;
-use reactions::{render_hover_actions, render_reaction_picker, render_reactions};
+use reactions::{render_reaction_details_popover, render_reaction_picker, render_reactions};
 
 /// Everything one bubble needs, gathered by the timeline.
 pub struct BubbleProps {
@@ -62,8 +62,10 @@ pub struct BubbleProps {
     pub is_downloading: bool,
     pub saved_document_path: Option<std::path::PathBuf>,
     pub reaction_picker_open: bool,
+    pub reaction_details_open: bool,
     pub is_preparing: bool,
     pub selecting: Option<bool>,
+    pub album_items: Vec<(Arc<ChatMessage>, Option<RetainedImage>)>,
 }
 
 /// How far into a voice note the player is.
@@ -121,6 +123,7 @@ pub fn render_message_bubble(
     };
 
     let retry_entity = entity.clone();
+    let menu_entity = entity.clone();
     let retry_id = message_id.clone();
     let failed = message.is_failed();
     let can_retry = message.resend().is_some();
@@ -135,8 +138,54 @@ pub fn render_message_bubble(
     let now_ms = wacore::time::now_millis();
     let menu_delete_for_me = can_delete_sent(&message, false, now_ms);
     let menu_delete_for_everyone = can_delete_sent(&message, true, now_ms);
+    let is_channel = props.chat_jid.ends_with("@newsletter");
     let menu_links = content.link_targets().clone();
-    let link_buttons = menu_links.clone();
+    let has_album = !props.album_items.is_empty();
+    let has_sticker_pack = message.sticker_pack.is_some();
+    let (layout_max_media_w, layout_max_media_h) = layout.max_media_bounds();
+    let max_media_w = if is_channel {
+        (f32::from(layout.channel_feed_max_width()) - f32::from(metrics.bubble_padding_x() * 2.0))
+            .max(120.0)
+    } else {
+        layout_max_media_w
+    };
+    let max_media_h = if is_channel {
+        (f32::from(layout.viewport().height) * 0.72).max(320.0)
+    } else {
+        layout_max_media_h
+    };
+    let bubble_max_w = if is_channel {
+        layout.channel_feed_max_width()
+    } else {
+        match message.media.as_ref() {
+            Some(media)
+                if matches!(
+                    media.media_type,
+                    oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
+                ) =>
+            {
+                let fallback = if media.media_type == oxidezap_core::MediaType::Video {
+                    (300, 200)
+                } else {
+                    (300, 225)
+                };
+                let (nat_w, nat_h) =
+                    resolve_media_dimensions(media, props.decoded_image.as_ref(), fallback);
+                let (display_w, _) = crate::utils::scale_media_dimensions_in_bounds(
+                    nat_w,
+                    nat_h,
+                    max_media_w,
+                    max_media_h,
+                );
+                Pixels::from(
+                    (display_w + f32::from(metrics.bubble_padding_x() * 2.0))
+                        .max(f32::from(metrics.media_max_size_compact()) * 0.72),
+                )
+                .min(layout.max_bubble_width())
+            }
+            _ => layout.max_bubble_width(),
+        }
+    };
 
     div()
         .id(ids.row.clone())
@@ -145,7 +194,9 @@ pub fn render_message_bubble(
         .flex()
         .group(ids.group.clone())
         .map(|el| {
-            if is_from_me {
+            if is_channel {
+                el.justify_center()
+            } else if is_from_me {
                 el.justify_end()
             } else {
                 el.justify_start()
@@ -179,41 +230,26 @@ pub fn render_message_bubble(
                         }),
                 )
         })
-        .when(is_from_me, |el| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .invisible()
-                    .group_hover(ids.group.clone(), |s| s.visible())
-                    .child(render_hover_actions(
-                        &ids,
-                        message_id.clone(),
-                        message.content.clone(),
-                        WhatsAppApp::can_forward(&message),
-                        entity.clone(),
-                        metrics,
-                        cx,
-                    )),
-            )
-        })
         .child(
             v_flex()
                 .min_w(Pixels::ZERO)
+                .when(is_channel, |el| el.w_full())
                 .when(is_from_me, |el| el.items_end())
                 .when(!is_from_me, |el| el.items_start())
                 .child(
                     div()
                         .id(bubble_id)
-                        .max_w(layout.max_bubble_width())
+                        .when(is_channel, |el| el.w_full())
+                        .max_w(bubble_max_w)
                         .overflow_hidden()
                         .px(metrics.bubble_padding_x())
                         .py(metrics.bubble_padding_y())
                         .rounded(metrics.radius_lg())
-                        .map(|el| {
+                        .when(props.starts_run && !is_channel, |el| {
                             if is_from_me {
-                                el.rounded_br(metrics.radius_bubble_tail())
+                                el.rounded_tr(metrics.radius_bubble_tail())
                             } else {
-                                el.rounded_bl(metrics.radius_bubble_tail())
+                                el.rounded_tl(metrics.radius_bubble_tail())
                             }
                         })
                         .bg(bubble_bg)
@@ -242,6 +278,20 @@ pub fn render_message_bubble(
                                         cx,
                                     )
                                 }))
+                                .children(message.link_preview.as_ref().map(|preview| {
+                                    render_link_preview_card(
+                                        preview,
+                                        props.decoded_image.as_ref(),
+                                        message.media.as_ref(),
+                                        is_channel,
+                                        props.is_downloading,
+                                        max_media_w,
+                                        max_media_h,
+                                        &message_id,
+                                        metrics,
+                                        cx,
+                                    )
+                                }))
                                 .children(message.business.as_ref().map(|_| {
                                     business::render_header(
                                         content.business(),
@@ -264,72 +314,124 @@ pub fn render_message_bubble(
                                         cx,
                                     )
                                 }))
-                                .when_some(message.media.clone(), |el, media_content| {
-                                    render_media_content(
-                                        el,
-                                        media_content,
-                                        message_id.clone(),
-                                        is_from_me,
-                                        is_playing,
+                                .when(has_album, |el| {
+                                    el.child(render_album_grid(
+                                        &props.album_items,
+                                        max_media_w,
                                         entity.clone(),
-                                        MediaProps {
-                                            chat_jid: props.chat_jid.clone(),
-                                            video_player_state: props.video_player_state,
-                                            video_frame: props.video_frame.clone(),
-                                            decoded_image: props.decoded_image.clone(),
-                                            media_settled: props.media_settled,
-                                            audio: props.audio,
-                                            playback_speed: props.playback_speed,
-                                            listened: audio::played_label(
-                                                message.is_from_me,
-                                                message.status,
-                                            ),
-                                            is_downloading: props.is_downloading,
-                                            is_preparing: props.is_preparing,
-                                            saved_document_path: props.saved_document_path.clone(),
-                                            max_media_size: layout.max_media_size(),
-                                            sticker_size: layout.sticker_size(),
-                                        },
+                                        metrics,
                                         cx,
-                                    )
+                                    ))
                                 })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_end()
-                                        .gap(metrics.space_md())
-                                        .when(message.poll.is_none() && !content.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w(Pixels::ZERO)
-                                                    .text_size(metrics.text_body())
-                                                    .line_height(metrics.line_height_body())
-                                                    .text_color(bubble_fg)
-                                                    .child(
-                                                        RichTextNode::new(
-                                                            content.clone(),
-                                                            ids.selection_key.clone(),
-                                                            props
-                                                                .selection_order
-                                                                .saturating_mul(3)
-                                                                .saturating_add(1),
-                                                        )
-                                                        .from_me(is_from_me),
-                                                    ),
-                                            )
-                                        })
-                                        .child(render_meta(
-                                            time,
-                                            status,
+                                .when_some(message.sticker_pack.as_ref(), |el, pack| {
+                                    el.child(render_sticker_pack_card(
+                                        pack,
+                                        props.chat_jid.to_string(),
+                                        message_id.clone(),
+                                        props.decoded_image.clone(),
+                                        is_from_me,
+                                        entity.clone(),
+                                        metrics,
+                                        cx,
+                                    ))
+                                })
+                                .when_some(
+                                    message.media.clone().filter(|_| {
+                                        message.link_preview.is_none()
+                                            && !has_album
+                                            && !has_sticker_pack
+                                    }),
+                                    |el, media_content| {
+                                        render_media_content(
+                                            el,
+                                            media_content,
+                                            message_id.clone(),
                                             is_from_me,
-                                            edited,
-                                            ids.edited.clone(),
-                                            metrics,
+                                            is_playing,
+                                            entity.clone(),
+                                            MediaProps {
+                                                chat_jid: props.chat_jid.clone(),
+                                                video_player_state: props.video_player_state,
+                                                video_frame: props.video_frame.clone(),
+                                                decoded_image: props.decoded_image.clone(),
+                                                media_settled: props.media_settled,
+                                                audio: props.audio,
+                                                playback_speed: props.playback_speed,
+                                                listened: audio::played_label(
+                                                    message.is_from_me,
+                                                    message.status,
+                                                ),
+                                                is_downloading: props.is_downloading,
+                                                is_preparing: props.is_preparing,
+                                                saved_document_path: props
+                                                    .saved_document_path
+                                                    .clone(),
+                                                max_media_size: max_media_w,
+                                                max_media_height: max_media_h,
+                                                sticker_size: layout.sticker_size(),
+                                                fill_width: is_channel,
+                                            },
                                             cx,
-                                        )),
+                                        )
+                                    },
                                 )
+                                .child({
+                                    let show_body = message.poll.is_none()
+                                        && !has_sticker_pack
+                                        && !content.is_empty();
+                                    let use_inline_meta = show_body
+                                        && !is_channel
+                                        && !message.content.contains('\n')
+                                        && message.content.chars().count() <= 32;
+                                    let body_el = show_body.then(|| {
+                                        div()
+                                            .when(use_inline_meta, |el| el.flex_1())
+                                            .when(!use_inline_meta, |el| el.w_full())
+                                            .min_w(Pixels::ZERO)
+                                            .text_size(metrics.text_body())
+                                            .line_height(metrics.line_height_body())
+                                            .text_color(bubble_fg)
+                                            .child(
+                                                RichTextNode::new(
+                                                    content.clone(),
+                                                    ids.selection_key.clone(),
+                                                    props
+                                                        .selection_order
+                                                        .saturating_mul(3)
+                                                        .saturating_add(1),
+                                                )
+                                                .from_me(is_from_me),
+                                            )
+                                    });
+                                    let meta_el = render_meta(
+                                        time,
+                                        status,
+                                        is_from_me,
+                                        edited,
+                                        ids.edited.clone(),
+                                        metrics,
+                                        cx,
+                                    );
+                                    if use_inline_meta {
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_end()
+                                            .gap(metrics.space_md())
+                                            .children(body_el)
+                                            .child(meta_el)
+                                            .into_any_element()
+                                    } else {
+                                        v_flex()
+                                            .w_full()
+                                            .gap(metrics.space_xs())
+                                            .children(body_el)
+                                            .child(
+                                                div().w_full().flex().justify_end().child(meta_el),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })
                                 .children(message.business.as_ref().map(|business| {
                                     business::render_footer(
                                         business,
@@ -342,30 +444,6 @@ pub fn render_message_bubble(
                                 })),
                         ),
                 )
-                .when(!link_buttons.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(Pixels::ZERO)
-                            .max_w(layout.max_bubble_width())
-                            .gap(metrics.space_xxs())
-                            .mt(metrics.space_xs())
-                            .children(link_buttons.iter().enumerate().map(|(ix, target)| {
-                                let url = target.clone();
-                                ActionButton::new(SharedString::from(format!(
-                                    "open-link-{message_id}-{ix}"
-                                )))
-                                .ghost()
-                                .small(true)
-                                .label(crate::tr!(open_target, target))
-                                .tooltip(crate::tr!(open_target, target))
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                })
-                            })),
-                    )
-                })
                 .when(can_retry, |el| {
                     el.child(
                         div().mt(metrics.space_xs()).child(
@@ -383,6 +461,16 @@ pub fn render_message_bubble(
                         ),
                     )
                 })
+                .when(props.reaction_details_open && has_reactions, |el| {
+                    el.child(render_reaction_details_popover(
+                        message.reactions.clone(),
+                        None,
+                        &message_id,
+                        entity.clone(),
+                        metrics,
+                        cx,
+                    ))
+                })
                 .when(props.reaction_picker_open, |el| {
                     el.child(render_reaction_picker(
                         &message_id,
@@ -391,33 +479,135 @@ pub fn render_message_bubble(
                         cx,
                     ))
                 })
-                .when(has_reactions, |el| {
-                    el.child(render_reactions(
-                        message.reactions.clone(),
-                        is_from_me,
-                        metrics,
-                        cx,
-                    ))
-                }),
+                .when(
+                    has_reactions || (is_channel && WhatsAppApp::can_forward(&message)),
+                    |el| {
+                        el.child(render_reactions(
+                            message.reactions.clone(),
+                            is_from_me,
+                            is_channel,
+                            message_id.clone(),
+                            WhatsAppApp::can_forward(&message),
+                            entity.clone(),
+                            metrics,
+                            cx,
+                        ))
+                    },
+                ),
         )
-        .when(!is_from_me, |el| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .invisible()
-                    .group_hover(ids.group.clone(), |s| s.visible())
-                    .child(render_hover_actions(
-                        &ids,
-                        message_id.clone(),
-                        message.content.clone(),
-                        WhatsAppApp::can_forward(&message),
-                        entity,
-                        metrics,
-                        cx,
-                    )),
-            )
-        })
         .context_menu(move |menu, _window, _cx| {
+            if is_channel {
+                let mut menu = menu;
+                if !menu_text.is_empty() {
+                    let copy_text = menu_text.clone();
+                    menu = menu.item(PopupMenuItem::new("Copy").icon(IconName::Copy).on_click(
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_text.clone(),
+                            ));
+                        },
+                    ));
+                }
+                if WhatsAppApp::can_forward(&menu_message) {
+                    menu = menu.menu(
+                        "Forward",
+                        Box::new(ForwardMessage {
+                            id: menu_id.clone().into(),
+                        }),
+                    );
+                }
+                let ask_text = menu_text.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("Ask Meta AI")
+                        .icon(IconName::Globe)
+                        .on_click(move |_, _, cx| {
+                            if !ask_text.is_empty() {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    ask_text.clone(),
+                                ));
+                            }
+                        }),
+                );
+                let star_entity = menu_entity.clone();
+                let star_jid = menu_jid.to_string();
+                let star_id = menu_id.clone();
+                let star_label = if menu_message.starred {
+                    "Unstar"
+                } else {
+                    "Star"
+                };
+                menu = menu.item(
+                    PopupMenuItem::new(star_label)
+                        .icon(IconName::Star)
+                        .on_click(move |_, _, cx| {
+                            star_entity.update(cx, |app, cx| {
+                                app.toggle_star_message(&star_jid, &star_id, cx);
+                            });
+                        }),
+                );
+                let copy_link_entity = menu_entity.clone();
+                let copy_link_jid = menu_jid.to_string();
+                let copy_link_sid = menu_message.channel_server_id;
+                menu = menu.item(
+                    PopupMenuItem::new("Copy link")
+                        .icon(IconName::ExternalLink)
+                        .on_click(move |_, _, cx| {
+                            copy_link_entity.update(cx, |app, cx| {
+                                app.copy_channel_message_link(&copy_link_jid, copy_link_sid, cx);
+                            });
+                        }),
+                );
+                menu = menu.separator().menu(
+                    "Select",
+                    Box::new(SelectMessage {
+                        id: menu_id.clone().into(),
+                    }),
+                );
+                if menu_message.media.is_some() {
+                    let save_entity = menu_entity.clone();
+                    let save_id = menu_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Save as")
+                            .icon(IconName::ArrowDown)
+                            .on_click(move |_, _, cx| {
+                                save_entity.update(cx, |app, cx| {
+                                    app.save_media(&save_id, cx);
+                                });
+                            }),
+                    );
+                    let share_entity = menu_entity.clone();
+                    let share_jid = menu_jid.to_string();
+                    let share_sid = menu_message.channel_server_id;
+                    menu = menu.item(
+                        PopupMenuItem::new("Share")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| {
+                                share_entity.update(cx, |app, cx| {
+                                    app.copy_channel_message_link(&share_jid, share_sid, cx);
+                                });
+                            }),
+                    );
+                    let open_entity = menu_entity.clone();
+                    let open_id = menu_id.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new("Open with")
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| {
+                                open_entity.update(cx, |app, cx| {
+                                    app.open_saved_document(&open_id, cx);
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator().item(
+                    PopupMenuItem::new("Report")
+                        .icon(IconName::ThumbsDown)
+                        .on_click(|_, _, _| {
+                            log::info!("report requested for channel message");
+                        }),
+                );
+                return menu;
+            }
             let mut menu = menu;
             if can_edit_text(&menu_message, wacore::time::now_millis()) {
                 menu = menu.menu(
@@ -554,3 +744,454 @@ fn render_meta(
                 .map(|status| StatusTicks::new(status, metrics.icon_small()).on_accent(is_from_me)),
         )
 }
+
+#[allow(clippy::too_many_arguments)]
+fn render_link_preview_card(
+    preview: &oxidezap_core::LinkPreview,
+    decoded_image: Option<&RetainedImage>,
+    media: Option<&oxidezap_core::MediaContent>,
+    is_channel: bool,
+    is_downloading: bool,
+    max_media_w: f32,
+    max_media_h: f32,
+    message_id: &str,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use gpui::StyledImage as _;
+    let url = preview.url.clone();
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(&url)
+        .split('/')
+        .next()
+        .unwrap_or(&url)
+        .to_string();
+    let loading_hq = is_channel
+        && (is_downloading
+            || media.is_some_and(|m| m.data_is_preview && !m.data_is_server_preview));
+    let theme = cx.theme();
+    let title = preview.title.clone();
+    let description = preview.description.clone();
+
+    // Decide card layout intelligently:
+    // - Hero Banner: server HQ preview OR landscape high-res thumbnail (>= 300×150, ratio >= 1.25)
+    // - Compact Horizontal Card: small/square thumbnail (prevents blurry upscaling)
+    // - Text-only Card: no thumbnail bytes available
+    let dims = if let Some(cached) = decoded_image {
+        Some(media.map_or_else(
+            || {
+                image::ImageReader::new(std::io::Cursor::new(&cached.bytes))
+                    .with_guessed_format()
+                    .ok()
+                    .and_then(|r| r.into_dimensions().ok())
+                    .unwrap_or((1200, 630))
+            },
+            |m| resolve_media_dimensions(m, Some(cached), (1200, 630)),
+        ))
+    } else {
+        preview.thumbnail.as_deref().map(|bytes| {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()
+                .and_then(|r| r.into_dimensions().ok())
+                .unwrap_or((120, 120))
+        })
+    };
+    let is_server_hq = media.is_some_and(|m| m.data_is_server_preview);
+    let is_hero = loading_hq
+        || is_server_hq
+        || dims.is_some_and(|(w, h)| w >= 300 && h >= 150 && (w as f32 / h.max(1) as f32) >= 1.25);
+
+    let text_block = div()
+        .flex_1()
+        .min_w(Pixels::ZERO)
+        .px(metrics.space_md())
+        .py(metrics.space_sm())
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(metrics.space_xxs())
+        .children(title.map(|t| {
+            div()
+                .text_size(metrics.text_body())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(t)
+        }))
+        .children(description.map(|d| {
+            div()
+                .text_size(metrics.text_small())
+                .text_color(theme.muted_foreground)
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(d)
+        }))
+        .child(
+            div()
+                .text_size(metrics.text_micro())
+                .text_color(parts::subtle(cx))
+                .child(host),
+        );
+
+    let card = div()
+        .id(SharedString::from(format!("link-preview-{message_id}")))
+        .w_full()
+        .rounded(metrics.radius_md())
+        .overflow_hidden()
+        .bg(theme.secondary)
+        .border_1()
+        .border_color(parts::border_subtle(cx))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            cx.open_url(&url);
+        });
+
+    if loading_hq {
+        let preview_bytes = media
+            .filter(|m| !m.data.is_empty())
+            .map(|m| m.data.as_slice())
+            .or(preview.thumbnail.as_deref());
+        let hero_img = preview_bytes
+            .and_then(crate::retained_image::blurred_preview_image)
+            .map(|blurred| {
+                let h = (max_media_w * 0.525).clamp(140.0, max_media_h.max(180.0));
+                div()
+                    .relative()
+                    .w_full()
+                    .h(Pixels::from(h))
+                    .overflow_hidden()
+                    .child(
+                        gpui::img(blurred)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .child(media::render_water_blur_veil(
+                        SharedString::from(format!("lp-{message_id}")),
+                        cx,
+                    ))
+            });
+        return card
+            .flex()
+            .flex_col()
+            .children(hero_img)
+            .child(text_block)
+            .into_any_element();
+    }
+
+    if is_hero {
+        let (nat_w, nat_h) = dims.unwrap_or((1200, 630));
+        let h = (max_media_w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
+            .clamp(140.0, max_media_h.max(180.0));
+        let hero_img = if let Some(cached) = decoded_image {
+            Some(
+                gpui::img(cached.source(false))
+                    .w_full()
+                    .h(Pixels::from(h))
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+            )
+        } else {
+            preview.thumbnail.clone().map(|bytes| {
+                let format = crate::utils::mime_to_image_format("image/jpeg")
+                    .unwrap_or(gpui::ImageFormat::Jpeg);
+                let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
+                gpui::img(image)
+                    .w_full()
+                    .h(Pixels::from(h))
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            })
+        };
+        card.flex()
+            .flex_col()
+            .children(hero_img)
+            .child(text_block)
+            .into_any_element()
+    } else if dims.is_some() {
+        let thumb_img = if let Some(cached) = decoded_image {
+            Some(
+                gpui::img(cached.source(false))
+                    .size(gpui::px(76.0))
+                    .flex_shrink_0()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+            )
+        } else {
+            preview.thumbnail.clone().map(|bytes| {
+                let format = crate::utils::mime_to_image_format("image/jpeg")
+                    .unwrap_or(gpui::ImageFormat::Jpeg);
+                let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
+                gpui::img(image)
+                    .size(gpui::px(76.0))
+                    .flex_shrink_0()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            })
+        };
+        card.flex()
+            .items_stretch()
+            .children(thumb_img)
+            .child(text_block)
+            .into_any_element()
+    } else {
+        card.flex().flex_col().child(text_block).into_any_element()
+    }
+}
+
+fn render_album_grid(
+    items: &[(Arc<ChatMessage>, Option<RetainedImage>)],
+    max_media_w: f32,
+    entity: Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use gpui::StyledImage as _;
+    let w = max_media_w.clamp(220.0, 320.0);
+    let gap = 2.0_f32;
+    let total = items.len();
+    let shown = total.min(4);
+    let extra = total.saturating_sub(4);
+    let cell_w = if shown == 1 {
+        w
+    } else {
+        ((w - gap) / 2.0).floor()
+    };
+    let cell_h = if total <= 2 {
+        (cell_w * 0.92).max(120.0)
+    } else {
+        (cell_w * 0.85).max(100.0)
+    };
+    let scrim = parts::scrim(cx);
+    let on_scrim = parts::on_scrim(cx);
+    let fallback_bg = cx.theme().secondary;
+    let subtle = parts::subtle(cx);
+
+    let tile = |ix: usize, (msg, img_opt): &(Arc<ChatMessage>, Option<RetainedImage>)| {
+        let msg_id = msg.id.clone();
+        let click_entity = entity.clone();
+        let is_video = msg
+            .media
+            .as_ref()
+            .is_some_and(|m| m.media_type == oxidezap_core::MediaType::Video);
+        let badge = (ix == 3 && extra > 0).then(|| format!("+{extra}"));
+        let media_el = if let Some(cached) = img_opt {
+            gpui::img(cached.source(false))
+                .size_full()
+                .object_fit(gpui::ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .bg(fallback_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    gpui_component::Icon::new(if is_video {
+                        crate::ui::ProductIcon::Film
+                    } else {
+                        crate::ui::ProductIcon::Image
+                    })
+                    .size(metrics.icon())
+                    .text_color(subtle),
+                )
+                .into_any_element()
+        };
+        div()
+            .id(SharedString::from(format!("album-tile-{msg_id}")))
+            .relative()
+            .w(Pixels::from(cell_w))
+            .h(Pixels::from(cell_h))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                click_entity.update(cx, |app, cx| app.open_media_viewer(&msg_id, window, cx));
+            })
+            .child(media_el)
+            .when_some(badge, |el, label| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(scrim.opacity(0.55))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(metrics.text_title())
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(on_scrim)
+                        .child(label),
+                )
+            })
+    };
+
+    let row1_end = shown.min(2);
+    let mut col = div()
+        .w(Pixels::from(w))
+        .rounded(metrics.radius_md())
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(Pixels::from(gap))
+        .child(
+            div().flex().gap(Pixels::from(gap)).children(
+                items[..row1_end]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| tile(i, it)),
+            ),
+        );
+    if shown > 2 {
+        col = col.child(
+            div().flex().gap(Pixels::from(gap)).children(
+                items[2..shown]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, it)| tile(i + 2, it)),
+            ),
+        );
+    }
+    col
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_sticker_pack_card(
+    pack: &oxidezap_core::StickerPackContent,
+    chat_jid: String,
+    message_id: String,
+    cover: Option<RetainedImage>,
+    is_from_me: bool,
+    entity: Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    use gpui::StyledImage as _;
+    let theme = cx.theme();
+    let count_label = if pack.sticker_count == 1 {
+        "1 sticker".to_string()
+    } else {
+        format!("{} stickers", pack.sticker_count)
+    };
+    let name = pack.name.clone();
+    let caption = pack.caption.clone();
+    let open_pack = pack.clone();
+    let open_cover = cover.clone();
+    let open_entity = entity;
+
+    let thumb = if let Some(cached) = cover {
+        gpui::img(cached.source(false))
+            .size(gpui::px(56.0))
+            .flex_shrink_0()
+            .rounded(metrics.radius_sm())
+            .object_fit(gpui::ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .size(gpui::px(56.0))
+            .flex_shrink_0()
+            .rounded(metrics.radius_sm())
+            .bg(if is_from_me {
+                theme.primary.opacity(0.2)
+            } else {
+                theme.secondary
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                gpui_component::Icon::new(crate::ui::ProductIcon::Sticker)
+                    .size(metrics.icon() * 1.4)
+                    .text_color(theme.primary),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .w(gpui::px(268.0))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(metrics.space_xs())
+        .child(
+            div()
+                .w_full()
+                .p(metrics.space_xs())
+                .rounded(metrics.radius_md())
+                .bg(theme.background.opacity(0.35))
+                .flex()
+                .items_center()
+                .gap(metrics.space_md())
+                .child(thumb)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(Pixels::ZERO)
+                        .flex()
+                        .flex_col()
+                        .gap(gpui::px(2.0))
+                        .child(
+                            parts::one_line()
+                                .text_size(metrics.text_body())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(name),
+                        )
+                        .child(
+                            parts::one_line()
+                                .text_size(metrics.text_meta())
+                                .text_color(parts::subtle(cx))
+                                .child(count_label),
+                        ),
+                ),
+        )
+        .when_some(caption, |el, cap| {
+            el.child(
+                div()
+                    .px(metrics.space_xs())
+                    .text_size(metrics.text_body())
+                    .child(cap),
+            )
+        })
+        .child(
+            div()
+                .mt(metrics.space_xs())
+                .pt(metrics.space_sm())
+                .border_t_1()
+                .border_color(parts::border_subtle(cx))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("open-pack-{message_id}")))
+                        .w_full()
+                        .py(metrics.space_xxs())
+                        .rounded(metrics.radius_sm())
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover.opacity(0.35)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .on_click(move |_, _, cx| {
+                            open_entity.update(cx, |app, cx| {
+                                app.open_sticker_pack_info(
+                                    chat_jid.clone(),
+                                    message_id.clone(),
+                                    open_pack.clone(),
+                                    open_cover.clone(),
+                                    cx,
+                                );
+                            });
+                        })
+                        .child("View sticker pack"),
+                ),
+        )
+}
+
+// Keep unused-import warning away when `link_buttons` is gone.
+#[allow(dead_code)]
+fn _legacy_link_preview_unused_anchor() {}

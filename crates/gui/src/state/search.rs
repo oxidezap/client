@@ -164,6 +164,50 @@ impl Search {
         cx.notify();
     }
 
+    pub fn toggle_calendar(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = self.conversation.as_mut() {
+            search.calendar_open = !search.calendar_open;
+            cx.notify();
+        }
+    }
+
+    pub fn step_calendar_month(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(search) = self.conversation.as_mut() {
+            let total = search.calendar_year * 12 + (search.calendar_month as i32 - 1) + delta;
+            search.calendar_year = total.div_euclid(12);
+            search.calendar_month = (total.rem_euclid(12) + 1) as u32;
+            cx.notify();
+        }
+    }
+
+    pub fn select_date(
+        &mut self,
+        year: i32,
+        month: u32,
+        day: u32,
+        messages: &[ChatMessage],
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(search) = self.conversation.as_mut() {
+            search.selected_date = Some((year, month, day));
+            search.calendar_year = year;
+            search.calendar_month = month;
+            search.calendar_open = false;
+            let q = search.query.clone();
+            search.refresh(&q, messages);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_date(&mut self, messages: &[ChatMessage], cx: &mut Context<Self>) {
+        if let Some(search) = self.conversation.as_mut() {
+            search.selected_date = None;
+            let q = search.query.clone();
+            search.refresh(&q, messages);
+            cx.notify();
+        }
+    }
+
     pub fn close_conversation(&mut self, cx: &mut Context<Self>) -> bool {
         if self.conversation.take().is_some() {
             cx.notify();
@@ -233,21 +277,43 @@ impl Default for Search {
     }
 }
 
+/// Summary of one matching message displayed on the universal Search Messages page.
+#[derive(Debug, Clone)]
+pub struct SearchResultItem {
+    pub id: String,
+    #[allow(dead_code)]
+    pub timestamp_ms: i64,
+    pub time_label: String,
+    pub preview: String,
+}
+
 /// One conversation's search, while it is open.
 pub struct ConversationSearch {
     pub jid: String,
     pub query: String,
     pub matches: Vec<String>,
+    pub results: Vec<SearchResultItem>,
     pub current: usize,
+    pub calendar_open: bool,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
+    pub selected_date: Option<(i32, u32, u32)>,
 }
 
 impl ConversationSearch {
     pub fn new(jid: String) -> Self {
+        use chrono::Datelike as _;
+        let now = oxidezap_core::time::now_utc();
         Self {
             jid,
             query: String::new(),
             matches: Vec::new(),
+            results: Vec::new(),
             current: 0,
+            calendar_open: false,
+            calendar_year: now.year(),
+            calendar_month: now.month(),
+            selected_date: None,
         }
     }
 
@@ -255,8 +321,13 @@ impl ConversationSearch {
         self.matches.get(self.current).map(String::as_str)
     }
 
+    pub fn is_active(&self) -> bool {
+        !self.query.is_empty() || self.selected_date.is_some()
+    }
+
+    #[allow(dead_code)]
     pub fn status(&self) -> Option<String> {
-        if self.query.is_empty() {
+        if !self.is_active() {
             return None;
         }
         if self.matches.is_empty() {
@@ -269,22 +340,58 @@ impl ConversationSearch {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn has_matches(&self) -> bool {
         !self.matches.is_empty()
     }
 
     pub fn refresh(&mut self, query: &str, messages: &[ChatMessage]) {
+        use chrono::Datelike as _;
         let previous = self.current_match().map(str::to_string);
         self.query = query.trim().to_lowercase();
-        self.matches = if self.query.is_empty() {
-            Vec::new()
-        } else {
-            messages
-                .iter()
-                .filter(|message| matches(message, &self.query))
-                .map(|message| message.id.clone())
-                .collect()
-        };
+        let selected_date = self.selected_date;
+        if !self.is_active() {
+            self.matches.clear();
+            self.results.clear();
+            self.current = 0;
+            return;
+        }
+        let mut matches_ids = Vec::new();
+        let mut results = Vec::new();
+        for message in messages {
+            let date_ok = match selected_date {
+                Some((y, m, d)) => {
+                    message.timestamp.year() == y
+                        && message.timestamp.month() == m
+                        && message.timestamp.day() == d
+                }
+                None => true,
+            };
+            let text_ok = self.query.is_empty() || matches(message, &self.query);
+            if date_ok && text_ok {
+                let preview = if !message.content.is_empty() {
+                    message.content.clone()
+                } else if let Some(media) = &message.media {
+                    media
+                        .file_name
+                        .clone()
+                        .unwrap_or_else(|| format!("[{}]", media.mime_type))
+                } else if let Some(poll) = &message.poll {
+                    poll.question.clone()
+                } else {
+                    String::new()
+                };
+                matches_ids.push(message.id.clone());
+                results.push(SearchResultItem {
+                    id: message.id.clone(),
+                    timestamp_ms: message.timestamp.timestamp_millis(),
+                    time_label: message.timestamp.format("%d/%m/%Y %H:%M").to_string(),
+                    preview,
+                });
+            }
+        }
+        self.matches = matches_ids;
+        self.results = results;
         self.current = previous
             .and_then(|id| self.matches.iter().position(|candidate| *candidate == id))
             .unwrap_or(self.matches.len().saturating_sub(1));

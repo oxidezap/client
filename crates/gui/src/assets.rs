@@ -9,6 +9,7 @@ use std::borrow::Cow;
 #[derive(RustEmbed)]
 #[folder = "assets"]
 #[include = "icons/**/*.svg"]
+#[include = "icons/**/*.png"]
 pub struct CustomIcons;
 
 /// gpui-component's own icon set, embedded rather than fetched.

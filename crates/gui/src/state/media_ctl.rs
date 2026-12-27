@@ -194,10 +194,40 @@ impl WhatsAppApp {
             for id in &released_rows {
                 decoded.shift_remove(id);
             }
+            let decoded_len = decoded.len();
+            drop(decoded);
             let mut validation = self.sticker_validation.borrow_mut();
             for id in &released_rows {
                 validation.shift_remove(id);
             }
+            drop(validation);
+            let blurred_cleared = crate::retained_image::clear_blurred_preview_cache();
+            let playing = self.active_media.message_id().map(str::to_string);
+            let stale_videos: Vec<String> = self
+                .video_players
+                .iter()
+                .filter(|(id, player)| {
+                    Some(id.as_str()) != playing.as_deref()
+                        && !open.contains(*id)
+                        && !matches!(
+                            player.state(),
+                            VideoPlayerState::Downloading | VideoPlayerState::Decoding
+                        )
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let videos_evicted = stale_videos.len();
+            for id in stale_videos {
+                self.video_players.remove(&id);
+            }
+            info!(
+                target: "gpui_diag",
+                "sweep: released_rows={} decoded_images_left={} blurred_cache_cleared={} videos_evicted={}",
+                released_rows.len(),
+                decoded_len,
+                blurred_cleared,
+                videos_evicted,
+            );
         }
         for jid in touched {
             self.invalidate_message_cache(&jid, cx);
@@ -716,6 +746,14 @@ impl WhatsAppApp {
             client.download_downloadable_media(downloadable)
         };
 
+        info!(
+            target: "gpui_diag",
+            "fetch_image start: jid={} msg_id={} preview={} user_initiated={}",
+            chat_jid.as_deref().unwrap_or(""),
+            message_id,
+            preview,
+            user_initiated,
+        );
         self.image_downloads_in_flight.insert(message_id.clone());
         let account = MediaAccount::capture(self);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -736,6 +774,14 @@ impl WhatsAppApp {
                 }
                 match result {
                     Ok(data) => {
+                        info!(
+                            target: "gpui_diag",
+                            "fetch_image done: jid={} msg_id={} bytes={} preview={}",
+                            chat_jid.as_deref().unwrap_or(""),
+                            message_id,
+                            data.len(),
+                            preview,
+                        );
                         info!("Image downloaded: {} bytes", data.len());
                         app.update_chat_media_data(
                             chat_jid.as_deref(),
@@ -852,12 +898,28 @@ impl WhatsAppApp {
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
+        let Some(chat_jid) = self.selected_chat.clone() else {
+            return;
+        };
+        self.download_document_in_chat(chat_jid, message_id, file_name, downloadable, cx);
+    }
+
+    pub fn download_document_in_chat(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        file_name: String,
+        downloadable: DownloadableMedia,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = &self.client else {
             warn!("Cannot download document: client is unavailable");
             return;
         };
-        let Some(scope) = self.document_scope(&message_id) else {
-            return;
+        let scope = DocumentScope {
+            account: self.account_selection.active,
+            chat: chat_jid,
+            message_id: message_id.clone(),
         };
         if !self.document_downloads_in_flight.insert(scope.clone()) {
             return;

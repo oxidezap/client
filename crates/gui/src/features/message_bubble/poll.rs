@@ -39,6 +39,7 @@ pub fn render_poll(
 
     let counts = vote_counts.filter(|counts| counts.len() == poll.options.len());
     let total: u32 = counts.map(|c| c.iter().sum()).unwrap_or(0);
+    let has_voted = poll.my_voted || !poll.my_votes.is_empty();
     v_flex()
         .w_full()
         .gap(metrics.space_xs())
@@ -55,6 +56,8 @@ pub fn render_poll(
                 .text_color(meta)
                 .child(if poll.selectable_count > 1 {
                     crate::tr!(MultipleChoicesVotingUnavailableHere)
+                } else if has_voted {
+                    "Voted"
                 } else if attempted_vote.is_some() {
                     crate::tr!(VoteRequestedNotConfirmedTapToRetry)
                 } else {
@@ -71,7 +74,8 @@ pub fn render_poll(
                     let vote_chat = chat_jid.clone();
                     let vote_id = message_id.to_string();
                     let index = ix as u32;
-                    let attempted = attempted_vote == Some(index);
+                    let confirmed = poll.my_votes.contains(&index);
+                    let attempted = !confirmed && attempted_vote == Some(index);
                     let count = counts.and_then(|c| c.get(ix).copied());
                     let share = match (count, total) {
                         (Some(count), total) if total > 0 => count as f32 / total as f32,
@@ -100,7 +104,7 @@ pub fn render_poll(
                                         .w_full()
                                         .items_center()
                                         .gap(metrics.space_sm())
-                                        .child(render_radio(meta, metrics))
+                                        .child(render_radio(meta, accent, confirmed, metrics))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -146,7 +150,12 @@ pub fn render_poll(
         )
 }
 
-fn render_radio(border: Hsla, metrics: Metrics) -> impl IntoElement + use<> {
+fn render_radio(
+    border: Hsla,
+    accent: Hsla,
+    selected: bool,
+    metrics: Metrics,
+) -> impl IntoElement + use<> {
     div()
         .flex_shrink_0()
         .flex()
@@ -156,5 +165,14 @@ fn render_radio(border: Hsla, metrics: Metrics) -> impl IntoElement + use<> {
         .h(metrics.icon_small())
         .rounded_full()
         .border_1()
-        .border_color(border)
+        .border_color(if selected { accent } else { border })
+        .when(selected, |el| {
+            el.bg(accent).child(
+                div()
+                    .w(metrics.space_sm())
+                    .h(metrics.space_sm())
+                    .rounded_full()
+                    .bg(gpui::white()),
+            )
+        })
 }

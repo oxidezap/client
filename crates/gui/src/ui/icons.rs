@@ -50,11 +50,14 @@ pub enum ProductIcon {
     CirclePlus,
     Pin,
     BellOff,
+    VerifiedBadge,
+    Unfollow,
+    Edit,
 }
 
 impl ProductIcon {
     /// Every icon, so tests can verify every asset resolves.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 38] = [
         Self::Phone,
         Self::PhoneOff,
         Self::Video,
@@ -90,6 +93,9 @@ impl ProductIcon {
         Self::CirclePlus,
         Self::Pin,
         Self::BellOff,
+        Self::VerifiedBadge,
+        Self::Unfollow,
+        Self::Edit,
     ];
 
     /// Path inside the embedded asset bundle.
@@ -130,6 +136,9 @@ impl ProductIcon {
             Self::CirclePlus => "icons/circle-plus.svg",
             Self::Pin => "icons/pin.svg",
             Self::BellOff => "icons/bell-off.svg",
+            Self::VerifiedBadge => "icons/verified-badge.svg",
+            Self::Unfollow => "icons/unfollow.svg",
+            Self::Edit => "icons/edit.svg",
         }
     }
 }

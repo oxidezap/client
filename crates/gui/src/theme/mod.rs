@@ -199,6 +199,10 @@ impl ProductTheme {
         self.hsla(self.palette.unread_badge)
     }
 
+    pub fn verified_badge(&self) -> Hsla {
+        gpui::hsla(204.0 / 360.0, 1.0, 0.48, 1.0)
+    }
+
     #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn on_unread_badge(&self) -> Hsla {
         self.hsla(self.palette.on_unread_badge)

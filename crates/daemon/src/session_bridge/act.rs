@@ -689,7 +689,11 @@ impl Bridge {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.create_channel(request.name, request.description);
+                let picture = request
+                    .picture
+                    .as_deref()
+                    .and_then(oxidezap_core::base64::decode);
+                let task = client.create_channel(request.name, request.description, picture);
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
@@ -844,6 +848,52 @@ impl Bridge {
                 };
                 let clamped = request.count.clamp(1, 50) as usize;
                 let channel_jid = request.channel_jid.clone();
+                let meta_jid = channel_jid.clone();
+                let meta_task = client.get_channel(meta_jid.clone());
+                let meta_hub = Arc::clone(&self.hub);
+                let asked_as = meta_hub.account_generation();
+                oxidezap_session::spawn(async move {
+                    if let Ok(Ok(view)) = meta_task.await
+                        && let Some(mut summary) = meta_hub.chat(&meta_jid)
+                    {
+                        let new_muted = view.muted.and_then(|m| m.then_some(i64::MAX));
+                        let mut changed = false;
+                        if let Some(muted) = view.muted {
+                            let target = muted.then_some(i64::MAX);
+                            if summary.muted_until_ms != target {
+                                summary.muted_until_ms = target;
+                                changed = true;
+                            }
+                        } else if summary.muted_until_ms != new_muted {
+                            summary.muted_until_ms = new_muted;
+                            changed = true;
+                        }
+                        if !view.name.is_empty() && summary.name != view.name {
+                            summary.name = view.name.clone();
+                            changed = true;
+                        }
+                        let new_info = oxidezap_core::ChannelInfo {
+                            description: view.description,
+                            subscriber_count: view.subscriber_count,
+                            role: view.role,
+                            verified: view.verified,
+                            invite_code: view.invite_code,
+                            picture_url: view.picture_url,
+                            following: view.following,
+                            category: view.category,
+                        };
+                        if summary.channel_info.as_ref() != Some(&new_info) {
+                            summary.channel_info = Some(new_info);
+                            changed = true;
+                        }
+                        if changed {
+                            meta_hub.apply_for(
+                                asked_as,
+                                Change::live(DaemonEvent::ChatUpdated(summary)),
+                            );
+                        }
+                    }
+                });
                 let task = client.fetch_channel_messages(
                     request.channel_jid,
                     request.count,
@@ -2511,8 +2561,13 @@ impl Bridge {
                     DaemonResponse::Channel(channel_view_to_dto(channel))
                 });
             }
-            WireRequest::CreateChannel { name, description } => {
-                let task = client.create_channel(name, description);
+            WireRequest::CreateChannel {
+                name,
+                description,
+                picture,
+            } => {
+                let picture = picture.as_deref().and_then(oxidezap_core::base64::decode);
+                let task = client.create_channel(name, description, picture);
                 run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
                     DaemonResponse::Channel(channel_view_to_dto(channel))
                 });
@@ -2586,8 +2641,25 @@ impl Bridge {
                 );
             }
             WireRequest::SetChannelMute { channel_jid, muted } => {
-                let task = client.set_channel_mute(channel_jid, muted);
-                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                let task = client.set_channel_mute(channel_jid.clone(), muted);
+                let hub = Arc::clone(&self.hub);
+                let asked_as = hub.account_generation();
+                let wrapped = async move {
+                    match task.await {
+                        Ok(Ok(())) => {
+                            if let Some(mut summary) = hub.chat(&channel_jid) {
+                                summary.muted_until_ms = muted.then_some(i64::MAX);
+                                hub.apply_for(
+                                    asked_as,
+                                    Change::live(DaemonEvent::ChatUpdated(summary)),
+                                );
+                            }
+                            Ok::<_, String>(Ok::<_, String>(()))
+                        }
+                        other => other.map_err(|e| e.to_string()),
+                    }
+                };
+                run_wire(answer_to.clone(), id, reply, permit, wrapped, |()| {
                     DaemonResponse::Ack
                 });
             }

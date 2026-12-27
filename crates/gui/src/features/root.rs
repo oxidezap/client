@@ -145,6 +145,7 @@ impl Render for WhatsAppApp {
         if crate::theme::fit_to_viewport(window.viewport_size(), cx) {
             window.refresh();
         }
+        window.set_rem_size(Pixels::from(cx.product().metrics.rem_size()));
         let entity = cx.entity();
         if self.body.is_none() {
             register_composer_factory(cx);

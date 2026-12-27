@@ -114,6 +114,10 @@ impl WhatsAppApp {
                     .map(|message| message.id.clone())
                     .collect();
                 self.install_chats(chats, &agreed, cx);
+                self.demand_self_avatar();
+                if self.chats.iter().any(|chat| chat.is_status) {
+                    self.ensure_timeline_page(oxidezap_core::STATUS_BROADCAST_JID, cx);
+                }
                 cx.notify();
             }
             UiEvent::AvatarsResolved { resolutions } => {
@@ -297,9 +301,13 @@ impl WhatsAppApp {
                     });
                 }
                 if self.account_name != name || self.account_jid != jid || self.account_lid != lid {
+                    if self.account_jid != jid || self.account_lid != lid {
+                        self.self_avatar_key = None;
+                    }
                     self.account_name = name;
                     self.account_jid = jid;
                     self.account_lid = lid;
+                    self.demand_self_avatar();
                     self.invalidate_chat_cache();
                     cx.notify();
                 }

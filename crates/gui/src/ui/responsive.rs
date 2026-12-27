@@ -69,6 +69,7 @@ pub struct ResponsiveLayout {
     mobile_panel: MobilePanel,
     viewport: Size<Pixels>,
     metrics: Metrics,
+    sidebar_width_override: Option<Pixels>,
 }
 
 impl ResponsiveLayout {
@@ -81,7 +82,19 @@ impl ResponsiveLayout {
             mobile_panel,
             viewport,
             metrics,
+            sidebar_width_override: None,
         }
+    }
+
+    pub fn with_sidebar_width(mut self, width: Option<Pixels>) -> Self {
+        self.sidebar_width_override = width;
+        self
+    }
+
+    pub fn sidebar_width_bounds(&self) -> (f32, f32) {
+        let min = f32::from(self.metrics.sidebar_width_min()).max(260.0);
+        let max = (f32::from(self.viewport.width) * 0.48).clamp(min + 60.0, 520.0);
+        (min, max)
     }
 
     /// Declaratively selects a value for the active [`Breakpoint`].
@@ -151,11 +164,20 @@ impl ResponsiveLayout {
     }
 
     pub fn sidebar_width(&self) -> Pixels {
+        let (min_w, max_w) = self.sidebar_width_bounds();
         match self.breakpoint {
-            Breakpoint::Desktop => self.metrics.sidebar_width(),
-            Breakpoint::Tablet => (self.viewport.width * 0.35).clamp(
-                self.metrics.sidebar_width_min(),
-                self.metrics.sidebar_width_compact(),
+            Breakpoint::Desktop => self.sidebar_width_override.map_or_else(
+                || self.metrics.sidebar_width(),
+                |w| Pixels::from(f32::from(w).clamp(min_w, max_w)),
+            ),
+            Breakpoint::Tablet => self.sidebar_width_override.map_or_else(
+                || {
+                    (self.viewport.width * 0.35).clamp(
+                        self.metrics.sidebar_width_min(),
+                        self.metrics.sidebar_width_compact(),
+                    )
+                },
+                |w| Pixels::from(f32::from(w).clamp(min_w, max_w)),
             ),
             Breakpoint::Mobile => self.viewport.width,
         }
@@ -188,21 +210,45 @@ impl ResponsiveLayout {
     }
 
     pub fn max_bubble_width(&self) -> Pixels {
-        match self.breakpoint {
-            Breakpoint::Desktop => self.metrics.bubble_max_width(),
-            Breakpoint::Tablet => self.metrics.bubble_max_width_compact(),
-            Breakpoint::Mobile => (self.viewport.width * Self::MAX_BUBBLE_WIDTH_MOBILE_RATIO)
-                .min(self.metrics.bubble_max_width_phone()),
-        }
+        let available = (self.chat_area_width()
+            - f32::from(self.conversation_padding() * 2.0)
+            - f32::from(self.metrics.icon_button() * 2.0))
+        .max(180.0);
+        let phone_cap = f32::from(self.metrics.bubble_max_width_phone()).min(available);
+        let desktop_max = f32::from(self.metrics.bubble_max_width());
+        let width = match self.breakpoint {
+            Breakpoint::Desktop => (available * 0.65)
+                .clamp(phone_cap, (desktop_max * 1.35).max(phone_cap))
+                .min(available),
+            Breakpoint::Tablet => (available * 0.74)
+                .clamp(phone_cap, (desktop_max * 1.15).max(phone_cap))
+                .min(available),
+            Breakpoint::Mobile => (available * 0.88).min(phone_cap).min(available),
+        };
+        Pixels::from(width)
+    }
+
+    pub fn channel_feed_max_width(&self) -> Pixels {
+        let available =
+            (self.chat_area_width() - f32::from(self.conversation_padding() * 2.0)).max(220.0);
+        let cap = (f32::from(self.metrics.bubble_max_width()) * 1.8).max(available.min(340.0));
+        Pixels::from((available * 0.94).min(cap))
+    }
+
+    pub fn max_media_bounds(&self) -> (f32, f32) {
+        let bubble_inner = (f32::from(self.max_bubble_width())
+            - f32::from(self.metrics.bubble_padding_x() * 2.0))
+        .max(120.0);
+        let max_width = bubble_inner.min(f32::from(self.metrics.media_max_size()) * 1.55);
+        let max_height = (f32::from(self.viewport.height) * 0.56).clamp(
+            f32::from(self.metrics.media_max_size_compact()) * 0.65,
+            f32::from(self.metrics.media_max_size()) * 1.55,
+        );
+        (max_width, max_height)
     }
 
     pub fn max_media_size(&self) -> f32 {
-        f32::from(match self.breakpoint {
-            Breakpoint::Desktop => self.metrics.media_max_size(),
-            Breakpoint::Tablet => self.metrics.media_max_size_compact(),
-            Breakpoint::Mobile => (self.viewport.width * Self::MAX_MEDIA_SIZE_MOBILE_RATIO)
-                .min(self.metrics.media_max_size_compact()),
-        })
+        self.max_media_bounds().0
     }
 
     /// A fixed sticker canvas, capped to the space beside the hover actions.

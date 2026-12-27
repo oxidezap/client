@@ -668,8 +668,20 @@ mod cpal_output {
             .default_output_device()
             .ok_or(PlayerError::NoOutputDevice)?;
 
-        // Prefer F32 (native to our samples), but i16/u16-only devices still
-        // play: the callback converts per sample. Formats build_stream can't
+        // Try the device's own default shared-mode output config first so WASAPI
+        // (and other backends) never reject a synthesized rate/channel combination.
+        if let Ok(default_cfg) = device.default_output_config() {
+            let sample_format = default_cfg.sample_format();
+            if matches!(
+                sample_format,
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            ) {
+                return Ok((default_cfg.into(), sample_format));
+            }
+        }
+
+        // Fallback: prefer F32 (native to our samples), but i16/u16-only devices
+        // still play: the callback converts per sample.
         // dispatch (i32/f64/...) are filtered out up front.
         let supported_configs: Vec<_> = device
             .supported_output_configs()

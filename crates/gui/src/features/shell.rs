@@ -14,7 +14,7 @@ use oxidezap_core::{CallState, Chat};
 use super::chat_header::render_chat_header;
 use super::chat_list::{ChatListProps, render_chat_list};
 use super::composer::InputAreaView;
-use super::conversation_search::render_conversation_search;
+use super::conversation_search::render_search_messages_page;
 use super::overlays::{render_forward_pick, render_offline_strip, render_selection_bar};
 use super::plugin_ui::{self, PluginContext};
 use super::status::{
@@ -25,7 +25,7 @@ use super::viewer::{ViewerProps, render_media_viewer};
 use crate::state::{
     Destination, KeyboardSurfaces, MessageListCache, OfflineRecovery, StatusPost, WhatsAppApp,
 };
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
     ActionButton, BannerStrip, CenteredStage, EmptyState, NavRailItem, NavRailLayer, ProductIcon,
     ResponsiveLayout, SpacingScale, SplitShell, SurfaceRole, TransitionKind, parts,
@@ -123,16 +123,7 @@ pub fn render_connected_view(
         .filter(|call| open_chat.as_deref().is_none_or(|jid| jid != call.peer_jid))
         .map(|call| (call.peer_name.clone(), call.elapsed_label()));
 
-    let search_bar = app.conversation_search(cx).map(|search| {
-        render_conversation_search(
-            search,
-            app.conversation_search_input(cx),
-            entity.clone(),
-            metrics,
-            cx,
-        )
-        .into_any_element()
-    });
+    let search_bar: Option<AnyElement> = None;
 
     let viewer = app.media_viewer(cx).and_then(|viewer| {
         let message = app.media_viewer_message(cx)?.clone();
@@ -144,7 +135,7 @@ pub fn render_connected_view(
         let author = if message.is_from_me {
             SharedString::from(crate::tr!(You))
         } else {
-            SharedString::from(app.author_label(open_chat.as_deref(), &message))
+            SharedString::from(app.author_label(Some(viewer.jid.as_str()), &message))
         };
         let is_loading = app.awaiting_cached_media(&viewer.jid, &message);
         Some(
@@ -159,6 +150,7 @@ pub fn render_connected_view(
                 },
                 entity.clone(),
                 &viewer_focus,
+                layout.viewport(),
                 metrics,
                 cx,
             )
@@ -199,6 +191,13 @@ pub fn render_connected_view(
             .as_ref()
             .filter(|media| media.media_type == oxidezap_core::MediaType::Video)
             .map(|_| app.video_progress(&message.id));
+        let author_avatar_key = if author.jid.is_empty() {
+            app.self_avatar_key().map(str::to_owned)
+        } else {
+            app.chat_named(&author.jid)
+                .and_then(|c| c.avatar_cache_key.clone())
+        };
+        let is_channel = author.jid.ends_with("@newsletter");
         Some(StatusViewProps {
             playback_revision: app.status_pane().playback_revision(),
             video_progress,
@@ -206,6 +205,8 @@ pub fn render_connected_view(
             can_reply: app.can_send(),
             author_jid: author.jid.clone(),
             author_name: author.name.clone().into(),
+            author_avatar_key,
+            is_channel,
             message,
             image,
             frame,
@@ -215,11 +216,24 @@ pub fn render_connected_view(
         })
     });
     app.note_media_surface(cx);
-    let status_list = status_feed.map(|feed| StatusListProps {
-        feed,
-        can_load_more: app.status_can_load_more(cx),
-        selected: StatusSelection::of(app.status_pane().author()),
-        scroll: app.status_list_scroll().clone(),
+    let status_list = status_feed.map(|feed| {
+        let mut author_avatars = std::collections::HashMap::new();
+        for author in feed.authors() {
+            if let Some(key) = app
+                .chat_named(&author.jid)
+                .and_then(|c| c.avatar_cache_key.as_ref())
+            {
+                author_avatars.insert(author.jid.clone(), key.clone());
+            }
+        }
+        StatusListProps {
+            feed,
+            author_avatars,
+            self_avatar_key: app.self_avatar_key().map(str::to_owned),
+            can_load_more: app.status_can_load_more(cx),
+            selected: StatusSelection::of(app.status_pane().author()),
+            scroll: app.status_list_scroll().clone(),
+        }
     });
     let unseen_status = app.status_unseen();
     let unread_chats = app.unread_chat_count();
@@ -237,10 +251,13 @@ pub fn render_connected_view(
         .map(|a| a.name.clone())
         .unwrap_or_else(|| "Profile".to_string());
     let self_avatar_source = app
-        .all_chats()
-        .iter()
-        .find(|c| app.is_own_number(&c.jid))
-        .and_then(|c| c.avatar_cache_key.as_deref())
+        .self_avatar_key()
+        .or_else(|| {
+            app.all_chats()
+                .iter()
+                .find(|c| app.is_own_number(&c.jid))
+                .and_then(|c| c.avatar_cache_key.as_deref())
+        })
         .and_then(crate::session::get_avatar_image);
     let offline_recovery = app.offline_recovery();
     let is_offline = offline_recovery.is_some();
@@ -322,9 +339,9 @@ pub fn render_connected_view(
         );
     }
 
-    // Bottom section of the left nav: Media (photo handler) + Profile avatar.
+    // Bottom section of the left nav: Media (Media Hub modal) + Profile avatar.
     let media_entity = entity.clone();
-    let media_selected = destination == Destination::Media;
+    let media_selected = app.is_media_hub_open();
     let profile_entity = entity.clone();
     let rail = rail
         .footer(
@@ -334,22 +351,29 @@ pub fn render_connected_view(
                     crate::ui::parts::smart_tooltip(Destination::Media.label(), window, cx)
                 })
                 .child({
-                    use gpui_component::button::{Button, ButtonVariants as _};
-                    Button::new("nav-media")
-                        .icon(ProductIcon::Image)
-                        .ghost()
-                        .w(metrics.icon_button())
-                        .h(metrics.icon_button())
+                    let glyph = (metrics.icon() * 1.28).min(metrics.icon_button() * 0.66);
+                    div()
+                        .id("nav-media")
+                        .size(metrics.icon_button())
                         .rounded_full()
                         .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .when(media_selected, |el| {
                             el.bg(crate::ui::parts::primary_soft(cx))
                         })
+                        .hover(|s| s.bg(cx.theme().list_hover))
                         .on_click(move |_, window, cx| {
-                            media_entity.update(cx, |app, cx| {
-                                app.set_destination(Destination::Media, window, cx)
-                            });
+                            media_entity.update(cx, |app, cx| app.open_media_hub(window, cx));
                         })
+                        .child(Icon::new(ProductIcon::Image).size(glyph).text_color(
+                            if media_selected {
+                                cx.theme().primary
+                            } else {
+                                parts::subtle(cx)
+                            },
+                        ))
                 }),
         )
         .footer(
@@ -357,6 +381,7 @@ pub fn render_connected_view(
                 .id("nav-profile")
                 .cursor_pointer()
                 .rounded_full()
+                .hover(|s| s.opacity(0.88))
                 .tooltip(move |window, cx| crate::ui::parts::smart_tooltip("Profile", window, cx))
                 .on_click(move |_, window, cx| {
                     profile_entity.update(cx, |app, cx| app.open_settings(window, cx));
@@ -365,16 +390,14 @@ pub fn render_connected_view(
                     crate::ui::AvatarNode::new(
                         "self-profile",
                         &account_name,
-                        metrics.icon_button() * 0.85,
+                        metrics.icon_button() * 0.96,
                     )
                     .image(self_avatar_source)
                     .on(SurfaceRole::Rail.bg(cx)),
                 ),
         );
 
-    let sidebar_el = if destination == Destination::Media {
-        crate::features::media_gallery::render_media_sidebar(app, layout, cx).into_any_element()
-    } else if destination == Destination::Communities {
+    let sidebar_el = if destination == Destination::Communities {
         crate::features::communities::render_communities_sidebar(
             app,
             selected_jid.as_deref(),
@@ -384,42 +407,12 @@ pub fn render_connected_view(
         )
         .into_any_element()
     } else if destination == Destination::Calls {
-        let mut panel = crate::ui::Panel::new(metrics).surface(SurfaceRole::Sidebar);
-        if !layout.is_mobile() {
-            panel = panel.width(layout.sidebar_width()).border_right(true);
-        }
-        panel
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        crate::ui::PageHeader::new("Calls", metrics)
-                            .surface(SurfaceRole::Sidebar)
-                            .height(metrics.sidebar_header_height())
-                            .padding_x(SpacingScale::Xl)
-                            .bordered(true),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p(metrics.space_xl())
-                            .child(
-                                EmptyState::new("No recent calls")
-                                    .icon(ProductIcon::Phone)
-                                    .description("Start a voice or video call from any chat."),
-                            ),
-                    ),
-            )
-            .into_any_element()
+        render_calls_sidebar(entity.clone(), layout, metrics, cx).into_any_element()
     } else {
         match status_list {
             Some(props) => render_status_list(props, entity.clone(), layout, cx).into_any_element(),
             None => render_chat_list(
+                app,
                 list_props,
                 &chat_list_scroll,
                 &chat_list_focus,
@@ -431,30 +424,37 @@ pub fn render_connected_view(
         }
     };
 
-    let forward_pick = app
-        .forward_pick()
-        .is_some()
-        .then(|| render_forward_pick(app, entity.clone(), metrics, cx).into_any_element());
+    let media_hub = app.is_media_hub_open().then(|| {
+        crate::features::media_gallery::render_media_hub_modal(app, entity.clone(), layout, cx)
+            .into_any_element()
+    });
+    let sticker_pack_info = app.sticker_pack_info().map(|modal| {
+        crate::features::overlays::render_sticker_pack_info_modal(
+            modal,
+            entity.clone(),
+            layout.viewport(),
+            metrics,
+            cx,
+        )
+        .into_any_element()
+    });
+    let forward_pick = app.forward_pick().is_some().then(|| {
+        render_forward_pick(app, entity.clone(), layout.viewport(), metrics, cx).into_any_element()
+    });
+    let cc_emoji_modal = app.is_create_channel_emoji_modal_open().then(|| {
+        crate::features::chat_list::render_create_channel_emoji_modal(
+            app,
+            entity.clone(),
+            metrics,
+            cx,
+        )
+        .into_any_element()
+    });
     let selected_chat = open_chat.as_deref().and_then(|jid| app.chat_named(jid));
     let members = open_chat.as_deref().and_then(|jid| app.group_members(jid));
 
-    let stage_el = if let Some(forward_pick) = forward_pick {
-        forward_pick
-    } else if destination == Destination::Media {
-        crate::features::media_gallery::render_media_stage(app, entity.clone(), layout, cx)
-            .into_any_element()
-    } else if destination == Destination::Calls {
-        CenteredStage::new(metrics)
-            .id("calls-empty-stage")
-            .surface(SurfaceRole::Background)
-            .padding(SpacingScale::Xxxl)
-            .gap(SpacingScale::Xl)
-            .child(
-                EmptyState::new("Calls")
-                    .icon(ProductIcon::Phone)
-                    .description("Voice and video calls with your contacts will appear here."),
-            )
-            .into_any_element()
+    let stage_el = if destination == Destination::Calls {
+        render_calls_empty_stage(entity.clone(), metrics, cx).into_any_element()
     } else if destination == Destination::Status {
         if app.status_post().is_some() {
             render_status_post(app, entity.clone(), metrics, cx).into_any_element()
@@ -465,8 +465,26 @@ pub fn render_connected_view(
         && let Some(chat) = selected_chat
         && chat.jid.ends_with("@newsletter")
     {
-        crate::features::channel_info::render_channel_info(chat, entity.clone(), layout, cx)
-            .into_any_element()
+        crate::features::channel_info::render_channel_info(
+            chat,
+            app.is_channel_info_desc_expanded(),
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
+    } else if let Some(search) = app.conversation_search(cx)
+        && let Some(chat) = selected_chat
+    {
+        render_search_messages_page(
+            chat,
+            search,
+            app.conversation_search_input(cx),
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
     } else if destination == Destination::Communities && selected_chat.is_none() {
         crate::features::communities::render_communities_empty_stage(metrics, cx).into_any_element()
     } else if destination == Destination::Channels && selected_chat.is_none() {
@@ -492,6 +510,14 @@ pub fn render_connected_view(
                 typing: typing.as_ref(),
                 availability: availability.as_ref(),
                 members,
+                status_ring: selected_chat.map_or((0, 0), |chat| {
+                    app.status_feed().author(&chat.jid).map_or(
+                        (chat.status_count as usize, chat.status_count as usize),
+                        |author| (author.count(), author.unseen),
+                    )
+                }),
+                is_loading_messages: selected_chat
+                    .is_some_and(|chat| app.is_loading_channel_messages(&chat.jid)),
                 search_bar,
                 input_area,
                 can_send,
@@ -543,10 +569,76 @@ pub fn render_connected_view(
             },
         )
         .rail(rail)
-        .sidebar(sidebar_el)
+        .sidebar(if layout.is_mobile() {
+            sidebar_el
+        } else {
+            let resize_entity = entity.clone();
+            let current_sidebar_w = layout.sidebar_width();
+            let resizing = app.is_resizing_sidebar();
+            let handle_color = cx.theme().primary;
+            div()
+                .relative()
+                .h_full()
+                .flex_shrink_0()
+                .child(sidebar_el)
+                .child(
+                    div()
+                        .id("sidebar-resize-handle")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(-gpui::px(3.0))
+                        .w(gpui::px(6.0))
+                        .cursor_col_resize()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(gpui::MouseButton::Left, move |ev, _window, cx| {
+                            cx.stop_propagation();
+                            resize_entity.update(cx, |app, cx| {
+                                app.begin_sidebar_resize(ev.position.x, current_sidebar_w, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w(gpui::px(2.0))
+                                .h_full()
+                                .when(resizing, |el| el.bg(handle_color))
+                                .when(!resizing, |el| {
+                                    el.hover(move |s| s.bg(handle_color.opacity(0.65)))
+                                }),
+                        ),
+                )
+                .into_any_element()
+        })
         .stage(stage_el);
 
-    div().relative().size_full().child(shell).children(viewer)
+    let (min_sb, max_sb) = layout.sidebar_width_bounds();
+    let move_entity = entity.clone();
+    let up_entity = entity;
+    div()
+        .relative()
+        .size_full()
+        .on_mouse_move(move |ev, _window, cx| {
+            if move_entity.read(cx).is_resizing_sidebar() {
+                move_entity.update(cx, |app, cx| {
+                    app.update_sidebar_resize(ev.position.x, min_sb, max_sb, cx);
+                });
+            }
+        })
+        .on_mouse_up(gpui::MouseButton::Left, move |_, _window, cx| {
+            if up_entity.read(cx).is_resizing_sidebar() {
+                up_entity.update(cx, |app, cx| {
+                    app.end_sidebar_resize(cx);
+                });
+            }
+        })
+        .child(shell)
+        .children(media_hub)
+        .children(sticker_pack_info)
+        .children(cc_emoji_modal)
+        .children(viewer)
+        .children(forward_pick)
 }
 
 fn render_status_post(
@@ -705,6 +797,8 @@ struct ChatAreaProps<'a> {
     typing: Option<&'a oxidezap_core::TypingSummary>,
     availability: Option<&'a oxidezap_core::Availability>,
     members: Option<&'a oxidezap_core::GroupRoster>,
+    status_ring: (usize, usize),
+    is_loading_messages: bool,
     search_bar: Option<AnyElement>,
     input_area: Option<gpui::AnyView>,
     can_send: bool,
@@ -730,6 +824,8 @@ fn render_chat_area(
         typing,
         availability,
         members,
+        status_ring,
+        is_loading_messages,
         search_bar,
         input_area,
         can_send,
@@ -782,6 +878,7 @@ fn render_chat_area(
                     typing,
                     availability,
                     members,
+                    status_ring,
                     is_own_number,
                     can_send,
                     entity.clone(),
@@ -802,6 +899,19 @@ fn render_chat_area(
                         .flex()
                         .flex_col()
                         .children(message_cache.map(|cache| {
+                            let is_read_only_channel = chat.jid.ends_with("@newsletter")
+                                && !matches!(
+                                    chat.channel_info.as_ref().map(|info| info.role),
+                                    Some(
+                                        oxidezap_core::ChannelRole::Owner
+                                            | oxidezap_core::ChannelRole::Admin
+                                    )
+                                );
+                            let owned_channel_name = (chat.jid.ends_with("@newsletter")
+                                && chat.channel_info.as_ref().is_some_and(|info| {
+                                    info.role == oxidezap_core::ChannelRole::Owner
+                                }))
+                            .then(|| chat.name.clone());
                             render_message_list(
                                 cache,
                                 message_list,
@@ -809,6 +919,9 @@ fn render_chat_area(
                                 SharedString::from(chat.jid.clone()),
                                 is_group,
                                 is_own_number,
+                                !is_read_only_channel,
+                                owned_channel_name,
+                                is_loading_messages,
                                 layout,
                                 cx,
                             )
@@ -908,5 +1021,382 @@ fn render_return_banner(
                             entity.update(cx, |app, cx| app.return_to_call(cx));
                         }),
                 ),
+        )
+}
+
+fn render_calls_sidebar(
+    entity: Entity<WhatsAppApp>,
+    layout: ResponsiveLayout,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let new_call_entity = entity.clone();
+    let fav_entity = entity;
+
+    let mut panel = crate::ui::Panel::new(metrics).surface(SurfaceRole::Sidebar);
+    if !layout.is_mobile() {
+        panel = panel.width(layout.sidebar_width()).border_right(true);
+    }
+
+    panel.child(
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.sidebar)
+            // Bold title + green call-plus button (no bottom border)
+            .child(
+                div()
+                    .h(metrics.sidebar_header_height())
+                    .w_full()
+                    .px(metrics.space_xl())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(metrics.text_title())
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(theme.foreground)
+                            .child("Calls"),
+                    )
+                    .child(
+                        div()
+                            .id("calls-new-btn")
+                            .size(metrics.icon_button())
+                            .rounded_full()
+                            .bg(theme.primary)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(move |_, window, cx| {
+                                new_call_entity.update(cx, |app, cx| {
+                                    app.open_new_chat(window, cx);
+                                });
+                            })
+                            .child(
+                                Icon::new(ProductIcon::Phone)
+                                    .size(metrics.icon_small())
+                                    .text_color(theme.primary_foreground),
+                            ),
+                    ),
+            )
+            // Pill search input
+            .child(
+                div().px(metrics.space_lg()).pb(metrics.space_md()).child(
+                    div()
+                        .w_full()
+                        .h(metrics.search_field_height())
+                        .px(metrics.space_md())
+                        .rounded_full()
+                        .bg(cx.product().input())
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_sm())
+                        .child(
+                            Icon::new(IconName::Search)
+                                .size(metrics.icon_small())
+                                .text_color(parts::subtle(cx)),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.text_small())
+                                .text_color(parts::subtle(cx))
+                                .child("Search name, number or @user..."),
+                        ),
+                ),
+            )
+            // Scrollable Favourites & Recent
+            .child(
+                crate::ui::ScrollPane::new("calls-sidebar-scroll", metrics)
+                    .surface(SurfaceRole::Sidebar)
+                    .padding(SpacingScale::Zero)
+                    .gap(SpacingScale::Zero)
+                    .child(
+                        div()
+                            .w_full()
+                            .px(metrics.space_xl())
+                            .pt(metrics.space_sm())
+                            .pb(metrics.space_xl())
+                            .flex()
+                            .flex_col()
+                            .gap(metrics.space_md())
+                            .child(
+                                div()
+                                    .text_size(metrics.text_body())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Favourites"),
+                            )
+                            .child(
+                                div()
+                                    .id("calls-add-favourite")
+                                    .w_full()
+                                    .py(metrics.space_xs())
+                                    .rounded(metrics.radius_md())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.list_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.space_md())
+                                    .on_click(move |_, window, cx| {
+                                        fav_entity.update(cx, |app, cx| {
+                                            app.set_destination(Destination::Chats, window, cx);
+                                        });
+                                    })
+                                    .child(
+                                        div()
+                                            .size(layout.avatar_size() * 0.88)
+                                            .rounded_full()
+                                            .bg(theme.primary)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Icon::new(ProductIcon::UserPlus)
+                                                    .size(metrics.icon_small())
+                                                    .text_color(theme.primary_foreground),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(metrics.text_body())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.foreground)
+                                            .child("Add favourite"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .pt(metrics.space_md())
+                                    .text_size(metrics.text_body())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.foreground)
+                                    .child("Recent"),
+                            )
+                            .child(
+                                div()
+                                    .py(metrics.space_md())
+                                    .text_size(metrics.text_small())
+                                    .text_color(parts::subtle(cx))
+                                    .child("Your recent voice and video calls will appear here."),
+                            )
+                            .child(
+                                div()
+                                    .pt(metrics.space_md())
+                                    .border_t_1()
+                                    .border_color(parts::border_subtle(cx))
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.space_xs())
+                                    .text_size(metrics.text_micro())
+                                    .text_color(parts::subtle(cx))
+                                    .child(
+                                        Icon::new(ProductIcon::Lock)
+                                            .size(metrics.text_micro())
+                                            .text_color(parts::subtle(cx)),
+                                    )
+                                    .child("Your personal calls are ")
+                                    .child(
+                                        div()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.primary)
+                                            .child("end-to-end encrypted"),
+                                    ),
+                            ),
+                    ),
+            ),
+    )
+}
+
+fn render_calls_empty_stage(
+    entity: Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let start_entity = entity.clone();
+    let link_entity = entity.clone();
+    let dial_entity = entity.clone();
+    let sched_entity = entity;
+    let action_circle = metrics.icon_button() * 1.4;
+    let soft_circle = cx.product().input();
+
+    let call_action =
+        |id: &'static str,
+         icon: Icon,
+         label: &'static str,
+         primary: bool,
+         on_click: Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>| {
+            let bg = if primary { theme.primary } else { soft_circle };
+            let fg = if primary {
+                theme.primary_foreground
+            } else {
+                theme.foreground
+            };
+            let hover_bg = if primary {
+                theme.primary_hover
+            } else {
+                theme.list_hover
+            };
+            div()
+                .id(SharedString::from(id))
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(metrics.space_sm())
+                .on_click(move |_, window, cx| on_click(window, cx))
+                .child(
+                    div()
+                        .size(action_circle)
+                        .rounded_full()
+                        .bg(bg)
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon.size(metrics.icon()).text_color(fg)),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(theme.foreground)
+                        .child(label),
+                )
+        };
+
+    div()
+        .id("calls-empty-stage")
+        .flex_1()
+        .min_w(Pixels::ZERO)
+        .h_full()
+        .bg(theme.background)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_between()
+        .py(metrics.space_xxl())
+        .px(metrics.space_xxxl())
+        .child(div().h(metrics.space_lg()))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(metrics.space_xxl())
+                .child(
+                    div()
+                        .w(metrics.icon_button() * 12.5)
+                        .max_w_full()
+                        .px(metrics.space_xxl())
+                        .py(metrics.space_xxl())
+                        .rounded(metrics.radius_lg() * 1.4)
+                        .bg(theme.popover)
+                        .shadow_sm()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .text_center()
+                        .gap(metrics.space_md())
+                        .child(
+                            div()
+                                .w(metrics.icon_button() * 3.4)
+                                .h(metrics.icon_button() * 2.1)
+                                .rounded(metrics.radius_lg())
+                                .bg(parts::primary_soft(cx))
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(ProductIcon::Phone)
+                                        .size(metrics.icon() * 1.8)
+                                        .text_color(theme.primary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt(metrics.space_xs())
+                                .text_size(metrics.text_heading() * 1.15)
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child("Voice and video calling"),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.text_body())
+                                .text_color(parts::subtle(cx))
+                                .child(
+                                    "Share your screen, react with emoji and more, with up to 32 people.",
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .gap(metrics.space_xl())
+                        .child(call_action(
+                            "calls-stage-start",
+                            Icon::new(ProductIcon::Video),
+                            "Start call",
+                            true,
+                            Box::new(move |window, cx| {
+                                start_entity.update(cx, |app, cx| {
+                                    app.open_new_chat(window, cx);
+                                });
+                            }),
+                        ))
+                        .child(call_action(
+                            "calls-stage-link",
+                            Icon::new(IconName::ExternalLink),
+                            "New call link",
+                            false,
+                            Box::new(move |_window, _cx| {
+                                let _ = &link_entity;
+                            }),
+                        ))
+                        .child(call_action(
+                            "calls-stage-dial",
+                            Icon::new(ProductIcon::Grid),
+                            "Call a number",
+                            false,
+                            Box::new(move |window, cx| {
+                                dial_entity.update(cx, |app, cx| {
+                                    app.open_new_chat(window, cx);
+                                });
+                            }),
+                        ))
+                        .child(call_action(
+                            "calls-stage-schedule",
+                            Icon::new(IconName::Calendar),
+                            "Schedule call",
+                            false,
+                            Box::new(move |_window, _cx| {
+                                let _ = &sched_entity;
+                            }),
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space_xs())
+                .text_size(metrics.text_small())
+                .text_color(parts::subtle(cx))
+                .child(
+                    Icon::new(ProductIcon::Lock)
+                        .size(metrics.icon_small())
+                        .text_color(parts::subtle(cx)),
+                )
+                .child("Your personal calls are end-to-end encrypted"),
         )
 }
