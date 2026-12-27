@@ -62,6 +62,12 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
     let poll = base_message.and_then(poll_of);
     let business = base_message.and_then(oxidezap_chat_store::business_content);
     let contacts = base_message.and_then(oxidezap_chat_store::shared_contacts_text);
+    let parsed_contacts = base_message.map(contacts_of).unwrap_or_default();
+    let event = base_message.and_then(event_of);
+    let scheduled = (!stored.revoked)
+        .then_some(stored.message.as_deref())
+        .flatten()
+        .and_then(scheduled_of);
     let pack = base_message.and_then(oxidezap_chat_store::sticker_pack_text);
     let content = match (&stored.text, stored.revoked) {
         (_, true) => "[Message deleted]".to_string(),
@@ -137,7 +143,47 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         views_count: stored.views_count,
         starred: stored.starred,
         pinned_until_ms: stored.pinned_until_ms,
+        contacts: parsed_contacts,
+        event,
+        scheduled,
     }
+}
+
+/// Extract structured vCard contacts from a normalized message.
+pub(super) fn contacts_of(base: &wa::Message) -> Vec<oxidezap_core::SharedContact> {
+    oxidezap_chat_store::parse_shared_contacts(base)
+        .into_iter()
+        .map(|c| oxidezap_core::SharedContact {
+            display_name: c.display_name,
+            phones: c.phones,
+            emails: c.emails,
+            organization: c.organization,
+            vcard: c.vcard,
+        })
+        .collect()
+}
+
+/// Extract structured event metadata from a normalized message.
+pub(super) fn event_of(base: &wa::Message) -> Option<oxidezap_core::EventContent> {
+    let ev = base.event_message.as_option()?;
+    Some(oxidezap_core::EventContent {
+        name: ev.name.clone().unwrap_or_default(),
+        description: ev.description.clone().filter(|s| !s.is_empty()),
+        start_time: ev.start_time,
+        end_time: ev.end_time,
+        join_link: ev.join_link.clone().filter(|s| !s.is_empty()),
+        is_canceled: ev.is_canceled.unwrap_or(false),
+        extra_guests_allowed: ev.extra_guests_allowed.unwrap_or(false),
+    })
+}
+
+/// Extract metadata from a sealed scheduled message envelope.
+pub(super) fn scheduled_of(proto: &wa::Message) -> Option<oxidezap_core::ScheduledContent> {
+    let sched = wacore::scheduled::ScheduledMessage::from_message(proto)?;
+    let reveal_key_id = sched.reveal_key_id().to_owned();
+    Some(oxidezap_core::ScheduledContent {
+        reveal_key_id: (!reveal_key_id.is_empty()).then_some(reveal_key_id),
+    })
 }
 
 /// A stored poll creation as the bubble's votable content.

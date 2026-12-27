@@ -162,6 +162,12 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         ("call", None)
     } else if msg.poll.is_some() {
         ("poll", None)
+    } else if !msg.contacts.is_empty() {
+        ("contact", None)
+    } else if msg.event.is_some() {
+        ("event", None)
+    } else if msg.scheduled.is_some() {
+        ("scheduled_message", None)
     } else {
         ("text", None)
     };
@@ -225,6 +231,31 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             is_quiz: poll.is_quiz,
         }),
         channel_server_id: msg.channel_server_id,
+        contacts: msg
+            .contacts
+            .into_iter()
+            .map(|c| oxidezap_wire::dto::SharedContactDto {
+                display_name: c.display_name,
+                phones: c.phones,
+                emails: c.emails,
+                organization: c.organization,
+                vcard: c.vcard,
+            })
+            .collect(),
+        event: msg.event.map(|e| oxidezap_wire::dto::MessageEventDto {
+            name: e.name,
+            description: e.description,
+            start_time: e.start_time,
+            end_time: e.end_time,
+            join_link: e.join_link,
+            is_canceled: e.is_canceled,
+            extra_guests_allowed: e.extra_guests_allowed,
+        }),
+        scheduled: msg
+            .scheduled
+            .map(|s| oxidezap_wire::dto::MessageScheduledDto {
+                reveal_key_id: s.reveal_key_id,
+            }),
     }
 }
 

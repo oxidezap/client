@@ -261,8 +261,21 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    poll_votes (device_id, chat_jid, poll_msg_id, voter_jid) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        poll_msg_id -> Text,
+        voter_jid -> Text,
+        enc_payload -> Binary,
+        enc_iv -> Binary,
+        sender_ts_ms -> BigInt,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     app_labels,
     chat_label_associations,
-    pin_in_chat_message
+    pin_in_chat_message,
+    poll_votes
 );

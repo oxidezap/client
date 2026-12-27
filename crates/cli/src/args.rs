@@ -52,6 +52,8 @@ pub enum Commands {
     Groups(GroupsArgs),
     /// Inspect and vote on polls
     Poll(PollArgs),
+    /// Respond (RSVP) to event messages
+    Events(EventsArgs),
     /// Manage profile picture, name, and about text
     Profile(ProfileArgs),
     /// Manage WhatsApp App State chat lists (Favorites, custom lists)
@@ -212,6 +214,8 @@ pub enum MessagesSubcommand {
     Forward(MessageForwardArgs),
     /// Export a chat's history as JSON
     Export(MessagesExportArgs),
+    /// Cancel a previously scheduled message before reveal
+    Unschedule(MessageUnscheduleArgs),
     /// Drop stored payload of revoked messages, keeping tombstones
     Purge(MessagesPurgeArgs),
 }
@@ -360,6 +364,12 @@ pub enum SendSubcommand {
     StickerReact(SendStickerReactArgs),
     /// Send a location pin
     Location(SendLocationArgs),
+    /// Send a shared contact card (vCard)
+    Contact(SendContactArgs),
+    /// Create and send an event message
+    Event(SendEventArgs),
+    /// Schedule a text message for later delivery
+    Scheduled(SendScheduledArgs),
     /// Send a status update (broadcast)
     Status(SendStatusArgs),
     /// Send a WebP sticker
@@ -873,9 +883,114 @@ pub struct PresenceChatArgs {
 
 #[derive(Args)]
 pub struct CallsArgs {
+    /// Maximum calls to list (when no subcommand is given)
+    #[usage(long, default = "50")]
+    pub limit: usize,
+    #[usage(subcommand)]
+    pub command: Option<CallsSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum CallsSubcommand {
+    /// List call event history
+    List(CallsListArgs),
+    /// Show the current live call status
+    Status,
+    /// Alias for `calls status` (ongoing/incoming call)
+    Active,
+}
+
+#[derive(Args)]
+pub struct CallsListArgs {
     /// Maximum calls to list
     #[usage(long, default = "50")]
     pub limit: usize,
+}
+
+#[derive(Args)]
+pub struct EventsArgs {
+    #[usage(subcommand)]
+    pub command: Option<EventsSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum EventsSubcommand {
+    /// RSVP to an event message (going, not-going, maybe)
+    Rsvp(EventRsvpArgs),
+}
+
+#[derive(Args)]
+pub struct EventRsvpArgs {
+    /// Chat JID containing the event
+    pub chat: String,
+    /// Event message ID
+    pub event_id: String,
+    /// Response: going, not-going, or maybe
+    pub response: String,
+    /// Optional number of extra guests
+    #[usage(long)]
+    pub extra_guests: Option<i32>,
+}
+
+#[derive(Args)]
+pub struct SendContactArgs {
+    /// Recipient phone number or JID
+    #[usage(long)]
+    pub to: String,
+    /// Contact display name
+    #[usage(long)]
+    pub name: String,
+    /// Contact phone number
+    #[usage(long)]
+    pub phone: String,
+    /// Optional organization name
+    #[usage(long)]
+    pub org: Option<String>,
+}
+
+#[derive(Args)]
+pub struct SendEventArgs {
+    /// Recipient phone number or JID
+    pub to: String,
+    /// Event title
+    pub name: String,
+    /// Event description
+    #[usage(long)]
+    pub description: Option<String>,
+    /// Start time (Unix seconds)
+    #[usage(long)]
+    pub start_time: Option<i64>,
+    /// End time (Unix seconds)
+    #[usage(long)]
+    pub end_time: Option<i64>,
+    /// Call or meeting join link
+    #[usage(long)]
+    pub join_link: Option<String>,
+    /// Allow extra guests on RSVPs
+    #[usage(long)]
+    pub extra_guests: bool,
+}
+
+#[derive(Args)]
+pub struct SendScheduledArgs {
+    /// Recipient phone number or JID
+    pub to: String,
+    /// Unix timestamp in seconds when the message should reveal
+    #[usage(long)]
+    pub at: u64,
+    /// Message text content
+    pub text: String,
+}
+
+#[derive(Args)]
+pub struct MessageUnscheduleArgs {
+    /// Chat JID containing the scheduled message
+    pub chat: String,
+    /// Scheduled message ID
+    pub id: String,
+    /// Reveal key ID returned when the message was scheduled
+    #[usage(long)]
+    pub reveal_key_id: String,
 }
 
 #[derive(Args)]
@@ -965,6 +1080,9 @@ pub struct ChannelEditArgs {
     /// New channel description
     #[usage(long)]
     pub description: Option<String>,
+    /// Allowed follower/visitor reactions: all, basic, or none
+    #[usage(long)]
+    pub reactions: Option<String>,
 }
 
 #[derive(Args)]
@@ -1303,8 +1421,19 @@ pub enum CommunitiesSubcommand {
     TransferOwner(CommunityTransferOwnerArgs),
     /// Leave (exit) a community
     Leave(CommunityJidArgs),
+    /// Show or reset a community's invite link
+    Invite(CommunityInviteArgs),
     /// Deactivate (delete) a community; subgroups are unlinked but not deleted
     Deactivate(CommunityJidArgs),
+}
+
+#[derive(Args)]
+pub struct CommunityInviteArgs {
+    /// Community JID (@g.us)
+    pub jid: String,
+    /// Reset the invite link instead of showing it
+    #[usage(long)]
+    pub reset: bool,
 }
 
 #[derive(Args)]

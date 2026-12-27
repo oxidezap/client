@@ -59,6 +59,53 @@ pub struct MessageDto {
     /// Server-assigned monotonic sequence ID for `@newsletter` channel posts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_server_id: Option<u64>,
+    /// Parsed shared vCard contacts when `kind` is `"contact"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<SharedContactDto>,
+    /// Event metadata when `kind` is `"event"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<MessageEventDto>,
+    /// Scheduled message envelope metadata when `kind` is `"scheduled_message"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<MessageScheduledDto>,
+}
+
+/// Structured shared contact parsed from a vCard message.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContactDto {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub vcard: String,
+}
+
+/// Structured event metadata parsed from an `EventMessage`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageEventDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link: Option<String>,
+    #[serde(default)]
+    pub is_canceled: bool,
+    #[serde(default)]
+    pub extra_guests_allowed: bool,
+}
+
+/// Metadata for a sealed scheduled message envelope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageScheduledDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_key_id: Option<String>,
 }
 
 /// Media attachment metadata.
@@ -226,6 +273,8 @@ pub struct PollOptionDto {
     pub name: String,
     pub vote_count: u32,
     pub voters: Vec<String>,
+    #[serde(default)]
+    pub anonymous_votes: u32,
 }
 
 /// A poll carried on a message, as the creation describes it.
@@ -293,6 +342,27 @@ pub struct CallEventDto {
     pub outcome: String, // "connected", "missed", "declined", "cancelled"
 }
 
+/// Live status of the ongoing/incoming call in the daemon.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveCallDto {
+    /// "idle", "incoming", "outgoing", "active"
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_jid: Option<String>,
+    #[serde(default)]
+    pub is_video: bool,
+    #[serde(default)]
+    pub is_group: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub on_hold: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_call_id: Option<String>,
+}
+
 /// A broadcast channel.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelDto {
@@ -315,6 +385,9 @@ pub struct ChannelDto {
     pub following: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// Allowed reaction mode for followers/visitors: `"ALL"`, `"BASIC"`, `"NONE"`, `"BLOCKLIST"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction_codes: Option<String>,
 }
 
 /// One pending group membership request.

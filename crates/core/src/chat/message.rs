@@ -80,6 +80,53 @@ pub struct ChatMessage {
     /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_until_ms: Option<i64>,
+    /// Parsed shared vCard contacts when this is a contact message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<SharedContact>,
+    /// Parsed event metadata when this is an event message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventContent>,
+    /// Metadata for a sealed scheduled message envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<ScheduledContent>,
+}
+
+/// Structured contact card parsed from `contact_message` / `contacts_array_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContact {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub vcard: String,
+}
+
+/// Structured metadata parsed from an `event_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventContent {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_canceled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extra_guests_allowed: bool,
+}
+
+/// Metadata for a sealed scheduled message envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_key_id: Option<String>,
 }
 
 /// What a failed message can be sent again as.
@@ -151,6 +198,9 @@ impl ChatMessage {
             views_count: None,
             starred: false,
             pinned_until_ms: None,
+            contacts: Vec::new(),
+            event: None,
+            scheduled: None,
         }
     }
 
@@ -188,6 +238,9 @@ impl ChatMessage {
             views_count: None,
             starred: false,
             pinned_until_ms: None,
+            contacts: Vec::new(),
+            event: None,
+            scheduled: None,
         }
     }
 

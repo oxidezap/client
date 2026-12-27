@@ -2473,6 +2473,9 @@ impl WhatsAppClient {
             views_count: None,
             starred: false,
             pinned_until_ms: None,
+            contacts: convert::contacts_of(base_msg),
+            event: convert::event_of(base_msg),
+            scheduled: convert::scheduled_of(msg),
         };
 
         if let Some(media) = media_result {

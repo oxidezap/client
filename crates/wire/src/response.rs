@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    AccountDto, BotEntryDto, CallEventDto, ChannelDto, ChatDto, ChatListLabelDto,
+    AccountDto, ActiveCallDto, BotEntryDto, CallEventDto, ChannelDto, ChatDto, ChatListLabelDto,
     CommunitySubgroupDto, ConnectionStatusDto, ContactDto, DoctorDto, GroupDto,
     GroupJoinRequestDto, MessageDto, MessageReceiptDto, PollDto, PrivacySettingsDto, ProfileDto,
     ReactionDto, StatusItemDto, StorageDto,
@@ -128,6 +128,14 @@ pub enum DaemonResponse {
     // --- Calls & History ---
     Calls {
         calls: Vec<CallEventDto>,
+    },
+    CallStatus(ActiveCallDto),
+    ScheduledMessage {
+        id: String,
+        chat_jid: String,
+        scheduled_at: u64,
+        reveal_key_id: String,
+        acknowledgement: String,
     },
     HistoryCoverage {
         chat_jid: String,

@@ -276,6 +276,14 @@ pub(crate) enum WriterMsg {
         duration_secs: Option<u32>,
         timestamp_ms: i64,
     },
+    PollVote {
+        chat: Jid,
+        poll_msg_id: String,
+        voter: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    },
     /// Authoritative, typed community relationships read from group overviews.
     GroupHierarchies(Vec<GroupHierarchyWrite>),
     SendFailed {
@@ -1337,6 +1345,29 @@ impl ChatStore {
                 pinned: write.pinned,
                 duration_secs: write.duration_secs,
                 timestamp_ms: write.timestamp.timestamp_millis(),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Persist an encrypted poll vote envelope locally (e.g. right after voting)
+    /// so `poll_votes` reflects it immediately without waiting for a sync echo.
+    pub fn record_poll_vote(
+        &self,
+        chat: Jid,
+        poll_msg_id: String,
+        voter: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::PollVote {
+                chat,
+                poll_msg_id,
+                voter,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms,
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }

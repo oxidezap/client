@@ -425,6 +425,15 @@ impl From<LabelEntry> for oxidezap_core::ChatLabel {
     }
 }
 
+/// A stored encrypted poll vote envelope ready for decryption via `client.polls().aggregate_votes`.
+#[derive(Debug, Clone)]
+pub struct StoredPollVote {
+    pub voter_jid: Jid,
+    pub enc_payload: Vec<u8>,
+    pub enc_iv: Vec<u8>,
+    pub sender_ts_ms: i64,
+}
+
 /// A channel (newsletter) post ready to persist in `messages` + `channel_post_meta`.
 #[derive(Debug, Clone)]
 pub struct StoredChannelPost {

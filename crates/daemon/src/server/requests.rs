@@ -1305,7 +1305,13 @@ pub(super) async fn handle_wire_request(
         | WireRequest::ArchiveChat { .. }
         | WireRequest::SetPresence { .. }
         | WireRequest::RequestPairCode { .. }
-        | WireRequest::ListCalls { .. } => {
+        | WireRequest::ListCalls { .. }
+        | WireRequest::GetCallStatus
+        | WireRequest::SendContact { .. }
+        | WireRequest::SendEvent { .. }
+        | WireRequest::RespondEvent { .. }
+        | WireRequest::ScheduleMessage { .. }
+        | WireRequest::UnscheduleMessage { .. } => {
             out_of_band_wire(hub, commands, outbox, id, request).await
         }
         WireRequest::HistoryBackfill { .. } => {

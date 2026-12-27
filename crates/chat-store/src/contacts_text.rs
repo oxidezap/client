@@ -4,6 +4,29 @@
 use std::{borrow::Cow, collections::HashSet};
 use waproto::whatsapp as wa;
 
+/// Structured view of a shared vCard contact extracted from `contact_message`
+/// or `contacts_array_message`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedContact {
+    pub display_name: String,
+    pub phones: Vec<String>,
+    pub emails: Vec<String>,
+    pub organization: Option<String>,
+    pub vcard: String,
+}
+
+/// Parse single and multiple shared contacts into structured records.
+pub fn parse_shared_contacts(message: &wa::Message) -> Vec<ParsedContact> {
+    let base = crate::normalized_message(message);
+    if let Some(contact) = base.contact_message.as_option() {
+        return vec![parse_contact(contact)];
+    }
+    let Some(contacts) = base.contacts_array_message.as_option() else {
+        return Vec::new();
+    };
+    contacts.contacts.iter().map(parse_contact).collect()
+}
+
 /// Project single and multiple shared contacts to names and phone numbers.
 /// Unknown vCard fields are retained in the proto rather than displayed as
 /// raw markup. A nameless/empty card still has a readable contact label.
@@ -71,35 +94,16 @@ fn decoded_value<'a>(property: &str, value: &'a str) -> Cow<'a, str> {
     Cow::Owned(encoding.decode_without_bom_handling(&bytes).0.into_owned())
 }
 
-fn contact_text(contact: &wa::message::ContactMessage) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    // RFC 2425/6350 folding removes exactly the first space or tab of a
-    // continuation line, before property parsing and vCard text unescaping.
-    for line in contact.vcard.as_deref().unwrap_or_default().lines() {
-        if let Some(last) = lines.last_mut()
-            && last.ends_with('=')
-            && last
-                .split_once(':')
-                .is_some_and(|(property, _)| is_quoted_printable(property))
-        {
-            // vCard 2.1 quoted-printable soft line breaks are distinct from
-            // the ordinary whitespace folding used by newer vCards.
-            last.pop();
-            last.push_str(line.strip_prefix([' ', '\t']).unwrap_or(line));
-            continue;
-        }
-        if let Some(tail) = line.strip_prefix([' ', '\t'])
-            && let Some(last) = lines.last_mut()
-        {
-            last.push_str(tail);
-        } else {
-            lines.push(line.into());
-        }
-    }
+fn parse_contact(contact: &wa::message::ContactMessage) -> ParsedContact {
+    let raw_vcard = contact.vcard.as_deref().unwrap_or_default().to_owned();
+    let lines = unfold_vcard_lines(&raw_vcard);
     let mut formatted_name = None;
     let mut structured_name = None;
+    let mut organization = None;
     let mut phones = Vec::new();
     let mut seen_phones = HashSet::new();
+    let mut emails = Vec::new();
+    let mut seen_emails = HashSet::new();
     for line in lines {
         let Some((property, value)) = line.split_once(':') else {
             continue;
@@ -124,6 +128,16 @@ fn contact_text(contact: &wa::message::ContactMessage) -> String {
                         .join(" "),
                 ));
             }
+            "ORG" => {
+                let org_parts: Vec<String> = value
+                    .split(';')
+                    .map(unescape)
+                    .filter_map(|p| label(Some(&p)))
+                    .collect();
+                if !org_parts.is_empty() {
+                    organization = Some(org_parts.join(" - "));
+                }
+            }
             "TEL" => {
                 let value = unescape(value);
                 let value = if value
@@ -140,14 +154,62 @@ fn contact_text(contact: &wa::message::ContactMessage) -> String {
                     phones.push(phone);
                 }
             }
+            "EMAIL" => {
+                let value = unescape(value);
+                if let Some(email) = label(Some(&value))
+                    && seen_emails.insert(email.clone())
+                {
+                    emails.push(email);
+                }
+            }
             _ => {}
         }
     }
-    let mut text = label(contact.display_name.as_deref())
+    let display_name = label(contact.display_name.as_deref())
         .or(formatted_name)
         .or(structured_name)
         .unwrap_or_else(|| "Contact".into());
-    for phone in phones {
+    ParsedContact {
+        display_name,
+        phones,
+        emails,
+        organization,
+        vcard: raw_vcard,
+    }
+}
+
+fn unfold_vcard_lines(vcard: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    // RFC 2425/6350 folding removes exactly the first space or tab of a
+    // continuation line, before property parsing and vCard text unescaping.
+    for line in vcard.lines() {
+        if let Some(last) = lines.last_mut()
+            && last.ends_with('=')
+            && last
+                .split_once(':')
+                .is_some_and(|(property, _)| is_quoted_printable(property))
+        {
+            // vCard 2.1 quoted-printable soft line breaks are distinct from
+            // the ordinary whitespace folding used by newer vCards.
+            last.pop();
+            last.push_str(line.strip_prefix([' ', '\t']).unwrap_or(line));
+            continue;
+        }
+        if let Some(tail) = line.strip_prefix([' ', '\t'])
+            && let Some(last) = lines.last_mut()
+        {
+            last.push_str(tail);
+        } else {
+            lines.push(line.into());
+        }
+    }
+    lines
+}
+
+fn contact_text(contact: &wa::message::ContactMessage) -> String {
+    let parsed = parse_contact(contact);
+    let mut text = parsed.display_name;
+    for phone in parsed.phones {
         text.push('\n');
         text.push_str(&phone);
     }
@@ -268,5 +330,28 @@ mod tests {
             Some("Given Family;Name\n+559900000001\n\nContact")
         );
         assert!(shared_contacts_text(&wa::Message::default()).is_none());
+    }
+
+    #[test]
+    fn parses_structured_contact_fields() {
+        let mut msg = wa::Message::default();
+        msg.contact_message = MessageField::some({
+            let mut c = wa::message::ContactMessage::default();
+            c.display_name = Some("Ada Lovelace".into());
+            c.vcard = Some(
+                "BEGIN:VCARD\nVERSION:3.0\nFN:Ada Lovelace\nORG:Analytical Engines;R&D\nTEL;type=CELL:+15550100999\nEMAIL:ada@example.org\nEND:VCARD"
+                    .into(),
+            );
+            c
+        });
+        let parsed = parse_shared_contacts(&msg);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].display_name, "Ada Lovelace");
+        assert_eq!(parsed[0].phones, vec!["+15550100999"]);
+        assert_eq!(parsed[0].emails, vec!["ada@example.org"]);
+        assert_eq!(
+            parsed[0].organization.as_deref(),
+            Some("Analytical Engines - R&D")
+        );
     }
 }

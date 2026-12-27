@@ -430,6 +430,7 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::ListPolls { .. }
         | R::GetPoll { .. }
         | R::ListCalls { .. }
+        | R::GetCallStatus
         | R::HistoryCoverage { .. }
         | R::CleanupChats
         | R::PurgeMessages { .. }
@@ -519,6 +520,11 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::SendStickerReaction { .. }
         | R::VotePoll { .. }
         | R::SendLocation { .. }
+        | R::SendContact { .. }
+        | R::SendEvent { .. }
+        | R::RespondEvent { .. }
+        | R::ScheduleMessage { .. }
+        | R::UnscheduleMessage { .. }
         | R::SendStatus { .. }
         | R::ReshareStatus { .. }
         | R::DeleteStatus { .. }

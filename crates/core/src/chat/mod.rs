@@ -15,7 +15,9 @@ mod retain;
 
 pub use group_hierarchy::{GroupHierarchy, SubgroupKind};
 pub use media::{DownloadableMedia, MediaContent, MediaType, OutgoingMedia, PickerSticker};
-pub use message::{ChatMessage, PollContent, Resend};
+pub use message::{
+    ChatMessage, EventContent, PollContent, Resend, ScheduledContent, SharedContact,
+};
 pub use retain::ReleasedMedia;
 
 use chrono::{DateTime, Utc};

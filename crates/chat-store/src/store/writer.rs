@@ -732,6 +732,31 @@ fn apply_writer_msg(
             )?;
             Ok(())
         }
+        WriterMsg::PollVote {
+            chat,
+            poll_msg_id,
+            voter,
+            enc_payload,
+            enc_iv,
+            sender_ts_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let voter_str = voter.to_non_ad_string();
+            crate::store::pins::apply_poll_vote(
+                conn,
+                device_id,
+                crate::store::pins::PollVoteRowWrite {
+                    chat_jid: &chat_str,
+                    poll_msg_id,
+                    voter_jid: &voter_str,
+                    enc_payload,
+                    enc_iv,
+                    sender_ts_ms: *sender_ts_ms,
+                },
+                cs,
+            )?;
+            Ok(())
+        }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
         }

@@ -1574,6 +1574,49 @@ impl Bridge {
                     drop(permit);
                 });
             }
+            WireRequest::GetCallStatus => {
+                let call_state = self.hub.call_state();
+                let (stage, call_id, peer_jid, is_video, muted) = match call_state.stage() {
+                    Some(oxidezap_core::Stage::Incoming(c)) => (
+                        "incoming".to_string(),
+                        Some(c.call_id.clone()),
+                        Some(c.caller_jid.clone()),
+                        c.is_video,
+                        false,
+                    ),
+                    Some(oxidezap_core::Stage::Outgoing(c)) => (
+                        "outgoing".to_string(),
+                        Some(c.call_id.clone()),
+                        Some(c.recipient_jid.clone()),
+                        c.is_video,
+                        false,
+                    ),
+                    Some(oxidezap_core::Stage::Active(c)) => (
+                        "active".to_string(),
+                        Some(c.call_id.clone()),
+                        Some(c.peer_jid.clone()),
+                        c.is_video,
+                        c.muted,
+                    ),
+                    None => ("idle".to_string(), None, None, false, false),
+                };
+                let dto = oxidezap_wire::dto::ActiveCallDto {
+                    stage,
+                    call_id,
+                    peer_jid,
+                    is_video,
+                    is_group: false,
+                    muted,
+                    on_hold: false,
+                    waiting_call_id: call_state.waiting().map(|w| w.call_id().to_string()),
+                };
+                let answer_to = answer_to.clone();
+                oxidezap_session::spawn(async move {
+                    send_wire_result(&answer_to, id, Ok(DaemonResponse::CallStatus(dto)));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+            }
             WireRequest::EditMessage {
                 chat_jid,
                 message_id,
@@ -1717,6 +1760,116 @@ impl Bridge {
                     |(sent_id, ts)| DaemonResponse::MessageSent {
                         id: sent_id,
                         timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendContact {
+                to,
+                name,
+                phone,
+                org,
+            } => {
+                let task = client.send_contact(to, name, phone, org);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendEvent {
+                to,
+                name,
+                description,
+                start_time,
+                end_time,
+                join_link,
+                extra_guests_allowed,
+            } => {
+                let task = client.send_event(
+                    to,
+                    name,
+                    description,
+                    start_time,
+                    end_time,
+                    join_link,
+                    extra_guests_allowed,
+                );
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::RespondEvent {
+                chat_jid,
+                event_id,
+                response,
+                extra_guests,
+            } => {
+                let task = client.respond_event(chat_jid, event_id, response, extra_guests);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::ScheduleMessage { to, text, send_at } => {
+                let chat_jid = to.clone();
+                let task = client.schedule_message(to, text, send_at);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    move |(msg_id, reveal_key_id, scheduled_at, acknowledgement)| {
+                        DaemonResponse::ScheduledMessage {
+                            id: msg_id,
+                            chat_jid,
+                            scheduled_at,
+                            reveal_key_id,
+                            acknowledgement,
+                        }
+                    },
+                );
+            }
+            WireRequest::UnscheduleMessage {
+                chat_jid,
+                message_id,
+                reveal_key_id,
+            } => {
+                let task = client.unschedule_message(chat_jid, message_id, reveal_key_id);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, _ack)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: wacore::time::now_millis(),
                         enqueued: false,
                     },
                 );
@@ -2326,8 +2479,9 @@ impl Bridge {
                 channel_jid,
                 name,
                 description,
+                reaction_codes,
             } => {
-                let task = client.update_channel(channel_jid, name, description);
+                let task = client.update_channel(channel_jid, name, description, reaction_codes);
                 run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
                     DaemonResponse::Channel(channel_view_to_dto(channel))
                 });
@@ -3594,9 +3748,9 @@ fn group_details_to_dto(group: oxidezap_session::GroupDetails) -> GroupDto {
     }
 }
 
-/// A stored poll as the protocol's poll. Tallies are not decrypted here —
-/// see the session's note — so every option starts at zero.
+/// A stored poll as the protocol's poll, including decrypted vote tallies.
 fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
+    let mut tallies = poll.tallies.into_iter();
     PollDto {
         id: poll.id,
         chat_jid: poll.chat_jid,
@@ -3605,11 +3759,16 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
             .options
             .into_iter()
             .enumerate()
-            .map(|(index, name)| PollOptionDto {
-                index: index as u32,
-                name,
-                vote_count: 0,
-                voters: Vec::new(),
+            .map(|(index, name)| {
+                let (vote_count, voters) = tallies.next().unwrap_or((0, Vec::new()));
+                let anonymous_votes = vote_count.saturating_sub(voters.len() as u32);
+                PollOptionDto {
+                    index: index as u32,
+                    name,
+                    vote_count,
+                    voters,
+                    anonymous_votes,
+                }
             })
             .collect(),
         selectable_count: poll.selectable_count,
@@ -3637,6 +3796,7 @@ fn channel_view_to_dto(channel: oxidezap_session::ChannelView) -> ChannelDto {
         invite_code: channel.invite_code,
         following: channel.following,
         category: channel.category,
+        reaction_codes: channel.reaction_codes,
     }
 }
 
@@ -4315,6 +4475,7 @@ mod tests {
                 invite_code: None,
                 following: true,
                 category: None,
+                reaction_codes: None,
             });
             assert_eq!(dto.is_muted, muted);
             let value = serde_json::to_value(dto).unwrap();

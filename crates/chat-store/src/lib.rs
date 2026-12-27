@@ -46,7 +46,7 @@ mod storage_proto;
 mod store;
 pub mod types;
 
-pub use contacts_text::shared_contacts_text;
+pub use contacts_text::{ParsedContact, parse_shared_contacts, shared_contacts_text};
 pub use error::{ChatStoreError, Result, db_err};
 pub use materialize::{
     is_control_only, message_association, message_kind, normalized_message, poll_creation_message,
@@ -61,7 +61,7 @@ pub use types::{
     ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry, GroupHierarchyWrite,
     LabelEntry, MediaRef, MessageCoverage, MessageCursor, MessageKind, MessageStatus,
     PinInChatWrite, ReactionEntry, ReceiptEntry, SharedMediaFilter, StoreChange, StoredChannelPost,
-    StoredMessage,
+    StoredMessage, StoredPollVote,
 };
 
 mod business;

@@ -35,6 +35,13 @@ pub(crate) enum MessageOp {
     Reaction { target_id: String, emoji: String },
     /// A pin or unpin of another message in this chat.
     PinInChat(PinInChatOp),
+    /// An encrypted poll vote envelope targeting a poll creation message.
+    PollVote {
+        poll_msg_id: String,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    },
     /// An edit of another message: replace its content in place.
     Edit {
         target_id: String,
@@ -338,6 +345,29 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
         return MessageOp::Ignore;
     }
 
+    if let Some(poll_update) = base.poll_update_message.as_option() {
+        let poll_msg_id = poll_update
+            .poll_creation_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .filter(|id| !id.is_empty());
+        let vote = poll_update.vote.as_option();
+        let enc_payload = vote.and_then(|v| v.enc_payload.clone()).unwrap_or_default();
+        let enc_iv = vote.and_then(|v| v.enc_iv.clone()).unwrap_or_default();
+        if let Some(poll_msg_id) = poll_msg_id
+            && !enc_payload.is_empty()
+            && !enc_iv.is_empty()
+        {
+            return MessageOp::PollVote {
+                poll_msg_id,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms: poll_update.sender_timestamp_ms.unwrap_or(0),
+            };
+        }
+        return MessageOp::Ignore;
+    }
+
     if let Some(reaction) = base.reaction_message.as_option() {
         let Some(target_id) = reaction.key.as_option().and_then(|k| k.id.clone()) else {
             return MessageOp::Ignore;
@@ -345,6 +375,13 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
         return MessageOp::Reaction {
             target_id,
             emoji: reaction.text.clone().unwrap_or_default(),
+        };
+    }
+
+    if let Some(target_id) = sticker_annotation_target_id(msg) {
+        return MessageOp::Reaction {
+            target_id,
+            emoji: "[sticker]".to_string(),
         };
     }
 
@@ -430,6 +467,17 @@ pub(crate) fn extract_text(base: &wa::Message) -> Option<String> {
         };
         return (!body.is_empty()).then_some(body);
     }
+    if let Some(event) = base.event_message.as_option() {
+        let name = event.name.as_deref().unwrap_or("").trim();
+        let desc = event.description.as_deref().unwrap_or("").trim();
+        if !name.is_empty() {
+            return Some(if desc.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name}\n{desc}")
+            });
+        }
+    }
     crate::sticker_pack_text(base).or_else(|| {
         base.text_content()
             .or_else(|| base.get_caption())
@@ -454,6 +502,24 @@ fn has_any_content(base: &wa::Message) -> bool {
     waproto::codec::message_encoded_len(&probe) > 0
 }
 
+/// Target message ID when `msg` is a WebP sticker reaction (`StickerAnnotation`).
+fn sticker_annotation_target_id(msg: &wa::Message) -> Option<String> {
+    let base = normalized_message(msg);
+    if !base.sticker_message.is_set() {
+        return None;
+    }
+    let assoc = message_association(msg)?;
+    if assoc.association_type != Some(wa::message_association::AssociationType::StickerAnnotation) {
+        return None;
+    }
+    assoc
+        .parent_message_key
+        .as_option()?
+        .id
+        .clone()
+        .filter(|id| !id.is_empty())
+}
+
 /// Whether the live session should suppress a standalone bubble. Control
 /// messages amend other rows. Media renditions keep a retrievable payload
 /// but belong to the timeline entry identified by their parent key.
@@ -464,6 +530,7 @@ pub fn is_control_only(msg: &wa::Message) -> bool {
         || base.pin_in_chat_message.is_set()
         || base.message_history_bundle.is_set()
         || rendition_parent_key(msg).is_some()
+        || sticker_annotation_target_id(msg).is_some()
 }
 
 #[cfg(test)]
@@ -1353,6 +1420,50 @@ mod tests {
                 assert_eq!(op.duration_secs, None);
             }
             other => panic!("expected PinInChat unpin, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classifies_sticker_annotation_as_reaction_and_control_only() {
+        let mut msg = wa::Message::default();
+        msg.sticker_message = MessageField::some(wa::message::StickerMessage::default());
+        msg.message_context_info = MessageField::some({
+            let mut mci = wa::MessageContextInfo::default();
+            mci.message_association = MessageField::some({
+                let mut assoc = wa::MessageAssociation::default();
+                assoc.association_type =
+                    Some(wa::message_association::AssociationType::StickerAnnotation);
+                assoc.parent_message_key = key_for("PARENT-STICKER");
+                assoc
+            });
+            mci
+        });
+        assert!(is_control_only(&msg));
+        match classify(&msg) {
+            MessageOp::Reaction { target_id, emoji } => {
+                assert_eq!(target_id, "PARENT-STICKER");
+                assert_eq!(emoji, "[sticker]");
+            }
+            other => panic!("expected Reaction for StickerAnnotation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extracts_event_message_name_and_description() {
+        let mut msg = wa::Message::default();
+        msg.event_message = MessageField::some({
+            let mut ev = wa::message::EventMessage::default();
+            ev.name = Some("Launch Party".into());
+            ev.description = Some("Bring snacks".into());
+            ev
+        });
+        assert_eq!(message_kind(&msg), "event");
+        match classify(&msg) {
+            MessageOp::Store { kind, text } => {
+                assert_eq!(kind, "event");
+                assert_eq!(text.as_deref(), Some("Launch Party\nBring snacks"));
+            }
+            other => panic!("expected Store for event message, got {other:?}"),
         }
     }
 }

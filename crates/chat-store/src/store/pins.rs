@@ -94,6 +94,65 @@ pub(super) fn apply_pin_in_chat(
     Ok(true)
 }
 
+pub(super) struct PollVoteRowWrite<'a> {
+    pub(super) chat_jid: &'a str,
+    pub(super) poll_msg_id: &'a str,
+    pub(super) voter_jid: &'a str,
+    pub(super) enc_payload: &'a [u8],
+    pub(super) enc_iv: &'a [u8],
+    pub(super) sender_ts_ms: i64,
+}
+
+pub(super) fn apply_poll_vote(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    write: PollVoteRowWrite<'_>,
+    cs: &mut ChangeSet,
+) -> QueryResult<bool> {
+    use schema::poll_votes::dsl;
+    let existing_ts: Option<i64> = dsl::poll_votes
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::chat_jid.eq(write.chat_jid))
+                .and(dsl::poll_msg_id.eq(write.poll_msg_id))
+                .and(dsl::voter_jid.eq(write.voter_jid)),
+        )
+        .select(dsl::sender_ts_ms)
+        .first(conn)
+        .optional()?;
+    if let Some(prev_ts) = existing_ts
+        && write.sender_ts_ms < prev_ts
+    {
+        return Ok(false);
+    }
+    diesel::insert_into(dsl::poll_votes)
+        .values((
+            dsl::device_id.eq(device_id),
+            dsl::chat_jid.eq(write.chat_jid),
+            dsl::poll_msg_id.eq(write.poll_msg_id),
+            dsl::voter_jid.eq(write.voter_jid),
+            dsl::enc_payload.eq(write.enc_payload),
+            dsl::enc_iv.eq(write.enc_iv),
+            dsl::sender_ts_ms.eq(write.sender_ts_ms),
+        ))
+        .on_conflict((
+            dsl::device_id,
+            dsl::chat_jid,
+            dsl::poll_msg_id,
+            dsl::voter_jid,
+        ))
+        .do_update()
+        .set((
+            dsl::enc_payload.eq(write.enc_payload),
+            dsl::enc_iv.eq(write.enc_iv),
+            dsl::sender_ts_ms.eq(write.sender_ts_ms),
+        ))
+        .execute(conn)?;
+    cs.message_chats.insert(write.chat_jid.to_owned());
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -643,6 +702,7 @@ mod tests {
                     "INSERT INTO app_favorites (device_id, chat_jid, position, updated_ms) VALUES (1, 'a@s.whatsapp.net', 0, 100), (2, 'b@s.whatsapp.net', 0, 100)",
                     "INSERT INTO app_labels (device_id, label_id, name, color, deleted, updated_ms) VALUES (1, 'l1', 'L1', 1, 0, 100), (2, 'l2', 'L2', 2, 0, 100)",
                     "INSERT INTO chat_label_associations (device_id, label_id, chat_jid, updated_ms) VALUES (1, 'l1', 'a@s.whatsapp.net', 100), (2, 'l2', 'b@s.whatsapp.net', 100)",
+                    "INSERT INTO poll_votes (device_id, chat_jid, poll_msg_id, voter_jid, enc_payload, enc_iv, sender_ts_ms) VALUES (1, 'a@s.whatsapp.net', 'p1', 'v1@s.whatsapp.net', X'01', X'02', 100), (2, 'b@s.whatsapp.net', 'p2', 'v2@s.whatsapp.net', X'01', X'02', 100)",
                 ] {
                     diesel::sql_query(sql)
                         .execute(conn)
@@ -666,6 +726,7 @@ mod tests {
             "app_favorites",
             "app_labels",
             "chat_label_associations",
+            "poll_votes",
         ] {
             let counts: (i64, i64) = store_a
                 .shared()

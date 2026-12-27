@@ -304,8 +304,9 @@ pub(super) fn store_channel_messages(
         }
 
         // Persist aggregate channel reaction totals (`sender_jid = "count:<N>"`)
-        // so reloaded/backfilled channel posts retain their reaction counts.
-        if !post.reactions.is_empty() {
+        // so reloaded/backfilled channel posts retain their reaction counts,
+        // and clear any stale rows when a refresh reports zero reactions.
+        {
             use schema::reactions::dsl as r;
             let existing: Vec<(String, String)> = r::reactions
                 .filter(
@@ -483,5 +484,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!followed_chat.channel_info.unwrap().following);
+    }
+
+    #[tokio::test]
+    async fn clearing_channel_post_reactions_deletes_stale_count_rows() {
+        let sqlite = SqliteStore::open(&format!(
+            "file:channels_rx_clear_test_{}?mode=memory&cache=shared",
+            std::process::id()
+        ))
+        .await
+        .unwrap();
+        sqlite
+            .database()
+            .provision_device(sqlite.device_id())
+            .await
+            .unwrap();
+        let store = ChatStore::new(&sqlite).await.unwrap();
+        let ch = "120363000000000009@newsletter";
+        let jid: wacore_binary::jid::Jid = ch.parse().unwrap();
+
+        let post_with_rx = StoredChannelPost {
+            message_id: "M1".into(),
+            server_id: 201,
+            timestamp_ms: 1_700_000_001_000,
+            is_from_me: false,
+            kind: "text".into(),
+            text: Some("hello".into()),
+            proto: None,
+            views_count: Some(5),
+            revoked: false,
+            edited_at_ms: None,
+            reactions: vec![("👍".into(), 3), ("🔥".into(), 1)],
+        };
+        store
+            .store_channel_messages(ch.into(), vec![post_with_rx.clone()])
+            .unwrap();
+        store.flush().await.unwrap();
+
+        let rx = store.reactions(&jid, "M1").await.unwrap();
+        assert_eq!(rx.len(), 2);
+
+        let cleared = StoredChannelPost {
+            reactions: vec![],
+            ..post_with_rx
+        };
+        store
+            .store_channel_messages(ch.into(), vec![cleared])
+            .unwrap();
+        store.flush().await.unwrap();
+
+        let rx_after = store.reactions(&jid, "M1").await.unwrap();
+        assert!(
+            rx_after.is_empty(),
+            "expected stale count:% rows to clear, got {rx_after:?}"
+        );
     }
 }

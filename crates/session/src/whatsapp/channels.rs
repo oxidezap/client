@@ -83,6 +83,7 @@ pub(super) fn channel_view_of(meta: NewsletterMetadata, following: bool) -> Chan
         invite_code: info.invite_code,
         following,
         category: info.category,
+        reaction_codes: None,
     }
 }
 
@@ -404,6 +405,9 @@ pub(super) async fn fetch_and_store_channel_messages(
             views_count: msg.views_count,
             starred: false,
             pinned_until_ms: None,
+            contacts: Vec::new(),
+            event: None,
+            scheduled: None,
         });
     }
 
@@ -675,5 +679,6 @@ fn parse_mex_channel(
         invite_code,
         following,
         category: Some(category.to_string()),
+        reaction_codes: None,
     })
 }

@@ -454,6 +454,31 @@ pub(super) fn apply_history_message(
                     cs,
                 )?;
             }
+            MessageOp::PollVote {
+                poll_msg_id,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms,
+            } => {
+                let vote_ts = if sender_ts_ms > 0 {
+                    sender_ts_ms
+                } else {
+                    ts_ms
+                };
+                super::pins::apply_poll_vote(
+                    conn,
+                    device_id,
+                    super::pins::PollVoteRowWrite {
+                        chat_jid: chat,
+                        poll_msg_id: &poll_msg_id,
+                        voter_jid: sender,
+                        enc_payload: &enc_payload,
+                        enc_iv: &enc_iv,
+                        sender_ts_ms: vote_ts,
+                    },
+                    cs,
+                )?;
+            }
             MessageOp::Edit {
                 target_id,
                 new_text,

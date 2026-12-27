@@ -20,6 +20,7 @@ use crate::types::{
     ArrivalCursor, AvatarDescriptor, ChatArchiveFilter, ChatCursor, ChatEntry,
     ChatNotificationMetadata, ContactEntry, LabelEntry, MediaRef, MessageCoverage, MessageCursor,
     MessageKind, MessageStatus, ReactionEntry, ReceiptEntry, SharedMediaFilter, StoredMessage,
+    StoredPollVote,
 };
 use oxidezap_core::{PinnedMessage, STATUS_BROADCAST_JID, StatusPostKey};
 
@@ -2873,6 +2874,49 @@ impl ChatStore {
     /// derivation its own `MsgSecretEntry::new` uses, so the two cannot
     /// drift. `None` when no row is there (pruned, or never captured), in
     /// which case the vote is refused rather than guessed.
+    /// Stored encrypted poll vote envelopes for a poll creation message across
+    /// all known PN/LID aliases of `chat`, ordered by `sender_ts_ms ASC`.
+    pub async fn poll_votes(&self, chat: &Jid, poll_msg_id: &str) -> Result<Vec<StoredPollVote>> {
+        use schema::poll_votes::dsl;
+        let device_id = self.device_id();
+        let chat_key = chat.to_non_ad_string();
+        let poll_msg_id = poll_msg_id.to_owned();
+        let rows: Vec<(String, Vec<u8>, Vec<u8>, i64)> = self
+            .db()
+            .read(move |conn| {
+                let keys =
+                    crate::lid::chat_key_candidates(conn, device_id, &chat_key).map_err(db_err)?;
+                dsl::poll_votes
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq_any(keys))
+                            .and(dsl::poll_msg_id.eq(&poll_msg_id)),
+                    )
+                    .select((
+                        dsl::voter_jid,
+                        dsl::enc_payload,
+                        dsl::enc_iv,
+                        dsl::sender_ts_ms,
+                    ))
+                    .order(dsl::sender_ts_ms.asc())
+                    .load(conn)
+                    .map_err(db_err)
+            })
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(voter, enc_payload, enc_iv, sender_ts_ms)| StoredPollVote {
+                    voter_jid: parse_jid(&voter),
+                    enc_payload,
+                    enc_iv,
+                    sender_ts_ms,
+                },
+            )
+            .collect())
+    }
+
     pub async fn poll_secret(
         &self,
         chat: &Jid,

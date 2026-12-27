@@ -165,6 +165,49 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Send a vCard contact message.
+    SendContact {
+        to: String,
+        name: String,
+        phone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org: Option<String>,
+    },
+    /// Create and send an E2E event message.
+    SendEvent {
+        to: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_time: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_time: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_link: Option<String>,
+        #[serde(default)]
+        extra_guests_allowed: bool,
+    },
+    /// RSVP to an existing event message.
+    RespondEvent {
+        chat_jid: String,
+        event_id: String,
+        response: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_guests: Option<i32>,
+    },
+    /// Schedule a text message for later delivery (Unix timestamp in seconds).
+    ScheduleMessage {
+        to: String,
+        text: String,
+        send_at: u64,
+    },
+    /// Cancel a previously scheduled message before its reveal.
+    UnscheduleMessage {
+        chat_jid: String,
+        message_id: String,
+        reveal_key_id: String,
+    },
     SendStatus {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -430,6 +473,8 @@ pub enum ClientRequest {
         name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaction_codes: Option<String>,
     },
     DeleteChannel {
         channel_jid: String,
@@ -451,6 +496,8 @@ pub enum ClientRequest {
         #[serde(default = "default_limit")]
         limit: usize,
     },
+    /// Inspect the live ongoing/incoming call state in the daemon.
+    GetCallStatus,
     HistoryCoverage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat_jid: Option<String>,
@@ -620,6 +667,7 @@ impl ClientRequest {
             | Self::DiscoverChannels { .. }
             | Self::GetChannelByInvite { .. }
             | Self::ListCalls { .. }
+            | Self::GetCallStatus
             | Self::HistoryCoverage { .. }
             | Self::GetMessageReceipts { .. }
             | Self::ListStatuses { .. }
@@ -654,6 +702,11 @@ impl ClientRequest {
             | Self::SendStickerReaction { .. }
             | Self::VotePoll { .. }
             | Self::SendLocation { .. }
+            | Self::SendContact { .. }
+            | Self::SendEvent { .. }
+            | Self::RespondEvent { .. }
+            | Self::ScheduleMessage { .. }
+            | Self::UnscheduleMessage { .. }
             | Self::SendStatus { .. }
             | Self::ReshareStatus { .. }
             | Self::DeleteStatus { .. }

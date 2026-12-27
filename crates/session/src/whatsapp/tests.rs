@@ -2168,6 +2168,9 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         views_count: None,
         starred: false,
         pinned_until_ms: None,
+        contacts: Vec::new(),
+        event: None,
+        scheduled: None,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
     chat.messages = vec![message("MSG-A"), message("MSG-B")];
@@ -2217,6 +2220,9 @@ fn watched_updates_come_back_watched() {
         views_count: None,
         starred: false,
         pinned_until_ms: None,
+        contacts: Vec::new(),
+        event: None,
+        scheduled: None,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());
     broadcast.messages = vec![
@@ -4156,6 +4162,7 @@ fn channel_view_into_chat_preserves_muted_and_metadata() {
         invite_code: Some("abc".into()),
         following: true,
         category: Some("Tech".into()),
+        reaction_codes: None,
     };
     let chat = super::channel_view_to_chat(view);
     assert_eq!(chat.jid, "120363000000000077@newsletter");
