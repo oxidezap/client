@@ -4,7 +4,11 @@
 //! shortcut shared across screens and universal elements so edits to the shape
 //! land uniformly across the interface.
 
-use gpui::{App, Div, ElementId, Hsla, ParentElement as _, Pixels, SharedString, Styled as _, div};
+use gpui::{
+    Anchor, AnyView, App, AppContext as _, Context, Div, ElementId, Hsla, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, anchored, div, point,
+    px,
+};
 use gpui_component::ActiveTheme as _;
 use gpui_component::Icon;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -123,4 +127,78 @@ pub fn icon_button(
         .tooltip(tooltip)
         .w(frame)
         .h(frame)
+}
+
+/// Cursor-anchored, viewport-aware tooltip view.
+///
+/// Positions itself right next to the live mouse cursor and automatically flips
+/// its anchor corner when near the right or bottom edge of the window so it
+/// never clips off-screen or hides the hovered element.
+pub struct SmartTooltip {
+    text: SharedString,
+    position: gpui::Point<Pixels>,
+    corner: Anchor,
+}
+
+impl Render for SmartTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let metrics = cx.product().metrics;
+        let theme = cx.theme();
+        anchored()
+            .position(self.position)
+            .anchor(self.corner)
+            .snap_to_window_with_margin(metrics.space_sm())
+            .child(
+                div()
+                    .px(metrics.space_md())
+                    .py(metrics.space_xs())
+                    .rounded(metrics.radius_md())
+                    .bg(theme.popover)
+                    .text_color(theme.popover_foreground)
+                    .border_1()
+                    .border_color(border_subtle(cx))
+                    .shadow_md()
+                    .text_size(metrics.text_small())
+                    .whitespace_nowrap()
+                    .child(self.text.clone()),
+            )
+    }
+}
+
+/// Construct a [`SmartTooltip`] positioned at the cursor with surrounding-aware
+/// edge flipping so it avoids hiding or bumping into adjacent elements.
+pub fn smart_tooltip(text: impl Into<SharedString>, window: &Window, cx: &mut App) -> AnyView {
+    let mouse = window.mouse_position();
+    let viewport = window.viewport_size();
+    let offset_x = px(14.0);
+    let offset_y = px(14.0);
+    let near_right = mouse.x > viewport.width - px(180.0);
+    let near_bottom = mouse.y > viewport.height - px(72.0);
+
+    let (corner, pos) = match (near_right, near_bottom) {
+        (false, false) => (
+            Anchor::TopLeft,
+            point(mouse.x + offset_x, mouse.y + offset_y),
+        ),
+        (true, false) => (
+            Anchor::TopRight,
+            point(mouse.x - offset_x, mouse.y + offset_y),
+        ),
+        (false, true) => (
+            Anchor::BottomLeft,
+            point(mouse.x + offset_x, mouse.y - offset_y),
+        ),
+        (true, true) => (
+            Anchor::BottomRight,
+            point(mouse.x - offset_x, mouse.y - offset_y),
+        ),
+    };
+
+    let text = text.into();
+    cx.new(move |_| SmartTooltip {
+        text,
+        position: pos,
+        corner,
+    })
+    .into()
 }

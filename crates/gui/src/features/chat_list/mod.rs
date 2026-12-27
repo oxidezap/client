@@ -12,6 +12,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputState};
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Icon, IconName, VirtualListScrollHandle};
 use gpui_component::{scroll::Scrollbar, v_virtual_list};
 
@@ -22,8 +23,8 @@ use crate::state::{
 };
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
-    ActionButton, AvatarNode, EmptyState, KeycapHint, PageHeader, Panel, ResponsiveLayout,
-    SpacingScale, SurfaceRole, parts,
+    ActionButton, AvatarNode, EmptyState, KeycapHint, PageHeader, Panel, ProductIcon,
+    ResponsiveLayout, SpacingScale, SurfaceRole, parts,
 };
 
 use filters::render_filters;
@@ -97,12 +98,29 @@ pub fn render_chat_list(
             .flex()
             .flex_col()
             .child(render_title_bar(props.destination, entity.clone(), metrics))
-            .children(
-                props
-                    .search_input
-                    .cloned()
-                    .map(|input| render_search(input, metrics, cx)),
-            )
+            .when(props.destination == Destination::Archived, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(metrics.space_xl())
+                        .py(metrics.space_md())
+                        .border_b_1()
+                        .border_color(parts::border_subtle(cx))
+                        .text_size(metrics.text_small())
+                        .text_color(parts::subtle(cx))
+                        .child(
+                            "These chats stay archived when new messages are received. To change this experience, go to Settings > Chats on your phone.",
+                        ),
+                )
+            })
+            .when(props.destination != Destination::Archived, |el| {
+                el.children(
+                    props
+                        .search_input
+                        .cloned()
+                        .map(|input| render_search(input, metrics, cx)),
+                )
+            })
             .when(props.destination == Destination::Chats, |el| {
                 el.child(render_filters(
                     props.filter,
@@ -119,12 +137,7 @@ pub fn render_chat_list(
                 layout,
                 metrics,
                 cx,
-            ))
-            .children(
-                props
-                    .account
-                    .map(|account| render_account(account, metrics, cx)),
-            ),
+            )),
     )
 }
 
@@ -133,6 +146,7 @@ fn render_title_bar(
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
 ) -> impl IntoElement + use<> {
+    let settings_entity = entity;
     PageHeader::new(destination.label(), metrics)
         .surface(SurfaceRole::Sidebar)
         .height(metrics.sidebar_header_height())
@@ -142,19 +156,29 @@ fn render_title_bar(
             ActionButton::new("new-chat")
                 .ghost()
                 .small(true)
-                .icon(IconName::Plus)
+                .icon(Icon::from(ProductIcon::CirclePlus))
                 .disabled(true)
                 .tooltip(crate::tr!(StartingANewConversationIsNotAvailableYet)),
         )
         .trailing(
-            ActionButton::new("open-settings")
-                .ghost()
-                .small(true)
-                .icon(IconName::Settings)
-                .tooltip(crate::tr!(Settings))
-                .on_click(move |_, window, cx| {
-                    entity.update(cx, |app, cx| app.open_settings(window, cx));
-                }),
+            parts::icon_button(
+                "chat-list-menu",
+                Icon::new(IconName::EllipsisVertical),
+                crate::tr!(More),
+                metrics.icon_button(),
+            )
+            .rounded_full()
+            .cursor_pointer()
+            .dropdown_menu(move |menu, _window, _cx| {
+                let settings_entity = settings_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(crate::tr!(Settings))
+                        .icon(IconName::Settings)
+                        .on_click(move |_, window, cx| {
+                            settings_entity.update(cx, |app, cx| app.open_settings(window, cx));
+                        }),
+                )
+            }),
         )
 }
 
@@ -340,6 +364,7 @@ fn render_empty(
         .child(empty.compact(true))
 }
 
+#[allow(dead_code)]
 fn render_account(account: AccountSummary, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
     div()
         .flex_shrink_0()

@@ -503,15 +503,30 @@ impl RenderOnce for AdaptiveSplit {
                 .children(stage_slot)
                 .children(self.rail.filter(|_| show_sidebar))
         } else {
+            let metrics = *self.layout.metrics();
             div()
                 .size_full()
                 .flex()
                 .flex_row()
                 .min_w(Pixels::ZERO)
                 .min_h(Pixels::ZERO)
+                .bg(crate::ui::SurfaceRole::Rail.bg(cx))
                 .children(self.rail)
-                .children(sidebar_slot)
-                .children(stage_slot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(Pixels::ZERO)
+                        .h_full()
+                        .flex()
+                        .flex_row()
+                        .rounded_tl(metrics.radius_xl())
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(crate::ui::parts::border_subtle(cx))
+                        .overflow_hidden()
+                        .children(sidebar_slot)
+                        .children(stage_slot),
+                )
         }
     }
 }

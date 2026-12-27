@@ -313,7 +313,7 @@ pub fn install(mut settings: ThemeSettings, cx: &mut App) {
 pub fn fit_to_viewport(viewport: Size<Pixels>, cx: &mut App) -> bool {
     let fit = metrics::viewport_fit(viewport);
     let current = cx.global::<ProductTheme>();
-    if (current.fit - fit).abs() < f32::EPSILON {
+    if (current.fit - fit).abs() < 0.025 {
         return false;
     }
     let (settings, loaded_at, system_is_dark) = (

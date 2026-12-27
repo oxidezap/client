@@ -49,6 +49,23 @@ impl Search {
         }
     }
 
+    pub fn update_list_placeholder(
+        &mut self,
+        destination: super::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let placeholder = match destination {
+            super::Destination::Channels => crate::tr!(SearchChannels),
+            _ => crate::tr!(SearchChats),
+        };
+        if let Some(input) = &self.list_input {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx)
+            });
+        }
+    }
+
     pub fn list_input(&self) -> Option<&Entity<InputState>> {
         self.list_input.as_ref()
     }

@@ -429,9 +429,6 @@ impl gpui::Render for InputAreaView {
             .justify_center()
             .py(metrics.space_sm())
             .px(metrics.space_xl())
-            .bg(cx.theme().sidebar)
-            .border_t_1()
-            .border_color(parts::border_subtle(cx))
             .children(self.editing.then(|| {
                 let entity = entity.clone();
                 div()
@@ -494,7 +491,7 @@ impl InputAreaView {
         let entity = cx.entity().clone();
         let record_entity = entity.clone();
         let attach_entity = entity.clone();
-        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let _is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let has_text = self
             .input
             .read(cx)
@@ -509,9 +506,17 @@ impl InputAreaView {
                     cx.stop_propagation();
                 }
             })
+            .w_full()
             .flex()
             .items_center()
-            .gap(metrics.space_md())
+            .gap(metrics.space_xs())
+            .rounded_full()
+            .bg(cx.theme().sidebar)
+            .shadow_md()
+            .border_1()
+            .border_color(parts::border_subtle(cx))
+            .px(metrics.space_sm())
+            .py(metrics.space_xxs())
             .child(
                 parts::icon_button(
                     "attach",
@@ -519,6 +524,7 @@ impl InputAreaView {
                     crate::tr!(AttachAPhotoAVideoOrADocument),
                     control,
                 )
+                .rounded_full()
                 .disabled(self.editing)
                 .cursor_pointer()
                 .debug_selector(|| "attach-trigger".into())
@@ -549,19 +555,12 @@ impl InputAreaView {
                     )
                 }),
             )
+            .child(self.render_picker(control, cx))
             .child(
                 div()
                     .flex_1()
                     .min_w(Pixels::ZERO)
-                    .rounded(metrics.radius_lg())
-                    .bg(cx.product().input())
-                    .border_1()
-                    .border_color(if is_focused {
-                        cx.theme().ring
-                    } else {
-                        parts::border_subtle(cx)
-                    })
-                    .px(metrics.space_sm())
+                    .px(metrics.space_xs())
                     .capture_action::<Paste>(
                         cx.listener(|view, _: &Paste, _window, cx| view.paste_image(cx)),
                     )
@@ -583,7 +582,6 @@ impl InputAreaView {
                             .w_full(),
                     ),
             )
-            .child(self.render_picker(control, cx))
             .child(if has_text || self.editing {
                 Button::new("send")
                     .primary()
@@ -609,6 +607,7 @@ impl InputAreaView {
                 Button::new("ptt")
                     .icon(ProductIcon::Mic)
                     .ghost()
+                    .rounded_full()
                     .disabled(!can_record || self.editing)
                     .tooltip(if can_record {
                         crate::tr!(HoldToRecordAVoiceMessage)

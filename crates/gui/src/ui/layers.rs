@@ -628,6 +628,8 @@ impl NavRailItem {
 pub struct NavRailLayer {
     layout: ResponsiveLayout,
     items: Vec<NavRailItem>,
+    secondary_items: Vec<NavRailItem>,
+    footer_children: Vec<AnyElement>,
     extra_children: Vec<AnyElement>,
 }
 
@@ -640,6 +642,8 @@ impl NavRailLayer {
         Self {
             layout,
             items: Vec::new(),
+            secondary_items: Vec::new(),
+            footer_children: Vec::new(),
             extra_children: Vec::new(),
         }
     }
@@ -651,6 +655,18 @@ impl NavRailLayer {
 
     pub fn items(mut self, items: impl IntoIterator<Item = NavRailItem>) -> Self {
         self.items.extend(items);
+        self
+    }
+
+    /// Items placed after a subtle divider (e.g. Archived when archived chats exist).
+    pub fn secondary_item(mut self, item: NavRailItem) -> Self {
+        self.secondary_items.push(item);
+        self
+    }
+
+    /// Elements anchored to the bottom of the vertical rail (e.g. Media, Profile).
+    pub fn footer(mut self, element: impl IntoElement) -> Self {
+        self.footer_children.push(element.into_any_element());
         self
     }
 
@@ -674,7 +690,11 @@ impl RenderOnce for NavRailLayer {
         } else {
             metrics.icon_button()
         };
-        let thickness = target + metrics.space_lg();
+        let thickness = if is_mobile {
+            target + metrics.space_lg()
+        } else {
+            target + metrics.space_xxl()
+        };
 
         let base = div()
             .tab_group()
@@ -697,8 +717,7 @@ impl RenderOnce for NavRailLayer {
                 .w(thickness)
                 .flex_col()
                 .justify_start()
-                .pt(metrics.space_lg())
-                .border_r_1()
+                .py(metrics.space_lg())
         };
 
         let items = self
@@ -706,7 +725,35 @@ impl RenderOnce for NavRailLayer {
             .into_iter()
             .map(|item| render_nav_item(item, target, metrics, cx));
 
-        base.children(items).children(self.extra_children)
+        let has_secondary = !self.secondary_items.is_empty();
+        let secondary = self
+            .secondary_items
+            .into_iter()
+            .map(|item| render_nav_item(item, target, metrics, cx));
+        let has_footer = !self.footer_children.is_empty();
+
+        base.children(items)
+            .when(has_secondary && !is_mobile, |el| {
+                el.child(
+                    div()
+                        .w(target * 0.72)
+                        .my(metrics.space_xs())
+                        .border_t_1()
+                        .border_color(parts::border_subtle(cx)),
+                )
+            })
+            .children(secondary)
+            .children(self.extra_children)
+            .when(!is_mobile && has_footer, |el| {
+                el.child(div().flex_1()).child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(metrics.space_sm())
+                        .children(self.footer_children),
+                )
+            })
     }
 }
 
@@ -725,12 +772,13 @@ fn render_nav_item(
     let label = item.label;
     let on_click = item.on_click;
 
+    let tooltip_label = label.clone();
     let button = Button::new(id)
         .ghost()
         .selected(is_current)
         .toggled(is_current)
         .accessibility_id(id)
-        .accessibility_label(label.clone())
+        .accessibility_label(label)
         .debug_selector(move || id.into())
         .relative()
         .size(target)
@@ -739,7 +787,6 @@ fn render_nav_item(
         .items_center()
         .justify_center()
         .rounded_full()
-        .tooltip(label)
         .when(is_current, |el| el.bg(parts::primary_soft(cx)))
         .when_some(on_click, |el, cb| {
             el.cursor_pointer()
@@ -752,9 +799,11 @@ fn render_nav_item(
         }));
 
     div()
+        .id(SharedString::from(format!("nav-wrap-{id}")))
         .relative()
         .size(target)
         .flex_shrink_0()
+        .tooltip(move |window, cx| parts::smart_tooltip(tooltip_label.clone(), window, cx))
         .child(button)
         .when(badge > 0, |el| {
             let badge_id = SharedString::from(format!("nav-badge-{id}"));
@@ -839,7 +888,7 @@ mod tests {
         for dest in Destination::ALL {
             rail = rail.item(NavRailItem::new(dest.id(), dest.label(), IconName::Inbox));
         }
-        assert_eq!(rail.item_count(), 4);
+        assert_eq!(rail.item_count(), 5);
     }
 
     #[gpui::test]

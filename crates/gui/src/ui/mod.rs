@@ -16,6 +16,8 @@ pub mod rich_text;
 pub mod rich_text_selection;
 pub mod status_ticks;
 pub mod sticker;
+#[cfg(not(target_family = "wasm"))]
+pub mod window_chrome;
 
 #[allow(unused_imports)]
 pub use datetime_picker::{DateTimeState, DateTimeUpdate, month_grid_days, render_datetime_picker};

@@ -67,6 +67,7 @@ mod imp {
         "zbus",
         "tracing",
         "gpui",
+        "gpui_windows",
         "cosmic_text",
         "wgpu_core",
         "wgpu_hal",

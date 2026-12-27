@@ -93,9 +93,14 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
 
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            #[cfg(not(target_family = "wasm"))]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            #[cfg(not(target_family = "wasm"))]
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(SharedString::from("WhatsApp")),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(12.0), px(10.0))),
             }),
             // GPUI caps a window that is not focused at 30 frames a second.
             // A video is watched while typing elsewhere, and a phone records

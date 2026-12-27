@@ -1104,6 +1104,13 @@ impl SessionHandle {
     /// a socket that has broken takes the whole session with it — there is no
     /// per-action recovery for the caller to perform.
     fn tell(&self, request: ClientRequest) {
+        let summary = format!("{request:?}");
+        let summary = if summary.len() > 240 {
+            &summary[..240]
+        } else {
+            &summary
+        };
+        log::debug!("ipc tell -> {summary}");
         if let Err(e) = self.send(request) {
             error!("could not reach the daemon: {e}");
         }
@@ -1112,6 +1119,13 @@ impl SessionHandle {
     /// Send a request and remember what its answer means.
     fn ask(&self, request: ClientRequest, waiting: Awaiting) -> RequestId {
         let id = self.reserve(waiting);
+        let summary = format!("{request:?}");
+        let summary = if summary.len() > 240 {
+            &summary[..240]
+        } else {
+            &summary
+        };
+        log::debug!("ipc ask #{id} -> {summary}");
         deliver(&self.conn, id, request, Delivery::Ordinary);
         id
     }

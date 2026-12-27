@@ -270,7 +270,13 @@ impl Render for WhatsAppApp {
         let conversation_strip = !self.showing_settings(cx)
             && self.destination().has_conversations()
             && self.responsive_layout(window, cx).show_chat_area()
-            && self.selected_destination_jid().is_some();
+            && self.selected_destination_jid().is_some()
+            && self.forward_pick().is_none()
+            && self
+                .selected_destination_jid()
+                .as_deref()
+                .and_then(|jid| self.selection_in(jid))
+                .is_none();
         let offline_banner =
             self.offline_recovery()
                 .filter(|_| !conversation_strip)
@@ -278,40 +284,78 @@ impl Render for WhatsAppApp {
                     render_offline_strip(entity.clone(), recovery, cx.product().metrics, cx)
                 });
 
-        root.child(
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(Pixels::ZERO)
-                        .child(body.cached(gpui::StyleRefinement::default().size_full())),
-                )
-                .children(offline_banner),
-        )
-        .children(paste_preview)
-        .children(message_delete)
-        .children(call_overlay)
-        .child(self.notices().clone())
-        .child(
-            gpui::canvas(
-                move |_, window, cx| {
-                    entity.update(cx, |app, _| {
-                        app.note_root_surfaces(call_card, paste_preview_open, message_delete_open);
-                    });
-                    let entity = entity.downgrade();
-                    window.defer(cx, move |window, cx| {
-                        let _ = entity.update(cx, |app, cx| {
-                            app.sync_overlay_focus(window, cx);
-                        });
-                    });
-                },
-                |_, (), _, _| {},
+        #[cfg(not(target_family = "wasm"))]
+        let titlebar = {
+            let network = crate::ui::window_chrome::TitleBarNetwork {
+                connected,
+                logged_in: connected,
+                reconnecting: matches!(self.app_state(), AppState::Connecting | AppState::Syncing),
+                error: matches!(self.app_state(), AppState::Error(_)),
+            };
+            crate::ui::window_chrome::window_title_bar(window, &network, cx)
+        };
+
+        let content = root
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .when_some(
+                        {
+                            #[cfg(not(target_family = "wasm"))]
+                            {
+                                Some(titlebar)
+                            }
+                            #[cfg(target_family = "wasm")]
+                            {
+                                Option::<gpui::AnyElement>::None
+                            }
+                        },
+                        |el, bar| el.child(bar),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(Pixels::ZERO)
+                            .child(body.cached(gpui::StyleRefinement::default().size_full())),
+                    )
+                    .children(offline_banner),
             )
-            .absolute(),
-        )
+            .children(paste_preview)
+            .children(message_delete)
+            .children(call_overlay)
+            .child(self.notices().clone())
+            .child(
+                gpui::canvas(
+                    move |_, window, cx| {
+                        entity.update(cx, |app, _| {
+                            app.note_root_surfaces(
+                                call_card,
+                                paste_preview_open,
+                                message_delete_open,
+                            );
+                        });
+                        let entity = entity.downgrade();
+                        window.defer(cx, move |window, cx| {
+                            let _ = entity.update(cx, |app, cx| {
+                                app.sync_overlay_focus(window, cx);
+                            });
+                        });
+                    },
+                    |_, (), _, _| {},
+                )
+                .absolute(),
+            );
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::ui::window_chrome::window_frame(window, cx, content)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            content.into_any_element()
+        }
     }
 }
 

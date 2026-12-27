@@ -37,34 +37,53 @@ pub struct StatusMediaDraft {
 pub enum Destination {
     #[default]
     Chats,
+    Calls,
     Status,
     Channels,
     Communities,
+    Archived,
+    Media,
 }
 
 impl Destination {
-    pub const ALL: [Self; 4] = [Self::Chats, Self::Status, Self::Channels, Self::Communities];
+    /// The primary top-section destinations shown in the navigation rail.
+    pub const ALL: [Self; 5] = [
+        Self::Chats,
+        Self::Calls,
+        Self::Status,
+        Self::Channels,
+        Self::Communities,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Chats => crate::tr!(Chats),
+            Self::Calls => "Calls",
             Self::Status => crate::tr!(Status),
             Self::Channels => crate::tr!(Channels),
             Self::Communities => crate::tr!(Communities),
+            Self::Archived => "Archived",
+            Self::Media => "Media",
         }
     }
 
     pub fn order(self) -> usize {
         match self {
             Self::Chats => 0,
-            Self::Status => 1,
-            Self::Channels => 2,
-            Self::Communities => 3,
+            Self::Calls => 1,
+            Self::Status => 2,
+            Self::Channels => 3,
+            Self::Communities => 4,
+            Self::Archived => 5,
+            Self::Media => 6,
         }
     }
 
     pub fn has_conversations(self) -> bool {
-        self != Self::Status
+        matches!(
+            self,
+            Self::Chats | Self::Channels | Self::Communities | Self::Archived
+        )
     }
 
     pub fn matches(self, chat: &oxidezap_core::Chat) -> bool {
@@ -85,16 +104,20 @@ impl Destination {
             Self::Chats => {
                 !channel && !matches!(chat.group_hierarchy, Some(GroupHierarchy::Community))
             }
-            Self::Status => false,
+            Self::Archived => !channel && chat.archived,
+            Self::Calls | Self::Status | Self::Media => false,
         }
     }
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Chats => "nav-chats",
+            Self::Calls => "nav-calls",
             Self::Status => "nav-status",
             Self::Channels => "nav-channels",
             Self::Communities => "nav-communities",
+            Self::Archived => "nav-archived",
+            Self::Media => "nav-media",
         }
     }
 }
@@ -185,6 +208,70 @@ impl WhatsAppApp {
         self.destination
     }
 
+    pub fn is_channel_info_open(&self) -> bool {
+        self.channel_info_open
+    }
+
+    pub fn open_channel_info(&mut self, cx: &mut Context<Self>) {
+        self.channel_info_open = true;
+        cx.notify();
+    }
+
+    pub fn close_channel_info(&mut self, cx: &mut Context<Self>) {
+        self.channel_info_open = false;
+        cx.notify();
+    }
+
+    pub fn close_selected_chat(&mut self, cx: &mut Context<Self>) {
+        self.channel_info_open = false;
+        self.selected_chat = None;
+        cx.notify();
+    }
+
+    pub fn unfollow_channel(&mut self, jid: String, cx: &mut Context<Self>) {
+        self.channel_info_open = false;
+        self.chats.retain(|c| c.jid != jid);
+        if self.selected_chat.as_deref() == Some(jid.as_str()) {
+            self.selected_chat = None;
+        }
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
+    pub fn toggle_chat_archive(&mut self, jid: String, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            let chat = std::sync::Arc::make_mut(chat);
+            chat.archived = !chat.archived;
+        }
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
+    pub fn toggle_chat_unread(&mut self, jid: String, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            let chat = std::sync::Arc::make_mut(chat);
+            if chat.unread_count > 0 {
+                chat.unread_count = 0;
+            } else {
+                chat.unread_count = 1;
+            }
+        }
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
+    pub fn toggle_channel_mute(&mut self, jid: String, muted: bool, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            std::sync::Arc::make_mut(chat).muted_until = if muted {
+                Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+            } else {
+                None
+            };
+        }
+        self.invalidate_chat_cache();
+        cx.notify();
+    }
+
     pub fn set_destination(
         &mut self,
         destination: Destination,
@@ -210,11 +297,20 @@ impl WhatsAppApp {
             .entry(destination.id())
             .or_insert(None);
         self.destination = destination;
+        self.channel_info_open = false;
+        self.new_community_open = false;
         if destination == Destination::Status {
             self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
         }
-        self.search
-            .update(cx, |search, cx| search.clear_list_query(window, cx));
+        if destination == Destination::Archived {
+            self.set_chat_filter(super::ChatFilter::Archived, cx);
+        } else if destination == Destination::Chats {
+            self.set_chat_filter(super::ChatFilter::All, cx);
+        }
+        self.search.update(cx, |search, cx| {
+            search.clear_list_query(window, cx);
+            search.update_list_placeholder(destination, window, cx);
+        });
         self.chat_list_scroll
             .scroll_to_item(0, gpui::ScrollStrategy::Top);
         self.invalidate_chat_cache();

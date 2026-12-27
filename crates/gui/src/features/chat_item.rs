@@ -9,13 +9,13 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{AnyElement, App, Entity, IntoElement, Pixels, SharedString, div};
 use gpui_component::ActiveTheme as _;
+use gpui_component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_component::{Icon, IconName};
 
 use crate::state::{ChatOpen, ChatRow, Preview, PreviewGlyph, Unread, WhatsAppApp};
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
-    AvatarNode, BadgePill, ListRow, ProductIcon, RadiusRole, ResponsiveLayout, SurfaceRole, parts,
-    status_ticks,
+    AvatarNode, ListRow, ProductIcon, RadiusRole, ResponsiveLayout, parts, status_ticks,
 };
 use crate::utils::format_list_time;
 
@@ -60,11 +60,60 @@ pub fn render_chat_item_with_reveal(
 
     let mut avatar = AvatarNode::new(row.jid.clone(), &row.name, layout.avatar_size())
         .group(row.is_group)
-        .image(avatar_source)
+        .image(avatar_source.clone())
         .on(ground);
     if let Some(key) = &row.avatar_key {
         avatar = avatar.reveal_key(SharedString::from(format!("chat-av-{key}")), avatar_settled);
     }
+
+    let is_subgroup = matches!(
+        row.group_hierarchy,
+        Some(oxidezap_core::GroupHierarchy::Subgroup { .. })
+    );
+    let leading_avatar = if is_subgroup {
+        let total = layout.avatar_size();
+        let parent_sz = total * 0.72;
+        let sub_sz = total * 0.68;
+        div()
+            .relative()
+            .size(total)
+            .flex_shrink_0()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size(parent_sz)
+                    .rounded(metrics.radius_md())
+                    .bg(parts::primary_soft(cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(ProductIcon::Users)
+                            .size(metrics.icon_small() * 0.9)
+                            .text_color(cx.theme().primary),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .rounded_full()
+                    .border_2()
+                    .border_color(ground)
+                    .child(
+                        AvatarNode::new(row.jid.clone(), &row.name, sub_sz)
+                            .group(true)
+                            .image(avatar_source)
+                            .on(ground),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        avatar.into_any_element()
+    };
 
     let leading = if row.community_toggle_visible {
         let hover = cx.theme().list_hover;
@@ -98,38 +147,96 @@ pub fn render_chat_item_with_reveal(
                         toggle_entity.update(cx, |this, cx| this.toggle_community(&toggle_jid, cx));
                     }),
             )
-            .child(avatar)
+            .child(leading_avatar)
             .into_any_element()
     } else {
-        avatar.into_any_element()
+        leading_avatar
     };
 
-    ListRow::new(SharedString::from(format!("chat-{jid}")), metrics)
-        .debug_selector("chat-row")
-        .height(layout.chat_item_height())
-        .selected(is_selected)
-        .selection_bar(true)
-        .radius(RadiusRole::Lg)
-        .indent(if row.tree_depth > 0 {
-            metrics.space_xl()
-        } else {
-            Pixels::ZERO
+    let ctx_jid = row.jid.clone();
+    let ctx_unread = has_unread;
+    let ctx_entity = entity.clone();
+
+    div()
+        .id(SharedString::from(format!("chat-ctx-{jid}")))
+        .w_full()
+        .context_menu(move |menu, _window, cx| {
+            let (ctx_archived, ctx_muted) = ctx_entity
+                .read(cx)
+                .chat_named(&ctx_jid)
+                .map_or((false, false), |c| (c.archived, c.muted_until.is_some()));
+            let arch_entity = ctx_entity.clone();
+            let arch_jid = ctx_jid.clone();
+            let mute_entity = ctx_entity.clone();
+            let mute_jid = ctx_jid.clone();
+            let unread_entity = ctx_entity.clone();
+            let unread_jid = ctx_jid.clone();
+
+            menu.item(
+                PopupMenuItem::new(if ctx_archived {
+                    "Unarchive chat"
+                } else {
+                    "Archive chat"
+                })
+                .icon(IconName::Inbox)
+                .on_click(move |_, _window, cx| {
+                    arch_entity.update(cx, |app, cx| app.toggle_chat_archive(arch_jid.clone(), cx));
+                }),
+            )
+            .item(
+                PopupMenuItem::new(if ctx_muted {
+                    "Unmute notifications"
+                } else {
+                    "Mute notifications"
+                })
+                .icon(IconName::Bell)
+                .on_click(move |_, _window, cx| {
+                    mute_entity.update(cx, |app, cx| {
+                        app.toggle_channel_mute(mute_jid.clone(), !ctx_muted, cx);
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(if ctx_unread {
+                    "Mark as read"
+                } else {
+                    "Mark as unread"
+                })
+                .icon(Icon::from(ProductIcon::MessageSquare))
+                .on_click(move |_, _window, cx| {
+                    unread_entity
+                        .update(cx, |app, cx| app.toggle_chat_unread(unread_jid.clone(), cx));
+                }),
+            )
         })
-        .leading(leading)
-        .body(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(metrics.space_xs())
-                .child(render_name_row(&row, name, has_unread, metrics, cx))
-                .child(render_preview_row(&row, has_unread, metrics, cx)),
+        .child(
+            ListRow::new(SharedString::from(format!("chat-{jid}")), metrics)
+                .debug_selector("chat-row")
+                .height(layout.chat_item_height())
+                .selected(is_selected)
+                .selection_bar(true)
+                .radius(RadiusRole::Lg)
+                .indent(if row.tree_depth > 0 {
+                    metrics.space_xl()
+                } else {
+                    Pixels::ZERO
+                })
+                .leading(leading)
+                .body(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.space_xs())
+                        .child(render_name_row(&row, name, has_unread, metrics, cx))
+                        .child(render_preview_row(&row, has_unread, metrics, cx)),
+                )
+                .on_click(move |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.select_chat(jid.clone(), ChatOpen::ToCompose, window, cx)
+                    });
+                }),
         )
-        .on_click(move |_, window, cx| {
-            entity.update(cx, |this, cx| {
-                this.select_chat(jid.clone(), ChatOpen::ToCompose, window, cx)
-            });
-        })
 }
 
 fn render_name_row(
@@ -165,12 +272,7 @@ fn render_name_row(
                         .text_color(cx.theme().primary)
                         .child(format!("#{ordinal}"))
                 }))
-                .child(name)
-                .children(row.hierarchy_label.map(|label| {
-                    BadgePill::new(label, metrics)
-                        .tone(SurfaceRole::Secondary)
-                        .mono(true)
-                })),
+                .child(name),
         )
         .children(
             row.muted_until
@@ -183,14 +285,6 @@ fn render_name_row(
                         .child(crate::tr!(Muted))
                 }),
         )
-        .children(row.pinned.then(|| {
-            div()
-                .flex_shrink_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(metrics.text_meta())
-                .text_color(parts::subtle(cx))
-                .child(crate::tr!(Pinned))
-        }))
         .children(row.timestamp.map(|timestamp| {
             div()
                 .flex_shrink_0()
@@ -216,12 +310,14 @@ fn render_preview_row(
         .items_center()
         .gap(metrics.space_sm())
         .min_w(Pixels::ZERO)
-        .children(row.kind.label().map(|label| {
-            BadgePill::new(label, metrics)
-                .tone(SurfaceRole::Secondary)
-                .mono(true)
-        }))
         .child(render_preview(&row.preview, row.is_group, metrics, cx))
+        .when(row.pinned, |el| {
+            el.child(
+                Icon::new(ProductIcon::Pin)
+                    .size(metrics.icon_small() * 0.9)
+                    .text_color(parts::subtle(cx)),
+            )
+        })
         .children(render_unread(
             &row.jid,
             &row.unread,

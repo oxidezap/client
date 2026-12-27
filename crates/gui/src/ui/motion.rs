@@ -13,7 +13,7 @@ use gpui::{
     div,
 };
 use gpui_component::ActiveTheme as _;
-use indexmap::IndexSet;
+use indexmap::IndexMap;
 use wacore::time::Instant;
 
 use crate::theme::Metrics;
@@ -264,7 +264,7 @@ impl<K: PartialEq> TransitionTracker<K> {
 /// across virtual-list scrolling and row remounts.
 #[derive(Debug, Default)]
 pub struct MediaRevealTracker {
-    revealed: IndexSet<String>,
+    revealed: IndexMap<String, Instant>,
 }
 
 impl MediaRevealTracker {
@@ -273,20 +273,27 @@ impl MediaRevealTracker {
     }
 
     pub fn is_revealed(&self, key: &str) -> bool {
-        self.revealed.contains(key)
+        self.revealed.contains_key(key)
     }
 
-    /// Marks `key` as revealed. Returns `true` if `key` was *not* previously
-    /// settled (caller should animate reveal), or `false` if already settled.
+    /// Marks `key` as revealing on its first presentation and keeps returning
+    /// `true` (caller should keep the fade wrapper mounted) until
+    /// `MEDIA_FADE_MS` has elapsed; returns `false` once settled so future
+    /// virtual-list remounts skip the fade without cutting the first fade short.
     pub fn mark_revealed(&mut self, key: impl Into<String>) -> bool {
+        self.mark_revealed_at(key, Instant::now())
+    }
+
+    pub fn mark_revealed_at(&mut self, key: impl Into<String>, now: Instant) -> bool {
         let key = key.into();
-        if self.revealed.contains(&key) {
-            return false;
+        if let Some(&started) = self.revealed.get(&key) {
+            return now.saturating_duration_since(started) < Duration::from_millis(MEDIA_FADE_MS);
         }
         if self.revealed.len() >= MAX_REVEALED_MEDIA_KEYS {
             self.revealed.shift_remove_index(0);
         }
-        self.revealed.insert(key)
+        self.revealed.insert(key, now);
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -617,18 +624,24 @@ mod tests {
         let mut tracker = MediaRevealTracker::new();
         assert!(tracker.is_empty());
 
+        let t0 = Instant::now();
         // First presentation returns true (needs reveal animation).
-        assert!(tracker.mark_revealed("img-1"));
+        assert!(tracker.mark_revealed_at("img-1", t0));
         assert!(tracker.is_revealed("img-1"));
         assert_eq!(tracker.len(), 1);
 
-        // Subsequent checks (e.g., virtual-list remounts) return false (already settled).
-        assert!(!tracker.mark_revealed("img-1"));
-        assert!(!tracker.mark_revealed("img-1"));
+        // Mid-animation repaints keep the fade wrapper mounted until MEDIA_FADE_MS elapses.
+        assert!(tracker.mark_revealed_at("img-1", t0 + Duration::from_millis(MEDIA_FADE_MS / 2)));
+
+        // Once MEDIA_FADE_MS has elapsed, subsequent checks (e.g., virtual-list remounts)
+        // return false (already settled).
+        let after = t0 + Duration::from_millis(MEDIA_FADE_MS);
+        assert!(!tracker.mark_revealed_at("img-1", after));
+        assert!(!tracker.mark_revealed_at("img-1", after));
 
         // Bounded capacity evicts oldest key FIFO.
         for i in 0..MAX_REVEALED_MEDIA_KEYS {
-            assert!(tracker.mark_revealed(format!("fill-{i}")));
+            assert!(tracker.mark_revealed_at(format!("fill-{i}"), after));
         }
         assert_eq!(tracker.len(), MAX_REVEALED_MEDIA_KEYS);
         assert!(!tracker.is_revealed("img-1"));
@@ -642,8 +655,8 @@ mod tests {
             crate::theme::init(cx);
 
             assert!(!media_reveal_settled("avatar-key-1", cx));
-            assert!(media_reveal_settled("avatar-key-1", cx));
-            assert!(media_reveal_settled("avatar-key-1", cx));
+            // Immediately after first paint, the fade is still in progress.
+            assert!(!media_reveal_settled("avatar-key-1", cx));
 
             cx.set_global(GlobalMediaReveal::default());
             assert!(!media_reveal_settled("avatar-key-1", cx));

@@ -6,15 +6,18 @@
 //! [`crate::theme::Metrics`].
 
 pub mod call_overlay;
+pub mod channel_info;
 pub mod chat_header;
 pub mod chat_item;
 pub mod chat_list;
+pub mod communities;
 pub mod composer;
 pub mod composer_picker;
 pub mod conversation_search;
 pub mod emoji_picker;
 pub mod error;
 pub mod logged_out;
+pub mod media_gallery;
 pub mod message_bubble;
 pub mod overlays;
 pub mod pairing;

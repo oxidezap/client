@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Entity, IntoElement, ParentElement as _, Pixels, SharedString, Styled as _, div,
-    prelude::FluentBuilder as _,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -120,8 +120,21 @@ pub fn render_chat_header(
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
     let name: SharedString = display_name(&chat.name, is_own_number).into();
-    let sub = subtitle(chat, typing, availability, members);
-    let presence = if chat.is_group {
+    let is_channel = chat.jid.ends_with("@newsletter");
+    let channel_verified = chat.channel_info.as_ref().is_some_and(|i| i.verified);
+    let sub = if is_channel {
+        let followers = chat
+            .channel_info
+            .as_ref()
+            .map_or(0, |info| info.subscriber_count);
+        Some((
+            crate::features::channel_info::format_followers_compact(followers),
+            false,
+        ))
+    } else {
+        subtitle(chat, typing, availability, members)
+    };
+    let presence = if chat.is_group || is_channel {
         None
     } else {
         match availability {
@@ -137,6 +150,7 @@ pub fn render_chat_header(
         .and_then(crate::session::get_avatar_image);
 
     let back_entity = entity.clone();
+    let info_entity = entity.clone();
     let leading = div()
         .flex()
         .items_center()
@@ -165,26 +179,45 @@ pub fn render_chat_header(
         );
 
     let title_col = parts::detail_stack()
+        .id("chat-header-title")
         .gap(metrics.space_xxs())
+        .when(is_channel, |el| {
+            el.cursor_pointer().on_click(move |_, _window, cx| {
+                info_entity.update(cx, |app, cx| app.open_channel_info(cx));
+            })
+        })
         .child(
-            parts::one_line()
-                .text_size(if sub.is_none() {
-                    metrics.text_title()
-                } else {
-                    metrics.text_strong()
-                })
-                .line_height(if sub.is_none() {
-                    metrics.line_height_title()
-                } else {
-                    metrics.line_height_heading()
-                })
-                .font_weight(if sub.is_none() {
-                    gpui::FontWeight::BOLD
-                } else {
-                    gpui::FontWeight::SEMIBOLD
-                })
-                .text_color(cx.theme().foreground)
-                .child(name),
+            div()
+                .flex()
+                .items_center()
+                .gap(metrics.space_xs())
+                .child(
+                    parts::one_line()
+                        .text_size(if sub.is_none() {
+                            metrics.text_title()
+                        } else {
+                            metrics.text_strong()
+                        })
+                        .line_height(if sub.is_none() {
+                            metrics.line_height_title()
+                        } else {
+                            metrics.line_height_heading()
+                        })
+                        .font_weight(if sub.is_none() {
+                            gpui::FontWeight::BOLD
+                        } else {
+                            gpui::FontWeight::SEMIBOLD
+                        })
+                        .text_color(cx.theme().foreground)
+                        .child(name),
+                )
+                .when(channel_verified, |el| {
+                    el.child(
+                        Icon::new(IconName::CircleCheck)
+                            .size(metrics.icon_small())
+                            .text_color(cx.theme().primary),
+                    )
+                }),
         )
         .when_some(sub, |el, (text, is_typing)| {
             el.child(
@@ -242,9 +275,13 @@ fn render_actions(
     metrics: Metrics,
 ) -> impl IntoElement + use<> {
     let callable = is_callable_user(&chat.jid) && can_send;
+    let is_channel = chat.jid.ends_with("@newsletter");
+    let channel_muted = chat.muted_until.is_some();
+    let mute_jid = chat.jid.clone();
     let call_jid = chat.jid.clone();
     let video_jid = chat.jid.clone();
     let overflow_jid = chat.jid.clone();
+    let mute_entity = entity.clone();
     let call_entity = entity.clone();
     let video_entity = entity.clone();
     let overflow_entity = entity.clone();
@@ -264,7 +301,34 @@ fn render_actions(
                 .overflow_hidden()
                 .children(plugin_actions),
         )
-        .when(layout.show_call_buttons(), |el| {
+        .when(is_channel, |el| {
+            let icon = if channel_muted {
+                Icon::new(ProductIcon::BellOff)
+            } else {
+                Icon::new(IconName::Bell)
+            };
+            let tooltip = if channel_muted {
+                crate::tr!(UnmuteChannel)
+            } else {
+                crate::tr!(MuteChannel)
+            };
+            el.child(
+                parts::icon_button(
+                    "channel-mute-toggle",
+                    icon,
+                    tooltip,
+                    layout.icon_button_size(),
+                )
+                .rounded_full()
+                .cursor_pointer()
+                .on_click(move |_, _window, cx| {
+                    mute_entity.update(cx, |app, cx| {
+                        app.toggle_channel_mute(mute_jid.clone(), !channel_muted, cx);
+                    });
+                }),
+            )
+        })
+        .when(!is_channel && layout.show_call_buttons(), |el| {
             el.child(
                 parts::icon_button(
                     "search-in-chat",
@@ -309,6 +373,7 @@ fn render_actions(
         })
         .child(render_overflow_menu(
             callable,
+            is_channel,
             overflow_jid,
             overflow_entity,
             layout,
@@ -317,11 +382,15 @@ fn render_actions(
 
 fn render_overflow_menu(
     callable: bool,
+    is_channel: bool,
     jid: String,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
 ) -> impl IntoElement + use<> {
+    let info_entity = entity.clone();
     let search_entity = entity.clone();
+    let close_entity = entity.clone();
+    let unfollow_entity = entity.clone();
     let video_entity = entity.clone();
     let call_entity = entity;
 
@@ -334,11 +403,51 @@ fn render_overflow_menu(
     .rounded_full()
     .cursor_pointer()
     .dropdown_menu(move |menu, _window, _cx| {
+        let info_entity = info_entity.clone();
         let search_entity = search_entity.clone();
+        let close_entity = close_entity.clone();
+        let unfollow_entity = unfollow_entity.clone();
         let call_entity = call_entity.clone();
         let video_entity = video_entity.clone();
+        let unfollow_jid = jid.clone();
         let video_jid = jid.clone();
         let jid = jid.clone();
+
+        if is_channel {
+            return menu
+                .item(
+                    PopupMenuItem::new("Channel info")
+                        .icon(IconName::Info)
+                        .on_click(move |_, _window, cx| {
+                            info_entity.update(cx, |app, cx| app.open_channel_info(cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(crate::tr!(Search))
+                        .icon(IconName::Search)
+                        .on_click(move |_, window, cx| {
+                            search_entity
+                                .update(cx, |app, cx| app.toggle_conversation_search(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Close channel")
+                        .icon(IconName::Close)
+                        .on_click(move |_, _window, cx| {
+                            close_entity.update(cx, |app, cx| app.close_selected_chat(cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Unfollow")
+                        .icon(Icon::from(ProductIcon::Trash))
+                        .on_click(move |_, _window, cx| {
+                            unfollow_entity.update(cx, |app, cx| {
+                                app.unfollow_channel(unfollow_jid.clone(), cx);
+                            });
+                        }),
+                );
+        }
 
         let mut menu = menu.item(
             PopupMenuItem::new(crate::tr!(SearchInConversation))

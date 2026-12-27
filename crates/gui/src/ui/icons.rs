@@ -47,11 +47,14 @@ pub enum ProductIcon {
     /// The status ring: a circle drawn as segments, one per update.
     CircleDashed,
     Channels,
+    CirclePlus,
+    Pin,
+    BellOff,
 }
 
 impl ProductIcon {
     /// Every icon, so tests can verify every asset resolves.
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 35] = [
         Self::Phone,
         Self::PhoneOff,
         Self::Video,
@@ -84,6 +87,9 @@ impl ProductIcon {
         Self::MinimizeCard,
         Self::CircleDashed,
         Self::Channels,
+        Self::CirclePlus,
+        Self::Pin,
+        Self::BellOff,
     ];
 
     /// Path inside the embedded asset bundle.
@@ -121,6 +127,9 @@ impl ProductIcon {
             Self::MinimizeCard => "icons/minimize-card.svg",
             Self::CircleDashed => "icons/circle-dashed.svg",
             Self::Channels => "icons/channels.svg",
+            Self::CirclePlus => "icons/circle-plus.svg",
+            Self::Pin => "icons/pin.svg",
+            Self::BellOff => "icons/bell-off.svg",
         }
     }
 }

@@ -189,6 +189,7 @@ pub fn render_connected_view(
         let is_loading_update = image.is_none()
             && frame.is_none()
             && (app.is_downloading(&message.id)
+                || app.shown_status_awaits_cache()
                 || app
                     .video_player_state(&message.id)
                     .is_some_and(|state| state.is_loading()));
@@ -224,6 +225,23 @@ pub fn render_connected_view(
     let unread_chats = app.unread_chat_count();
     let unread_channels = app.unread_destination_count(Destination::Channels);
     let unread_communities = app.unread_destination_count(Destination::Communities);
+    let has_archived = app.has_archived_chats();
+    let unread_archived = if has_archived {
+        app.unread_destination_count(Destination::Archived)
+    } else {
+        0
+    };
+    let account_name = list_props
+        .account
+        .as_ref()
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| "Profile".to_string());
+    let self_avatar_source = app
+        .all_chats()
+        .iter()
+        .find(|c| app.is_own_number(&c.jid))
+        .and_then(|c| c.avatar_cache_key.as_deref())
+        .and_then(crate::session::get_avatar_image);
     let offline_recovery = app.offline_recovery();
     let is_offline = offline_recovery.is_some();
     let is_own_number = open_chat
@@ -258,18 +276,24 @@ pub fn render_connected_view(
     let (panel_seq, panel_dir) = app.panel_transition();
     let (chat_seq, _chat_dir) = app.chat_transition();
 
-    let rail = NavRailLayer::new(layout).items(Destination::ALL.into_iter().map(|dest| {
+    let mut rail = NavRailLayer::new(layout).items(Destination::ALL.into_iter().map(|dest| {
         let badge = match dest {
             Destination::Chats => unread_chats,
+            Destination::Calls => 0,
             Destination::Status => unseen_status,
             Destination::Channels => unread_channels,
             Destination::Communities => unread_communities,
+            Destination::Archived => unread_archived,
+            Destination::Media => 0,
         };
         let icon = match dest {
             Destination::Chats => Icon::new(ProductIcon::MessageSquare),
+            Destination::Calls => Icon::new(ProductIcon::Phone),
             Destination::Status => Icon::new(ProductIcon::CircleDashed),
             Destination::Channels => Icon::new(ProductIcon::Channels),
             Destination::Communities => Icon::new(ProductIcon::Users),
+            Destination::Archived => Icon::new(IconName::Inbox),
+            Destination::Media => Icon::new(ProductIcon::Image),
         };
         let entity = entity.clone();
         NavRailItem::new(dest.id(), dest.label(), icon)
@@ -280,17 +304,131 @@ pub fn render_connected_view(
             })
     }));
 
-    let sidebar_el = match status_list {
-        Some(props) => render_status_list(props, entity.clone(), layout, cx).into_any_element(),
-        None => render_chat_list(
-            list_props,
-            &chat_list_scroll,
-            &chat_list_focus,
+    if has_archived {
+        let entity = entity.clone();
+        rail = rail.secondary_item(
+            NavRailItem::new(
+                Destination::Archived.id(),
+                Destination::Archived.label(),
+                Icon::new(IconName::Inbox),
+            )
+            .selected(destination == Destination::Archived)
+            .badge(unread_archived)
+            .on_click(move |window, cx| {
+                entity.update(cx, |app, cx| {
+                    app.set_destination(Destination::Archived, window, cx)
+                });
+            }),
+        );
+    }
+
+    // Bottom section of the left nav: Media (photo handler) + Profile avatar.
+    let media_entity = entity.clone();
+    let media_selected = destination == Destination::Media;
+    let profile_entity = entity.clone();
+    let rail = rail
+        .footer(
+            div()
+                .id("nav-media-wrap")
+                .tooltip(|window, cx| {
+                    crate::ui::parts::smart_tooltip(Destination::Media.label(), window, cx)
+                })
+                .child({
+                    use gpui_component::button::{Button, ButtonVariants as _};
+                    Button::new("nav-media")
+                        .icon(ProductIcon::Image)
+                        .ghost()
+                        .w(metrics.icon_button())
+                        .h(metrics.icon_button())
+                        .rounded_full()
+                        .cursor_pointer()
+                        .when(media_selected, |el| {
+                            el.bg(crate::ui::parts::primary_soft(cx))
+                        })
+                        .on_click(move |_, window, cx| {
+                            media_entity.update(cx, |app, cx| {
+                                app.set_destination(Destination::Media, window, cx)
+                            });
+                        })
+                }),
+        )
+        .footer(
+            div()
+                .id("nav-profile")
+                .cursor_pointer()
+                .rounded_full()
+                .tooltip(move |window, cx| crate::ui::parts::smart_tooltip("Profile", window, cx))
+                .on_click(move |_, window, cx| {
+                    profile_entity.update(cx, |app, cx| app.open_settings(window, cx));
+                })
+                .child(
+                    crate::ui::AvatarNode::new(
+                        "self-profile",
+                        &account_name,
+                        metrics.icon_button() * 0.85,
+                    )
+                    .image(self_avatar_source)
+                    .on(SurfaceRole::Rail.bg(cx)),
+                ),
+        );
+
+    let sidebar_el = if destination == Destination::Media {
+        crate::features::media_gallery::render_media_sidebar(app, layout, cx).into_any_element()
+    } else if destination == Destination::Communities {
+        crate::features::communities::render_communities_sidebar(
+            app,
+            selected_jid.as_deref(),
             entity.clone(),
             layout,
             cx,
         )
-        .into_any_element(),
+        .into_any_element()
+    } else if destination == Destination::Calls {
+        let mut panel = crate::ui::Panel::new(metrics).surface(SurfaceRole::Sidebar);
+        if !layout.is_mobile() {
+            panel = panel.width(layout.sidebar_width()).border_right(true);
+        }
+        panel
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        crate::ui::PageHeader::new("Calls", metrics)
+                            .surface(SurfaceRole::Sidebar)
+                            .height(metrics.sidebar_header_height())
+                            .padding_x(SpacingScale::Xl)
+                            .bordered(true),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p(metrics.space_xl())
+                            .child(
+                                EmptyState::new("No recent calls")
+                                    .icon(ProductIcon::Phone)
+                                    .description("Start a voice or video call from any chat."),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        match status_list {
+            Some(props) => render_status_list(props, entity.clone(), layout, cx).into_any_element(),
+            None => render_chat_list(
+                list_props,
+                &chat_list_scroll,
+                &chat_list_focus,
+                entity.clone(),
+                layout,
+                cx,
+            )
+            .into_any_element(),
+        }
     };
 
     let forward_pick = app
@@ -302,12 +440,49 @@ pub fn render_connected_view(
 
     let stage_el = if let Some(forward_pick) = forward_pick {
         forward_pick
+    } else if destination == Destination::Media {
+        crate::features::media_gallery::render_media_stage(app, entity.clone(), layout, cx)
+            .into_any_element()
+    } else if destination == Destination::Calls {
+        CenteredStage::new(metrics)
+            .id("calls-empty-stage")
+            .surface(SurfaceRole::Background)
+            .padding(SpacingScale::Xxxl)
+            .gap(SpacingScale::Xl)
+            .child(
+                EmptyState::new("Calls")
+                    .icon(ProductIcon::Phone)
+                    .description("Voice and video calls with your contacts will appear here."),
+            )
+            .into_any_element()
     } else if destination == Destination::Status {
         if app.status_post().is_some() {
             render_status_post(app, entity.clone(), metrics, cx).into_any_element()
         } else {
             render_status_view(status_view, entity.clone(), layout, cx).into_any_element()
         }
+    } else if app.is_channel_info_open()
+        && let Some(chat) = selected_chat
+        && chat.jid.ends_with("@newsletter")
+    {
+        crate::features::channel_info::render_channel_info(chat, entity.clone(), layout, cx)
+            .into_any_element()
+    } else if destination == Destination::Communities && selected_chat.is_none() {
+        crate::features::communities::render_communities_empty_stage(metrics, cx).into_any_element()
+    } else if destination == Destination::Channels && selected_chat.is_none() {
+        CenteredStage::new(metrics)
+            .id("discover-channels-empty")
+            .surface(SurfaceRole::Background)
+            .padding(SpacingScale::Xxxl)
+            .gap(SpacingScale::Xl)
+            .child(
+                EmptyState::new("Discover channels")
+                    .icon(ProductIcon::Channels)
+                    .description(
+                        "Entertainment, sports, news, lifestyle, people and more. Follow the channels that interest you",
+                    ),
+            )
+            .into_any_element()
     } else {
         render_chat_area(
             ChatAreaProps {
@@ -619,27 +794,60 @@ fn render_chat_area(
                 .children(banner.map(|(name, elapsed)| {
                     render_return_banner(name, elapsed, entity.clone(), metrics, cx)
                 }))
-                .children(message_cache.map(|cache| {
-                    render_message_list(
-                        cache,
-                        message_list,
-                        entity.clone(),
-                        SharedString::from(chat.jid.clone()),
-                        is_group,
-                        is_own_number,
-                        layout,
-                        cx,
-                    )
-                }))
-                .map(|el| {
-                    if let Some(bar) = selection_bar {
-                        el.child(bar)
-                    } else if let Some(recovery) = offline_recovery {
-                        el.child(render_offline_strip(entity.clone(), recovery, metrics, cx))
-                    } else {
-                        el.children(plugin_composer).children(input_area)
-                    }
-                })
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(Pixels::ZERO)
+                        .flex()
+                        .flex_col()
+                        .children(message_cache.map(|cache| {
+                            render_message_list(
+                                cache,
+                                message_list,
+                                entity.clone(),
+                                SharedString::from(chat.jid.clone()),
+                                is_group,
+                                is_own_number,
+                                layout,
+                                cx,
+                            )
+                        }))
+                        .map(|el| {
+                            let is_read_only_channel = chat.jid.ends_with("@newsletter")
+                                && !matches!(
+                                    chat.channel_info.as_ref().map(|info| info.role),
+                                    Some(
+                                        oxidezap_core::ChannelRole::Owner
+                                            | oxidezap_core::ChannelRole::Admin
+                                    )
+                                );
+                            if let Some(bar) = selection_bar {
+                                el.child(bar)
+                            } else if let Some(recovery) = offline_recovery {
+                                el.child(render_offline_strip(
+                                    entity.clone(),
+                                    recovery,
+                                    metrics,
+                                    cx,
+                                ))
+                            } else if is_read_only_channel {
+                                el
+                            } else {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .flex_col()
+                                        .children(plugin_composer)
+                                        .children(input_area),
+                                )
+                            }
+                        }),
+                )
                 .on_drop({
                     let entity = entity.clone();
                     move |paths: &gpui::ExternalPaths, _window, cx| {

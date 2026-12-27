@@ -1955,6 +1955,8 @@ mod tests {
             calls: CallState::default(),
             account: None,
             plugins: Vec::new(),
+            favorites: Vec::new(),
+            labels: Vec::new(),
         }
     }
 
@@ -1979,7 +1981,13 @@ mod tests {
             manually_unread: false,
             pinned_at_ms: None,
             muted_until_ms: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
             group_hierarchy: None,
+            channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 id: Some("3EB0".into()),
                 text: "olá".into(),

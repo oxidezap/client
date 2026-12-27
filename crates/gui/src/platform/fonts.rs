@@ -72,7 +72,7 @@ pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
 }
 
 /// Primary UI family bundled on both desktop and web.
-pub const FONT_UI: &str = "Akatab";
+pub const FONT_UI: &str = "Google Sans";
 
 /// Monospace family bundled on both desktop and web for timestamps,
 /// counters, keycaps, code, and diagnostics.
@@ -91,20 +91,12 @@ const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 /// assets loaded by `on_demand`, never bytes embedded in the production WASM.
 const BUNDLED: &[(&str, &[u8])] = &[
     (
-        "Akatab-Regular",
-        include_bytes!("../../assets/fonts/akatab/Akatab-Regular.ttf"),
+        "GoogleSans",
+        include_bytes!("../../assets/fonts/google-sans/GoogleSans.ttf"),
     ),
     (
-        "Akatab-Medium",
-        include_bytes!("../../assets/fonts/akatab/Akatab-Medium.ttf"),
-    ),
-    (
-        "Akatab-SemiBold",
-        include_bytes!("../../assets/fonts/akatab/Akatab-SemiBold.ttf"),
-    ),
-    (
-        "Akatab-Bold",
-        include_bytes!("../../assets/fonts/akatab/Akatab-Bold.ttf"),
+        "GoogleSans-Italic",
+        include_bytes!("../../assets/fonts/google-sans/GoogleSans-Italic.ttf"),
     ),
     (
         "IBMPlexSans-Regular",
@@ -693,8 +685,10 @@ mod tests {
             text_system
                 .add_fonts(vec![Cow::Borrowed(*bytes)])
                 .unwrap_or_else(|e| panic!("{name} did not load: {e}"));
-            let family = if name.starts_with("Akatab") {
+            let family = if name.starts_with("GoogleSans") {
                 FONT_UI
+            } else if name.starts_with("Akatab") {
+                "Akatab"
             } else if name.starts_with("Lilex") {
                 FONT_MONO
             } else {
@@ -719,8 +713,16 @@ mod tests {
         ));
         backend.set_missing_glyph_sink(Some(sink.clone()));
         let system = gpui::TextSystem::new(backend);
+        // Load only non-GoogleSans bundled faces so Persian glyphs are initially
+        // missing and we exercise the on-demand download refresh path.
         system
-            .add_fonts(BUNDLED.iter().map(|(_, b)| Cow::Borrowed(*b)).collect())
+            .add_fonts(
+                BUNDLED
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with("GoogleSans"))
+                    .map(|(_, b)| Cow::Borrowed(*b))
+                    .collect(),
+            )
             .unwrap();
         let window = gpui::WindowTextSystem::new(Arc::new(system));
         let text = "سلام فارسی";

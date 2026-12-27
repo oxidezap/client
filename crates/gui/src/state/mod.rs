@@ -732,6 +732,8 @@ pub struct WhatsAppApp {
     plugins: Entity<plugins_ctl::Plugins>,
     settings: Entity<settings::Settings>,
     destination: Destination,
+    channel_info_open: bool,
+    new_community_open: bool,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -1330,6 +1332,8 @@ impl WhatsAppApp {
             plugins: cx.new(|_| plugins_ctl::Plugins::new()),
             settings: cx.new(|_| settings::Settings::new()),
             destination: Destination::default(),
+            channel_info_open: false,
+            new_community_open: false,
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -1402,11 +1406,69 @@ impl WhatsAppApp {
 
     fn has_something_to_show(&self) -> bool {
         match self.destination {
-            Destination::Chats | Destination::Channels | Destination::Communities => {
-                self.selected_destination_jid().is_some()
-            }
+            Destination::Chats
+            | Destination::Channels
+            | Destination::Communities
+            | Destination::Archived => self.selected_destination_jid().is_some(),
             Destination::Status => self.status_pane.is_open() || self.status_post.is_some(),
+            Destination::Calls | Destination::Media => true,
         }
+    }
+
+    pub fn all_chats(&self) -> &[Arc<Chat>] {
+        &self.chats
+    }
+
+    pub fn is_community_expanded(&self, parent_jid: &str) -> bool {
+        !self.collapsed_communities.contains(parent_jid)
+    }
+
+    pub fn is_new_community_open(&self) -> bool {
+        self.new_community_open
+    }
+
+    pub fn open_new_community(&mut self, cx: &mut Context<Self>) {
+        self.new_community_open = true;
+        cx.notify();
+    }
+
+    pub fn close_new_community(&mut self, cx: &mut Context<Self>) {
+        self.new_community_open = false;
+        cx.notify();
+    }
+
+    pub fn has_archived_chats(&self) -> bool {
+        self.chats
+            .iter()
+            .any(|chat| chat.archived && !chat.is_status && !chat.jid.ends_with("@newsletter"))
+    }
+
+    pub fn loaded_media_count(&self, kind: oxidezap_core::MediaType) -> usize {
+        self.chats
+            .iter()
+            .flat_map(|chat| chat.messages.iter())
+            .filter(|msg| msg.media.as_ref().is_some_and(|m| m.media_type == kind))
+            .count()
+    }
+
+    pub fn loaded_photo_tiles(&self) -> Vec<(String, String, String, Option<String>)> {
+        let mut tiles = Vec::new();
+        for chat in &self.chats {
+            for msg in chat.messages.iter().rev() {
+                if msg
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| m.media_type == oxidezap_core::MediaType::Image)
+                {
+                    let caption = (!msg.content.trim().is_empty()).then(|| msg.content.clone());
+                    tiles.push((chat.jid.clone(), chat.name.clone(), msg.id.clone(), caption));
+                    if tiles.len() >= 120 {
+                        return tiles;
+                    }
+                }
+            }
+        }
+        tiles
     }
 
     pub fn navigate_back(&mut self, cx: &mut Context<Self>) {
@@ -3432,14 +3494,23 @@ mod tests {
         });
 
         app.update(cx, |app, cx| {
-            // First presentation returns false (not yet settled); remounts return true.
+            // First presentation and immediate repaints stay revealing (not yet
+            // settled) until MEDIA_FADE_MS elapses so images don't jump mid-fade.
             assert!(!app.media_reveal_settled("av-1"));
-            assert!(app.media_reveal_settled("av-1"));
-            assert!(app.media_reveal_settled("av-1"));
+            assert!(!app.media_reveal_settled("av-1"));
 
-            // Resetting tracker clears settled state.
+            // Resetting tracker clears reveal state, and advancing past MEDIA_FADE_MS settles it.
             *app.media_reveal_tracker().borrow_mut() = MediaRevealTracker::new();
-            assert!(!app.media_reveal_settled("av-1"));
+            let t0 = wacore::time::Instant::now();
+            assert!(
+                app.media_reveal_tracker()
+                    .borrow_mut()
+                    .mark_revealed_at("av-1", t0)
+            );
+            assert!(!app.media_reveal_tracker().borrow_mut().mark_revealed_at(
+                "av-1",
+                t0 + std::time::Duration::from_millis(crate::ui::motion::MEDIA_FADE_MS),
+            ));
 
             // Transition trackers advance only on state key changes.
             assert_eq!(app.destination_transition(), (1, 1));

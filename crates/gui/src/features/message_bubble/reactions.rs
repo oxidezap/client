@@ -24,10 +24,10 @@ pub fn render_reactions(
 ) -> impl IntoElement + use<> {
     let mut sorted: Vec<_> = reactions.into_iter().collect();
     sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    let total_count: usize = sorted.iter().map(|(_, s)| s.len()).sum();
 
     div()
         .flex()
-        .gap(metrics.space_xs())
         .mt(-metrics.reaction_overlap())
         .px(metrics.space_md())
         .map(|el| {
@@ -37,31 +37,31 @@ pub fn render_reactions(
                 el.justify_start()
             }
         })
-        .children(sorted.into_iter().map(|(emoji, senders)| {
-            let count = senders.len();
-            let emoji: SharedString = emoji.into();
-
+        .child(
             div()
                 .flex()
                 .items_center()
-                .gap(metrics.space_xxs())
+                .gap(metrics.space_xs())
                 .px(metrics.space_sm())
+                .py(metrics.space_xxs())
                 .rounded_full()
                 .bg(cx.theme().popover)
                 .border_1()
                 .border_color(parts::border_subtle(cx))
-                .py(metrics.space_xxs())
-                .child(crate::emoji::Artwork::new(emoji, metrics.text_body()))
-                .when(count > 1, |el| {
+                .shadow_sm()
+                .children(sorted.into_iter().take(4).map(|(emoji, _)| {
+                    crate::emoji::Artwork::new(SharedString::from(emoji), metrics.text_body())
+                }))
+                .when(total_count > 1, |el| {
                     el.child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
                             .text_size(metrics.text_micro())
                             .text_color(cx.theme().muted_foreground)
-                            .child(count.to_string()),
+                            .child(total_count.to_string()),
                     )
-                })
-        }))
+                }),
+        )
 }
 
 pub fn render_reaction_picker(

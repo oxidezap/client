@@ -98,6 +98,29 @@ pub fn render_message_list(
                 entity.update(cx, |app, cx| app.note_visible_media(jid, visible, cx))
             });
         })
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .opacity(0.22)
+                .flex()
+                .flex_col()
+                .children((0..2).map(|_| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .children((0..2).map(|_| {
+                            gpui::svg()
+                                .path("icons/chat-doodle-wallpaper.svg")
+                                .w(gpui::px(720.0))
+                                .h(gpui::px(960.0))
+                                .flex_shrink_0()
+                                .text_color(parts::faint(cx))
+                        }))
+                })),
+        )
         .child(div().absolute().size_0().child(RetainedSelectionKeepalive))
         .child(
             list(state.clone(), move |ix, _window, cx| {
@@ -108,6 +131,7 @@ pub fn render_message_list(
                         .map(|message| message.id.clone()),
                     _ => None,
                 };
+                let is_channel_feed = chat_jid.ends_with("@newsletter");
                 div()
                     .w_full()
                     .px(gutter)
@@ -119,24 +143,32 @@ pub fn render_message_list(
                             }
                         })
                     })
-                    .child(render_row(
-                        &items,
-                        &messages,
-                        &ids,
-                        &text,
-                        ix,
-                        &entity,
-                        &chat_jid,
-                        is_group,
-                        is_own_number,
-                        layout,
-                        metrics,
-                        cx,
-                    ))
+                    .child(
+                        div()
+                            .w_full()
+                            .when(is_channel_feed, |el| {
+                                el.max_w(metrics.icon_button() * 17.5).mx_auto()
+                            })
+                            .child(render_row(
+                                &items,
+                                &messages,
+                                &ids,
+                                &text,
+                                ix,
+                                &entity,
+                                &chat_jid,
+                                is_group,
+                                is_own_number,
+                                layout,
+                                metrics,
+                                cx,
+                            )),
+                    )
                     .into_any_element()
             })
             .size_full()
-            .py(layout.conversation_gap()),
+            .pt(layout.conversation_gap())
+            .pb(metrics.icon_button() * 2.4),
         )
         .child(div().absolute().inset_0().child(Scrollbar::vertical(state)))
         .into_any_element()

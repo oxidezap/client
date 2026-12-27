@@ -40,6 +40,7 @@ impl ChatKind {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> Option<&'static str> {
         match self {
             Self::Direct => None,
@@ -237,6 +238,30 @@ fn preview_for(
             _ => Preview::Empty,
         };
     };
+
+    if let Some((emoji, senders)) = last
+        .reactions
+        .iter()
+        .find(|(emoji, senders)| !emoji.is_empty() && !senders.is_empty())
+    {
+        let who = if is_own_number || senders.iter().any(|s| s == "me" || s == &chat.jid) {
+            "You"
+        } else {
+            "Someone"
+        };
+        let snippet = body_for(last);
+        let text = if snippet.is_empty() {
+            format!("{who} reacted {emoji}")
+        } else {
+            format!("{who} reacted {emoji} to: \"{snippet}\"")
+        };
+        return Preview::Message {
+            prefix: None,
+            glyph: None,
+            text,
+            status: None,
+        };
+    }
 
     Preview::Message {
         prefix: prefix_for(chat, last),

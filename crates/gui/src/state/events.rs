@@ -426,6 +426,48 @@ impl WhatsAppApp {
                     error
                 );
             }
+            UiEvent::ChatPinnedMessages { chat_jid, pins } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    std::sync::Arc::make_mut(chat).pinned_messages = pins;
+                    cx.notify();
+                }
+            }
+            UiEvent::MessageStarred {
+                chat_jid,
+                message_id,
+                starred,
+            } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid)
+                    && let Some(msg) = std::sync::Arc::make_mut(chat)
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == message_id)
+                {
+                    msg.starred = starred;
+                    cx.notify();
+                }
+            }
+            UiEvent::FavoritesUpdated { jids } => {
+                for chat in &mut self.chats {
+                    let fav = jids.iter().any(|j| j == &chat.jid);
+                    if chat.is_favorite != fav {
+                        std::sync::Arc::make_mut(chat).is_favorite = fav;
+                    }
+                }
+                cx.notify();
+            }
+            UiEvent::LabelsUpdated { .. } => {
+                cx.notify();
+            }
+            UiEvent::ChatLabelsChanged {
+                chat_jid,
+                label_ids,
+            } => {
+                if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
+                    std::sync::Arc::make_mut(chat).label_ids = label_ids;
+                    cx.notify();
+                }
+            }
         }
     }
 }
