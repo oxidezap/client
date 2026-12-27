@@ -508,6 +508,12 @@ pub(crate) fn extract_text(base: &wa::Message) -> Option<String> {
             Some(wa::message::call_log_message::CallOutcome::FAILED) => {
                 format!("Failed {kind_word}")
             }
+            Some(wa::message::call_log_message::CallOutcome::ONGOING) => {
+                format!(
+                    "{} · In call",
+                    if is_video { "Video call" } else { "Voice call" }
+                )
+            }
             Some(wa::message::call_log_message::CallOutcome::CONNECTED) => {
                 let dur = call.duration_secs.unwrap_or(0);
                 if dur > 0 {

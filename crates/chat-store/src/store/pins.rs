@@ -750,4 +750,80 @@ mod tests {
             assert_eq!(counts, (0, 1), "unexpected cascade counts in {table}");
         }
     }
+
+    #[tokio::test]
+    async fn call_log_sync_upserts_ongoing_and_updates_to_connected() {
+        let sqlite = SqliteStore::open(&format!(
+            "file:call_log_sync_test_{}?mode=memory&cache=shared",
+            std::process::id()
+        ))
+        .await
+        .unwrap();
+        sqlite
+            .database()
+            .provision_device(sqlite.device_id())
+            .await
+            .unwrap();
+        let store = ChatStore::new(&sqlite).await.unwrap();
+        let handler = store.handler();
+        let group: wacore_binary::jid::Jid = "120363000000000088@g.us".parse().unwrap();
+        let creator: wacore_binary::jid::Jid = "10000000001@s.whatsapp.net".parse().unwrap();
+
+        let make_record = |result: wa::call_log_record::CallResult, dur: Option<i64>| {
+            let mut rec = wa::CallLogRecord::default();
+            rec.group_jid = Some(group.to_string());
+            rec.call_id = Some("CALL-1".into());
+            rec.call_result = Some(result);
+            rec.is_video = Some(false);
+            rec.start_time = Some(1_798_362_360);
+            rec.duration = dur;
+            Box::new(rec)
+        };
+
+        let ts = wacore::Timestamp::from_millis(1_798_362_360_000).unwrap();
+        handler.handle_event(Arc::new(Event::CallLogSync(
+            wacore::types::events::CallLogSync::builder()
+                .call_creator_jid(creator.clone())
+                .call_id("CALL-1".to_string())
+                .from_me(false)
+                .timestamp(ts)
+                .record(make_record(wa::call_log_record::CallResult::ONGOING, None))
+                .from_full_sync(false)
+                .build(),
+        )));
+        store.flush().await.unwrap();
+
+        let chat = store.chat(&group).await.unwrap().expect("group chat");
+        assert_eq!(
+            chat.last_message_kind.as_ref().map(|k| k.as_str()),
+            Some("call")
+        );
+        assert_eq!(
+            chat.last_message_preview.as_deref(),
+            Some("Group call · In call")
+        );
+
+        handler.handle_event(Arc::new(Event::CallLogSync(
+            wacore::types::events::CallLogSync::builder()
+                .call_creator_jid(creator)
+                .call_id("CALL-1".to_string())
+                .from_me(false)
+                .timestamp(ts)
+                .record(make_record(
+                    wa::call_log_record::CallResult::CONNECTED,
+                    Some(42),
+                ))
+                .from_full_sync(false)
+                .build(),
+        )));
+        store.flush().await.unwrap();
+
+        let chat_after = store.chat(&group).await.unwrap().expect("group chat");
+        assert_eq!(
+            chat_after.last_message_preview.as_deref(),
+            Some("Group call (42s)")
+        );
+        let msgs = store.messages(&group, None, 10).await.unwrap();
+        assert_eq!(msgs.len(), 1);
+    }
 }

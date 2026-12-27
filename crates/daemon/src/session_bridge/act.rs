@@ -2565,6 +2565,26 @@ impl Bridge {
                     DaemonResponse::Ack
                 });
             }
+            WireRequest::GetChannelAdminInfo { channel_jid } => {
+                let ch = channel_jid.clone();
+                let task = client.get_channel_admin_info(channel_jid);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    move |(admin_count, admin_profiles_enabled, admins, pending_invites)| {
+                        DaemonResponse::ChannelAdminInfo {
+                            channel_jid: ch,
+                            admin_count,
+                            admin_profiles_enabled,
+                            admins,
+                            pending_invites,
+                        }
+                    },
+                );
+            }
             WireRequest::SetChannelMute { channel_jid, muted } => {
                 let task = client.set_channel_mute(channel_jid, muted);
                 run_wire(answer_to.clone(), id, reply, permit, task, |()| {

@@ -2549,6 +2549,49 @@ fn execute_command(
                 });
                 Ok(())
             }
+            Some(args::ChannelsSubcommand::Admins(a)) => {
+                let resp =
+                    client.request(ClientRequest::GetChannelAdminInfo { channel_jid: a.jid })?;
+                if let DaemonResponse::ChannelAdminInfo {
+                    channel_jid,
+                    admin_count,
+                    admin_profiles_enabled,
+                    admins,
+                    pending_invites,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({
+                            "channel_jid": channel_jid,
+                            "admin_count": admin_count,
+                            "admin_profiles_enabled": admin_profiles_enabled,
+                            "admins": admins,
+                            "pending_invites": pending_invites,
+                        }),
+                        |_| {
+                            println!("Channel:     {channel_jid}");
+                            println!(
+                                "Admin count: {}",
+                                admin_count.map_or_else(|| "unknown".into(), |c| c.to_string())
+                            );
+                            if !admins.is_empty() {
+                                println!("Admins:");
+                                for adm in &admins {
+                                    println!("  - {adm}");
+                                }
+                            }
+                            if !pending_invites.is_empty() {
+                                println!("Pending invites:");
+                                for p in &pending_invites {
+                                    println!("  - {p}");
+                                }
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
             Some(args::ChannelsSubcommand::Mute(m)) => {
                 client.request(ClientRequest::SetChannelMute {
                     channel_jid: m.jid,

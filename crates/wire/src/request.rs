@@ -509,6 +509,10 @@ pub enum ClientRequest {
         channel_jid: String,
         user_jid: String,
     },
+    /// Inspect a channel's admin count, current owners/admins, and pending invites.
+    GetChannelAdminInfo {
+        channel_jid: String,
+    },
     SetChannelMute {
         channel_jid: String,
         muted: bool,
@@ -694,6 +698,7 @@ impl ClientRequest {
             | Self::GetPoll { .. }
             | Self::ListChannels
             | Self::GetChannelInfo { .. }
+            | Self::GetChannelAdminInfo { .. }
             | Self::DiscoverChannels { .. }
             | Self::GetChannelByInvite { .. }
             | Self::ListCalls { .. }

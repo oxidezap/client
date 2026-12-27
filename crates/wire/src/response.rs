@@ -143,6 +143,13 @@ pub enum DaemonResponse {
         message_id: String,
         invite_expiration: Option<i64>,
     },
+    ChannelAdminInfo {
+        channel_jid: String,
+        admin_count: Option<u32>,
+        admin_profiles_enabled: Option<bool>,
+        admins: Vec<String>,
+        pending_invites: Vec<String>,
+    },
     HistoryCoverage {
         chat_jid: String,
         oldest_ts: Option<i64>,

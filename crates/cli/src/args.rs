@@ -1094,6 +1094,8 @@ pub enum ChannelsSubcommand {
     InviteAdmin(ChannelInviteAdminArgs),
     /// Revoke a pending channel admin invite for a user
     RevokeAdminInvite(ChannelRevokeAdminInviteArgs),
+    /// Show a channel's admin count, owners/admins, and pending invites
+    Admins(ChannelShowArgs),
     /// Mute notifications for a channel
     Mute(ChannelShowArgs),
     /// Unmute notifications for a channel

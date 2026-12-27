@@ -3468,6 +3468,94 @@ impl WhatsAppClient {
         })
     }
 
+    /// Fetch a channel's admin info, current owner/admin followers, and pending invites.
+    #[allow(clippy::type_complexity)]
+    pub fn get_channel_admin_info(
+        &self,
+        channel_jid: String,
+    ) -> Task<Result<(Option<u32>, Option<bool>, Vec<String>, Vec<String>), String>> {
+        use whatsapp_rust::features::{MexRequest, NewsletterRole};
+        use whatsapp_rust::wacore::iq::mex::MexDoc;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let info = live
+                .client
+                .newsletter()
+                .get_admin_info(&channel)
+                .await
+                .ok();
+            let followers = live
+                .client
+                .newsletter()
+                .get_followers(&channel, 50)
+                .await
+                .unwrap_or_default();
+            let admins: Vec<String> = followers
+                .into_iter()
+                .filter(|f| {
+                    matches!(
+                        f.role,
+                        Some(NewsletterRole::Owner) | Some(NewsletterRole::Admin)
+                    )
+                })
+                .map(|f| {
+                    let role = match f.role {
+                        Some(NewsletterRole::Owner) => "owner",
+                        _ => "admin",
+                    };
+                    let label = f
+                        .display_name
+                        .or(f.username)
+                        .or_else(|| f.phone_jid.map(|j| j.to_string()))
+                        .unwrap_or_else(|| f.jid.to_string());
+                    format!("{label} ({}, {role})", f.jid)
+                })
+                .collect();
+            let doc = MexDoc {
+                name: whatsapp_rust::wacore::iq::mex_operations::fetch_newsletter_pending_invites::NAME,
+                id: whatsapp_rust::wacore::iq::mex_operations::fetch_newsletter_pending_invites::DOC_ID,
+            };
+            let req = MexRequest::new_raw(
+                doc,
+                &[],
+                serde_json::json!({ "newsletter_id": channel.to_string() }),
+            );
+            let mut pending_invites = Vec::new();
+            if let Ok(resp) = live.client.mex().execute(req).await
+                && let Some(arr) = resp
+                    .data
+                    .as_ref()
+                    .and_then(|d| {
+                        d.pointer("/xwa2_newsletter_admin_invites/pending_admin_invites")
+                    })
+                    .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(id) = item
+                        .pointer("/user/id")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        pending_invites.push(id.to_string());
+                    }
+                }
+            }
+            Ok((
+                info.as_ref().and_then(|i| i.admin_count),
+                info.as_ref().and_then(|i| i.admin_profiles_enabled),
+                admins,
+                pending_invites,
+            ))
+        })
+    }
+
     /// Mute or unmute updates (`MUTE_ADMIN_ACTIVITY`) for a channel.
     /// Clear all messages in a chat while keeping the chat row in the list.
     pub fn clear_chat(&self, chat_jid: String, delete_starred: bool) -> Task<Result<(), String>> {

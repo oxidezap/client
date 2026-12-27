@@ -668,6 +668,172 @@ pub(super) fn apply_event(
             }
             Ok(())
         }
+        Event::CallLogSync(sync) => {
+            let ts_ms = sync
+                .record
+                .start_time
+                .and_then(|s| u64::try_from(s).ok())
+                .map(crate::types::wire_secs_to_ms)
+                .unwrap_or_else(|| sync.timestamp.as_millis());
+            apply_call_log_record(
+                conn,
+                device_id,
+                &sync.call_id,
+                Some(&sync.call_creator_jid),
+                sync.from_me,
+                ts_ms,
+                &sync.record,
+                cs,
+            )
+        }
+        Event::CallLogHistory(hist) => {
+            let call_id = match hist.record.call_id.as_deref() {
+                Some(id) if !id.is_empty() => id,
+                _ => return Ok(()),
+            };
+            let Some(ts_ms) = hist.timestamp.map(|t| t.as_millis()).or_else(|| {
+                hist.record
+                    .start_time
+                    .and_then(|s| u64::try_from(s).ok())
+                    .map(crate::types::wire_secs_to_ms)
+            }) else {
+                return Ok(());
+            };
+            apply_call_log_record(
+                conn,
+                device_id,
+                call_id,
+                hist.call_creator_jid.as_ref(),
+                hist.from_me.unwrap_or(false),
+                ts_ms,
+                &hist.record,
+                cs,
+            )
+        }
         _ => Ok(()),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_call_log_record(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    call_id: &str,
+    creator_jid: Option<&wacore_binary::jid::Jid>,
+    from_me: bool,
+    ts_ms: i64,
+    record: &wa::CallLogRecord,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use wa::call_log_record::CallResult;
+
+    let group_jid = record
+        .group_jid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let creator_str = creator_jid.map(|j| j.to_string()).or_else(|| {
+        record
+            .call_creator_jid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let raw_chat = if let Some(g) = group_jid {
+        g.to_owned()
+    } else if from_me {
+        match record.participants.iter().find_map(|p| {
+            let u = p
+                .user_jid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if creator_str.as_deref() == Some(u) {
+                None
+            } else {
+                Some(u.to_owned())
+            }
+        }) {
+            Some(peer) => peer,
+            None => match creator_str.clone() {
+                Some(c) => c,
+                None => return Ok(()),
+            },
+        }
+    } else {
+        match creator_str.clone() {
+            Some(c) => c,
+            None => return Ok(()),
+        }
+    };
+
+    let chat = crate::lid::route_chat_key(conn, device_id, &raw_chat, cs)?;
+    let sender = creator_str.unwrap_or_else(|| chat.clone());
+    let is_group = group_jid.is_some();
+    let is_video = record.is_video.unwrap_or(false);
+    let label = if is_group {
+        "Group call"
+    } else if is_video {
+        "Video call"
+    } else {
+        "Voice call"
+    };
+    let preview = match record.call_result {
+        Some(CallResult::ONGOING) => format!("{label} · In call"),
+        Some(CallResult::MISSED) => format!(
+            "Missed {}",
+            if is_group {
+                "group call"
+            } else if is_video {
+                "video call"
+            } else {
+                "voice call"
+            }
+        ),
+        Some(CallResult::REJECTED) => format!(
+            "Declined {}",
+            if is_video { "video call" } else { "voice call" }
+        ),
+        Some(CallResult::CANCELLED) => format!(
+            "Cancelled {}",
+            if is_video { "video call" } else { "voice call" }
+        ),
+        Some(CallResult::CONNECTED) => {
+            let dur = record.duration.unwrap_or(0);
+            if dur > 0 {
+                format!("{label} ({dur}s)")
+            } else {
+                label.to_string()
+            }
+        }
+        _ => label.to_string(),
+    };
+    let msg_id = format!("call:{call_id}");
+    super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
+    insert_message(
+        conn,
+        device_id,
+        NewMessage {
+            chat_jid: &chat,
+            msg_id: &msg_id,
+            sender_jid: &sender,
+            from_me,
+            timestamp_ms: ts_ms,
+            kind: "call",
+            text: Some(&preview),
+            proto: None,
+            proto_codec: 0,
+            rendition_parent_id: None,
+            status: wa::web_message_info::Status::READ as i32,
+            history_status: None,
+            starred: false,
+            overwrite: true,
+        },
+        cs,
+    )?;
+    super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
+    cs.chats = true;
+    cs.message_chats.insert(chat);
+    Ok(())
 }

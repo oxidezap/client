@@ -1315,7 +1315,8 @@ pub(super) async fn handle_wire_request(
         | WireRequest::SendAlbum { .. }
         | WireRequest::SendStickerPack { .. }
         | WireRequest::InviteChannelAdmin { .. }
-        | WireRequest::RevokeChannelAdminInvite { .. } => {
+        | WireRequest::RevokeChannelAdminInvite { .. }
+        | WireRequest::GetChannelAdminInfo { .. } => {
             out_of_band_wire(hub, commands, outbox, id, request).await
         }
         WireRequest::HistoryBackfill { .. } => {
