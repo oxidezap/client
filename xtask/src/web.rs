@@ -125,7 +125,27 @@ pub fn build() -> Result<()> {
     }
     let path = std::env::join_paths(paths).map_err(|e| err!("could not join PATH entries: {e}"))?;
 
-    trunk
+    let stop_watcher = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher_handle = if fast && action == "serve" {
+        let stop = std::sync::Arc::clone(&stop_watcher);
+        let web_dir = web.clone();
+        let src_index = web.join("index.html");
+        Some(std::thread::spawn(move || {
+            let mut last_mtime = fs::metadata(&src_index).and_then(|m| m.modified()).ok();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                let now_mtime = fs::metadata(&src_index).and_then(|m| m.modified()).ok();
+                if now_mtime != last_mtime {
+                    last_mtime = now_mtime;
+                    let _ = write_fast_index(&web_dir);
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let run_result = trunk
         // Trunk finds `Trunk.toml` and `index.html` beside it.
         .current_dir(&web)
         // Named rather than exported, so nothing else this process goes on to
@@ -158,7 +178,13 @@ pub fn build() -> Result<()> {
         // shipped one only in what it keeps: one that size-optimized its
         // standard library differently would not be the build being diagnosed.
         .env("CARGO_UNSTABLE_BUILD_STD_FEATURES", "optimize_for_size")
-        .run()?;
+        .run();
+
+    stop_watcher.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = watcher_handle {
+        let _ = handle.join();
+    }
+    run_result?;
 
     // A serve is refused above, so this is every dwarf build there is.
     if dwarf {

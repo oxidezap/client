@@ -25,7 +25,6 @@ function Stop-Gui {
 function Rebuild-And-Launch {
     Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Building oxidezap (fast incremental dev, debug=0)..." -ForegroundColor Cyan
     Stop-Gui
-    Stop-Process -Name oxidezap -Force -ErrorAction SilentlyContinue
     $env:CARGO_PROFILE_DEV_DEBUG = "0"
     & cargo build --bin oxidezap
     if ($LASTEXITCODE -ne 0) {
@@ -39,31 +38,32 @@ function Rebuild-And-Launch {
     $script:guiProc = Start-Process -FilePath $exe -PassThru
 }
 
-function Get-LatestWriteUtc {
-    $latest = [DateTime]::MinValue
+function Get-WatchFingerprint {
+    $entries = [System.Collections.Generic.List[string]]::new()
     foreach ($rel in @("crates\gui\src", "crates\gui\assets", "crates\gui\Cargo.toml")) {
         $full = Join-Path $repoRoot $rel
         if (-not (Test-Path $full)) { continue }
         $item = Get-Item $full
         if ($item.PSIsContainer) {
             foreach ($f in Get-ChildItem -Path $full -Recurse -File -ErrorAction SilentlyContinue) {
-                if ($f.LastWriteTimeUtc -gt $latest) { $latest = $f.LastWriteTimeUtc }
+                $entries.Add("$($f.FullName)|$($f.LastWriteTimeUtc.Ticks)|$($f.Length)")
             }
         } else {
-            if ($item.LastWriteTimeUtc -gt $latest) { $latest = $item.LastWriteTimeUtc }
+            $entries.Add("$($item.FullName)|$($item.LastWriteTimeUtc.Ticks)|$($item.Length)")
         }
     }
-    return $latest
+    $entries.Sort()
+    return ($entries -join "`n")
 }
 
 try {
-    $lastSeen = Get-LatestWriteUtc
+    $lastSeen = Get-WatchFingerprint
     Rebuild-And-Launch
     Write-Host "Watching crates/gui/src & crates/gui/assets (Ctrl+C to stop)..." -ForegroundColor DarkGray
     while ($true) {
         Start-Sleep -Milliseconds $DebounceMs
-        $nowSeen = Get-LatestWriteUtc
-        if ($nowSeen -gt $lastSeen) {
+        $nowSeen = Get-WatchFingerprint
+        if ($nowSeen -ne $lastSeen) {
             $lastSeen = $nowSeen
             Rebuild-And-Launch
         }

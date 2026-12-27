@@ -14,14 +14,31 @@ if (Test-Path (Join-Path $shimDir "clang.exe")) {
     $env:AR_wasm32_unknown_unknown = Join-Path $shimDir "llvm-ar.exe"
 }
 
+function Test-WebBridgeListening {
+    param([int]$Port = 9527)
+    try {
+        $tcp = [System.Net.Sockets.TcpClient]::new()
+        $async = $tcp.BeginConnect("127.0.0.1", $Port, $null, $null)
+        $connected = $async.AsyncWaitHandle.WaitOne(200) -and $tcp.Connected
+        $tcp.Close()
+        return $connected
+    } catch {
+        return $false
+    }
+}
+
 $daemonProc = $null
 if (-not $NoDaemon) {
-    $existing = Get-Process -Name "oxidezapd" -ErrorAction SilentlyContinue
-    if (-not $existing) {
-        Write-Host "Starting oxidezapd --web in background..." -ForegroundColor Cyan
-        $daemonProc = Start-Process -FilePath "cargo" -ArgumentList "run", "--bin", "oxidezapd", "--", "--web" -PassThru -NoNewWindow
+    if (Test-WebBridgeListening -Port 9527) {
+        Write-Host "oxidezapd web bridge is already listening on 127.0.0.1:9527." -ForegroundColor DarkGray
     } else {
-        Write-Host "oxidezapd is already running (PID $($existing[0].Id))." -ForegroundColor DarkGray
+        $existing = Get-Process -Name "oxidezapd" -ErrorAction SilentlyContinue
+        if ($existing) {
+            Write-Warning "oxidezapd (PID $($existing[0].Id)) is running without --web (127.0.0.1:9527 is closed). Stop it or restart it with --web so the browser page can connect."
+        } else {
+            Write-Host "Starting oxidezapd --web in background..." -ForegroundColor Cyan
+            $daemonProc = Start-Process -FilePath "cargo" -ArgumentList "run", "--bin", "oxidezapd", "--", "--web" -PassThru -NoNewWindow
+        }
     }
 }
 
