@@ -778,6 +778,9 @@ pub struct WhatsAppApp {
     channel_info_open: bool,
     channel_info_desc_expanded: bool,
     new_community_open: bool,
+    new_community_name_input: Option<Entity<InputState>>,
+    new_community_desc_input: Option<Entity<InputState>>,
+    new_community_busy: bool,
     sidebar_action_panel: Option<SidebarActionPanel>,
     create_channel_name_input: Option<Entity<InputState>>,
     create_channel_desc_input: Option<Entity<InputState>>,
@@ -1529,6 +1532,9 @@ impl WhatsAppApp {
             channel_info_open: false,
             channel_info_desc_expanded: false,
             new_community_open: false,
+            new_community_name_input: None,
+            new_community_desc_input: None,
+            new_community_busy: false,
             sidebar_action_panel: None,
             create_channel_name_input: None,
             create_channel_desc_input: None,
@@ -1697,14 +1703,98 @@ impl WhatsAppApp {
         self.new_community_open
     }
 
-    pub fn open_new_community(&mut self, cx: &mut Context<Self>) {
+    pub fn open_new_community(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Community name"));
+        name.update(cx, |state, cx| state.focus(window, cx));
+        self.new_community_name_input = Some(name);
+        self.new_community_desc_input =
+            Some(cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)")));
+        self.new_community_busy = false;
         self.new_community_open = true;
         cx.notify();
     }
 
     pub fn close_new_community(&mut self, cx: &mut Context<Self>) {
         self.new_community_open = false;
+        self.new_community_name_input = None;
+        self.new_community_desc_input = None;
+        self.new_community_busy = false;
         cx.notify();
+    }
+
+    pub fn new_community_name_input(&self) -> Option<&Entity<InputState>> {
+        self.new_community_name_input.as_ref()
+    }
+
+    pub fn new_community_desc_input(&self) -> Option<&Entity<InputState>> {
+        self.new_community_desc_input.as_ref()
+    }
+
+    pub fn is_new_community_busy(&self) -> bool {
+        self.new_community_busy
+    }
+
+    pub fn submit_new_community(&mut self, cx: &mut Context<Self>) {
+        if self.new_community_busy {
+            return;
+        }
+        let name = self
+            .new_community_name_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let description = self
+            .new_community_desc_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .filter(|d| !d.is_empty());
+        let Some(client) = &self.client else {
+            self.notify_user(
+                "Could not create community: not connected to the daemon.",
+                notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        self.new_community_busy = true;
+        cx.notify();
+        let reply = client.create_community(name.clone(), description);
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                app.new_community_busy = false;
+                match res {
+                    Ok(Ok(())) => {
+                        app.close_new_community(cx);
+                        app.notify_user(
+                            format!("Community \"{name}\" created"),
+                            notices::Tone::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not create community", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        app.notify_user(
+                            "Could not create community: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn sidebar_action_panel(&self) -> Option<SidebarActionPanel> {
@@ -3050,6 +3140,37 @@ impl WhatsAppApp {
         self.leave_group_confirmation = Some(LeaveGroupConfirmation {
             chat_jid: bare_jid(&chat_jid),
             chat_name,
+            kind: ChatConfirmationKind::LeaveGroup,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    pub fn request_clear_chat(
+        &mut self,
+        chat_jid: String,
+        chat_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_group_confirmation = Some(LeaveGroupConfirmation {
+            chat_jid: bare_jid(&chat_jid),
+            chat_name,
+            kind: ChatConfirmationKind::ClearChat,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    pub fn request_delete_chat(
+        &mut self,
+        chat_jid: String,
+        chat_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_group_confirmation = Some(LeaveGroupConfirmation {
+            chat_jid: bare_jid(&chat_jid),
+            chat_name,
+            kind: ChatConfirmationKind::DeleteChat,
             busy: false,
         });
         cx.notify();
@@ -3073,10 +3194,16 @@ impl WhatsAppApp {
         }
         let jid = confirmation.chat_jid.clone();
         let name = confirmation.chat_name.clone();
+        let kind = confirmation.kind;
+        let action = match kind {
+            ChatConfirmationKind::LeaveGroup => "leave group",
+            ChatConfirmationKind::ClearChat => "clear chat",
+            ChatConfirmationKind::DeleteChat => "delete chat",
+        };
         let Some(client) = &self.client else {
             self.leave_group_confirmation = None;
             self.notify_user(
-                "Could not leave group: not connected to the daemon.",
+                format!("Could not {action}: not connected to the daemon."),
                 notices::Tone::Problem,
                 cx,
             );
@@ -3085,7 +3212,11 @@ impl WhatsAppApp {
         };
         confirmation.busy = true;
         cx.notify();
-        let reply = client.leave_group(jid.clone());
+        let reply = match kind {
+            ChatConfirmationKind::LeaveGroup => client.leave_group(jid.clone()),
+            ChatConfirmationKind::ClearChat => client.clear_chat(jid.clone()),
+            ChatConfirmationKind::DeleteChat => client.delete_chat(jid.clone()),
+        };
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
@@ -3099,22 +3230,53 @@ impl WhatsAppApp {
                     app.leave_group_confirmation = None;
                 }
                 match res {
-                    Ok(Ok(())) => {
-                        if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
-                            app.group_info = None;
+                    Ok(Ok(())) => match kind {
+                        ChatConfirmationKind::LeaveGroup => {
+                            if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
+                                app.group_info = None;
+                            }
+                            app.notify_user(
+                                format!("You left \"{name}\""),
+                                notices::Tone::Info,
+                                cx,
+                            );
                         }
-                        app.notify_user(format!("You left \"{name}\""), notices::Tone::Info, cx);
-                    }
+                        ChatConfirmationKind::ClearChat => {
+                            app.invalidate_message_cache(&jid, cx);
+                            app.notify_user(
+                                format!("Chat \"{name}\" cleared"),
+                                notices::Tone::Info,
+                                cx,
+                            );
+                        }
+                        ChatConfirmationKind::DeleteChat => {
+                            if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
+                                app.group_info = None;
+                            }
+                            if app
+                                .contact_info
+                                .as_ref()
+                                .is_some_and(|info| info.jid == jid)
+                            {
+                                app.contact_info = None;
+                            }
+                            app.notify_user(
+                                format!("Chat \"{name}\" deleted"),
+                                notices::Tone::Info,
+                                cx,
+                            );
+                        }
+                    },
                     Ok(Err(err)) => {
                         app.notify_user(
-                            notices::what_went_wrong("Could not leave group", &err),
+                            notices::what_went_wrong(&format!("Could not {action}"), &err),
                             notices::Tone::Problem,
                             cx,
                         );
                     }
                     Err(_) => {
                         app.notify_user(
-                            "Could not leave group: the daemon did not respond.",
+                            format!("Could not {action}: the daemon did not respond."),
                             notices::Tone::Problem,
                             cx,
                         );
@@ -5380,10 +5542,19 @@ pub struct StarredView {
     pub error: Option<String>,
 }
 
-/// A pending "exit group?" confirmation.
+/// Which destructive chat action a confirmation is asking about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatConfirmationKind {
+    LeaveGroup,
+    ClearChat,
+    DeleteChat,
+}
+
+/// A pending destructive chat confirmation (exit group, clear, delete).
 pub struct LeaveGroupConfirmation {
     pub chat_jid: String,
     pub chat_name: String,
+    pub kind: ChatConfirmationKind,
     pub busy: bool,
 }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{App, Entity, IntoElement, Pixels, SharedString, div};
 use gpui_component::ActiveTheme as _;
+use gpui_component::input::Input;
 use gpui_component::{Icon, IconName};
 use oxidezap_core::{Chat, GroupHierarchy};
 
@@ -50,7 +51,7 @@ pub fn render_communities_sidebar(
                 from_trailing: true,
             },
             metrics,
-            render_new_community_view(entity, layout, metrics, cx),
+            render_new_community_view(app, entity, layout, metrics, cx),
         ));
     }
 
@@ -76,8 +77,9 @@ pub fn render_communities_sidebar(
                             .small(true)
                             .icon(Icon::from(ProductIcon::CirclePlus))
                             .tooltip("New community")
-                            .on_click(move |_, _window, cx| {
-                                new_btn_entity.update(cx, |app, cx| app.open_new_community(cx));
+                            .on_click(move |_, window, cx| {
+                                new_btn_entity
+                                    .update(cx, |app, cx| app.open_new_community(window, cx));
                             }),
                     ),
             )
@@ -107,9 +109,10 @@ pub fn render_communities_sidebar(
                                     .flex()
                                     .items_center()
                                     .gap(metrics.space_md())
-                                    .on_click(move |_, _window, cx| {
-                                        new_row_entity
-                                            .update(cx, |app, cx| app.open_new_community(cx));
+                                    .on_click(move |_, window, cx| {
+                                        new_row_entity.update(cx, |app, cx| {
+                                            app.open_new_community(window, cx)
+                                        });
                                     })
                                     .child(
                                         div()
@@ -382,6 +385,7 @@ fn render_subgroup_row(
 }
 
 fn render_new_community_view(
+    app: &WhatsAppApp,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     metrics: Metrics,
@@ -389,6 +393,14 @@ fn render_new_community_view(
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let back_entity = entity.clone();
+    let submit_entity = entity.clone();
+    let busy = app.is_new_community_busy();
+    let name_input = app.new_community_name_input().cloned();
+    let desc_input = app.new_community_desc_input().cloned();
+    let can_submit = !busy
+        && name_input
+            .as_ref()
+            .is_some_and(|input| !input.read(cx).value().trim().is_empty());
 
     div()
         .size_full()
@@ -474,15 +486,28 @@ fn render_new_community_view(
                                 ),
                         ),
                 )
-                // No primary action: the IPC protocol has no
-                // CreateCommunity request yet, so a "Get started" button
-                // could only close this screen and pretend. Say so.
                 .child(
                     div()
-                        .text_size(metrics.text_small())
-                        .text_color(parts::subtle(cx))
-                        .text_center()
-                        .child("Creating a community is not available in this client yet."),
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.space_md())
+                        .children(
+                            name_input.map(|input| Input::new(&input).w_full().disabled(busy)),
+                        )
+                        .children(
+                            desc_input.map(|input| Input::new(&input).w_full().disabled(busy)),
+                        )
+                        .child(
+                            ActionButton::new("new-community-create")
+                                .primary()
+                                .label(if busy { "Creating…" } else { "Create community" })
+                                .disabled(!can_submit)
+                                .on_click(move |_, _window, cx| {
+                                    submit_entity
+                                        .update(cx, |app, cx| app.submit_new_community(cx));
+                                }),
+                        ),
                 ),
         )
 }

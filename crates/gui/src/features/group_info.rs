@@ -565,6 +565,12 @@ pub fn render_group_info(
     let exit_entity = entity.clone();
     let exit_jid = jid.clone();
     let exit_name = chat.name.clone();
+    let clear_entity = entity.clone();
+    let clear_jid = jid.clone();
+    let clear_name = chat.name.clone();
+    let delete_entity = entity.clone();
+    let delete_jid = jid.clone();
+    let delete_name = chat.name.clone();
     let actions_section = div()
         .w_full()
         .py(metrics.space_xs())
@@ -584,6 +590,36 @@ pub fn render_group_info(
             Some(Box::new(move |_, cx| {
                 fav_entity.update(cx, |app, cx| {
                     app.toggle_chat_favorite(fav_jid.clone(), cx);
+                });
+            })),
+        ))
+        .child(info_row(
+            "gi-clear-chat",
+            Icon::new(ProductIcon::Trash),
+            "Clear chat",
+            None,
+            None,
+            true,
+            metrics,
+            cx,
+            Some(Box::new(move |_, cx| {
+                clear_entity.update(cx, |app, cx| {
+                    app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
+                });
+            })),
+        ))
+        .child(info_row(
+            "gi-delete-chat",
+            Icon::new(ProductIcon::Trash),
+            "Delete chat",
+            None,
+            None,
+            true,
+            metrics,
+            cx,
+            Some(Box::new(move |_, cx| {
+                delete_entity.update(cx, |app, cx| {
+                    app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
                 });
             })),
         ))

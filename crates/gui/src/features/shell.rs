@@ -966,6 +966,26 @@ fn render_leave_group_modal(
     let theme = cx.theme();
     let busy = confirmation.busy;
     let name = confirmation.chat_name.clone();
+    let (title, body, confirm_label, busy_label) = match confirmation.kind {
+        crate::state::ChatConfirmationKind::LeaveGroup => (
+            format!("Exit \"{name}\"?"),
+            "You will no longer receive messages from this group.",
+            "Exit group",
+            "Exiting…",
+        ),
+        crate::state::ChatConfirmationKind::ClearChat => (
+            format!("Clear \"{name}\"?"),
+            "All messages in this chat will be cleared on your linked devices. Starred messages are kept.",
+            "Clear chat",
+            "Clearing…",
+        ),
+        crate::state::ChatConfirmationKind::DeleteChat => (
+            format!("Delete \"{name}\"?"),
+            "This chat will be deleted on your linked devices.",
+            "Delete chat",
+            "Deleting…",
+        ),
+    };
     let close_entity = entity.clone();
     let cancel_entity = entity.clone();
     let card_w = (viewport.width - metrics.space_xxxl() * 2.0)
@@ -988,7 +1008,7 @@ fn render_leave_group_modal(
                 .text_size(metrics.text_strong())
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
-                .child(format!("Exit \"{name}\"?")),
+                .child(title),
         )
         .child(
             div()
@@ -996,7 +1016,7 @@ fn render_leave_group_modal(
                 .py(metrics.space_lg())
                 .text_size(metrics.text_small())
                 .text_color(theme.muted_foreground)
-                .child("You will no longer receive messages from this group."),
+                .child(body),
         )
         .footer(
             div()
@@ -1022,7 +1042,7 @@ fn render_leave_group_modal(
                 .child(
                     ActionButton::new("leave-group-confirm")
                         .primary()
-                        .label(if busy { "Exiting…" } else { "Exit group" })
+                        .label(if busy { busy_label } else { confirm_label })
                         .disabled(busy)
                         .on_click(move |_, _window, cx| {
                             entity.update(cx, |app, cx| app.confirm_leave_group(cx));

@@ -8,8 +8,8 @@ enum Retry {
 }
 
 /// A reaction value that is a sticker payload, not a Unicode emoji.
-/// Sending one back through `SendReaction` is invalid; the IPC protocol
-/// has no sticker-reaction request, so these can only be removed.
+/// Sending one back through `SendReaction` is invalid; joining it goes
+/// through the sticker-reaction request with the payload itself.
 pub fn is_sticker_reaction(value: &str) -> bool {
     value.starts_with("webp:")
         || value.starts_with("data:image/webp;base64,")
@@ -240,9 +240,57 @@ impl WhatsAppApp {
             .get(emoji)
             .is_some_and(|senders| senders.contains(&own));
         if is_sticker_reaction(emoji) && !already_ours {
-            // Someone else's sticker reaction cannot be joined from here:
-            // forwarding the payload as an emoji sends an invalid
-            // reaction and draws it locally as if it worked.
+            // Join someone else's sticker reaction with its own payload.
+            // A bare placeholder carries no bytes to send, so it stays
+            // unjoinable rather than pretending.
+            let payload = emoji
+                .strip_prefix("webp:")
+                .or_else(|| emoji.strip_prefix("data:image/webp;base64,"));
+            let Some(payload) = payload.filter(|p| !p.is_empty()) else {
+                return;
+            };
+            let Some(session) = &self.client else {
+                return;
+            };
+            let reply = session.send_sticker_reaction(
+                chat_jid.clone(),
+                message_id.to_string(),
+                payload.to_string(),
+            );
+            let emoji = emoji.to_string();
+            let message_id = message_id.to_string();
+            self.reaction_picker_for = None;
+            self.reaction_details_for = None;
+            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    match res {
+                        Ok(Ok(())) => {
+                            if let Some(chat) = app.find_chat_mut(&chat_jid) {
+                                chat.add_reaction(&message_id, emoji, own);
+                                app.invalidate_message_cache(&chat_jid, cx);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            app.notify_user(
+                                notices::what_went_wrong("Could not send sticker reaction", &err),
+                                notices::Tone::Problem,
+                                cx,
+                            );
+                        }
+                        Err(_) => {
+                            app.notify_user(
+                                "Could not send sticker reaction: the daemon did not respond.",
+                                notices::Tone::Problem,
+                                cx,
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
             return;
         }
         let send = if already_ours {

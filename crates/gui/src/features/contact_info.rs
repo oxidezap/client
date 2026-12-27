@@ -571,7 +571,13 @@ pub fn render_contact_info(
     });
 
     let fav_entity = entity.clone();
-    let fav_jid = jid;
+    let fav_jid = jid.clone();
+    let clear_entity = entity.clone();
+    let clear_jid = jid.clone();
+    let clear_name = name.clone();
+    let delete_entity = entity.clone();
+    let delete_jid = jid;
+    let delete_name = name.clone();
     let actions_section = div()
         .w_full()
         .py(metrics.space_xs())
@@ -594,10 +600,36 @@ pub fn render_contact_info(
                 });
             })),
         ))
-        // No Clear chat / Delete chat rows: the IPC protocol has no such
-        // request yet, and a destructive row that does nothing is worse
-        // than no row.
-        ;
+        .child(info_row(
+            "ci-clear-chat",
+            Icon::new(ProductIcon::Trash),
+            "Clear chat",
+            None,
+            None,
+            true,
+            metrics,
+            cx,
+            Some(Box::new(move |_, cx| {
+                clear_entity.update(cx, |app, cx| {
+                    app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
+                });
+            })),
+        ))
+        .child(info_row(
+            "ci-delete-chat",
+            Icon::new(ProductIcon::Trash),
+            "Delete chat",
+            None,
+            None,
+            true,
+            metrics,
+            cx,
+            Some(Box::new(move |_, cx| {
+                delete_entity.update(cx, |app, cx| {
+                    app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
+                });
+            })),
+        ));
 
     DrawerLayer::new(metrics)
         .id("contact-info-drawer")

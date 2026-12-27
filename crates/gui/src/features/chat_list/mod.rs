@@ -211,7 +211,7 @@ fn render_title_bar(
                 .on_click(move |_, window, cx| {
                     plus_entity.update(cx, |app, cx| match destination {
                         Destination::Channels => app.open_create_channel(window, cx),
-                        Destination::Communities => app.open_new_community(cx),
+                        Destination::Communities => app.open_new_community(window, cx),
                         _ => app.open_new_chat(window, cx),
                     });
                 }),

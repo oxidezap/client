@@ -880,14 +880,6 @@ pub struct Session {
 }
 
 impl Session {
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn recording_test_session(endpoint: oxidezap_ipc::Endpoint) -> Self {
-        let (_, writer) = endpoint.split().expect("split test endpoint");
-        attach::begin(Link::over_stream(writer), Arc::new(media::Directory), false)
-            .expect("attach recording peer")
-            .session
-    }
-
     pub fn media_cache(&self) -> Arc<dyn MediaCache> {
         Arc::clone(&self.handle.conn.media)
     }
@@ -1392,6 +1384,62 @@ impl SessionHandle {
         let (tx, rx) = oneshot::channel();
         self.ask(
             ClientRequest::LeaveGroup { chat_jid },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Create a community (parent group).
+    pub fn create_community(
+        &self,
+        name: String,
+        description: Option<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CreateCommunity { name, description },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Clear a chat's messages, keeping starred ones.
+    pub fn clear_chat(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ClearChat {
+                chat_jid,
+                delete_starred: false,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Delete a chat across linked devices.
+    pub fn delete_chat(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::DeleteChat { chat_jid },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Join a sticker reaction with its WebP payload, base64-encoded.
+    pub fn send_sticker_reaction(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        webp_base64: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SendStickerReaction {
+                chat_jid,
+                message_id,
+                webp_base64,
+            },
             Awaiting::Mutation(tx),
         );
         rx
