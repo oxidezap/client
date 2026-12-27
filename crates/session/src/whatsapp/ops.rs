@@ -42,6 +42,7 @@ pub struct PollView {
     pub question: String,
     pub options: Vec<String>,
     pub selectable_count: u32,
+    pub is_quiz: bool,
 }
 
 /// Whether a phone number is on WhatsApp.
@@ -786,10 +787,10 @@ impl WhatsAppClient {
             let mut sticker = wa::message::StickerMessage::default();
             sticker.url = Some(uploaded.url);
             sticker.direct_path = Some(uploaded.direct_path);
-            sticker.media_key = Some(uploaded.media_key.to_vec());
+            sticker.media_key = Some(uploaded.media_key.as_bytes().to_vec());
             sticker.mimetype = Some("image/webp".to_string());
-            sticker.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
-            sticker.file_sha256 = Some(uploaded.file_sha256.to_vec());
+            sticker.file_enc_sha256 = Some(uploaded.file_enc_sha256.as_bytes().to_vec());
+            sticker.file_sha256 = Some(uploaded.file_sha256.as_bytes().to_vec());
             sticker.file_length = Some(file_len);
             sticker.is_animated = Some(is_animated);
 
@@ -912,6 +913,27 @@ impl WhatsAppClient {
                     .and_then(|o| o.option_name.clone())
                     .ok_or_else(|| format!("poll has no option {index}"))?;
                 names.push(option);
+            }
+            if chat.is_newsletter() {
+                let server_id = stored
+                    .channel_server_id
+                    .ok_or_else(|| "channel poll has no server_id".to_string())?;
+                let option_hashes: Vec<[u8; 32]> = names
+                    .iter()
+                    .map(|name| whatsapp_rust::wacore::poll::compute_option_hash(name))
+                    .collect();
+                let stanza = live
+                    .client
+                    .newsletter()
+                    .send_poll_vote_raw(&chat, server_id, &option_hashes)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Err(error) = live.chat_store.record_operation(&chat, stanza.as_str()) {
+                    log::warn!(
+                        "channel poll vote was sent but its acknowledgement could not be tracked: {error}"
+                    );
+                }
+                return Ok(());
             }
             // Outgoing direct history rows can have an empty sender. The
             // poll's creator is us, not the default JID hydrated from that
@@ -3767,6 +3789,7 @@ fn poll_view_of(stored: oxidezap_chat_store::StoredMessage) -> Option<PollView> 
             .map(|o| o.option_name.clone().unwrap_or_default())
             .collect(),
         selectable_count: creation.selectable_options_count.unwrap_or(1),
+        is_quiz: creation.poll_type == Some(wa::message::PollType::QUIZ),
     })
 }
 

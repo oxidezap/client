@@ -3529,7 +3529,7 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
             })
             .collect(),
         selectable_count: poll.selectable_count,
-        is_quiz: false,
+        is_quiz: poll.is_quiz,
     }
 }
 

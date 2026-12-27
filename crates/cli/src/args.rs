@@ -894,6 +894,37 @@ pub enum ChannelsSubcommand {
     Unpin(ChannelShowArgs),
     /// Post a native QuestionMessage to an owned channel
     Question(ChannelQuestionArgs),
+    /// Create a new channel
+    Create(ChannelCreateArgs),
+    /// Delete an owned channel
+    Delete(ChannelShowArgs),
+    /// Mute notifications for a channel
+    Mute(ChannelShowArgs),
+    /// Unmute notifications for a channel
+    Unmute(ChannelShowArgs),
+    /// Fetch and display messages from a channel
+    Messages(ChannelMessagesArgs),
+}
+
+#[derive(Args)]
+pub struct ChannelCreateArgs {
+    /// Channel name
+    pub name: String,
+    /// Optional channel description
+    #[usage(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ChannelMessagesArgs {
+    /// Channel JID (@newsletter)
+    pub jid: String,
+    /// Maximum number of messages to fetch (1-50)
+    #[usage(long, default = "25")]
+    pub limit: u32,
+    /// Fetch messages older than this server ID
+    #[usage(long)]
+    pub before: Option<u64>,
 }
 
 #[derive(Args)]

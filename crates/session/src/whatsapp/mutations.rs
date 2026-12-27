@@ -144,6 +144,29 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            if chat.is_newsletter() {
+                let server_id = match message_id.parse::<u64>() {
+                    Ok(sid) => sid,
+                    Err(_) => {
+                        let stored = live
+                            .chat_store
+                            .message(&chat, &message_id)
+                            .await
+                            .map_err(|e| format!("database query failed: {e}"))?
+                            .ok_or_else(|| "channel message not found".to_string())?;
+                        stored
+                            .channel_server_id
+                            .ok_or_else(|| "channel message has no server_id".to_string())?
+                    }
+                };
+                let stanza = live
+                    .client
+                    .newsletter()
+                    .send_reaction_raw(&chat, server_id, &emoji)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(stanza.as_str().to_owned());
+            }
             let stored = live
                 .chat_store
                 .message(&chat, &message_id)

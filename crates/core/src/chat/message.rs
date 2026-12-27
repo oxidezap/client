@@ -104,6 +104,9 @@ pub struct PollContent {
     /// How many options one vote may select. One on every creation this
     /// client has seen; carried because the protocol allows more.
     pub selectable_count: u32,
+    /// Whether this poll is a quiz (`PollType::QUIZ`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_quiz: bool,
 }
 
 impl ChatMessage {
@@ -386,6 +389,7 @@ mod tests {
             question: "Onde jantamos?".into(),
             options: vec!["Centro".into(), "Praia".into()],
             selectable_count: 1,
+            is_quiz: false,
         });
         assert_eq!(message.preview_text(), "\u{1f4ca} Onde jantamos?");
     }

@@ -634,9 +634,20 @@ fn execute_command(
                 Ok(())
             }
             Some(args::ChatsSubcommand::MarkRead(arg)) => {
+                let through_message_id = match client.request(ClientRequest::ListMessages {
+                    chat_jid: arg.jid.clone(),
+                    limit: 1,
+                    before: None,
+                    after: None,
+                }) {
+                    Ok(DaemonResponse::Messages { messages, .. }) => {
+                        messages.first().map(|m| m.id.clone())
+                    }
+                    _ => None,
+                };
                 client.request(ClientRequest::MarkRead {
                     chat_jid: arg.jid,
-                    through_message_id: None,
+                    through_message_id,
                 })?;
                 print_action(output_mode, "chat_marked_read", || {
                     println!("Chat marked as read.");
@@ -2067,6 +2078,76 @@ fn execute_command(
                 print_action(output_mode, "channel_unfollowed", || {
                     println!("Unfollowed channel.");
                 });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Create(c)) => {
+                let resp = client.request(ClientRequest::CreateChannel {
+                    name: c.name,
+                    description: c.description,
+                })?;
+                if let DaemonResponse::Channel(ch) = resp {
+                    print_result(output_mode, &ch, |channel| {
+                        println!("Created channel: {} ({})", channel.name, channel.jid);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Delete(d)) => {
+                client.request(ClientRequest::DeleteChannel { channel_jid: d.jid })?;
+                print_action(output_mode, "channel_deleted", || {
+                    println!("Channel deleted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Mute(m)) => {
+                client.request(ClientRequest::SetChannelMute {
+                    channel_jid: m.jid,
+                    muted: true,
+                })?;
+                print_action(output_mode, "channel_muted", || {
+                    println!("Channel muted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Unmute(u)) => {
+                client.request(ClientRequest::SetChannelMute {
+                    channel_jid: u.jid,
+                    muted: false,
+                })?;
+                print_action(output_mode, "channel_unmuted", || {
+                    println!("Channel unmuted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Messages(m)) => {
+                let resp = client.request(ClientRequest::LoadChannelMessages {
+                    channel_jid: m.jid,
+                    count: m.limit.clamp(1, 50),
+                    before_server_id: m.before,
+                })?;
+                if let DaemonResponse::Messages {
+                    messages,
+                    next_cursor,
+                } = resp
+                {
+                    let payload = serde_json::json!({
+                        "messages": messages,
+                        "next_cursor": next_cursor,
+                    });
+                    print_result(output_mode, &payload, |_| {
+                        for msg in &messages {
+                            let sid = msg
+                                .channel_server_id
+                                .map(|s| format!("#{s}"))
+                                .unwrap_or_else(|| "-".into());
+                            let text = msg.text.as_deref().unwrap_or("");
+                            println!("{:<8} {:<24} [{}] {}", sid, msg.id, msg.kind, text);
+                        }
+                        if let Some(cursor) = &next_cursor {
+                            println!("Next cursor (--before): {}", cursor.0);
+                        }
+                    });
+                }
                 Ok(())
             }
             None => Ok(()),

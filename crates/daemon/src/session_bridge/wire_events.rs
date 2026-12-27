@@ -222,7 +222,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             question: poll.question,
             options: poll.options,
             selectable_count: poll.selectable_count,
-            is_quiz: false,
+            is_quiz: poll.is_quiz,
         }),
         channel_server_id: msg.channel_server_id,
     }

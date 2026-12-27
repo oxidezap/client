@@ -160,6 +160,7 @@ pub(super) fn poll_of(message: &wa::Message) -> Option<PollContent> {
             .map(|o| o.option_name.clone().unwrap_or_default())
             .collect(),
         selectable_count: creation.selectable_options_count.unwrap_or(1).max(1),
+        is_quiz: creation.poll_type == Some(wa::message::PollType::QUIZ),
     })
 }
 

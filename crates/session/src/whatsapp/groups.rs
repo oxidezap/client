@@ -275,7 +275,12 @@ impl WhatsAppClient {
                 jid: meta.id.to_string(),
                 subject: meta.subject.clone().unwrap_or_default(),
                 description: meta.description.clone(),
-                owner_jid: meta.creator.as_ref().map(|j| j.to_string()),
+                owner_jid: meta.creator.as_ref().map(|j| j.to_string()).or_else(|| {
+                    meta.participants
+                        .iter()
+                        .find(|p| p.is_super_admin())
+                        .map(|p| p.jid.to_string())
+                }),
                 participant_count: meta.participants.len(),
                 participants,
                 announce_only: meta.is_announcement,
