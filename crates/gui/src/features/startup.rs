@@ -5,7 +5,7 @@ use gpui_component::ActiveTheme as _;
 use gpui_component::{Icon, IconName, Sizable as _, spinner::Spinner};
 
 use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{Card, CenteredStage, SpacingScale, SurfaceRole, parts};
+use crate::ui::{Card, CenteredStage, RadiusRole, SpacingScale, SurfaceRole, parts};
 
 /// A step in getting from launch to a usable window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,16 +67,19 @@ fn render_progress(current: Step, cx: &App) -> impl IntoElement + use<> {
         )
         .child(
             div()
-                .text_size(metrics.text_heading())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_size(metrics.text_title())
+                .font_weight(gpui::FontWeight::BOLD)
                 .text_color(cx.theme().foreground)
                 .child(current.title()),
         )
         .child(
             Card::new(metrics)
-                .surface(SurfaceRole::Background)
-                .padding(SpacingScale::Lg)
+                .surface(SurfaceRole::Elevated)
+                .padding(SpacingScale::Xl)
                 .gap(SpacingScale::Lg)
+                .radius(RadiusRole::Lg)
+                .bordered(true)
+                .elevated(true)
                 .children(
                     Step::ALL
                         .into_iter()
@@ -95,6 +98,11 @@ fn render_step(step: Step, current: Step, metrics: Metrics, cx: &App) -> impl In
         .items_center()
         .gap(metrics.space_lg())
         .text_size(metrics.text_secondary())
+        .font_weight(if is_current {
+            gpui::FontWeight::MEDIUM
+        } else {
+            gpui::FontWeight::NORMAL
+        })
         .text_color(if is_current {
             cx.theme().foreground
         } else if is_done {

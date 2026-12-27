@@ -68,7 +68,7 @@ pub fn render_call_card(
             .active()
             .filter(|call| call.shows_video())
             .map(|call| {
-                div().w_full().bg(cx.theme().secondary).child(video::panes(
+                div().w_full().bg(cx.theme().popover).child(video::panes(
                     call,
                     app,
                     metrics,
@@ -176,14 +176,14 @@ fn waiting_strip(
         .pr(metrics.space_md())
         .py(metrics.space_sm())
         .rounded_full()
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
         .border_1()
         .border_color(cx.theme().border)
         .shadow_lg()
         .child(
             div()
                 .text_size(metrics.text_meta())
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().popover_foreground)
                 .child(label),
         )
         .child(
@@ -265,10 +265,11 @@ fn expanded_card(
     div()
         .w(width)
         .rounded(metrics.radius_xl())
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
+        .text_color(cx.theme().popover_foreground)
         .border_1()
         .border_color(if stage.active().is_some() {
-            cx.theme().primary.opacity(0.35)
+            cx.theme().primary.opacity(0.45)
         } else {
             cx.theme().border
         })
@@ -301,9 +302,9 @@ fn drag_handle(
         .items_center()
         .justify_center()
         .gap(metrics.space_xs())
-        .bg(cx.theme().popover)
+        .bg(cx.theme().sidebar)
         .border_b_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .cursor(if card.is_dragging() {
             gpui::CursorStyle::ClosedHand
         } else {
@@ -346,13 +347,13 @@ fn minimized_pill(
         .pr(metrics.space_md())
         .py(metrics.space_md())
         .rounded_full()
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
         .border_1()
-        .border_color(cx.theme().primary.opacity(0.35))
+        .border_color(cx.theme().primary.opacity(0.45))
         .shadow_2xl()
         .child(
             AvatarNode::new(stage.peer_jid().to_string(), &name, metrics.avatar_inline())
-                .on(cx.theme().secondary),
+                .on(cx.theme().popover),
         )
         .child(
             div()
@@ -447,12 +448,12 @@ fn mobile_banner(
         .gap(metrics.space_lg())
         .px(metrics.space_xl())
         .py(metrics.space_lg())
-        .bg(cx.theme().secondary)
+        .bg(cx.theme().popover)
         .border_b_1()
-        .border_color(cx.theme().primary.opacity(0.35))
+        .border_color(cx.theme().primary.opacity(0.45))
         .child(
             AvatarNode::new(stage.peer_jid().to_string(), &name, metrics.avatar_inline())
-                .on(cx.theme().secondary),
+                .on(cx.theme().popover),
         )
         .child(
             parts::detail_stack()

@@ -7,7 +7,7 @@ use chrono::{
     Datelike, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike,
 };
 use gpui::{
-    App, IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder as _, rems,
+    App, IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -253,7 +253,7 @@ where
         // Left: Calendar month + weekday headers + 6x7 day grid
         .child(
             div()
-                .w(rems(16.5))
+                .w(metrics.datetime_calendar_width())
                 .flex()
                 .flex_col()
                 .gap(metrics.space_xs())
@@ -298,13 +298,13 @@ where
                     div()
                         .grid()
                         .grid_cols(7)
-                        .gap(rems(0.1))
+                        .gap(metrics.datetime_grid_gap())
                         .children(weekdays.into_iter().map(|day_name| {
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .h(rems(1.3))
+                                .h(metrics.datetime_cell_height())
                                 .text_size(metrics.text_micro())
                                 .text_color(theme.muted_foreground)
                                 .child(day_name)
@@ -314,7 +314,7 @@ where
                     div()
                         .grid()
                         .grid_cols(7)
-                        .gap(rems(0.1))
+                        .gap(metrics.datetime_grid_gap())
                         .children(days.into_iter().map(|day| {
                             let in_month =
                                 day.month() == state.view_month && day.year() == state.view_year;
@@ -343,7 +343,7 @@ where
         .child(
             div()
                 .flex_1()
-                .min_w(rems(11.))
+                .min_w(metrics.datetime_time_col_width())
                 .flex()
                 .flex_col()
                 .gap(metrics.space_sm())
@@ -353,8 +353,10 @@ where
                         .flex_col()
                         .gap(metrics.space_xs())
                         .p(metrics.space_sm())
-                        .rounded(rems(0.4))
+                        .rounded(metrics.datetime_card_radius())
                         .bg(theme.secondary)
+                        .border_1()
+                        .border_color(super::parts::border_subtle(cx))
                         .child(
                             div()
                                 .text_size(metrics.text_micro())
@@ -385,8 +387,9 @@ where
                                 )
                                 .child(
                                     div()
-                                        .w(rems(1.8))
+                                        .w(metrics.datetime_digit_width())
                                         .text_center()
+                                        .font_family(theme.mono_font_family.clone())
                                         .text_size(metrics.text_small())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
@@ -432,8 +435,9 @@ where
                                 )
                                 .child(
                                     div()
-                                        .w(rems(1.8))
+                                        .w(metrics.datetime_digit_width())
                                         .text_center()
+                                        .font_family(theme.mono_font_family.clone())
                                         .text_size(metrics.text_small())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
@@ -506,6 +510,7 @@ where
                 )
                 .child(
                     div()
+                        .font_family(theme.mono_font_family.clone())
                         .text_size(metrics.text_micro())
                         .text_color(if is_future {
                             theme.muted_foreground

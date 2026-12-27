@@ -32,7 +32,7 @@ pub fn render_message_list(
     is_group: bool,
     is_own_number: bool,
     layout: ResponsiveLayout,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
 
@@ -40,6 +40,7 @@ pub fn render_message_list(
         return div()
             .flex_1()
             .min_h(Pixels::ZERO)
+            .bg(cx.theme().background)
             .flex()
             .justify_center()
             .items_center()
@@ -67,6 +68,7 @@ pub fn render_message_list(
     div()
         .flex_1()
         .min_h(Pixels::ZERO)
+        .bg(cx.theme().background)
         .relative()
         .overflow_hidden()
         .on_children_prepainted(move |_, _, cx| {
@@ -279,9 +281,9 @@ fn render_date_divider(
                 .px(metrics.space_lg())
                 .py(metrics.space_xs())
                 .rounded_full()
-                .bg(cx.theme().secondary)
+                .bg(cx.theme().popover)
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(parts::border_subtle(cx))
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(metrics.text_micro())
                 .text_color(subtle)
@@ -295,14 +297,17 @@ fn render_typing(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let product = cx.product();
     let typists = summary.typists.clone();
     let overflow = summary.overflow();
     let label = crate::i18n::Language::current().typing(summary, is_group, false);
     let dot_colour = if is_group && summary.total == 1 {
-        cx.product()
-            .speaker(typists.first().map(|t| t.jid.as_str()).unwrap_or_default())
+        product.bubble_quote_speaker(
+            typists.first().map(|t| t.jid.as_str()).unwrap_or_default(),
+            false,
+        )
     } else {
-        cx.theme().muted_foreground
+        product.message_received_meta()
     };
     let subtle = parts::subtle(cx);
 
@@ -371,7 +376,9 @@ fn render_typing(
                         .py(metrics.bubble_padding_y())
                         .rounded(metrics.radius_lg())
                         .rounded_bl(metrics.radius_bubble_tail())
-                        .bg(cx.product().hsla(cx.product().palette.message_received))
+                        .bg(product.message_received())
+                        .border_1()
+                        .border_color(parts::border_subtle(cx))
                         .children((0..3).map(move |_| {
                             div().size(metrics.space_sm()).rounded_full().bg(dot_colour)
                         })),

@@ -10,7 +10,7 @@ use oxidezap_core::{CallDevice, CallDevicePreferences, CameraMode, Ringtone};
 use super::panes::{group, label};
 use crate::state::WhatsAppApp;
 use crate::theme::Metrics;
-use crate::ui::{ActionButton, MediaFrame, RadiusRole, SurfaceRole};
+use crate::ui::{ActionButton, Card, MediaFrame, RadiusRole, SpacingScale, SurfaceRole, parts};
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -73,10 +73,12 @@ fn choices(
     }
     group(
         label(title, m, cx),
-        div()
-            .flex()
-            .flex_col()
-            .gap(m.space_sm())
+        Card::new(m)
+            .surface(SurfaceRole::Secondary)
+            .padding(SpacingScale::Md)
+            .gap(SpacingScale::Sm)
+            .radius(RadiusRole::Md)
+            .bordered(true)
             .children(options.into_iter().enumerate().map(|(index, (id, text))| {
                 let entity = entity.clone();
                 let chosen = selected == id;
@@ -290,12 +292,18 @@ pub fn render(
                     .child(crate::tr!(CameraModesUnavailable)),
             )
         })
-        .child(div().text_size(m.text_small()).child(crate::tr!(
-            requested_camera,
-            preferences.camera_mode.width,
-            preferences.camera_mode.height,
-            preferences.camera_mode.fps
-        )))
+        .child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(m.text_meta())
+                .text_color(parts::subtle(cx))
+                .child(crate::tr!(
+                    requested_camera,
+                    preferences.camera_mode.width,
+                    preferences.camera_mode.height,
+                    preferences.camera_mode.fps
+                )),
+        )
         .child(
             ActionButton::new("camera-preview")
                 .outline()
@@ -331,12 +339,13 @@ pub fn render(
         );
     }
     if let Some(mode) = app.camera_preview_mode(cx) {
-        content = content.child(div().text_size(m.text_small()).child(crate::tr!(
-            opened_camera,
-            mode.width,
-            mode.height,
-            mode.fps
-        )));
+        content = content.child(
+            div()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(m.text_meta())
+                .text_color(parts::subtle(cx))
+                .child(crate::tr!(opened_camera, mode.width, mode.height, mode.fps)),
+        );
     }
     content = content.child(
         div()

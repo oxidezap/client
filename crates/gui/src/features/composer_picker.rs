@@ -3,7 +3,7 @@
 use gpui::{SharedString, img};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::{
-    Disableable as _, Icon, Selectable as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _,
     button::{Button, ButtonVariants as _},
     popover::Popover,
 };
@@ -17,6 +17,7 @@ use crate::ui::{ProductIcon, parts, sticker};
 use gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, div,
+    prelude::FluentBuilder as _,
 };
 
 impl InputAreaView {
@@ -168,45 +169,76 @@ impl InputAreaView {
                     .flex()
                     .flex_col()
                     .gap(metrics.space_sm())
+                    .text_color(cx.theme().popover_foreground)
                     .child(
-                        div().flex().children(
-                            [
-                                PickerTab::Emoji,
-                                PickerTab::Stickers,
-                                PickerTab::Favorites,
-                                PickerTab::Gifs,
-                            ]
-                            .into_iter()
-                            .map(|choice| {
-                                let composer = composer.clone();
-                                Button::new(choice.id())
-                                    .debug_selector(move || choice.id().into())
-                                    .ghost()
-                                    .selected(choice == tab)
-                                    .disabled(editing && choice != PickerTab::Emoji)
-                                    .label(choice.label())
-                                    .on_click(move |_, _, cx| {
-                                        composer.update(cx, |view, cx| {
-                                            if view.picker_tab == choice {
-                                                return;
-                                            }
-                                            view.picker_tab = choice;
-                                            view.picker_items.clear();
-                                            view.picker_status = None;
-                                            if choice != PickerTab::Emoji {
-                                                cx.emit(InputAreaEvent::LoadPickerMedia(choice));
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .gap(metrics.space_xs())
+                            .pb(metrics.space_sm())
+                            .border_b_1()
+                            .border_color(parts::border_subtle(cx))
+                            .children(
+                                [
+                                    PickerTab::Emoji,
+                                    PickerTab::Stickers,
+                                    PickerTab::Favorites,
+                                    PickerTab::Gifs,
+                                ]
+                                .into_iter()
+                                .map(|choice| {
+                                    let composer = composer.clone();
+                                    let selected = choice == tab;
+                                    Button::new(choice.id())
+                                        .debug_selector(move || choice.id().into())
+                                        .ghost()
+                                        .selected(selected)
+                                        .disabled(editing && choice != PickerTab::Emoji)
+                                        .rounded_full()
+                                        .border_1()
+                                        .when(selected, |el| {
+                                            el.bg(parts::primary_soft(cx))
+                                                .border_color(cx.theme().primary.opacity(0.50))
+                                                .text_color(cx.theme().primary)
+                                        })
+                                        .when(!selected, |el| {
+                                            el.bg(cx.theme().secondary)
+                                                .border_color(parts::border_subtle(cx))
+                                                .text_color(cx.theme().muted_foreground)
+                                        })
+                                        .label(choice.label())
+                                        .on_click(move |_, _, cx| {
+                                            composer.update(cx, |view, cx| {
+                                                if view.picker_tab == choice {
+                                                    return;
+                                                }
+                                                view.picker_tab = choice;
+                                                view.picker_items.clear();
+                                                view.picker_status = None;
+                                                if choice != PickerTab::Emoji {
+                                                    cx.emit(InputAreaEvent::LoadPickerMedia(
+                                                        choice,
+                                                    ));
+                                                }
+                                                cx.notify();
+                                            });
+                                        })
+                                }),
+                            ),
                     )
-                    .children(title.map(|title| div().child(title)))
+                    .children(title.map(|title| {
+                        div()
+                            .text_size(metrics.text_small())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(title)
+                    }))
                     .child(if tab == PickerTab::Emoji {
                         emoji_picker.clone().into_any_element()
                     } else if items.is_empty() {
                         div()
+                            .py(metrics.space_lg())
+                            .text_size(metrics.text_secondary())
+                            .text_color(cx.theme().muted_foreground)
                             .child(status.unwrap_or_else(|| {
                                 match tab {
                                     PickerTab::Favorites => crate::tr!(NoStickerFavorites),

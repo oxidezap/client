@@ -38,10 +38,12 @@ pub(super) struct MediaProps {
     pub sticker_size: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_media_content(
     el: gpui::Div,
     media_content: oxidezap_core::MediaContent,
     message_id: String,
+    is_from_me: bool,
     is_playing: bool,
     entity: Entity<WhatsAppApp>,
     props: MediaProps,
@@ -278,6 +280,7 @@ pub(super) fn render_media_content(
         MediaType::Audio => el.child(super::audio::render_audio_player(
             media_content,
             message_id,
+            is_from_me,
             listened,
             is_playing,
             audio,
@@ -323,7 +326,7 @@ fn render_download_placeholder(
         .px(metrics.space_md())
         .bg(cx.theme().secondary)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .rounded(metrics.radius_lg())
         .flex()
         .flex_col()
@@ -394,7 +397,7 @@ fn render_media_placeholder(
         .h(height)
         .bg(cx.theme().secondary)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .rounded(cx.product().metrics.radius_lg())
         .flex()
         .justify_center()
@@ -577,7 +580,7 @@ fn render_document_placeholder(
         .rounded(metrics.radius_md())
         .bg(cx.theme().secondary)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(parts::border_subtle(cx))
         .child(
             div()
                 .flex_shrink_0()

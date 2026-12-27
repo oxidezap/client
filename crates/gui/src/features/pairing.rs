@@ -11,7 +11,9 @@ use oxidezap_core::{CachedQrCode, Issued, Lifetime};
 
 use crate::state::WhatsAppApp;
 use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{ActionButton, BadgePill, Card, CenteredStage, SpacingScale, SurfaceRole, parts};
+use crate::ui::{
+    ActionButton, BadgePill, Card, CenteredStage, RadiusRole, SpacingScale, SurfaceRole, parts,
+};
 
 pub fn render_pairing_view(
     qr_code: Option<&Issued<CachedQrCode>>,
@@ -43,7 +45,7 @@ pub fn render_pairing_view(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::BOLD)
                         .text_color(cx.theme().foreground)
                         .child(crate::tr!(LinkYourPhone)),
                 )
@@ -57,9 +59,12 @@ pub fn render_pairing_view(
         .child(render_steps(metrics, cx))
         .child(
             Card::new(metrics)
-                .surface(SurfaceRole::Background)
-                .padding(SpacingScale::Lg)
+                .surface(SurfaceRole::Elevated)
+                .padding(SpacingScale::Xl)
                 .gap(SpacingScale::Md)
+                .radius(RadiusRole::Lg)
+                .bordered(true)
+                .elevated(true)
                 .child(
                     div()
                         .w_full()
@@ -67,7 +72,7 @@ pub fn render_pairing_view(
                         .flex_col()
                         .items_center()
                         .gap(metrics.space_md())
-                        .child(render_qr(qr_code.map(|qr| &qr.value), metrics))
+                        .child(render_qr(qr_code.map(|qr| &qr.value), metrics, cx))
                         .child(render_expiry(
                             qr_code.map(|qr| qr.life),
                             crate::tr!(CodeRefreshesIn),
@@ -78,9 +83,12 @@ pub fn render_pairing_view(
         )
         .children(pair_code.map(|code| {
             Card::new(metrics)
-                .surface(SurfaceRole::Background)
-                .padding(SpacingScale::Lg)
+                .surface(SurfaceRole::Elevated)
+                .padding(SpacingScale::Xl)
                 .gap(SpacingScale::Md)
+                .radius(RadiusRole::Lg)
+                .bordered(true)
+                .elevated(true)
                 .child(
                     div()
                         .w_full()
@@ -130,7 +138,11 @@ fn render_steps(metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
         }))
 }
 
-fn render_qr(qr_code: Option<&CachedQrCode>, metrics: Metrics) -> impl IntoElement + use<> {
+fn render_qr(
+    qr_code: Option<&CachedQrCode>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let size = metrics.qr_size();
 
     div()
@@ -138,6 +150,8 @@ fn render_qr(qr_code: Option<&CachedQrCode>, metrics: Metrics) -> impl IntoEleme
         .p(metrics.space_lg())
         // QR quiet zone requires explicit white/black contrast regardless of theme.
         .bg(gpui::white())
+        .border_1()
+        .border_color(parts::border_subtle(cx))
         .rounded(metrics.radius_lg())
         .flex()
         .justify_center()
@@ -179,9 +193,10 @@ fn render_pair_code(code: String, metrics: Metrics, cx: &App) -> impl IntoElemen
                     .rounded(metrics.radius_md())
                     .bg(cx.theme().secondary)
                     .border_1()
-                    .border_color(cx.theme().border)
+                    .border_color(parts::border_subtle(cx))
                     .font_family(cx.theme().mono_font_family.clone())
                     .text_size(metrics.text_heading())
+                    .font_weight(gpui::FontWeight::BOLD)
                     .text_color(cx.theme().foreground)
                     .child(ch.to_string())
             }),

@@ -32,23 +32,21 @@ fn ticks(
 ) -> impl IntoElement + use<> {
     let product = cx.product();
     let quiet = if on_accent {
-        product.hsla(
-            product
-                .palette
-                .message_sent
-                .mix(product.palette.foreground, 0.55),
-        )
+        product.message_sent_meta()
     } else {
         parts::subtle(cx)
+    };
+    let read = if on_accent {
+        product.bubble_read_tick(true)
+    } else {
+        parts::read_tick(cx)
     };
 
     let (icon, colour): (Icon, _) = match status {
         MessageStatus::Pending => (ProductIcon::Clock.into(), quiet),
         MessageStatus::Sent => (Icon::new(IconName::Check), quiet),
         MessageStatus::Delivered => (ProductIcon::CheckCheck.into(), quiet),
-        MessageStatus::Read | MessageStatus::Played => {
-            (ProductIcon::CheckCheck.into(), cx.theme().ring)
-        }
+        MessageStatus::Read | MessageStatus::Played => (ProductIcon::CheckCheck.into(), read),
         MessageStatus::Failed => (Icon::new(IconName::TriangleAlert), cx.theme().danger),
     };
 

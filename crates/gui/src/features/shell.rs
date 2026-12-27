@@ -350,7 +350,7 @@ pub fn render_connected_view(
     let stage_anim_id = SharedString::from(format!("shell-detail-{chat_seq}"));
 
     let shell = SplitShell::new(layout)
-        .sidebar_border(false)
+        .sidebar_border(true)
         .transition(
             shell_anim_id,
             TransitionKind::Page {
@@ -659,36 +659,46 @@ fn render_return_banner(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    BannerStrip::new(metrics)
-        .tone(SurfaceRole::Secondary)
-        .bordered(true)
-        .leading(
-            Icon::new(ProductIcon::Phone)
-                .size(metrics.icon_small())
-                .text_color(cx.theme().primary),
-        )
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(parts::border_subtle(cx))
         .child(
-            parts::one_line()
-                .flex_1()
-                .min_w(Pixels::ZERO)
-                .text_size(metrics.text_small())
-                .text_color(cx.theme().foreground)
-                .child(crate::tr!(on_call_with, name)),
-        )
-        .child(
-            div()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(metrics.text_meta())
-                .text_color(cx.theme().primary)
-                .child(elapsed),
-        )
-        .trailing(
-            ActionButton::new("return-to-call")
-                .ghost()
-                .icon(IconName::ArrowRight)
-                .label(crate::tr!(ReturnToCall))
-                .on_click(move |_, _window, cx| {
-                    entity.update(cx, |app, cx| app.return_to_call(cx));
-                }),
+            BannerStrip::new(metrics)
+                .tone(SurfaceRole::Secondary)
+                .bordered(false)
+                .leading(
+                    Icon::new(ProductIcon::Phone)
+                        .size(metrics.icon_small())
+                        .text_color(cx.theme().primary),
+                )
+                .child(
+                    parts::one_line()
+                        .flex_1()
+                        .min_w(Pixels::ZERO)
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(crate::tr!(on_call_with, name)),
+                )
+                .child(
+                    div()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(metrics.text_meta())
+                        .line_height(metrics.line_height_meta())
+                        .text_color(cx.theme().primary)
+                        .child(elapsed),
+                )
+                .trailing(
+                    ActionButton::new("return-to-call")
+                        .ghost()
+                        .small(true)
+                        .icon(IconName::ArrowRight)
+                        .label(crate::tr!(ReturnToCall))
+                        .on_click(move |_, _window, cx| {
+                            entity.update(cx, |app, cx| app.return_to_call(cx));
+                        }),
+                ),
         )
 }

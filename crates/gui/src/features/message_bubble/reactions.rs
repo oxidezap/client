@@ -47,9 +47,9 @@ pub fn render_reactions(
                 .gap(metrics.space_xxs())
                 .px(metrics.space_sm())
                 .rounded_full()
-                .bg(cx.theme().secondary)
+                .bg(cx.theme().popover)
                 .border_1()
-                .border_color(cx.theme().border)
+                .border_color(parts::border_subtle(cx))
                 .py(metrics.space_xxs())
                 .child(crate::emoji::Artwork::new(emoji, metrics.text_body()))
                 .when(count > 1, |el| {
@@ -107,7 +107,7 @@ pub fn render_hover_actions(
     forwardable: bool,
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
-    _cx: &App,
+    cx: &App,
 ) -> impl IntoElement + use<> {
     let forward_id = message_id.clone();
     let forward_entity = entity.clone();
@@ -128,6 +128,12 @@ pub fn render_hover_actions(
         .flex()
         .gap(metrics.space_xxs())
         .items_center()
+        .px(metrics.space_xxs())
+        .py(metrics.space_xxs())
+        .rounded_full()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(parts::border_subtle(cx))
         .child(
             action(
                 ids.react.clone(),

@@ -170,6 +170,33 @@ impl BubbleText {
     }
 }
 
+/// Link contrast context for rendered message text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RichTextTone {
+    #[default]
+    Standard,
+    IncomingBubble,
+    OutgoingBubble,
+}
+
+impl RichTextTone {
+    pub fn from_me(is_from_me: bool) -> Self {
+        if is_from_me {
+            Self::OutgoingBubble
+        } else {
+            Self::IncomingBubble
+        }
+    }
+
+    fn link_color(self, cx: &App) -> gpui::Hsla {
+        match self {
+            Self::Standard => cx.theme().link,
+            Self::IncomingBubble => cx.product().message_received_link(),
+            Self::OutgoingBubble => cx.product().message_sent_link(),
+        }
+    }
+}
+
 /// Message text with its markup applied.
 #[allow(dead_code)]
 pub fn render_rich_text(
@@ -187,8 +214,25 @@ pub fn render_message_segment(
     document_order: u64,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    render_message_segment_with_tone(
+        parsed,
+        selection_key,
+        document_order,
+        RichTextTone::Standard,
+        cx,
+    )
+}
+
+pub fn render_message_segment_with_tone(
+    parsed: &BubbleText,
+    selection_key: MessageSelection,
+    document_order: u64,
+    tone: RichTextTone,
+    cx: &App,
+) -> impl IntoElement + use<> {
     if !parsed.links.is_empty() || !parsed.emoji.is_empty() {
-        return render_with_links(parsed, selection_key, document_order, cx).into_any_element();
+        return render_with_links(parsed, selection_key, document_order, tone, cx)
+            .into_any_element();
     }
     if parsed.runs.is_empty() {
         return SelectableRichText::new(
@@ -247,10 +291,11 @@ fn render_with_links(
     parsed: &BubbleText,
     selection_key: MessageSelection,
     document_order: u64,
+    tone: RichTextTone,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = cx.product().metrics;
-    let ink = cx.theme().link;
+    let ink = tone.link_color(cx);
     let mono = cx.theme().mono_font_family.clone();
     let text: SharedString = parsed.text.clone();
     let mut edges = Vec::with_capacity(parsed.runs.len() * 2 + parsed.links.len() * 2 + 2);
@@ -344,5 +389,46 @@ fn link_style(
             wavy: false,
         }),
         ..style_for(emphasis, metrics)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn rich_text_tone_resolves_bubble_scoped_link_colors(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+
+            assert_eq!(RichTextTone::default(), RichTextTone::Standard);
+            assert_eq!(RichTextTone::from_me(true), RichTextTone::OutgoingBubble);
+            assert_eq!(RichTextTone::from_me(false), RichTextTone::IncomingBubble);
+
+            assert_eq!(RichTextTone::Standard.link_color(cx), cx.theme().link);
+            assert_eq!(
+                RichTextTone::IncomingBubble.link_color(cx),
+                cx.product().message_received_link()
+            );
+            assert_eq!(
+                RichTextTone::OutgoingBubble.link_color(cx),
+                cx.product().message_sent_link()
+            );
+
+            let parsed = BubbleText::of("Visit https://example.com today");
+            let key: MessageSelection = Arc::<str>::from("msg-1").into();
+            let _ = render_message_segment(&parsed, key.clone(), 0, cx);
+            let _ = render_message_segment_with_tone(
+                &parsed,
+                key.clone(),
+                1,
+                RichTextTone::IncomingBubble,
+                cx,
+            );
+            let _ =
+                render_message_segment_with_tone(&parsed, key, 2, RichTextTone::OutgoingBubble, cx);
+        });
     }
 }

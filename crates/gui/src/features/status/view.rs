@@ -51,15 +51,11 @@ pub fn render_status_view(
         div().flex_1().min_w(Pixels::ZERO)
     };
 
-    let base = base
-        .flex()
-        .flex_col()
-        .h_full()
-        .bg(cx.theme().background)
-        .overflow_hidden();
+    let base = base.flex().flex_col().h_full().overflow_hidden();
 
     let Some(props) = props else {
         return base
+            .bg(cx.theme().background)
             .justify_center()
             .items_center()
             .p(metrics.space_xxxl())
@@ -76,7 +72,8 @@ pub fn render_status_view(
     let next_entity = entity.clone();
     let close_entity = entity.clone();
 
-    base.child(render_segments(&props, metrics, cx))
+    base.bg(parts::scrim(cx))
+        .child(render_segments(&props, metrics, cx))
         .child(render_header(
             &props,
             close_entity,
@@ -93,12 +90,14 @@ pub fn render_status_view(
                 .justify_between()
                 .gap(metrics.space_lg())
                 .px(metrics.space_xl())
-                .pb(metrics.space_xxl())
+                .py(metrics.space_xxl())
                 .child(step_button(
                     "status-prev",
                     IconName::ChevronLeft,
                     crate::tr!(PreviousUpdate),
                     can_prev,
+                    metrics,
+                    cx,
                     move |cx| {
                         prev_entity.update(cx, |app, cx| app.step_status(false, cx));
                     },
@@ -109,6 +108,8 @@ pub fn render_status_view(
                     IconName::ChevronRight,
                     crate::tr!(NextUpdate),
                     can_next,
+                    metrics,
+                    cx,
                     move |cx| {
                         next_entity.update(cx, |app, cx| app.step_status(true, cx));
                     },
@@ -120,7 +121,10 @@ pub fn render_status_view(
                 .items_center()
                 .gap(metrics.space_lg())
                 .px(metrics.space_xl())
-                .pb(metrics.space_lg())
+                .py(metrics.space_lg())
+                .bg(cx.theme().popover)
+                .border_t_1()
+                .border_color(cx.theme().border)
                 .child(
                     div()
                         .flex_1()
@@ -144,7 +148,7 @@ fn render_segments(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let remaining = parts::faint(cx);
+    let remaining = parts::on_scrim(cx).opacity(0.28);
     let watched = cx.theme().primary;
 
     div()
@@ -152,7 +156,8 @@ fn render_segments(
         .flex()
         .gap(metrics.space_xs())
         .px(metrics.space_xl())
-        .pt(metrics.space_lg())
+        .py(metrics.space_md())
+        .bg(cx.theme().popover)
         .children((0..props.count).map(|at| {
             let bar = div()
                 .flex_1()
@@ -184,6 +189,7 @@ fn render_header(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let when = format_status_time(&props.message.timestamp);
+    let counter = format!("{} / {}", props.index + 1, props.count);
 
     div()
         .flex_shrink_0()
@@ -191,22 +197,27 @@ fn render_header(
         .items_center()
         .gap(metrics.space_lg())
         .px(metrics.space_xl())
-        .py(metrics.space_lg())
+        .py(metrics.space_md())
+        .bg(cx.theme().popover)
+        .text_color(cx.theme().popover_foreground)
+        .border_b_1()
+        .border_color(parts::border_subtle(cx))
         .child(
             AvatarNode::new(
                 props.author_jid.clone(),
                 &props.author_name,
                 avatar - metrics.space_sm(),
             )
-            .on(cx.theme().background),
+            .on(cx.theme().popover),
         )
         .child(
             parts::detail_stack()
+                .gap(metrics.space_xxs())
                 .child(
                     parts::one_line()
                         .text_size(metrics.text_body())
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(cx.theme().foreground)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().popover_foreground)
                         .child(props.author_name.clone()),
                 )
                 .child(
@@ -216,6 +227,20 @@ fn render_header(
                         .text_color(parts::subtle(cx))
                         .child(when),
                 ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .px(metrics.space_md())
+                .py(metrics.space_xxs())
+                .rounded_full()
+                .bg(cx.theme().secondary)
+                .border_1()
+                .border_color(parts::border_subtle(cx))
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(metrics.text_meta())
+                .text_color(cx.theme().muted_foreground)
+                .child(counter),
         )
         .child(
             ActionButton::new("status-close")
@@ -251,7 +276,7 @@ fn render_update(props: &StatusViewProps, metrics: Metrics, cx: &App) -> impl In
                 SharedString::from(format!("status-video-{}", props.message.id)),
                 metrics,
             )
-            .surface(SurfaceRole::Background)
+            .surface(SurfaceRole::Scrim)
             .radius(RadiusRole::Lg)
             .already_settled(true)
             .child(
@@ -266,7 +291,7 @@ fn render_update(props: &StatusViewProps, metrics: Metrics, cx: &App) -> impl In
                 SharedString::from(format!("status-img-{}", props.message.id)),
                 metrics,
             )
-            .surface(SurfaceRole::Background)
+            .surface(SurfaceRole::Scrim)
             .radius(RadiusRole::Lg)
             .already_settled(true)
             .child(
@@ -285,9 +310,11 @@ fn render_update(props: &StatusViewProps, metrics: Metrics, cx: &App) -> impl In
                 .px(metrics.space_xxl())
                 .py(metrics.space_xxxl())
                 .rounded(metrics.radius_lg())
-                .bg(cx.theme().secondary)
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
                 .text_size(metrics.text_heading())
-                .text_color(cx.theme().foreground)
+                .text_color(cx.theme().popover_foreground)
                 .child(caption.clone().unwrap_or_else(|| {
                     if props.is_loading {
                         crate::tr!(LoadingThisUpdate).to_string()
@@ -309,7 +336,7 @@ fn render_update(props: &StatusViewProps, metrics: Metrics, cx: &App) -> impl In
                         .max_h(metrics.text_secondary() * CAPTION_LINES)
                         .overflow_y_scroll()
                         .text_size(metrics.text_secondary())
-                        .text_color(cx.theme().foreground)
+                        .text_color(parts::on_scrim(cx))
                         .child(caption)
                 }),
         )
@@ -320,12 +347,23 @@ fn step_button<F: Fn(&mut App) + 'static>(
     icon: IconName,
     tooltip: &'static str,
     enabled: bool,
+    metrics: Metrics,
+    cx: &App,
     on_click: F,
 ) -> impl IntoElement + use<F> {
-    ActionButton::new(id)
-        .ghost()
-        .icon(icon)
-        .tooltip(tooltip)
-        .disabled(!enabled)
-        .on_click(move |_, _window, cx| on_click(cx))
+    div()
+        .rounded_full()
+        .bg(cx.theme().popover)
+        .border_1()
+        .border_color(cx.theme().border)
+        .shadow_lg()
+        .p(metrics.space_xxs())
+        .child(
+            ActionButton::new(id)
+                .ghost()
+                .icon(icon)
+                .tooltip(tooltip)
+                .disabled(!enabled)
+                .on_click(move |_, _window, cx| on_click(cx)),
+        )
 }

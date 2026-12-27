@@ -240,6 +240,7 @@ fn render_title_bar(
         .surface(SurfaceRole::Sidebar)
         .height(metrics.sidebar_header_height())
         .padding_x(SpacingScale::Xl)
+        .bordered(true)
         .trailing(
             ActionButton::new("status-add")
                 .ghost()
@@ -403,12 +404,17 @@ fn render_author_row(
                     parts::one_line()
                         .text_size(metrics.text_body())
                         .text_color(cx.theme().foreground)
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(if author.has_unseen() {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::MEDIUM
+                        })
                         .child(name),
                 )
                 .child(
                     parts::one_line()
-                        .text_size(metrics.text_small())
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(metrics.text_meta())
                         .text_color(if author.has_unseen() {
                             cx.theme().primary
                         } else {

@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _};
 
-use crate::theme::Metrics;
+use crate::theme::{ActiveProductTheme as _, Metrics};
 
 use super::modifiers::{SpacingScale, SurfaceRole};
 use super::motion::{TransitionKind, animate_layer};
@@ -355,7 +355,8 @@ impl RenderOnce for SettingsLayout {
                         div()
                             .w_full()
                             .flex_shrink_0()
-                            .bg(theme.sidebar)
+                            .bg(SurfaceRole::Sidebar.bg(cx))
+                            .text_color(SurfaceRole::Sidebar.fg(cx))
                             .border_b_1()
                             .border_color(theme.border)
                             .child(nav),
@@ -377,7 +378,8 @@ impl RenderOnce for SettingsLayout {
                             .w(metrics.settings_nav_width())
                             .h_full()
                             .flex_shrink_0()
-                            .bg(theme.sidebar)
+                            .bg(SurfaceRole::Sidebar.bg(cx))
+                            .text_color(SurfaceRole::Sidebar.fg(cx))
                             .border_r_1()
                             .border_color(theme.border)
                             .overflow_y_scroll()
@@ -673,7 +675,6 @@ impl RenderOnce for NavRailLayer {
             metrics.icon_button()
         };
         let thickness = target + metrics.space_lg();
-        let theme = cx.theme();
 
         let base = div()
             .tab_group()
@@ -681,8 +682,9 @@ impl RenderOnce for NavRailLayer {
             .flex()
             .items_center()
             .gap(metrics.space_sm())
-            .bg(theme.sidebar)
-            .border_color(theme.border);
+            .bg(SurfaceRole::Rail.bg(cx))
+            .text_color(SurfaceRole::Rail.fg(cx))
+            .border_color(parts::border_subtle(cx));
 
         let base = if is_mobile {
             base.w_full()
@@ -715,6 +717,7 @@ fn render_nav_item(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let product = cx.product();
     let id = item.id;
     let is_current = item.selected;
     let badge = item.badge;
@@ -735,15 +738,15 @@ fn render_nav_item(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(metrics.radius_md())
+        .rounded_full()
         .tooltip(label)
-        .when(is_current, |el| el.bg(theme.list_active))
+        .when(is_current, |el| el.bg(parts::primary_soft(cx)))
         .when_some(on_click, |el, cb| {
             el.cursor_pointer()
                 .on_click(move |_, window, cx| cb(window, cx))
         })
         .child(item.icon.size(glyph_size).text_color(if is_current {
-            theme.foreground
+            theme.primary
         } else {
             parts::subtle(cx)
         }));
@@ -773,10 +776,10 @@ fn render_nav_item(
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(theme.primary)
+                    .bg(product.unread_badge())
                     .font_family(theme.mono_font_family.clone())
                     .text_size(metrics.text_micro())
-                    .text_color(theme.primary_foreground)
+                    .text_color(product.on_unread_badge())
                     .child(
                         div()
                             .id("nav-badge-label")

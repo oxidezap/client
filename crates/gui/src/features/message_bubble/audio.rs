@@ -67,6 +67,7 @@ impl AudioLoadState {
 pub(super) fn render_audio_player(
     media_content: MediaContent,
     message_id: String,
+    is_from_me: bool,
     listened: Option<&'static str>,
     is_playing: bool,
     audio: Option<super::AudioProgress>,
@@ -76,7 +77,13 @@ pub(super) fn render_audio_player(
     entity: Entity<WhatsAppApp>,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    let metrics = cx.product().metrics;
+    let product = cx.product();
+    let metrics = product.metrics;
+    let meta = if is_from_me {
+        product.message_sent_meta()
+    } else {
+        product.message_received_meta()
+    };
     let has_data = media_content.has_data();
     let state = AudioLoadState::from_presence(
         has_data,
@@ -108,6 +115,7 @@ pub(super) fn render_audio_player(
             bars,
             progress,
             message_id.clone(),
+            is_from_me,
             has_data && state == AudioLoadState::Ready,
             entity.clone(),
             metrics,
@@ -121,19 +129,30 @@ pub(super) fn render_audio_player(
                 .flex_shrink_0()
                 .font_family(cx.theme().mono_font_family.clone())
                 .text_size(metrics.text_meta())
-                .text_color(cx.theme().muted_foreground)
+                .text_color(meta)
                 .child(format_clock(elapsed.or(duration)))
                 .when_some(listened, |el, label| {
-                    el.child(div().text_color(cx.theme().ring).child(label))
+                    el.child(
+                        div()
+                            .text_color(product.bubble_read_tick(is_from_me))
+                            .child(label),
+                    )
                 })
                 .children(state.status().map(|status| {
                     div()
                         .text_size(metrics.text_micro())
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(meta)
                         .child(status)
                 })),
         )
-        .child(render_speed_chip(&message_id, speed, entity, metrics, cx))
+        .child(render_speed_chip(
+            &message_id,
+            is_from_me,
+            speed,
+            entity,
+            metrics,
+            cx,
+        ))
 }
 
 fn render_play_button(
@@ -193,10 +212,12 @@ fn render_play_button(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_waveform(
     bars: Vec<u8>,
     progress: f32,
     message_id: String,
+    is_from_me: bool,
     can_seek: bool,
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
@@ -205,9 +226,22 @@ fn render_waveform(
     let id: SharedString = format!("waveform-{message_id}").into();
     let seek_id = message_id;
     let height = metrics.waveform_height();
-    let played = cx.theme().primary;
-    let remaining = parts::faint(cx);
-    let playhead = cx.theme().foreground;
+    let product = cx.product();
+    let played = if is_from_me {
+        product.on_message_sent()
+    } else {
+        cx.theme().primary
+    };
+    let remaining = if is_from_me {
+        played.opacity(0.35)
+    } else {
+        parts::faint(cx)
+    };
+    let playhead = if is_from_me {
+        played
+    } else {
+        product.on_message_received()
+    };
     let count = bars.len().max(1);
 
     let strip: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
@@ -264,26 +298,37 @@ fn render_waveform(
 
 fn render_speed_chip(
     message_id: &str,
+    is_from_me: bool,
     speed: f32,
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let is_default = (speed - 1.0).abs() < f32::EPSILON;
+    let product = cx.product();
+    let on_bubble = if is_from_me {
+        product.on_message_sent()
+    } else {
+        product.on_message_received()
+    };
+    let meta = if is_from_me {
+        product.message_sent_meta()
+    } else {
+        product.message_received_meta()
+    };
 
     Button::new(SharedString::from(format!("playback-speed-{message_id}")))
         .label(format_speed(speed))
-        .outline()
+        .ghost()
         .xsmall()
         .rounded_full()
+        .bg(product.bubble_quote_bg(is_from_me))
+        .border_1()
+        .border_color(parts::border_subtle(cx))
         .flex_shrink_0()
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(metrics.text_micro())
-        .text_color(if is_default {
-            cx.theme().muted_foreground
-        } else {
-            cx.theme().primary
-        })
+        .text_color(if is_default { meta } else { on_bubble })
         .tooltip(crate::tr!(PlaybackSpeed))
         .cursor_pointer()
         .on_click(move |_, _window, cx| {

@@ -2,7 +2,7 @@
 
 use gpui::{
     App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, rems,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::ButtonVariants as _;
@@ -74,13 +74,14 @@ pub fn composer(app: &WhatsAppApp, ctx: &PluginContext, cx: &App) -> Option<gpui
                         .flex()
                         .flex_col()
                         .gap(metrics.space_md())
-                        .w(rems(31.))
+                        .w(metrics.composer_plugin_panel_width())
                         .max_w(
                             (window.viewport_size().width - metrics.space_xl()).max(Pixels::ZERO),
                         )
                         .max_h(
                             (window.viewport_size().height - metrics.space_xl()).max(Pixels::ZERO),
                         )
+                        .p(metrics.space_sm())
                         .overflow_y_scroll()
                         .children(slot(app.plugins(cx), PluginSlot::Composer, app, &ctx, cx))
                 }),
@@ -370,7 +371,7 @@ fn entry(
             div()
                 .w_full()
                 .border_t_1()
-                .border_color(cx.theme().border)
+                .border_color(parts::border_subtle(cx))
                 .p(metrics.space_lg())
                 .child(section)
         }))
