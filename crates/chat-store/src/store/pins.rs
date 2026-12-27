@@ -110,13 +110,26 @@ pub(super) fn apply_poll_vote(
     cs: &mut ChangeSet,
 ) -> QueryResult<bool> {
     use schema::poll_votes::dsl;
+    // An empty voter is this account (outgoing direct history carries no
+    // participant): file it under the account identity the chat addresses
+    // us by, so it is one row with any live copy of the same vote instead
+    // of a second, undecryptable one. Unknown identity keeps the sentinel;
+    // the read side resolves it once the device row knows who we are.
+    let resolved_voter;
+    let voter_jid = if write.voter_jid.is_empty() {
+        resolved_voter =
+            super::message_identity::own_jid_for_chat(conn, device_id, write.chat_jid)?;
+        resolved_voter.as_deref().unwrap_or("")
+    } else {
+        write.voter_jid
+    };
     let existing_ts: Option<i64> = dsl::poll_votes
         .filter(
             dsl::device_id
                 .eq(device_id)
                 .and(dsl::chat_jid.eq(write.chat_jid))
                 .and(dsl::poll_msg_id.eq(write.poll_msg_id))
-                .and(dsl::voter_jid.eq(write.voter_jid)),
+                .and(dsl::voter_jid.eq(voter_jid)),
         )
         .select(dsl::sender_ts_ms)
         .first(conn)
@@ -131,7 +144,7 @@ pub(super) fn apply_poll_vote(
             dsl::device_id.eq(device_id),
             dsl::chat_jid.eq(write.chat_jid),
             dsl::poll_msg_id.eq(write.poll_msg_id),
-            dsl::voter_jid.eq(write.voter_jid),
+            dsl::voter_jid.eq(voter_jid),
             dsl::enc_payload.eq(write.enc_payload),
             dsl::enc_iv.eq(write.enc_iv),
             dsl::sender_ts_ms.eq(write.sender_ts_ms),
@@ -766,6 +779,10 @@ mod tests {
             .unwrap();
         let store = ChatStore::new(&sqlite).await.unwrap();
         let handler = store.handler();
+        // Production subscribes through `interest()`: calling `handle_event`
+        // directly must not be the only path that reaches the store.
+        assert!(handler.interest().wants(EventKind::CallLogSync));
+        assert!(handler.interest().wants(EventKind::CallLogHistory));
         let group: wacore_binary::jid::Jid = "120363000000000088@g.us".parse().unwrap();
         let creator: wacore_binary::jid::Jid = "10000000001@s.whatsapp.net".parse().unwrap();
 
@@ -801,6 +818,10 @@ mod tests {
         assert_eq!(
             chat.last_message_preview.as_deref(),
             Some("Group call · In call")
+        );
+        assert_eq!(
+            chat.last_message_at.map(|at| at.timestamp_millis()),
+            Some(1_798_362_360_000)
         );
 
         handler.handle_event(Arc::new(Event::CallLogSync(

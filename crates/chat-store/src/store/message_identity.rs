@@ -498,6 +498,25 @@ pub(crate) fn own_participant_jids(
     Ok(jids)
 }
 
+/// This account's JID in the addressing mode `chat` uses: the LID identity
+/// for a `@lid` chat, the phone-number identity otherwise, falling back to
+/// whichever identity is known. Vote decryption and stub wording need the
+/// account named the way the conversation names it; an empty/default JID
+/// names nobody.
+pub(crate) fn own_jid_for_chat(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<Option<String>> {
+    let jids = own_participant_jids(conn, device_id)?;
+    let want_lid = chat.ends_with("@lid");
+    Ok(jids
+        .iter()
+        .find(|jid| jid.ends_with("@lid") == want_lid)
+        .or_else(|| jids.first())
+        .cloned())
+}
+
 pub(crate) fn mark_mapping_repair_current(
     conn: &mut SqliteConnection,
     device_id: i32,
