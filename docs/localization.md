@@ -1,29 +1,29 @@
 # UI languages
 
 English is the default, independently of the operating system or browser language.
-Settings → Appearance → Language offers English and Portuguese. The choice applies
+Settings → Appearance → Language offers English, Portuguese and Spanish. The choice applies
 immediately. Save persists it, Revert restores the language that was active when
 Settings opened, and Reload reads the saved choice again.
 
-The existing `theme.json` preferences document stores `"language": "en"` or
-`"language": "pt"`. Desktop uses the configuration directory already shown in
+The existing `theme.json` preferences document stores `"language": "en"`,
+`"language": "pt"` or `"language": "es"`. Desktop uses the configuration directory already shown in
 Settings. Web uses the existing `oxidezap.theme` localStorage document. No second
 file, storage key, daemon request or migration is needed. Old documents and
 unsupported language tags use English. Portuguese regional tags also resolve to
-Portuguese. Storage failures use the existing visible Save error reporting.
+Portuguese, and Spanish ones (`es-CL`, `es-ES`) to Spanish. Storage failures use the existing visible Save error reporting.
 
 ## Translation code
 
-`crates/gui/src/i18n/catalog.rs` pairs English and Portuguese static messages.
+`crates/gui/src/i18n/catalog.rs` pairs English, Portuguese and Spanish static messages.
 Each key becomes a Rust enum variant. `tr!(Save)` returns a static string through
 a relaxed atomic locale read and an enum match. It does not allocate, parse a
 catalog, acquire a lock or perform I/O.
 
 `formatted.rs` holds complete sentences with named placeholders, for example
 `on_call_with(name)`. `tr!(on_call_with, name)` borrows the value and formats the
-selected sentence once. Rust checks the placeholders in both translations.
+selected sentence once. Rust checks the placeholders in every translation.
 Translators can reorder placeholders. Keep sentences whole instead of joining
-translated fragments. The supported English and Portuguese count forms are
+translated fragments. The supported count forms are
 selected explicitly where the product needs singular/plural wording.
 
 `presentation.rs` formats domain facts such as typing, call outcomes, membership
@@ -33,12 +33,12 @@ never translation keys. New media replies retain an empty caption when the sourc
 has none; the view derives the media label from its kind, rather than putting a
 translated label into the outgoing quote. Self-authored replies retain their
 identity separately from their display role: the composer and quote choose
-“You” or “Você” when rendered, while outgoing metadata keeps the account name.
+“You”, “Você” or “Tú” when rendered, while outgoing metadata keeps the account name.
 
 A chat-row cache includes the locale in its key. Timeline measurement keys also
 include it because a translation can wrap differently. Retained composer and
 search inputs refresh their placeholders without replacing their values. GPUI
-Kit's own controls receive `en` or `pt-BR`, and the web document's `lang` attribute
+Kit's own controls receive `en`, `pt-BR` or `es`, and the web document's `lang` attribute
 follows the selection.
 
 Technical details from the operating system, daemon, plugins or network remain
@@ -46,9 +46,13 @@ verbatim. Native file chooser chrome follows the operating system. Historical
 free-form notices that were already stored as sentences cannot be reconstructed
 in another language; structured group events and calls can.
 
+Spanish is neutral Latin American Spanish with informal address (tú). Group
+membership lines have their own function, because a viewer who is the actor
+changes the verb and one who is the object needs a clitic (“Ana te añadió”).
+
 ## Adding messages or languages
 
-- Add a semantic key and both translations to `catalog.rs`, then use `tr!(Key)`.
+- Add a semantic key and every translation to `catalog.rs`, then use `tr!(Key)`.
   Missing or misspelled keys fail compilation.
 - For interpolation, add a named-argument entry to `formatted.rs`. Both formats
   must use every declared argument. Add a regression for grammatical choices.
@@ -66,7 +70,7 @@ in another language; structured group events and calls can.
 [Fluent](https://projectfluent.org/) provides a richer translation language with
 plural categories and grammar. [rust-i18n](https://docs.rs/rust-i18n/) supports
 external YAML/JSON/TOML catalogs and is already used internally by GPUI Kit.
-For this two-language interface, typed Rust catalogs keep the application's
+For this three-language interface, typed Rust catalogs keep the application's
 static labels as static strings and validate formatting with the compiler.
 They add no dependency or runtime catalog loader. Revisit Fluent when the product
 needs translator-managed grammar or languages with additional plural categories.

@@ -352,7 +352,9 @@ mod tests {
         assert!(cache.is_valid_for(0, false, None));
         cache.language = match crate::i18n::Language::current() {
             crate::i18n::Language::English => crate::i18n::Language::Portuguese,
-            crate::i18n::Language::Portuguese => crate::i18n::Language::English,
+            crate::i18n::Language::Portuguese | crate::i18n::Language::Spanish => {
+                crate::i18n::Language::English
+            }
         };
         assert!(!cache.is_valid_for(0, false, None));
     }
