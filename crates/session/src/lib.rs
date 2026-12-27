@@ -27,8 +27,8 @@ pub use whatsapp::{
     AvatarRecorder, BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView,
     CommunitySubgroupView, ContactCheckView, ContactView, ForwardFailure, GroupDetails,
     GroupListEntry, GroupParticipantView, HistoryCoverage, JoinGroupView, JoinRequestView,
-    MessageReceiptView, MessageReceiptsView, OutgoingFile, ParticipantChange, PollView,
-    PrivacySettingsView, ProfileView, ReadBoundary, StatusItemView, StatusMusicView,
-    UiEventReceiver, UiEventTryRecvError, WhatsAppClient, channel_view_to_chat, prepare_store,
-    resolve_database_path, wipe_local_state,
+    MessageReceiptView, MessageReceiptsView, OutgoingFile, ParticipantChange, PollTallyView,
+    PollView, PrivacySettingsView, ProfileView, ReactionView, ReadBoundary, StatusItemView,
+    StatusMusicView, UiEventReceiver, UiEventTryRecvError, WhatsAppClient, channel_view_to_chat,
+    prepare_store, resolve_database_path, wipe_local_state,
 };

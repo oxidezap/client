@@ -168,7 +168,7 @@ impl WhatsAppClient {
                 .unwrap_or_default();
             let mut participants = Vec::with_capacity(meta.participants.len());
             let mut my_role = None;
-            let (mut admin_count, mut non_admin_count) = (0usize, 0usize);
+            let mut admin_count = 0usize;
             for p in &meta.participants {
                 let is_self = [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
                     .into_iter()
@@ -176,8 +176,6 @@ impl WhatsAppClient {
                     .any(|j| mine.contains(&j.to_non_ad_string()));
                 if p.is_admin() {
                     admin_count += 1;
-                } else {
-                    non_admin_count += 1;
                 }
                 if is_self {
                     my_role = Some(if p.is_super_admin() {
@@ -271,6 +269,29 @@ impl WhatsAppClient {
                 })
                 .unwrap_or_default();
 
+            let participant_count = meta
+                .participant_count
+                .map(|c| c as usize)
+                .unwrap_or(meta.participants.len());
+            let (admin_count, non_admin_count) =
+                role_counts(admin_count, meta.participants.len(), participant_count);
+            // `member_add_mode` lives on the announcement subgroup (the
+            // write path targets it); the parent's copy is stale or absent.
+            let member_add_mode = if meta.is_parent_group {
+                match announcement_subgroup(&live.client, &group).await {
+                    Ok(announce) => live
+                        .client
+                        .groups()
+                        .fetch_metadata(&announce)
+                        .await
+                        .ok()
+                        .and_then(|m| m.member_add_mode)
+                        .map(|m| m.as_str().to_string()),
+                    Err(_) => None,
+                }
+            } else {
+                meta.member_add_mode.map(|m| m.as_str().to_string())
+            };
             Ok(GroupDetails {
                 jid: meta.id.to_string(),
                 subject: meta.subject.clone().unwrap_or_default(),
@@ -281,7 +302,7 @@ impl WhatsAppClient {
                         .find(|p| p.is_super_admin())
                         .map(|p| p.jid.to_string())
                 }),
-                participant_count: meta.participants.len(),
+                participant_count,
                 participants,
                 announce_only: meta.is_announcement,
                 locked: meta.is_locked,
@@ -291,7 +312,7 @@ impl WhatsAppClient {
                 admin_count,
                 non_admin_count,
                 membership_approval: meta.membership_approval,
-                member_add_mode: meta.member_add_mode.map(|m| m.as_str().to_string()),
+                member_add_mode,
                 member_link_mode: meta.member_link_mode.map(|m| m.as_str().to_string()),
                 ephemeral_seconds: meta.ephemeral.and_then(|e| e.expiration),
                 no_frequently_forwarded: meta.no_frequently_forwarded,
@@ -352,7 +373,7 @@ impl WhatsAppClient {
                         other => return Err(format!("expected admins|all, got {other:?}")),
                     };
                     let target =
-                        resolve_community_announcement_if_parent(&live.client, &group).await;
+                        resolve_community_announcement_if_parent(&live.client, &group).await?;
                     groups.set_member_add_mode(&target, mode).await
                 }
                 "link_mode" | "member_link_mode" => {
@@ -498,6 +519,13 @@ impl WhatsAppClient {
             if bytes.is_empty() {
                 return Err("image file is empty".to_string());
             }
+            // The SDK sends these bytes as a JPEG profile picture without
+            // checking; a PNG would go out mislabeled.
+            if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                return Err(
+                    "group picture must be a JPEG image; convert PNG/WebP first".to_string()
+                );
+            }
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
@@ -542,8 +570,7 @@ impl WhatsAppClient {
                 .get_invite_info(&invite_code)
                 .await
                 .map_err(|e| e.to_string())?;
-            let admin_count = meta.participants.iter().filter(|p| p.is_admin()).count();
-            let non_admin_count = meta.participants.len().saturating_sub(admin_count);
+            let listed_admins = meta.participants.iter().filter(|p| p.is_admin()).count();
             let participants = meta
                 .participants
                 .iter()
@@ -561,6 +588,8 @@ impl WhatsAppClient {
                 .participant_count
                 .map(|c| c as usize)
                 .unwrap_or(meta.participants.len());
+            let (admin_count, non_admin_count) =
+                role_counts(listed_admins, meta.participants.len(), participant_count);
             Ok(GroupDetails {
                 jid: meta.id.to_string(),
                 subject: meta.subject.clone().unwrap_or_default(),
@@ -612,6 +641,11 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            // Half a stored-message reference is a mistake, not a request
+            // to ignore it and join whatever the explicit fields name.
+            if chat_jid.is_some() != message_id.is_some() {
+                return Err("provide both --chat and --id, or neither".to_string());
+            }
             let (resolved_group, resolved_code, resolved_exp, resolved_admin) = if let (
                 Some(chat_s),
                 Some(msg_id),
@@ -959,7 +993,7 @@ impl WhatsAppClient {
             let answers = match action {
                 ParticipantChange::Add => {
                     let target =
-                        resolve_community_announcement_if_parent(&live.client, &group).await;
+                        resolve_community_announcement_if_parent(&live.client, &group).await?;
                     groups
                         .add_participants(&target, &[participant])
                         .await
@@ -1186,8 +1220,10 @@ pub struct GroupDetails {
     pub creation_time_secs: Option<u64>,
     pub picture_url: Option<String>,
     pub my_role: Option<String>,
-    pub admin_count: usize,
-    pub non_admin_count: usize,
+    /// `None` when the participant list is partial: a count derived from
+    /// it would present the listed subset as the whole roster.
+    pub admin_count: Option<usize>,
+    pub non_admin_count: Option<usize>,
     pub membership_approval: bool,
     pub member_add_mode: Option<String>,
     pub member_link_mode: Option<String>,
@@ -1248,6 +1284,55 @@ pub struct JoinGroupView {
     pub pending_approval: bool,
 }
 
+/// In WhatsApp Communities, `member_add_mode` and adding new members live on
+/// the community's announcement subgroup rather than the parent group JID.
+async fn announcement_subgroup(
+    client: &whatsapp_rust::Client,
+    community: &Jid,
+) -> Result<Jid, String> {
+    let subgroups = client
+        .community()
+        .get_subgroups(community)
+        .await
+        .map_err(|e| format!("could not list community subgroups: {e}"))?;
+    subgroups
+        .into_iter()
+        .find(|s| s.is_default_sub_group)
+        .map(|s| s.id)
+        .ok_or_else(|| "community has no announcement group".to_string())
+}
+
+/// The group a community operation actually targets. Once metadata says
+/// `group` is a community parent, falling back to it sends the request to
+/// a group that does not carry the setting; that is an error, not a target.
+async fn resolve_community_announcement_if_parent(
+    client: &whatsapp_rust::Client,
+    group: &Jid,
+) -> Result<Jid, String> {
+    if let Ok(meta) = client.groups().fetch_metadata(group).await
+        && meta.is_parent_group
+    {
+        return announcement_subgroup(client, group).await;
+    }
+    Ok(group.clone())
+}
+
+/// Role counts only when the listed participants are the whole roster.
+fn role_counts(
+    listed_admins: usize,
+    listed: usize,
+    participant_count: usize,
+) -> (Option<usize>, Option<usize>) {
+    if listed >= participant_count {
+        (
+            Some(listed_admins),
+            Some(listed.saturating_sub(listed_admins)),
+        )
+    } else {
+        (None, None)
+    }
+}
+
 /// A JID or a phone number, the way a script passes people.
 ///
 /// The phone branch accepts only phone punctuation, not any string that
@@ -1257,23 +1342,7 @@ pub struct JoinGroupView {
 /// person that number belongs to. What is allowed is a valid JID, or a string
 /// built from `+`, digits, spaces, `-`, `(` and `)` with at least eight
 /// digits, which is what a phone number looks like however it is written.
-/// In WhatsApp Communities, `member_add_mode` and adding new members live on
-/// the community's announcement subgroup rather than the parent group JID.
-async fn resolve_community_announcement_if_parent(
-    client: &whatsapp_rust::Client,
-    group: &Jid,
-) -> Jid {
-    if let Ok(meta) = client.groups().fetch_metadata(group).await
-        && meta.is_parent_group
-        && let Ok(subgroups) = client.community().get_subgroups(group).await
-        && let Some(announce) = subgroups.into_iter().find(|s| s.is_default_sub_group)
-    {
-        return announce.id;
-    }
-    group.clone()
-}
-
-fn parse_participant(raw: &str) -> Result<Jid, String> {
+pub(super) fn parse_participant(raw: &str) -> Result<Jid, String> {
     if let Ok(jid) = raw.parse::<Jid>() {
         return Ok(jid);
     }
@@ -1292,6 +1361,15 @@ fn parse_participant(raw: &str) -> Result<Jid, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A partial participant list must not present its subset as the
+    /// roster's role counts.
+    #[test]
+    fn role_counts_are_unknown_for_a_partial_roster() {
+        assert_eq!(role_counts(2, 10, 10), (Some(2), Some(8)));
+        assert_eq!(role_counts(0, 0, 300), (None, None));
+        assert_eq!(role_counts(1, 5, 300), (None, None));
+    }
 
     #[test]
     fn a_jid_is_read_as_itself() {

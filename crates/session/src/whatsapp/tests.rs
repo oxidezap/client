@@ -31,6 +31,9 @@ fn a_status_reply_preserves_the_broadcast_source_in_its_quote() {
         sender_name: String::new(),
         preview: "An update".to_owned(),
         kind: None,
+        thumbnail: None,
+        duration_secs: None,
+        is_animated: false,
     };
     let mut reply = wa::Message::default();
     let mut body = wa::message::ExtendedTextMessage::default();
@@ -39,6 +42,47 @@ fn a_status_reply_preserves_the_broadcast_source_in_its_quote() {
     reply.extended_text_message = MessageField::some(body);
 
     assert_eq!(crate::quoting::quoted_from(&reply), Some(quote));
+}
+
+/// A media quote's thumbnail, duration and animation flag survive the
+/// round trip through the outgoing context: they are the preview the
+/// recipient draws, and dropping them here is what left quoted voice
+/// notes and videos as bare labels.
+#[test]
+fn a_media_quote_keeps_its_preview_fields() {
+    for (kind, thumbnail, duration_secs, is_animated) in [
+        (
+            oxidezap_core::QuotedKind::Video,
+            Some(vec![1u8, 2, 3]),
+            Some(42),
+            false,
+        ),
+        (oxidezap_core::QuotedKind::Audio, None, Some(7), false),
+        (
+            oxidezap_core::QuotedKind::Sticker,
+            Some(vec![9u8]),
+            None,
+            true,
+        ),
+    ] {
+        let quote = oxidezap_core::QuotedMessage {
+            remote_jid: None,
+            message_id: "media-id".to_owned(),
+            sender: TEST_PEER.to_owned(),
+            sender_name: String::new(),
+            preview: String::new(),
+            kind: Some(kind),
+            thumbnail,
+            duration_secs,
+            is_animated,
+        };
+        let mut reply = wa::Message::default();
+        let mut body = wa::message::ExtendedTextMessage::default();
+        body.text = Some("olha isso".to_owned());
+        body.context_info = MessageField::some(super::convert::quote_context(&quote));
+        reply.extended_text_message = MessageField::some(body);
+        assert_eq!(crate::quoting::quoted_from(&reply), Some(quote), "{kind:?}");
+    }
 }
 
 #[tokio::test]
@@ -1708,6 +1752,9 @@ async fn a_quote_of_your_own_message_is_left_for_the_chat_to_name() {
         sender: TEST_PEER.to_string(),
         preview: "ping".to_string(),
         kind: None,
+        thumbnail: None,
+        duration_secs: None,
+        is_animated: false,
     });
     WhatsAppClient::hydrate_quoted_authors(
         &client,
@@ -2173,6 +2220,7 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         scheduled: None,
         album: None,
         sticker_pack: None,
+        link_preview: None,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
     chat.messages = vec![message("MSG-A"), message("MSG-B")];
@@ -2227,6 +2275,7 @@ fn watched_updates_come_back_watched() {
         scheduled: None,
         album: None,
         sticker_pack: None,
+        link_preview: None,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());
     broadcast.messages = vec![

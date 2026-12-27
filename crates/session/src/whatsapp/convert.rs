@@ -224,15 +224,36 @@ pub(super) fn album_of(proto: &wa::Message) -> Option<oxidezap_core::AlbumConten
     None
 }
 
+/// Display metadata is capped where it is copied out of the proto: the
+/// same 4 KiB bound `sticker_pack_text` applies, so a pack cannot carry
+/// unbounded strings into every queue and frame it crosses.
+fn bounded_display(value: Option<&str>) -> String {
+    let value = value.unwrap_or_default();
+    let mut end = value.len().min(4096);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = value[..end].to_owned();
+    if end < value.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn bounded_display_opt(value: Option<&str>) -> Option<String> {
+    let bounded = bounded_display(value);
+    (!bounded.is_empty()).then_some(bounded)
+}
+
 /// Extract structured sticker pack metadata from a normalized message.
 pub(super) fn sticker_pack_of(base: &wa::Message) -> Option<oxidezap_core::StickerPackContent> {
     let pack = base.sticker_pack_message.as_option()?;
     Some(oxidezap_core::StickerPackContent {
-        pack_id: pack.sticker_pack_id.clone().unwrap_or_default(),
-        name: pack.name.clone().unwrap_or_default(),
-        publisher: pack.publisher.clone().unwrap_or_default(),
-        description: pack.pack_description.clone().filter(|s| !s.is_empty()),
-        caption: pack.caption.clone().filter(|s| !s.is_empty()),
+        pack_id: bounded_display(pack.sticker_pack_id.as_deref()),
+        name: bounded_display(pack.name.as_deref()),
+        publisher: bounded_display(pack.publisher.as_deref()),
+        description: bounded_display_opt(pack.pack_description.as_deref()),
+        caption: bounded_display_opt(pack.caption.as_deref()),
         sticker_count: pack.stickers.len() as u32,
     })
 }
@@ -255,11 +276,11 @@ pub(super) fn contacts_of(base: &wa::Message) -> Vec<oxidezap_core::SharedContac
 pub(super) fn event_of(base: &wa::Message) -> Option<oxidezap_core::EventContent> {
     let ev = base.event_message.as_option()?;
     Some(oxidezap_core::EventContent {
-        name: ev.name.clone().unwrap_or_default(),
-        description: ev.description.clone().filter(|s| !s.is_empty()),
+        name: bounded_display(ev.name.as_deref()),
+        description: bounded_display_opt(ev.description.as_deref()),
         start_time: ev.start_time,
         end_time: ev.end_time,
-        join_link: ev.join_link.clone().filter(|s| !s.is_empty()),
+        join_link: bounded_display_opt(ev.join_link.as_deref()),
         is_canceled: ev.is_canceled.unwrap_or(false),
         extra_guests_allowed: ev.extra_guests_allowed.unwrap_or(false),
     })
@@ -503,6 +524,7 @@ pub(super) fn quote_context(quoted: &oxidezap_core::QuotedMessage) -> wa::Contex
             constructed.image_message = MessageField::some({
                 let mut constructed: wa::message::ImageMessage = Default::default();
                 constructed.caption = caption;
+                constructed.jpeg_thumbnail = quoted.thumbnail.clone();
                 constructed
             });
             constructed
@@ -512,13 +534,19 @@ pub(super) fn quote_context(quoted: &oxidezap_core::QuotedMessage) -> wa::Contex
             constructed.video_message = MessageField::some({
                 let mut constructed: wa::message::VideoMessage = Default::default();
                 constructed.caption = caption;
+                constructed.jpeg_thumbnail = quoted.thumbnail.clone();
+                constructed.seconds = quoted.duration_secs;
                 constructed
             });
             constructed
         }
         Some(QuotedKind::Audio) => {
             let mut constructed: wa::Message = Default::default();
-            constructed.audio_message = MessageField::some(wa::message::AudioMessage::default());
+            constructed.audio_message = MessageField::some({
+                let mut constructed: wa::message::AudioMessage = Default::default();
+                constructed.seconds = quoted.duration_secs;
+                constructed
+            });
             constructed
         }
         Some(QuotedKind::Document) => {
@@ -526,14 +554,19 @@ pub(super) fn quote_context(quoted: &oxidezap_core::QuotedMessage) -> wa::Contex
             constructed.document_message = MessageField::some({
                 let mut constructed: wa::message::DocumentMessage = Default::default();
                 constructed.caption = caption;
+                constructed.jpeg_thumbnail = quoted.thumbnail.clone();
                 constructed
             });
             constructed
         }
         Some(QuotedKind::Sticker) => {
             let mut constructed: wa::Message = Default::default();
-            constructed.sticker_message =
-                MessageField::some(wa::message::StickerMessage::default());
+            constructed.sticker_message = MessageField::some({
+                let mut constructed: wa::message::StickerMessage = Default::default();
+                constructed.png_thumbnail = quoted.thumbnail.clone();
+                constructed.is_animated = Some(quoted.is_animated);
+                constructed
+            });
             constructed
         }
         None => {

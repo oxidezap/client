@@ -296,8 +296,8 @@ pub(super) async fn fetch_and_store_channel_messages(
             .last_edit_timestamp_ms
             .and_then(|v| i64::try_from(v).ok());
 
-        let (kind, text, proto, media, poll, business, link_preview) = if revoked {
-            ("text".to_string(), None, None, None, None, None, None)
+        let (kind, text, proto) = if revoked {
+            ("text".to_string(), None, None)
         } else if let Some(wa_msg) = msg.message.as_ref() {
             let base = oxidezap_chat_store::normalized_message(wa_msg);
             let kind = oxidezap_chat_store::message_kind(base).to_string();
@@ -324,38 +324,9 @@ pub(super) async fn fetch_and_store_channel_messages(
                         .as_option()
                         .and_then(|m| m.caption.clone())
                 });
-            let media = super::media::media_of(base, None);
-            let poll = super::convert::poll_of(base);
-            let business = oxidezap_chat_store::business_content(base);
-            let link_preview = super::convert::link_preview_of(base);
-            (
-                kind,
-                text,
-                Some(Box::new(wa_msg.clone())),
-                media,
-                poll,
-                business,
-                link_preview,
-            )
+            (kind, text, Some(Box::new(wa_msg.clone())))
         } else {
-            ("text".to_string(), None, None, None, None, None, None)
-        };
-
-        let content = if revoked {
-            "[Message deleted]".to_string()
-        } else if let Some(t) = text.as_ref() {
-            t.clone()
-        } else if let Some(p) = poll.as_ref() {
-            p.question.clone()
-        } else if let Some(b) = business.as_ref() {
-            b.body.clone()
-        } else if media.is_some() {
-            String::new()
-        } else {
-            oxidezap_chat_store::message_fallback(&oxidezap_chat_store::MessageKind::from_db(
-                kind.clone(),
-            ))
-            .to_owned()
+            ("text".to_string(), None, None)
         };
 
         let stored_reactions: Vec<(String, u64)> = msg
@@ -383,37 +354,41 @@ pub(super) async fn fetch_and_store_channel_messages(
             reactions: stored_reactions,
         });
 
-        out_messages.push(ChatMessage {
-            id: message_id,
-            sender: channel_jid.to_owned(),
-            sender_name: None,
-            content,
-            is_text: kind == "text",
-            timestamp: wacore::Timestamp::from_millis(timestamp_ms)
-                .map(oxidezap_core::time::from_sdk)
-                .unwrap_or_else(oxidezap_core::time::now_utc),
-            is_from_me: msg.is_sender,
-            is_read: true,
-            media,
-            reactions,
-            status: MessageStatus::Read,
-            quoted: None,
-            revoked,
-            edited: edited_at_ms.is_some(),
-            system: None,
-            poll,
-            business,
-            channel_server_id: Some(msg.server_id),
-            views_count: msg.views_count,
-            starred: false,
-            pinned_until_ms: None,
-            contacts: Vec::new(),
-            event: None,
-            scheduled: None,
-            album: None,
-            sticker_pack: None,
-            link_preview,
-        });
+        // One conversion for a post however it arrived: building the row
+        // the store would hold and reading it back through
+        // `stored_to_chat_message` is what keeps album links, sticker-pack
+        // metadata and every other projection identical before and after
+        // a reload, instead of a second hand-rolled copy drifting.
+        let mut converted =
+            super::convert::stored_to_chat_message(oxidezap_chat_store::StoredMessage {
+                group_membership: None,
+                chat_jid: jid.clone(),
+                id: message_id,
+                sender_jid: jid.clone(),
+                from_me: msg.is_sender,
+                timestamp: wacore::Timestamp::from_millis(timestamp_ms)
+                    .map(oxidezap_core::time::from_sdk)
+                    .unwrap_or_else(oxidezap_core::time::now_utc),
+                kind: oxidezap_chat_store::MessageKind::from_db(kind),
+                text,
+                message: proto,
+                status: oxidezap_chat_store::MessageStatus::Read,
+                starred: false,
+                edited_at: edited_at_ms.and_then(|ms| {
+                    wacore::Timestamp::from_millis(ms).map(oxidezap_core::time::from_sdk)
+                }),
+                revoked,
+                local_revoke_placeholder: false,
+                received_as_shared_history: false,
+                seq: 0,
+                channel_server_id: Some(msg.server_id),
+                views_count: msg.views_count,
+                pinned_until_ms: None,
+            });
+        converted.reactions = reactions;
+        converted.is_read = true;
+        converted.status = MessageStatus::Read;
+        out_messages.push(converted);
     }
 
     if !stored_posts.is_empty() {
@@ -442,6 +417,83 @@ pub(super) async fn fetch_and_store_channel_messages(
     Ok(out_messages)
 }
 
+/// A MEX reply's data, or why it is not one. Transport success is not
+/// confirmation: GraphQL errors and a missing/null payload are failures,
+/// and treating them as empty results is how a refused request looked
+/// like "nothing there" across every MEX caller.
+pub(super) fn mex_data(
+    resp: wacore::iq::mex::MexResponse,
+    what: &str,
+) -> Result<serde_json::Value, String> {
+    if let Some(errors) = resp.errors.filter(|e| !e.is_empty()) {
+        return Err(format!("{what} rejected: {errors:?}"));
+    }
+    resp.data
+        .filter(|data| !data.is_null())
+        .ok_or_else(|| format!("{what} returned no data"))
+}
+
+/// The array at `pointer` in a MEX reply, confirmed present. An empty
+/// array is a real answer; a missing one is a failed lookup.
+pub(super) fn mex_items(
+    resp: wacore::iq::mex::MexResponse,
+    pointer: &str,
+    what: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    mex_data(resp, what)?
+        .pointer(pointer)
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or_else(|| format!("{what} returned no result list"))
+}
+
+/// Whether a directory entry matches a search typed against one view.
+fn channel_matches_query(view: &ChannelView, query: &str) -> bool {
+    let needle = query.to_lowercase();
+    view.name.to_lowercase().contains(&needle)
+        || view
+            .description
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().contains(&needle))
+}
+
+/// One directory view's entries, confirmed or an error.
+async fn fetch_directory_view(
+    client: &Client,
+    api_view: &str,
+    label: &str,
+    fetch_limit: u32,
+    followed: &HashSet<String>,
+) -> Result<Vec<ChannelView>, String> {
+    let dir_req = MexRequest::new_raw(
+        QUERY_NEWSLETTERS_DIRECTORY,
+        &[],
+        json!({
+            "input": {
+                "view": api_view,
+                "limit": fetch_limit,
+                "filters": {
+                    "country_codes": ["US", "GB", "NG", "IN", "BR"],
+                }
+            }
+        }),
+    );
+    let resp = client
+        .mex()
+        .execute(dir_req)
+        .await
+        .map_err(|e| e.to_string())?;
+    let items = mex_items(
+        resp,
+        "/xwa2_newsletters_directory_list/result",
+        "channel directory",
+    )?;
+    Ok(items
+        .iter()
+        .filter_map(|item| parse_mex_channel(item, followed, label))
+        .collect())
+}
+
 /// Discover recommended/directory channels via WhatsApp MEX GraphQL queries,
 /// plus optional direct invite-link/code lookup when `query` looks like one.
 pub(super) async fn discover_channels(
@@ -463,10 +515,7 @@ pub(super) async fn discover_channels(
     let mut seen: HashSet<String> = HashSet::new();
     let fetch_limit = limit.unwrap_or(25).clamp(1, 50);
 
-    let push_view = |mut v: ChannelView,
-                     category: &str,
-                     out: &mut Vec<ChannelView>,
-                     seen: &mut HashSet<String>| {
+    let mut push_view = |mut v: ChannelView, category: &str| {
         if !seen.insert(v.jid.clone()) {
             return;
         }
@@ -479,8 +528,26 @@ pub(super) async fn discover_channels(
 
     let mut any_succeeded = false;
     let mut last_error: Option<String> = None;
+    let query = query.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let view = view.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let (Some(q), Some(v)) = (query, view) {
+        // A query against a named view searches that view: the directory
+        // search endpoint has no view input, so the view is fetched and
+        // filtered here rather than silently searching everything.
+        match fetch_directory_view(client, &v.to_uppercase(), v, fetch_limit, &followed).await {
+            Ok(views) => {
+                any_succeeded = true;
+                for channel in views
+                    .into_iter()
+                    .filter(|channel| channel_matches_query(channel, q))
+                {
+                    push_view(channel, v);
+                }
+            }
+            Err(err) => last_error = Some(err),
+        }
+    } else if let Some(q) = query {
         // 1. Direct invite URL/code resolution when query looks like one.
         let looks_like_invite =
             q.contains("whatsapp.com/channel/") || (q.len() >= 16 && !q.contains(' '));
@@ -490,12 +557,7 @@ pub(super) async fn discover_channels(
                 Ok(meta) => {
                     any_succeeded = true;
                     let is_following = followed.contains(&meta.jid.to_string());
-                    push_view(
-                        channel_view_of(meta, is_following),
-                        "Explore channels",
-                        &mut out,
-                        &mut seen,
-                    );
+                    push_view(channel_view_of(meta, is_following), "Explore channels");
                 }
                 Err(err) => {
                     last_error = Some(err.to_string());
@@ -516,21 +578,21 @@ pub(super) async fn discover_channels(
             }),
         );
         match client.mex().execute(search_req).await {
-            Ok(resp) => {
-                any_succeeded = true;
-                if let Some(data) = resp.data
-                    && let Some(items) = data
-                        .get("xwa2_newsletters_directory_search")
-                        .and_then(|v| v.get("result"))
-                        .and_then(|v| v.as_array())
-                {
-                    for item in items {
+            Ok(resp) => match mex_items(
+                resp,
+                "/xwa2_newsletters_directory_search/result",
+                "channel search",
+            ) {
+                Ok(items) => {
+                    any_succeeded = true;
+                    for item in &items {
                         if let Some(view) = parse_mex_channel(item, &followed, "Search") {
-                            push_view(view, "Search", &mut out, &mut seen);
+                            push_view(view, "Search");
                         }
                     }
                 }
-            }
+                Err(err) => last_error = Some(err),
+            },
             Err(err) => {
                 last_error = Some(err.to_string());
             }
@@ -548,72 +610,42 @@ pub(super) async fn discover_channels(
             }),
         );
         match client.mex().execute(rec_req).await {
-            Ok(resp) => {
-                any_succeeded = true;
-                if let Some(data) = resp.data
-                    && let Some(items) = data
-                        .get("xwa2_newsletters_recommended")
-                        .and_then(|v| v.as_array())
-                {
-                    for item in items {
+            Ok(resp) => match mex_items(resp, "/xwa2_newsletters_recommended", "channel discovery")
+            {
+                Ok(items) => {
+                    any_succeeded = true;
+                    for item in &items {
                         if let Some(view) = parse_mex_channel(item, &followed, "Recommended") {
-                            push_view(view, "Recommended", &mut out, &mut seen);
+                            push_view(view, "Recommended");
                         }
                     }
                 }
-            }
+                Err(err) => last_error = Some(err),
+            },
             Err(err) => {
                 last_error = Some(err.to_string());
             }
         }
 
         // 2. Directory list query across requested or default views.
-        let views: Vec<(String, String)> =
-            match view.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(v) => {
-                    let up = v.to_uppercase();
-                    vec![(up.clone(), v.to_string())]
-                }
-                None => vec![
-                    ("POPULAR".into(), "Popular".into()),
-                    ("TRENDING".into(), "Trending".into()),
-                    ("FEATURED".into(), "Featured".into()),
-                ],
-            };
+        let views: Vec<(String, String)> = match view {
+            Some(v) => vec![(v.to_uppercase(), v.to_string())],
+            None => vec![
+                ("POPULAR".into(), "Popular".into()),
+                ("TRENDING".into(), "Trending".into()),
+                ("FEATURED".into(), "Featured".into()),
+            ],
+        };
 
         for (api_view, label) in views {
-            let dir_req = MexRequest::new_raw(
-                QUERY_NEWSLETTERS_DIRECTORY,
-                &[],
-                json!({
-                    "input": {
-                        "view": api_view,
-                        "limit": fetch_limit,
-                        "filters": {
-                            "country_codes": ["US", "GB", "NG", "IN", "BR"],
-                        }
-                    }
-                }),
-            );
-            match client.mex().execute(dir_req).await {
-                Ok(resp) => {
+            match fetch_directory_view(client, &api_view, &label, fetch_limit, &followed).await {
+                Ok(channels) => {
                     any_succeeded = true;
-                    if let Some(data) = resp.data
-                        && let Some(items) = data
-                            .get("xwa2_newsletters_directory_list")
-                            .and_then(|v| v.get("result"))
-                            .and_then(|v| v.as_array())
-                    {
-                        for item in items {
-                            if let Some(view) = parse_mex_channel(item, &followed, &label) {
-                                push_view(view, &label, &mut out, &mut seen);
-                            }
-                        }
+                    for channel in channels {
+                        push_view(channel, &label);
                     }
                 }
-                Err(err) => {
-                    last_error = Some(err.to_string());
-                }
+                Err(err) => last_error = Some(err),
             }
         }
     }
@@ -701,4 +733,53 @@ fn parse_mex_channel(
         category: Some(category.to_string()),
         reaction_codes: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resp(data: Option<serde_json::Value>) -> wacore::iq::mex::MexResponse {
+        wacore::iq::mex::MexResponse { data, errors: None }
+    }
+
+    /// Missing or null data and a missing result list are failures; an
+    /// empty list is the only empty answer.
+    #[test]
+    fn a_mex_reply_without_a_result_list_is_not_empty() {
+        assert!(mex_items(resp(None), "/x/result", "search").is_err());
+        assert!(mex_items(resp(Some(serde_json::Value::Null)), "/x/result", "search").is_err());
+        assert!(mex_items(resp(Some(json!({"x": {}}))), "/x/result", "search").is_err());
+        assert_eq!(
+            mex_items(
+                resp(Some(json!({"x": {"result": []}}))),
+                "/x/result",
+                "search"
+            )
+            .unwrap()
+            .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_view_search_matches_name_and_description_only() {
+        let mut view = parse_mex_channel(
+            &json!({
+                "id": "123@newsletter",
+                "thread_metadata": {
+                    "name": {"text": "Daily News"},
+                    "description": {"text": "Headlines"},
+                }
+            }),
+            &HashSet::new(),
+            "Trending",
+        )
+        .unwrap();
+        assert!(channel_matches_query(&view, "news"));
+        assert!(channel_matches_query(&view, "HEADLINES"));
+        assert!(!channel_matches_query(&view, "sports"));
+        view.description = None;
+        assert!(!channel_matches_query(&view, "headlines"));
+    }
 }

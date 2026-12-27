@@ -79,8 +79,8 @@ pub use groups::{
 };
 pub use ops::{
     BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView, ContactCheckView,
-    ContactView, HistoryCoverage, MessageReceiptView, MessageReceiptsView, PollView,
-    PrivacySettingsView, StatusItemView, StatusMusicView,
+    ContactView, HistoryCoverage, MessageReceiptView, MessageReceiptsView, PollTallyView, PollView,
+    PrivacySettingsView, ReactionView, StatusItemView, StatusMusicView,
 };
 pub use outgoing::OutgoingFile;
 pub use paging::ReadBoundary;
@@ -2402,19 +2402,29 @@ impl WhatsAppClient {
                 .and_then(|jid| jid.parse::<Jid>().ok())
                 .unwrap_or_else(|| info.source.chat.clone());
             if let Some(chat_jid) = names.chat_key(client, &chat).await {
-                let bytes = match client.download(sticker, Default::default()).await {
-                    Ok(data) if !data.is_empty() => Some(data),
-                    _ => sticker
-                        .png_thumbnail
-                        .as_deref()
-                        .filter(|b| !b.is_empty())
-                        .map(|b| b.to_vec()),
+                // `eager` is the batch's contract: an offline replay must
+                // not serialize a download per sticker reaction ahead of
+                // the messages behind it. The store already holds the
+                // placeholder; the bytes are a live enrichment only.
+                let bytes = if eager {
+                    match client.download(sticker, Default::default()).await {
+                        Ok(data) if !data.is_empty() => Some(data),
+                        _ => None,
+                    }
+                } else {
+                    None
                 };
-                let emoji = match bytes {
-                    Some(data) => format!("webp:{}", oxidezap_core::base64::encode(&data)),
+                let emoji = match &bytes {
+                    Some(data) => format!("webp:{}", oxidezap_core::base64::encode(data)),
                     None => "[sticker]".to_string(),
                 };
-                if emoji.starts_with("webp:")
+                // `record_reaction` writes under this account's own key:
+                // recording somebody else's sticker there overwrites the
+                // owner's real reaction. The inbound writer already holds
+                // the other sender's placeholder; upgrading it needs a
+                // sender-keyed store API.
+                if info.source.is_from_me
+                    && emoji.starts_with("webp:")
                     && let Some(store) = names.chat_store()
                 {
                     let ts = oxidezap_core::time::now_utc();
@@ -2449,6 +2459,7 @@ impl WhatsAppClient {
         // `[Media]` bubble until the next reload rehydrates it from the
         // store. Same extraction the stored path uses, so the two agree.
         let poll = poll_of(base_msg);
+        let event = convert::event_of(base_msg);
         let mut business = oxidezap_chat_store::business_content(base_msg);
 
         // Extract text content
@@ -2460,6 +2471,19 @@ impl WhatsAppClient {
             .or_else(|| base_msg.get_caption().map(|s| s.to_string()))
             .or_else(|| oxidezap_chat_store::shared_contacts_text(base_msg))
             .or_else(|| poll.as_ref().map(|poll| poll.question.clone()))
+            // The stored projection is name over description; a live event
+            // that skipped it drew generic text until the next reload.
+            .or_else(|| {
+                event.as_ref().and_then(|event| {
+                    let name = event.name.trim();
+                    (!name.is_empty()).then(|| match event.description.as_deref() {
+                        Some(description) if !description.trim().is_empty() => {
+                            format!("{name}\n{}", description.trim())
+                        }
+                        _ => name.to_owned(),
+                    })
+                })
+            })
             .unwrap_or_else(|| live_content_fallback(base_msg, media_result.is_some()));
 
         // A mention arrives as `@` plus the user part — the digits of a LID
@@ -2522,7 +2546,7 @@ impl WhatsAppClient {
             starred: false,
             pinned_until_ms: None,
             contacts: convert::contacts_of(base_msg),
-            event: convert::event_of(base_msg),
+            event,
             scheduled: convert::scheduled_of(msg),
             album: convert::album_of(msg),
             sticker_pack: convert::sticker_pack_of(base_msg),

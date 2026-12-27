@@ -43,8 +43,19 @@ pub struct PollView {
     pub options: Vec<String>,
     pub selectable_count: u32,
     pub is_quiz: bool,
-    /// Decrypted per-option vote tallies `(vote_count, voters)` matching `options` order.
-    pub tallies: Vec<(u32, Vec<String>)>,
+    /// Per-option tallies matching `options` order, or `None` when they
+    /// could not be read: unavailable is not zero votes.
+    pub tallies: Option<Vec<PollTallyView>>,
+}
+
+/// One option's tally. `anonymous` is `None` when the named-voter list
+/// could not be read completely: the unnamed remainder is then unknown,
+/// not anonymous.
+#[derive(Debug, Clone)]
+pub struct PollTallyView {
+    pub count: u32,
+    pub voters: Vec<String>,
+    pub anonymous: Option<u32>,
 }
 
 /// Whether a phone number is on WhatsApp.
@@ -292,11 +303,22 @@ pub struct MessageReceiptView {
     pub timestamp_ms: i64,
 }
 
+/// One reaction on a message. `timestamp_ms` is `None` when the source
+/// does not say when it happened; the fetch time is not that time.
+#[derive(Debug, Clone)]
+pub struct ReactionView {
+    pub sender_jid: String,
+    pub sender_name: Option<String>,
+    pub is_contact: bool,
+    pub emoji: String,
+    pub timestamp_ms: Option<i64>,
+}
+
 /// Receipts and reactions for a single message or status update.
 #[derive(Debug, Clone, Default)]
 pub struct MessageReceiptsView {
     pub receipts: Vec<MessageReceiptView>,
-    pub reactions: Vec<(String, Option<String>, bool, String, i64)>,
+    pub reactions: Vec<ReactionView>,
 }
 
 /// One WhatsApp chat list / label materialized from App State (`regular`).
@@ -775,6 +797,9 @@ impl WhatsAppClient {
             if raw_bytes.is_empty() {
                 return Err("webp file is empty".to_string());
             }
+            if !is_webp(&raw_bytes) {
+                return Err("sticker reaction file is not a WebP image".to_string());
+            }
             let is_animated = raw_bytes.windows(4).any(|w| w == b"ANIM");
             let file_len = raw_bytes.len() as u64;
             let webp_reaction = format!("webp:{}", oxidezap_core::base64::encode(&raw_bytes));
@@ -848,7 +873,7 @@ impl WhatsAppClient {
             if file_paths.len() < 2 {
                 return Err("an album requires at least 2 media files".to_string());
             }
-            let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
+            let chat = super::groups::parse_participant(&to)?;
             let mut items = Vec::with_capacity(file_paths.len());
             let mut expected_image_count = 0u32;
             let mut expected_video_count = 0u32;
@@ -899,7 +924,42 @@ impl WhatsAppClient {
                 return Err("no session yet".to_string());
             };
 
-            // 1. Send the parent AlbumMessage header first.
+            // Every item is read, prepared and uploaded before the parent
+            // is sent: a missing or unreadable file must fail the command
+            // with nothing visible to recipients, not leave an empty or
+            // partial album behind.
+            let mut caption_slot = caption;
+            let mut children = Vec::with_capacity(items.len());
+            for (path, kind, mime_type, file_name) in items {
+                let data = crate::exec::unblock(move || std::fs::read(&path))
+                    .await
+                    .map_err(|e| format!("failed to read album item: {e}"))?
+                    .map_err(|e| format!("failed to read album item: {e}"))?;
+                if data.is_empty() {
+                    return Err("album media file is empty".to_string());
+                }
+                let file = super::OutgoingFile {
+                    data,
+                    kind,
+                    mime_type,
+                    file_name,
+                    caption: caption_slot.take(),
+                };
+                let (shape, mut file) =
+                    crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
+                        .await
+                        .map_err(|e| format!("could not prepare album item: {e}"))??;
+                let raw_bytes = std::mem::take(&mut file.data);
+                let (media_type, upload_opts) = file.upload_options();
+                let uploaded = live
+                    .client
+                    .upload(raw_bytes, media_type, upload_opts)
+                    .await
+                    .map(super::outgoing::Uploaded::from)
+                    .map_err(|e| e.to_string())?;
+                children.push(super::outgoing::message(&file, shape, uploaded, None));
+            }
+
             let mut album_proto = wa::Message::default();
             album_proto.album_message = whatsapp_rust::protobuf::MessageField::some({
                 let mut a = wa::message::AlbumMessage::default();
@@ -926,60 +986,39 @@ impl WhatsAppClient {
                     e.to_string()
                 })?;
 
-            // 2. Upload & send each media item linked via AssociationType::MEDIA_ALBUM.
             let mut parent_key = wa::MessageKey::default();
             parent_key.remote_jid = Some(chat.to_string());
             parent_key.from_me = Some(true);
             parent_key.id = Some(parent_id.as_str().to_string());
-            let mut caption_slot = caption;
 
-            for (path, kind, mime_type, file_name) in items {
-                let data = crate::exec::unblock(move || std::fs::read(&path))
-                    .await
-                    .map_err(|e| format!("failed to read album item: {e}"))?
-                    .map_err(|e| format!("failed to read album item: {e}"))?;
-                if data.is_empty() {
-                    return Err("album media file is empty".to_string());
-                }
-                let item_caption = caption_slot.take();
-                let file = super::OutgoingFile {
-                    data,
-                    kind,
-                    mime_type,
-                    file_name,
-                    caption: item_caption,
-                };
-                let (shape, mut file) =
-                    crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
-                        .await
-                        .map_err(|e| format!("could not prepare album item: {e}"))??;
-                let raw_bytes = std::mem::take(&mut file.data);
-                let (media_type, upload_opts) = file.upload_options();
-                let uploaded = live
-                    .client
-                    .upload(raw_bytes, media_type, upload_opts)
-                    .await
-                    .map(super::outgoing::Uploaded::from)
-                    .map_err(|e| e.to_string())?;
-                let mut child_msg = super::outgoing::message(&file, shape, uploaded, None);
-                let mut assoc = wa::MessageAssociation::default();
-                assoc.association_type =
-                    Some(wa::message_association::AssociationType::MEDIA_ALBUM);
-                assoc.parent_message_key =
-                    whatsapp_rust::protobuf::MessageField::some(parent_key.clone());
-                child_msg
-                    .message_context_info
-                    .get_or_insert_default()
-                    .message_association = whatsapp_rust::protobuf::MessageField::some(assoc);
-
+            let total = children.len();
+            for (index, child) in children.into_iter().enumerate() {
+                // WA Web's album envelope: the media inside
+                // `associated_child_message`, the association on the
+                // wrapper. Attaching it to the media itself is what
+                // receivers that expect the envelope fail to group.
+                let child_msg = whatsapp_rust::wacore::proto_helpers::wrap_as_album_child(
+                    child,
+                    parent_key.clone(),
+                );
                 let child_id = live.client.generate_message_id();
+                // A failure from here is a partial album that already
+                // exists; the error names it so a retry is a decision,
+                // not a duplicate.
+                let partial = |reason: String| {
+                    format!(
+                        "album {} partially sent ({index} of {total} items): {reason}",
+                        parent_id.as_str()
+                    )
+                };
                 super::record_outgoing(
                     &live.chat_store,
                     &chat,
                     child_id.as_str(),
                     &child_msg,
                     &live.resolve_chat_names,
-                )?;
+                )
+                .map_err(partial)?;
                 let child_opts =
                     whatsapp_rust::SendOptions::default().with_message_id(child_id.clone());
                 live.client
@@ -989,7 +1028,7 @@ impl WhatsAppClient {
                     .await
                     .map_err(|e| {
                         super::mark_send_failed(&live.chat_store, &chat, child_id.as_str());
-                        e.to_string()
+                        partial(e.to_string())
                     })?;
             }
             let _ = live.chat_store.flush().await;
@@ -1018,19 +1057,21 @@ impl WhatsAppClient {
             if files.is_empty() {
                 return Err("a sticker pack requires at least one WebP file".to_string());
             }
-            let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
+            let chat = super::groups::parse_participant(&to)?;
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
             let mut raw_stickers = Vec::with_capacity(files.len());
             for path in files {
+                let shown = path.clone();
                 let bytes = crate::exec::unblock(move || std::fs::read(&path))
                     .await
                     .map_err(|e| format!("failed to read sticker file: {e}"))?
                     .map_err(|e| format!("failed to read sticker file: {e}"))?;
-                if bytes.is_empty() {
-                    return Err("sticker file is empty".to_string());
-                }
+                // The ZIP builder archives whatever it is given under a
+                // `.webp` name; format and dimensions are checked here,
+                // where the file can still be named in the error.
+                validate_sticker_webp(&bytes).map_err(|reason| format!("{shown}: {reason}"))?;
                 raw_stickers.push(bytes);
             }
             let pack_id = format!("pack-{}", live.client.generate_message_id().as_str());
@@ -1042,28 +1083,23 @@ impl WhatsAppClient {
             let zip_result = create_sticker_pack_zip(&pack_id, &inputs, cover)
                 .map_err(|e| format!("failed to build sticker pack zip: {e}"))?;
 
-            // Encode a small JPEG thumbnail from the cover WebP (fallback to minimal 1x1 JPEG).
+            // Encode a small JPEG thumbnail from the cover WebP. The cover
+            // was validated above, so a failure here is a failure, not a
+            // placeholder thumbnail shipped in its place.
             let thumb_bytes = crate::exec::unblock({
                 let cover_owned = raw_stickers[0].clone();
-                move || -> Vec<u8> {
-                    if let Ok(img) = image::load_from_memory(&cover_owned) {
-                        let mut out = std::io::Cursor::new(Vec::new());
-                        if img
-                            .thumbnail(252, 252)
-                            .write_to(&mut out, image::ImageFormat::Jpeg)
-                            .is_ok()
-                        {
-                            return out.into_inner();
-                        }
-                    }
+                move || -> Result<Vec<u8>, String> {
+                    let img = image::load_from_memory(&cover_owned)
+                        .map_err(|e| format!("cover sticker does not decode: {e}"))?;
                     let mut out = std::io::Cursor::new(Vec::new());
-                    let fallback = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 255, 255]));
-                    let _ = fallback.write_to(&mut out, image::ImageFormat::Jpeg);
-                    out.into_inner()
+                    img.thumbnail(252, 252)
+                        .write_to(&mut out, image::ImageFormat::Jpeg)
+                        .map_err(|e| format!("cover thumbnail does not encode: {e}"))?;
+                    Ok(out.into_inner())
                 }
             })
             .await
-            .map_err(|e| format!("failed to build sticker pack thumbnail: {e}"))?;
+            .map_err(|e| format!("failed to build sticker pack thumbnail: {e}"))??;
 
             let zip_upload = live
                 .client
@@ -1264,20 +1300,9 @@ impl WhatsAppClient {
                 }
                 return Ok(());
             }
-            // Outgoing direct history rows can have an empty sender. The
-            // poll's creator is us, not the default JID hydrated from that
-            // empty column; encryption and the vote key both need our real
-            // identity in the chat's addressing namespace.
-            let creator = if stored.from_me && !chat.is_group() {
-                if chat.is_lid() {
-                    live.client.lid().or_else(|| live.client.pn())
-                } else {
-                    live.client.pn()
-                }
-                .ok_or_else(|| "account JID unavailable for poll vote".to_string())?
-            } else {
-                stored.sender_jid.clone()
-            };
+            let creator = creation_creator(&live, &chat, &stored)
+                .await
+                .ok_or_else(|| "account JID unavailable for poll vote".to_string())?;
             let secret = base
                 .message_context_info
                 .as_option()
@@ -1485,20 +1510,7 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let waid: String = phone_clean.chars().filter(|c| c.is_ascii_digit()).collect();
-            let mut vcard =
-                format!("BEGIN:VCARD\nVERSION:3.0\nFN:{display_name}\nN:{display_name};;;;\n");
-            if let Some(org_val) = org.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                vcard.push_str(&format!("ORG:{org_val}\n"));
-            }
-            if !waid.is_empty() {
-                vcard.push_str(&format!(
-                    "TEL;type=CELL;type=VOICE;waid={waid}:{phone_clean}\n"
-                ));
-            } else {
-                vcard.push_str(&format!("TEL;type=CELL;type=VOICE:{phone_clean}\n"));
-            }
-            vcard.push_str("END:VCARD");
+            let vcard = build_vcard(&display_name, &phone_clean, org.as_deref());
 
             let mut message = wa::Message::default();
             message.contact_message = whatsapp_rust::protobuf::MessageField::some({
@@ -1623,16 +1635,9 @@ impl WhatsAppClient {
             if !base.event_message.is_set() {
                 return Err("message is not an event".to_string());
             }
-            let creator = if stored.from_me && !stored.chat_jid.is_group() {
-                if stored.chat_jid.is_lid() {
-                    live.client.lid().or_else(|| live.client.pn())
-                } else {
-                    live.client.pn()
-                }
-            } else {
-                Some(stored.sender_jid.clone())
-            }
-            .ok_or_else(|| "cannot resolve event creator JID".to_string())?;
+            let creator = creation_creator(&live, &chat, &stored)
+                .await
+                .ok_or_else(|| "cannot resolve event creator JID".to_string())?;
             let secret = match base
                 .message_context_info
                 .as_option()
@@ -2009,13 +2014,13 @@ impl WhatsAppClient {
                         .or(c.push_name)
                         .or(c.business_name)
                 });
-                reactions.push((
-                    r.sender_jid.to_string(),
+                reactions.push(ReactionView {
+                    sender_jid: r.sender_jid.to_string(),
                     sender_name,
                     is_contact,
-                    r.emoji,
-                    r.timestamp.timestamp_millis(),
-                ));
+                    emoji: r.emoji,
+                    timestamp_ms: Some(r.timestamp.timestamp_millis()),
+                });
             }
             Ok(MessageReceiptsView {
                 receipts: receipt_views,
@@ -2246,8 +2251,29 @@ impl WhatsAppClient {
     ) -> Task<Result<(String, i64), String>> {
         use whatsapp_rust::features::StatusSendOptions;
 
+        // Where the status goes, decided once before anything is read or
+        // uploaded: an unrecognized target is an error, never a silent
+        // post to the personal status.
+        enum StatusTarget {
+            Personal,
+            Group(Jid),
+            Channel(Jid),
+        }
         let session = self.session.clone();
         self.exec.spawn(async move {
+            let target = match target_jid.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                None => StatusTarget::Personal,
+                Some(raw) => {
+                    let jid: Jid = raw.parse().map_err(|_| "invalid status target".to_string())?;
+                    if jid.is_group() {
+                        StatusTarget::Group(jid)
+                    } else if jid.is_newsletter() {
+                        StatusTarget::Channel(jid)
+                    } else {
+                        return Err("status target must be a group or channel".to_string());
+                    }
+                }
+            };
             let path = std::path::PathBuf::from(&file_path);
             let ext = path
                 .extension()
@@ -2260,17 +2286,21 @@ impl WhatsAppClient {
                 "mp3" => Some("audio/mpeg"),
                 _ => None,
             };
-            if let Some(mime) = audio_mime {
-                let data = crate::exec::unblock(move || std::fs::read(&path))
-                    .await
-                    .map_err(|e| format!("failed to read status audio: {e}"))?
-                    .map_err(|e| format!("failed to read status audio: {e}"))?;
-                if data.is_empty() {
-                    return Err("status audio file is empty".to_string());
-                }
-                let Some(live) = session.lock().await.clone() else {
-                    return Err("no session yet".to_string());
-                };
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let data = crate::exec::unblock(move || std::fs::read(&path))
+                .await
+                .map_err(|e| format!("failed to read status media: {e}"))?
+                .map_err(|e| format!("failed to read status media: {e}"))?;
+            if data.is_empty() {
+                return Err("status media file is empty".to_string());
+            }
+
+            // One message built the same way for every kind; only the
+            // destination below differs, so audio cannot fall out of the
+            // group/channel routing the way a separate branch did.
+            let (message, mediatype) = if let Some(mime) = audio_mime {
                 let file_len = data.len() as u64;
                 let upload = live
                     .client
@@ -2295,90 +2325,70 @@ impl WhatsAppClient {
                     audio.seconds = Some(0);
                     audio
                 });
-                let now = oxidezap_core::time::now_utc();
-                let (recipients, privacy) =
-                    status_audience(&live.client, &live.chat_store, Vec::new()).await?;
-                let result = live
-                    .client
-                    .status()
-                    .send_raw(
-                        message.clone(),
-                        &recipients,
-                        StatusSendOptions::default().with_privacy(privacy),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let jid = Jid::status_broadcast();
-                let _ = live.chat_store.record_outgoing(
-                    &jid,
-                    result.message_id.as_str(),
-                    &message,
-                    now,
-                );
-                let _ = live.chat_store.flush().await;
-                return Ok((result.message_id.to_string(), now.timestamp_millis()));
-            }
-            let (kind, mime_type) = match ext.as_str() {
-                "jpg" | "jpeg" => (
-                    oxidezap_core::OutgoingMedia::Image,
-                    "image/jpeg".to_string(),
-                ),
-                "png" => (oxidezap_core::OutgoingMedia::Image, "image/png".to_string()),
-                "webp" => (
-                    oxidezap_core::OutgoingMedia::Image,
-                    "image/webp".to_string(),
-                ),
-                "mp4" | "m4v" | "mov" => {
-                    (oxidezap_core::OutgoingMedia::Video, "video/mp4".to_string())
-                }
-                other => {
-                    return Err(format!(
-                        "unsupported status media extension .{other}; use jpg, png, webp, mp4, ogg, opus, m4a, or mp3"
-                    ));
-                }
-            };
-            let file_name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("status")
-                .to_string();
-            let data = crate::exec::unblock(move || std::fs::read(&path))
-                .await
-                .map_err(|e| format!("failed to read status media: {e}"))?
-                .map_err(|e| format!("failed to read status media: {e}"))?;
-            if data.is_empty() {
-                return Err("status media file is empty".to_string());
-            }
-            let Some(live) = session.lock().await.clone() else {
-                return Err("no session yet".to_string());
-            };
-            let file = super::OutgoingFile {
-                data,
-                kind,
-                mime_type,
-                file_name,
-                caption,
-            };
-            let (shape, mut file) =
-                match crate::exec::unblock(move || super::outgoing::prepare_for_send(file)).await {
-                    Ok(Ok(prepared)) => prepared,
-                    Ok(Err(reason)) => return Err(reason),
-                    Err(e) => return Err(format!("could not prepare media: {e}")),
+                (message, "audio")
+            } else {
+                let (kind, mime_type) = match ext.as_str() {
+                    "jpg" | "jpeg" => (
+                        oxidezap_core::OutgoingMedia::Image,
+                        "image/jpeg".to_string(),
+                    ),
+                    "png" => (oxidezap_core::OutgoingMedia::Image, "image/png".to_string()),
+                    "webp" => (
+                        oxidezap_core::OutgoingMedia::Image,
+                        "image/webp".to_string(),
+                    ),
+                    "mp4" | "m4v" | "mov" => {
+                        (oxidezap_core::OutgoingMedia::Video, "video/mp4".to_string())
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported status media extension .{other}; use jpg, png, webp, mp4, ogg, opus, m4a, or mp3"
+                        ));
+                    }
                 };
-            let raw_bytes = std::mem::take(&mut file.data);
-            let (media_type, options) = file.upload_options();
-            let uploaded = live
-                .client
-                .upload(raw_bytes, media_type, options)
-                .await
-                .map(super::outgoing::Uploaded::from)
-                .map_err(|e| e.to_string())?;
-            let mut message = super::outgoing::message(&file, shape, uploaded, None);
+                let file_name = std::path::Path::new(&file_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("status")
+                    .to_string();
+                let file = super::OutgoingFile {
+                    data,
+                    kind,
+                    mime_type,
+                    file_name,
+                    caption,
+                };
+                let (shape, mut file) =
+                    match crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
+                        .await
+                    {
+                        Ok(Ok(prepared)) => prepared,
+                        Ok(Err(reason)) => return Err(reason),
+                        Err(e) => return Err(format!("could not prepare media: {e}")),
+                    };
+                let raw_bytes = std::mem::take(&mut file.data);
+                let (media_type, options) = file.upload_options();
+                let uploaded = live
+                    .client
+                    .upload(raw_bytes, media_type, options)
+                    .await
+                    .map(super::outgoing::Uploaded::from)
+                    .map_err(|e| e.to_string())?;
+                let mediatype = if matches!(kind, oxidezap_core::OutgoingMedia::Video) {
+                    "video"
+                } else {
+                    "image"
+                };
+                (
+                    super::outgoing::message(&file, shape, uploaded, None),
+                    mediatype,
+                )
+            };
             let now = oxidezap_core::time::now_utc();
 
-            match target_jid {
-                Some(ref raw) if raw.ends_with("@g.us") => {
-                    let group: Jid = raw.parse().map_err(|_| "invalid group JID".to_string())?;
+            match target {
+                StatusTarget::Group(group) => {
+                    let mut message = message;
                     if message.image_message.is_set() {
                         message
                             .image_message
@@ -2389,6 +2399,13 @@ impl WhatsAppClient {
                     } else if message.video_message.is_set() {
                         message
                             .video_message
+                            .get_or_insert_default()
+                            .context_info
+                            .get_or_insert_default()
+                            .is_group_status = Some(true);
+                    } else if message.audio_message.is_set() {
+                        message
+                            .audio_message
                             .get_or_insert_default()
                             .context_info
                             .get_or_insert_default()
@@ -2412,15 +2429,8 @@ impl WhatsAppClient {
                     );
                     Ok((result.message_id.to_string(), now.timestamp_millis()))
                 }
-                Some(ref raw) if raw.ends_with("@newsletter") => {
-                    let channel: Jid =
-                        raw.parse().map_err(|_| "invalid channel JID".to_string())?;
+                StatusTarget::Channel(channel) => {
                     let request_id = live.client.generate_message_id();
-                    let mediatype = if matches!(kind, oxidezap_core::OutgoingMedia::Video) {
-                        "video"
-                    } else {
-                        "image"
-                    };
                     let payload = whatsapp_rust::waproto::codec::message_to_vec(&message);
                     let plaintext =
                         whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
@@ -2445,7 +2455,7 @@ impl WhatsAppClient {
                     );
                     Ok((request_id.into_string(), now.timestamp_millis()))
                 }
-                _ => {
+                StatusTarget::Personal => {
                     let (recipients, privacy) =
                         status_audience(&live.client, &live.chat_store, Vec::new()).await?;
                     let result = live
@@ -2465,6 +2475,7 @@ impl WhatsAppClient {
                         &message,
                         now,
                     );
+                    let _ = live.chat_store.flush().await;
                     Ok((result.message_id.to_string(), now.timestamp_millis()))
                 }
             }
@@ -2817,6 +2828,11 @@ impl WhatsAppClient {
                 .map_err(|e| format!("could not read {file_path}: {e}"))?;
             if data.is_empty() {
                 return Err(format!("{file_path} is empty"));
+            }
+            if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+                return Err(
+                    "profile picture must be a JPEG image; convert PNG/WebP first".to_string(),
+                );
             }
             live.client
                 .profile()
@@ -3267,28 +3283,73 @@ impl WhatsAppClient {
                     .execute(req)
                     .await
                     .map_err(|e| e.to_string())?;
-                updated_reaction_codes = resp
-                    .data
-                    .as_ref()
-                    .and_then(|d| {
-                        d.pointer(
-                            "/xwa2_newsletter_update/thread_metadata/settings/reaction_codes/value",
-                        )
-                    })
+                // A rejected edit is not a successful one with the
+                // requested mode echoed back.
+                let data = super::channels::mex_data(resp, "channel update")?;
+                if data
+                    .pointer("/xwa2_newsletter_update")
+                    .is_none_or(|v| v.is_null())
+                {
+                    return Err("channel update returned no confirmation".to_string());
+                }
+                updated_reaction_codes = data
+                    .pointer(
+                        "/xwa2_newsletter_update/thread_metadata/settings/reaction_codes/value",
+                    )
                     .and_then(|v| v.as_str())
                     .map(str::to_owned)
                     .or_else(|| Some(mode.clone()));
-                live.client
-                    .newsletter()
-                    .get_metadata(&channel)
-                    .await
-                    .map_err(|e| e.to_string())?
+                // The update reply omits role and subscriber count; the
+                // metadata read is the view, and if it fails the edit
+                // still succeeded, so fall back to what is stored rather
+                // than reporting the edit as failed.
+                match live.client.newsletter().get_metadata(&channel).await {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        let stored = live.chat_store.chat(&channel).await.ok().flatten();
+                        let mut view =
+                            stored_channel_view(&channel, stored.as_ref()).ok_or_else(|| {
+                                "channel updated, but its metadata could not be re-read".to_string()
+                            })?;
+                        if let Some(n) = &name {
+                            view.name = n.clone();
+                        }
+                        if description.is_some() {
+                            view.description = description.clone();
+                        }
+                        view.reaction_codes = updated_reaction_codes;
+                        live.chat_store
+                            .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                            .map_err(|e| e.to_string())?;
+                        live.chat_store.flush().await.map_err(|e| e.to_string())?;
+                        return Ok(view);
+                    }
+                }
             } else {
-                live.client
+                let updated = live
+                    .client
                     .newsletter()
                     .update(&channel, name.as_deref(), description.as_deref())
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                // Same omission on this path: re-read, and on failure
+                // keep the update reply but restore the role/count it
+                // does not carry from the stored row.
+                match live.client.newsletter().get_metadata(&channel).await {
+                    Ok(meta) => meta,
+                    Err(_) => {
+                        let stored = live.chat_store.chat(&channel).await.ok().flatten();
+                        let mut view = super::channels::channel_view_of(updated, true);
+                        preserve_stored_channel_fields(&mut view, stored.as_ref());
+                        view.reaction_codes =
+                            fetch_channel_reaction_codes(&live.client, &channel).await;
+                        live.chat_store
+                            .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                            .map_err(|e| e.to_string())?;
+                        live.chat_store.flush().await.map_err(|e| e.to_string())?;
+                        return Ok(view);
+                    }
+                }
             };
             let mut view = super::channels::channel_view_of(meta, true);
             view.reaction_codes = match updated_reaction_codes {
@@ -3342,7 +3403,16 @@ impl WhatsAppClient {
                     }
                 };
                 match live.client.newsletter().set_picture(&meta.jid, &jpeg).await {
-                    Ok(updated) => meta = updated,
+                    Ok(mut updated) => {
+                        // The picture reply can omit what creation knew.
+                        if updated.role.is_none() {
+                            updated.role = meta.role.clone();
+                        }
+                        if updated.subscriber_count == 0 {
+                            updated.subscriber_count = meta.subscriber_count;
+                        }
+                        meta = updated;
+                    }
                     Err(err) => {
                         log::warn!(
                             "failed to set picture on newly created channel {}: {err}",
@@ -3420,12 +3490,15 @@ impl WhatsAppClient {
                 .execute(req)
                 .await
                 .map_err(|e| e.to_string())?;
-            let invite_expiration = resp
-                .data
-                .as_ref()
-                .and_then(|d| {
-                    d.pointer("/xwa2_newsletter_admin_invite_create/invite_expiration_time")
-                })
+            // A missing result is an unconfirmed invite, not one with no
+            // expiration: sending the DM would invite to nothing.
+            let data = super::channels::mex_data(resp, "channel admin invite")?;
+            let created = data
+                .pointer("/xwa2_newsletter_admin_invite_create")
+                .filter(|v| !v.is_null())
+                .ok_or_else(|| "channel admin invite was not confirmed".to_string())?;
+            let invite_expiration = created
+                .pointer("/invite_expiration_time")
                 .and_then(|v| v.as_i64());
             let newsletter_name = live
                 .client
@@ -3444,6 +3517,14 @@ impl WhatsAppClient {
             msg.newsletter_admin_invite_message =
                 whatsapp_rust::protobuf::MessageField::some(invite);
 
+            // From here the invite exists on the server whatever happens
+            // to the DM; a failure must say so, or the pending invite is
+            // invisible to the caller who has to revoke or resend it.
+            let pending = |reason: String| {
+                format!(
+                    "admin invite for {user} on {channel} is pending on the server, but its message was not delivered: {reason}"
+                )
+            };
             let msg_id = live.client.generate_message_id();
             super::record_outgoing(
                 &live.chat_store,
@@ -3451,7 +3532,8 @@ impl WhatsAppClient {
                 msg_id.as_str(),
                 &msg,
                 &live.resolve_chat_names,
-            )?;
+            )
+            .map_err(pending)?;
             let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
             match live
                 .client
@@ -3464,7 +3546,7 @@ impl WhatsAppClient {
                 }
                 Err(e) => {
                     super::mark_send_failed(&live.chat_store, &user, msg_id.as_str());
-                    Err(e.to_string())
+                    Err(pending(e.to_string()))
                 }
             }
         })
@@ -3502,11 +3584,19 @@ impl WhatsAppClient {
                     "user_id": user.to_string(),
                 }),
             );
-            live.client
+            let resp = live
+                .client
                 .mex()
                 .execute(req)
                 .await
                 .map_err(|e| e.to_string())?;
+            let data = super::channels::mex_data(resp, "channel admin invite revocation")?;
+            if data
+                .pointer("/xwa2_newsletter_admin_invite_revoke")
+                .is_none_or(|v| v.is_null())
+            {
+                return Err("channel admin invite revocation was not confirmed".to_string());
+            }
             Ok(())
         })
     }
@@ -3528,18 +3618,22 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            // A failed lookup is an error, not an empty roster.
             let info = live
                 .client
                 .newsletter()
                 .get_admin_info(&channel)
                 .await
-                .ok();
+                .map_err(|e| e.to_string())?;
+            // One bounded page, no cursor: ask for a page that can hold
+            // the admins, and check completeness against the count below
+            // rather than presenting a filtered page as the roster.
             let followers = live
                 .client
                 .newsletter()
-                .get_followers(&channel, 50)
+                .get_followers(&channel, 1000)
                 .await
-                .unwrap_or_default();
+                .map_err(|e| e.to_string())?;
             let admins: Vec<String> = followers
                 .into_iter()
                 .filter(|f| {
@@ -3570,29 +3664,38 @@ impl WhatsAppClient {
                 &[],
                 serde_json::json!({ "newsletter_id": channel.to_string() }),
             );
-            let mut pending_invites = Vec::new();
-            if let Ok(resp) = live.client.mex().execute(req).await
-                && let Some(arr) = resp
-                    .data
-                    .as_ref()
-                    .and_then(|d| {
-                        d.pointer("/xwa2_newsletter_admin_invites/pending_admin_invites")
-                    })
-                    .and_then(|v| v.as_array())
+            if let Some(expected) = info.admin_count
+                && (admins.len() as u32) < expected
             {
-                for item in arr {
-                    if let Some(id) = item
-                        .pointer("/user/id")
-                        .or_else(|| item.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        pending_invites.push(id.to_string());
-                    }
+                return Err(format!(
+                    "admin list is incomplete: found {} of {expected} admins in the follower page",
+                    admins.len()
+                ));
+            }
+            let resp = live
+                .client
+                .mex()
+                .execute(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            let data = super::channels::mex_data(resp, "pending channel admin invites")?;
+            let arr = data
+                .pointer("/xwa2_newsletter_admin/pending_admin_invites")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "pending channel admin invites returned no list".to_string())?;
+            let mut pending_invites = Vec::new();
+            for item in arr {
+                if let Some(id) = item
+                    .pointer("/user/id")
+                    .or_else(|| item.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    pending_invites.push(id.to_string());
                 }
             }
             Ok((
-                info.as_ref().and_then(|i| i.admin_count),
-                info.as_ref().and_then(|i| i.admin_profiles_enabled),
+                info.admin_count,
+                info.admin_profiles_enabled,
                 admins,
                 pending_invites,
             ))
@@ -4786,11 +4889,7 @@ impl WhatsAppClient {
                     let Ok(routing) = live.client.groups().routing_info(&meta.id).await else {
                         continue;
                     };
-                    let is_member = routing
-                        .participants
-                        .iter()
-                        .any(|p| contact_keys.contains(&p.to_non_ad_string()));
-                    if is_member {
+                    if roster_contains(&routing, &contact_keys) {
                         let name = meta
                             .subject
                             .filter(|s| !s.is_empty())
@@ -4807,45 +4906,59 @@ impl WhatsAppClient {
                     }
                 }
                 common_groups.sort_by(|a, b| a.name.cmp(&b.name));
-            } else if let Ok(chats) = live.chat_store.chats(true, 500).await {
-                for entry in chats.into_iter().filter(|c| c.jid.is_group()) {
-                    let g_jid = entry.jid.to_string();
-                    let Some(bytes) = live
-                        .client
-                        .persistence_manager()
-                        .backend()
-                        .get_group_metadata(&g_jid)
+            } else {
+                // Page the whole chat list: capping at the first page
+                // across all chat types silently dropped older groups
+                // whose rosters are cached.
+                let mut after = None;
+                loop {
+                    let Ok(chats) = live
+                        .chat_store
+                        .chats_page(oxidezap_chat_store::ChatArchiveFilter::All, after, 500)
                         .await
-                        .ok()
-                        .flatten()
                     else {
-                        continue;
+                        break;
                     };
-                    let Ok(routing) =
-                        serde_json::from_slice::<wacore::client::context::GroupRoutingInfo>(&bytes)
-                    else {
-                        continue;
-                    };
-                    let is_member = routing
-                        .participants
-                        .iter()
-                        .any(|p| contact_keys.contains(&p.to_non_ad_string()));
-                    if is_member {
-                        let g_identity = live.names.identity(&live.client, &entry.jid).await;
-                        let (name, _) = live
-                            .names
-                            .resolve(
-                                &live.chat_store,
-                                &entry.jid,
-                                entry.name.as_deref(),
-                                &g_identity,
-                            )
-                            .await;
-                        common_groups.push(oxidezap_core::ChatInfoGroup {
-                            jid: g_identity.canonical_jid.clone(),
-                            name,
-                            participant_count: Some(routing.participants.len()),
-                        });
+                    let page_is_short = chats.len() < 500;
+                    after = chats.last().map(oxidezap_chat_store::ChatCursor::from);
+                    for entry in chats.into_iter().filter(|c| c.jid.is_group()) {
+                        let g_jid = entry.jid.to_string();
+                        let Some(bytes) = live
+                            .client
+                            .persistence_manager()
+                            .backend()
+                            .get_group_metadata(&g_jid)
+                            .await
+                            .ok()
+                            .flatten()
+                        else {
+                            continue;
+                        };
+                        let Ok(routing) = serde_json::from_slice::<
+                            wacore::client::context::GroupRoutingInfo,
+                        >(&bytes) else {
+                            continue;
+                        };
+                        if roster_contains(&routing, &contact_keys) {
+                            let g_identity = live.names.identity(&live.client, &entry.jid).await;
+                            let (name, _) = live
+                                .names
+                                .resolve(
+                                    &live.chat_store,
+                                    &entry.jid,
+                                    entry.name.as_deref(),
+                                    &g_identity,
+                                )
+                                .await;
+                            common_groups.push(oxidezap_core::ChatInfoGroup {
+                                jid: g_identity.canonical_jid.clone(),
+                                name,
+                                participant_count: Some(routing.participants.len()),
+                            });
+                        }
+                    }
+                    if page_is_short {
+                        break;
                     }
                 }
                 common_groups.sort_by(|a, b| a.name.cmp(&b.name));
@@ -4894,6 +5007,45 @@ impl WhatsAppClient {
     }
 }
 
+/// This account's JID in the namespace `chat` addresses its members by.
+///
+/// Outgoing rows store an empty sender, so a creation of ours read back
+/// from the store names nobody; the creator a vote or RSVP must encrypt
+/// to is us, under the group's addressing mode when it is a group.
+async fn own_creator_jid(live: &super::Session, chat: &Jid) -> Option<Jid> {
+    if chat.is_group()
+        && let Ok(routing) = live.client.groups().routing_info(chat).await
+    {
+        return match routing.addressing_mode {
+            wacore::types::message::AddressingMode::Lid => {
+                live.client.lid().or_else(|| live.client.pn())
+            }
+            wacore::types::message::AddressingMode::Pn => {
+                live.client.pn().or_else(|| live.client.lid())
+            }
+        };
+    }
+    if chat.is_lid() {
+        live.client.lid().or_else(|| live.client.pn())
+    } else {
+        live.client.pn()
+    }
+}
+
+/// The creator of a stored creation: ours when we sent it, the stored
+/// sender otherwise.
+async fn creation_creator(
+    live: &super::Session,
+    chat: &Jid,
+    stored: &oxidezap_chat_store::StoredMessage,
+) -> Option<Jid> {
+    if stored.from_me {
+        own_creator_jid(live, chat).await
+    } else {
+        Some(stored.sender_jid.clone())
+    }
+}
+
 pub(super) async fn hydrate_pin_senders(
     live: &super::Session,
     pins: &mut [oxidezap_core::PinnedMessage],
@@ -4907,6 +5059,49 @@ pub(super) async fn hydrate_pin_senders(
                 pin.sender_name = live.names.known(&live.client, &sender_jid, None).await;
             }
         }
+    }
+}
+
+/// The stored channel row as a view, for when an edit succeeded but the
+/// metadata re-read did not.
+fn stored_channel_view(
+    channel: &Jid,
+    stored: Option<&oxidezap_chat_store::ChatEntry>,
+) -> Option<ChannelView> {
+    let entry = stored?;
+    let info = entry.channel_info.as_ref()?;
+    Some(ChannelView {
+        jid: channel.to_string(),
+        muted: None,
+        name: entry.name.clone().unwrap_or_default(),
+        description: info.description.clone(),
+        subscriber_count: info.subscriber_count,
+        picture_url: info.picture_url.clone(),
+        role: info.role,
+        verified: info.verified,
+        invite_code: info.invite_code.clone(),
+        following: info.following,
+        category: info.category.clone(),
+        reaction_codes: None,
+    })
+}
+
+/// Restore role/count an update reply omits from the stored row, so a
+/// full upsert cannot demote an owner or zero the subscriber count.
+fn preserve_stored_channel_fields(
+    view: &mut ChannelView,
+    stored: Option<&oxidezap_chat_store::ChatEntry>,
+) {
+    let Some(info) = stored.and_then(|entry| entry.channel_info.as_ref()) else {
+        return;
+    };
+    if view.role == oxidezap_core::ChannelRole::Subscriber
+        && info.role != oxidezap_core::ChannelRole::Subscriber
+    {
+        view.role = info.role;
+    }
+    if view.subscriber_count == 0 {
+        view.subscriber_count = info.subscriber_count;
     }
 }
 
@@ -4941,32 +5136,53 @@ async fn fetch_channel_reaction_codes(
         .map(str::to_owned)
 }
 
-/// Decrypt stored `poll_votes` envelopes for `row` and populate `view.tallies`.
-/// For `@newsletter` polls, fetches aggregate vote counts and known voters via MEX.
+/// Decrypt stored `poll_votes` envelopes for `row` and populate
+/// `view.tallies`. For `@newsletter` polls, fetches aggregate vote counts
+/// and known voters via MEX. Tallies stay `None` when they cannot be
+/// read: unavailable must not render as zero votes.
 async fn hydrate_poll_tallies(
     live: &super::Session,
     row: &oxidezap_chat_store::StoredMessage,
     view: &mut PollView,
 ) {
     if row.chat_jid.is_newsletter() {
-        let Ok(msgs) = live
-            .client
-            .newsletter()
-            .get_messages(&row.chat_jid, 50, None)
-            .await
-        else {
+        // The post by its server id, however old: the latest page is not
+        // where an older poll lives. Without a server id, the latest
+        // page matched by message id is all there is.
+        let post = match row.channel_server_id {
+            Some(server_id) => live
+                .client
+                .newsletter()
+                .get_messages(&row.chat_jid, 1, Some(server_id.saturating_add(1)))
+                .await
+                .ok()
+                .and_then(|msgs| msgs.into_iter().find(|m| m.server_id == server_id)),
+            None => live
+                .client
+                .newsletter()
+                .get_messages(&row.chat_jid, 50, None)
+                .await
+                .ok()
+                .and_then(|msgs| {
+                    msgs.into_iter().find(|m| {
+                        m.message_id
+                            .as_ref()
+                            .is_some_and(|mid| mid.as_str() == row.id.as_str())
+                    })
+                }),
+        };
+        let Some(post) = post else {
             return;
         };
-        let target_server_id = row.channel_server_id;
-        let Some(post) = msgs.into_iter().find(|m| {
-            target_server_id.is_some_and(|sid| m.server_id == sid)
-                || m.message_id
-                    .as_ref()
-                    .is_some_and(|mid| mid.as_str() == row.id.as_str())
-        }) else {
-            return;
-        };
-        let mut tallies: Vec<(u32, Vec<String>)> = vec![(0, Vec::new()); view.options.len()];
+        let mut tallies: Vec<PollTallyView> = view
+            .options
+            .iter()
+            .map(|_| PollTallyView {
+                count: 0,
+                voters: Vec::new(),
+                anonymous: Some(0),
+            })
+            .collect();
         let hashes: Vec<[u8; 32]> = view
             .options
             .iter()
@@ -4977,8 +5193,9 @@ async fn hydrate_poll_tallies(
                 continue;
             };
             let total = u32::try_from(vote.count).unwrap_or(u32::MAX);
-            let mut voters = Vec::new();
-            if total > 0 {
+            let (voters, anonymous) = if total == 0 {
+                (Vec::new(), Some(0))
+            } else {
                 use base64::{Engine, engine::general_purpose::STANDARD};
                 use whatsapp_rust::features::MexRequest;
                 use whatsapp_rust::wacore::iq::mex::MexDoc;
@@ -4998,23 +5215,44 @@ async fn hydrate_poll_tallies(
                         }
                     }),
                 );
-                if let Ok(resp) = live.client.mex().execute(req).await
-                    && let Some(edges) = resp
-                        .data
-                        .as_ref()
-                        .and_then(|d| d.pointer("/xwa2_newsletters_poll_voters/voter_list/edges"))
-                        .and_then(|v| v.as_array())
-                {
-                    for edge in edges {
-                        if let Some(id) = edge.pointer("/node/id").and_then(|v| v.as_str()) {
-                            voters.push(id.to_string());
-                        }
+                let fetched = match live.client.mex().execute(req).await {
+                    Ok(resp) => super::channels::mex_items(
+                        resp,
+                        "/xwa2_newsletters_poll_voters/voter_list/edges",
+                        "channel poll voters",
+                    ),
+                    Err(e) => Err(e.to_string()),
+                };
+                match fetched {
+                    Ok(edges) => {
+                        let voters: Vec<String> = edges
+                            .iter()
+                            .filter_map(|edge| {
+                                edge.pointer("/node/id")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_owned)
+                            })
+                            .collect();
+                        // A full page may be a prefix: the remainder is
+                        // unknown, not anonymous. A short page is the
+                        // whole named list, so the remainder is.
+                        let anonymous = if edges.len() < 50 {
+                            Some(total.saturating_sub(voters.len() as u32))
+                        } else {
+                            None
+                        };
+                        (voters, anonymous)
                     }
+                    Err(_) => (Vec::new(), None),
                 }
-            }
-            tallies[idx] = (total, voters);
+            };
+            tallies[idx] = PollTallyView {
+                count: total,
+                voters,
+                anonymous,
+            };
         }
-        view.tallies = tallies;
+        view.tallies = Some(tallies);
         return;
     }
 
@@ -5022,22 +5260,24 @@ async fn hydrate_poll_tallies(
         return;
     };
     if votes.is_empty() {
+        // No stored ballots is a known zero, not an unknown.
+        view.tallies = Some(
+            view.options
+                .iter()
+                .map(|_| PollTallyView {
+                    count: 0,
+                    voters: Vec::new(),
+                    anonymous: Some(0),
+                })
+                .collect(),
+        );
         return;
     }
     let Some(proto) = row.message.as_deref() else {
         return;
     };
     let base = proto.get_base_message();
-    let creator = if row.from_me && !row.chat_jid.is_group() {
-        if row.chat_jid.is_lid() {
-            live.client.lid().or_else(|| live.client.pn())
-        } else {
-            live.client.pn()
-        }
-    } else {
-        Some(row.sender_jid.clone())
-    };
-    let Some(creator) = creator else {
+    let Some(creator) = creation_creator(live, &row.chat_jid, row).await else {
         return;
     };
     let secret = match base
@@ -5072,11 +5312,18 @@ async fn hydrate_poll_tallies(
         .polls()
         .aggregate_votes(&view.options, &vote_refs, &secret, &row.id, &creator)
         .await
+        && results.len() == view.options.len()
     {
-        view.tallies = results
-            .into_iter()
-            .map(|r| (r.voters.len() as u32, r.voters))
-            .collect();
+        view.tallies = Some(
+            results
+                .into_iter()
+                .map(|r| PollTallyView {
+                    count: r.voters.len() as u32,
+                    voters: r.voters,
+                    anonymous: Some(0),
+                })
+                .collect(),
+        );
     }
 }
 
@@ -5091,22 +5338,29 @@ async fn channel_reaction_breakdown(
     use whatsapp_rust::features::MexRequest;
     use whatsapp_rust::wacore::iq::mex::MexDoc;
 
-    let (server_id, stored_msg_id) = if let Ok(sid) = message_id.parse::<u64>() {
-        (sid, None)
-    } else {
-        let stored = live
-            .chat_store
-            .message(chat, message_id)
-            .await
-            .map_err(|e| format!("database query failed: {e}"))?
-            .ok_or_else(|| "channel message not found".to_string())?;
-        let sid = stored
-            .channel_server_id
-            .ok_or_else(|| "channel message has no server_id".to_string())?;
-        (sid, Some(stored.id))
+    // The stored row first: a numeric message id is not a server sequence
+    // number, and treating it as one targets a different post. Only an
+    // id with no stored row may be read as a server id directly.
+    let stored = live
+        .chat_store
+        .message(chat, message_id)
+        .await
+        .map_err(|e| format!("database query failed: {e}"))?;
+    let (server_id, stored_msg_id) = match stored {
+        Some(stored) => {
+            let sid = stored
+                .channel_server_id
+                .ok_or_else(|| "channel message has no server_id".to_string())?;
+            (sid, Some(stored.id))
+        }
+        None => (
+            message_id
+                .parse::<u64>()
+                .map_err(|_| "channel message not found".to_string())?,
+            None,
+        ),
     };
 
-    let now_ms = whatsapp_rust::wacore::time::now_millis();
     let doc = MexDoc {
         name: whatsapp_rust::wacore::iq::mex_operations::fetch_newsletter_message_reaction_sender_list::NAME,
         id: whatsapp_rust::wacore::iq::mex_operations::fetch_newsletter_message_reaction_sender_list::DOC_ID,
@@ -5122,63 +5376,71 @@ async fn channel_reaction_breakdown(
         }),
     );
 
+    // A failed sender lookup is an error: reporting the totals as all
+    // anonymous, or nothing at all, both invent a breakdown.
+    let resp = live
+        .client
+        .mex()
+        .execute(req)
+        .await
+        .map_err(|e| format!("reaction breakdown unavailable: {e}"))?;
+    let items = super::channels::mex_items(
+        resp,
+        "/xwa2_newsletters_reaction_sender_list/reactions",
+        "reaction breakdown",
+    )?;
+
     let mut reactions = Vec::new();
     let mut known_per_emoji: HashMap<String, u64> = HashMap::new();
-    if let Ok(resp) = live.client.mex().execute(req).await
-        && let Some(data) = resp.data
-        && let Some(items) = data
-            .get("xwa2_newsletters_reaction_sender_list")
-            .and_then(|v| v.get("reactions"))
-            .and_then(|v| v.as_array())
-    {
-        for item in items {
-            let Some(code) = item
-                .get("reaction_code")
+    for item in &items {
+        let Some(code) = item
+            .get("reaction_code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let edges = item
+            .get("sender_list")
+            .and_then(|v| v.get("edges"))
+            .and_then(|v| v.as_array());
+        for edge in edges.into_iter().flatten() {
+            let Some(jid_str) = edge
+                .get("node")
+                .and_then(|n| n.get("id"))
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
-            let edges = item
-                .get("sender_list")
-                .and_then(|v| v.get("edges"))
-                .and_then(|v| v.as_array());
-            for edge in edges.into_iter().flatten() {
-                let Some(jid_str) = edge
-                    .get("node")
-                    .and_then(|n| n.get("id"))
-                    .and_then(|v| v.as_str())
-                else {
-                    continue;
-                };
-                *known_per_emoji.entry(code.to_string()).or_insert(0) += 1;
-                let parsed = jid_str.parse::<Jid>().ok();
-                let contact = match parsed.as_ref() {
-                    Some(j) => live.chat_store.contact(j).await.ok().flatten(),
-                    None => None,
-                };
-                let is_contact = contact.as_ref().is_some_and(|c| {
-                    c.full_name.is_some() || c.first_name.is_some() || c.business_name.is_some()
-                });
-                let mut sender_name = contact.and_then(|c| {
-                    c.full_name
-                        .or(c.first_name)
-                        .or(c.push_name)
-                        .or(c.business_name)
-                });
-                if sender_name.is_none()
-                    && let Some(j) = parsed.as_ref()
-                {
-                    sender_name = live.names.known(&live.client, j, None).await;
-                }
-                reactions.push((
-                    jid_str.to_string(),
-                    sender_name,
-                    is_contact,
-                    code.to_string(),
-                    now_ms,
-                ));
+            *known_per_emoji.entry(code.to_string()).or_insert(0) += 1;
+            let parsed = jid_str.parse::<Jid>().ok();
+            let contact = match parsed.as_ref() {
+                Some(j) => live.chat_store.contact(j).await.ok().flatten(),
+                None => None,
+            };
+            let is_contact = contact.as_ref().is_some_and(|c| {
+                c.full_name.is_some() || c.first_name.is_some() || c.business_name.is_some()
+            });
+            let mut sender_name = contact.and_then(|c| {
+                c.full_name
+                    .or(c.first_name)
+                    .or(c.push_name)
+                    .or(c.business_name)
+            });
+            if sender_name.is_none()
+                && let Some(j) = parsed.as_ref()
+            {
+                sender_name = live.names.known(&live.client, j, None).await;
             }
+            reactions.push(ReactionView {
+                sender_jid: jid_str.to_string(),
+                sender_name,
+                is_contact,
+                emoji: code.to_string(),
+                // The sender list does not say when; the fetch time is
+                // not the reaction time.
+                timestamp_ms: None,
+            });
         }
     }
 
@@ -5193,18 +5455,23 @@ async fn channel_reaction_breakdown(
             }
         }
     }
-    if totals.is_empty()
-        && let Ok(msgs) = live
+    if totals.is_empty() {
+        // No cached counts: the live post is the only source, and its
+        // failure must not read as "no reactions".
+        let msgs = live
             .client
             .newsletter()
             .get_messages(chat, 1, Some(server_id.saturating_add(1)))
             .await
-        && let Some(msg) = msgs.into_iter().find(|m| m.server_id == server_id)
-    {
+            .map_err(|e| format!("reaction totals unavailable: {e}"))?;
+        let msg = msgs
+            .into_iter()
+            .find(|m| m.server_id == server_id)
+            .ok_or_else(|| "channel message not found".to_string())?;
         let ts = i64::try_from(msg.timestamp)
             .ok()
             .and_then(|s| s.checked_mul(1000))
-            .unwrap_or(now_ms);
+            .unwrap_or_default();
         for r in msg.reactions {
             if r.count > 0 && !r.code.is_empty() {
                 totals.insert(r.code, (r.count, ts));
@@ -5216,13 +5483,13 @@ async fn channel_reaction_breakdown(
         let known = known_per_emoji.get(&emoji).copied().unwrap_or(0);
         if total_count > known {
             let anon = total_count - known;
-            reactions.push((
-                format!("anonymous:{anon}"),
-                Some(format!("{anon} anonymous")),
-                false,
+            reactions.push(ReactionView {
+                sender_jid: format!("anonymous:{anon}"),
+                sender_name: Some(format!("{anon} anonymous")),
+                is_contact: false,
                 emoji,
-                ts,
-            ));
+                timestamp_ms: Some(ts),
+            });
         }
     }
 
@@ -5247,13 +5514,147 @@ fn poll_view_of(stored: &oxidezap_chat_store::StoredMessage) -> Option<PollView>
             .collect(),
         selectable_count: creation.selectable_options_count.unwrap_or(1),
         is_quiz: creation.poll_type == Some(wa::message::PollType::QUIZ),
-        tallies: Vec::new(),
+        tallies: None,
     })
+}
+
+/// Whether a roster contains any of `contact_keys`, matching across the
+/// LID/PN pair the roster itself carries: a phone-number contact whose
+/// LID is not known yet still matches a LID-addressed roster entry, and
+/// the reverse.
+fn roster_contains(
+    routing: &wacore::client::context::GroupRoutingInfo,
+    contact_keys: &std::collections::HashSet<String>,
+) -> bool {
+    routing.participants.iter().any(|participant| {
+        contact_keys.contains(&participant.to_non_ad_string())
+            || routing
+                .phone_jid_for_lid_user(&participant.user)
+                .is_some_and(|pn| contact_keys.contains(&pn.to_non_ad_string()))
+            || contact_keys.iter().any(|key| {
+                key.split('@').next().is_some_and(|user| {
+                    routing
+                        .lid_user_for_phone_user(user)
+                        .is_some_and(|lid| lid.as_str() == participant.user.as_str())
+                })
+            })
+    })
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+/// A sticker-pack entry: decodable WebP at the 512×512 WhatsApp draws.
+fn validate_sticker_webp(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("sticker file is empty".to_string());
+    }
+    if !is_webp(bytes) {
+        return Err("not a WebP image".to_string());
+    }
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("unreadable image: {e}"))?
+        .into_dimensions()
+        .map_err(|e| format!("undecodable WebP: {e}"))?;
+    if (width, height) != (512, 512) {
+        return Err(format!(
+            "sticker must be 512x512, this one is {width}x{height}"
+        ));
+    }
+    Ok(())
+}
+
+/// One vCard text value, escaped for the field it sits in: backslash,
+/// semicolon and comma are structure in `N`/`ORG`, and a raw line break
+/// would start a field the sender never wrote.
+fn vcard_escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\n' | '\r' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_vcard(display_name: &str, phone: &str, org: Option<&str>) -> String {
+    let waid: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
+    let name = vcard_escape(display_name);
+    let mut vcard = format!("BEGIN:VCARD\nVERSION:3.0\nFN:{name}\nN:{name};;;;\n");
+    if let Some(org_val) = org.map(str::trim).filter(|s| !s.is_empty()) {
+        vcard.push_str(&format!("ORG:{}\n", vcard_escape(org_val)));
+    }
+    if !waid.is_empty() {
+        vcard.push_str(&format!(
+            "TEL;type=CELL;type=VOICE;waid={waid}:{}\n",
+            vcard_escape(phone)
+        ));
+    } else {
+        vcard.push_str(&format!(
+            "TEL;type=CELL;type=VOICE:{}\n",
+            vcard_escape(phone)
+        ));
+    }
+    vcard.push_str("END:VCARD");
+    vcard
 }
 
 #[cfg(test)]
 mod status_exclusion_tests {
     use super::*;
+
+    #[test]
+    fn a_roster_matches_a_contact_across_the_lid_pn_pair() {
+        let lid: Jid = "111222333444555@lid".parse().unwrap();
+        let pn: Jid = "12025550143@s.whatsapp.net".parse().unwrap();
+        let mut routing = wacore::client::context::GroupRoutingInfo::new(
+            Vec::new(),
+            wacore::types::message::AddressingMode::Lid,
+        );
+        // The mapping a routing lookup learns from the roster itself.
+        routing.add_participants([(&lid, Some(&pn))]);
+        let by_phone: std::collections::HashSet<String> =
+            [pn.to_non_ad_string()].into_iter().collect();
+        assert!(roster_contains(&routing, &by_phone));
+        let stranger: std::collections::HashSet<String> =
+            ["12025550199@s.whatsapp.net".to_string()]
+                .into_iter()
+                .collect();
+        assert!(!roster_contains(&routing, &stranger));
+    }
+
+    #[test]
+    fn a_sticker_pack_entry_must_be_a_512_webp() {
+        assert!(validate_sticker_webp(b"").is_err());
+        assert!(validate_sticker_webp(b"\x89PNG\r\n\x1a\nrest").is_err());
+        assert!(validate_sticker_webp(b"RIFF\x04\0\0\0WEBPjunk").is_err());
+        // A real 512x512 WebP, encoded here so the fixture cannot drift.
+        let img = image::RgbaImage::from_pixel(512, 512, image::Rgba([0, 0, 0, 0]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut bytes, image::ImageFormat::WebP).unwrap();
+        assert!(validate_sticker_webp(bytes.get_ref()).is_ok());
+        let small = image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 0, 0, 0]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        small
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        assert!(validate_sticker_webp(bytes.get_ref()).is_err());
+    }
+
+    #[test]
+    fn vcard_fields_escape_their_structure() {
+        let vcard = build_vcard("Doe; Jane, Dr.", "+1 555", Some("Acme\\Inc\nWest"));
+        assert!(vcard.contains("FN:Doe\\; Jane\\, Dr."), "{vcard}");
+        assert!(vcard.contains("N:Doe\\; Jane\\, Dr.;;;;"), "{vcard}");
+        assert!(vcard.contains("ORG:Acme\\\\Inc\\nWest"), "{vcard}");
+        assert_eq!(vcard.lines().count(), 7, "{vcard}");
+    }
 
     #[tokio::test]
     async fn excludes_by_lid_without_resolving_lid_addresses() {

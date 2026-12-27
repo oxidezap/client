@@ -145,19 +145,21 @@ impl WhatsAppClient {
                 return Err("no session yet".to_string());
             };
             if chat.is_newsletter() {
-                let server_id = match message_id.parse::<u64>() {
-                    Ok(sid) => sid,
-                    Err(_) => {
-                        let stored = live
-                            .chat_store
-                            .message(&chat, &message_id)
-                            .await
-                            .map_err(|e| format!("database query failed: {e}"))?
-                            .ok_or_else(|| "channel message not found".to_string())?;
-                        stored
-                            .channel_server_id
-                            .ok_or_else(|| "channel message has no server_id".to_string())?
-                    }
+                // A numeric local id is not a server id: the stored row
+                // decides, and only an id with no row may name the post
+                // directly by its server id.
+                let server_id = match live
+                    .chat_store
+                    .message(&chat, &message_id)
+                    .await
+                    .map_err(|e| format!("database query failed: {e}"))?
+                {
+                    Some(stored) => stored
+                        .channel_server_id
+                        .ok_or_else(|| "channel message has no server_id".to_string())?,
+                    None => message_id
+                        .parse::<u64>()
+                        .map_err(|_| "channel message not found".to_string())?,
                 };
                 let stanza = live
                     .client

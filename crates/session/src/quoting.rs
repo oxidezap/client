@@ -122,7 +122,7 @@ fn quoted_kind(message: &wa::Message) -> Option<QuotedKind> {
     }
 }
 
-fn quoted_thumbnail(message: &wa::Message) -> Option<Vec<u8>> {
+pub(crate) fn quoted_thumbnail(message: &wa::Message) -> Option<Vec<u8>> {
     let bytes = message
         .image_message
         .as_option()
@@ -154,7 +154,7 @@ fn quoted_thumbnail(message: &wa::Message) -> Option<Vec<u8>> {
     (!bytes.is_empty()).then(|| bytes.to_vec())
 }
 
-fn quoted_duration_secs(message: &wa::Message) -> Option<u32> {
+pub(crate) fn quoted_duration_secs(message: &wa::Message) -> Option<u32> {
     message
         .audio_message
         .as_option()
@@ -163,7 +163,7 @@ fn quoted_duration_secs(message: &wa::Message) -> Option<u32> {
         .or_else(|| message.ptv_message.as_option().and_then(|m| m.seconds))
 }
 
-fn quoted_is_animated(message: &wa::Message) -> bool {
+pub(crate) fn quoted_is_animated(message: &wa::Message) -> bool {
     message
         .sticker_message
         .as_option()
