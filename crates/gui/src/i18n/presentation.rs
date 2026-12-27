@@ -141,6 +141,7 @@ impl Language {
             };
             return match record.outcome {
                 CallOutcome::Completed(secs) => format!("{direction} · {}", format_duration(secs)),
+                CallOutcome::Missed if record.is_outgoing => "sin respuesta".to_owned(),
                 CallOutcome::Missed => "toca para devolver la llamada".to_owned(),
                 CallOutcome::Declined => format!("{direction} · rechazada"),
             };
@@ -189,7 +190,7 @@ impl Language {
             .label
             .as_deref()
             .or(person.offered_name.as_deref())
-            .filter(|name| !name.trim().is_empty())
+            .filter(|name| !name.trim().is_empty() && *name != "Unknown contact")
         {
             return name.to_owned();
         }
@@ -262,7 +263,10 @@ impl Language {
         };
         if event.action == MembershipAction::Remove
             && event.participants.len() == 1
-            && actor.is_some_and(|actor| actor.same_person(&event.participants[0]))
+            && actor.is_some_and(|actor| {
+                let target = &event.participants[0];
+                (actor.is_self && target.is_self) || actor.same_person(target)
+            })
         {
             return match who {
                 Some(who) => format!("{who} salió"),
@@ -270,21 +274,28 @@ impl Language {
             };
         }
         let object_is_self = matches!(event.participants.as_slice(), [one] if one.is_self);
+        if by_self && object_is_self {
+            match event.action {
+                MembershipAction::Add => return "Te uniste".to_owned(),
+                MembershipAction::Promote => return "Te nombraste administrador".to_owned(),
+                MembershipAction::Demote => {
+                    return "Te quitaste el rol de administrador".to_owned();
+                }
+                MembershipAction::Remove => {}
+            }
+        }
         let names = match event.participants.as_slice() {
             [] => "alguien".to_owned(),
             [one] => self.participant(one),
             [one, two] => {
+                let second = self.participant(two);
                 // A pronoun needs the preposition repeated: "a Ana y a ti".
                 let joiner = if one.is_self || two.is_self {
                     "y a"
                 } else {
-                    "y"
+                    spanish_and(&second)
                 };
-                format!(
-                    "{} {joiner} {}",
-                    self.participant(one),
-                    self.participant(two)
-                )
+                format!("{} {joiner} {second}", self.participant(one))
             }
             [one, rest @ ..] => format!("{} y {} personas más", self.participant(one), rest.len()),
         };
@@ -328,6 +339,18 @@ impl Language {
             }
             (MembershipAction::Demote, None) => format!("{subject} el rol de administrador"),
         }
+    }
+}
+
+/// "y" becomes "e" before an /i/ sound, but not before "hia", "hie" or "hio".
+fn spanish_and(next: &str) -> &'static str {
+    let next = next.to_lowercase();
+    let rest = next.strip_prefix('h').unwrap_or(&next);
+    let diphthong = next.starts_with("hia") || next.starts_with("hie") || next.starts_with("hio");
+    if rest.starts_with(['i', 'í']) && !diphthong {
+        "e"
+    } else {
+        "y"
     }
 }
 
@@ -435,9 +458,46 @@ mod tests {
             "Ana te nombró administrador"
         );
         assert_eq!(
-            line(Demote, ana, vec![beto]),
+            line(Demote, ana.clone(), vec![beto]),
             "Ana quitó el rol de administrador a Beto"
         );
+        // The viewer under another address: nothing matches but `is_self`.
+        let me_by_lid = person("me", 9, true);
+        assert_eq!(line(Remove, me.clone(), vec![me_by_lid]), "Saliste");
+        assert_eq!(line(Add, me.clone(), vec![me.clone()]), "Te uniste");
+        assert_eq!(
+            line(Promote, me.clone(), vec![me.clone()]),
+            "Te nombraste administrador"
+        );
+        assert_eq!(
+            line(Demote, me.clone(), vec![me]),
+            "Te quitaste el rol de administrador"
+        );
+        let unknown = person("Unknown contact", 4, false);
+        assert_eq!(
+            line(Add, ana.clone(), vec![unknown]),
+            "Ana añadió a Contacto desconocido"
+        );
+        for (name, joiner) in [("Isabel", "e"), ("Hilda", "e"), ("Hielo", "y")] {
+            let other = person(name, 5, false);
+            assert_eq!(
+                line(Add, ana.clone(), vec![person("Beto", 3, false), other]),
+                format!("Ana añadió a Beto {joiner} {name}")
+            );
+        }
+    }
+
+    #[test]
+    fn spanish_offers_a_call_back_only_for_incoming_calls() {
+        let detail = |is_outgoing| {
+            Language::Spanish.call_detail(&CallRecord {
+                is_video: false,
+                is_outgoing,
+                outcome: CallOutcome::Missed,
+            })
+        };
+        assert_eq!(detail(true), "sin respuesta");
+        assert_eq!(detail(false), "toca para devolver la llamada");
     }
 
     #[test]

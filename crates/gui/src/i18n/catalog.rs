@@ -354,7 +354,7 @@ catalog! {
     ThatFileIsNoLongerInDownloadsSaveItAgainToShowIt => ("That file is no longer in Downloads. Save it again to show it.", "O arquivo não está mais em Downloads. Salve novamente para mostrá-lo.", "El archivo ya no está en Descargas. Guárdalo de nuevo para mostrarlo.");
     CouldNotDownloadThatVideo => ("Could not download that video", "Não foi possível baixar o vídeo", "No se pudo descargar el video");
     FinishEditingTheMessageBeforeAddingAFile => ("Finish editing the message before adding a file.", "Termine de editar a mensagem antes de adicionar um arquivo.", "Termina de editar el mensaje antes de añadir un archivo.");
-    FinishOrCancelThePendingFileFirstThenDropAgain => ("Finish or cancel the pending file first, then drop again.", "Envie ou cancele o arquivo pendente antes de soltar outro.", "Envía o cancela el archivo pendiente y luego suéltalo de nuevo.");
+    FinishOrCancelThePendingFileFirstThenDropAgain => ("Finish or cancel the pending file first, then drop again.", "Envie ou cancele o arquivo pendente antes de soltar outro.", "Envía o cancela el archivo pendiente y vuelve a soltar el nuevo.");
     FilesCannotBeSentRightNowNotConnected => ("Files cannot be sent right now: not connected.", "Não é possível enviar arquivos agora: sem conexão.", "Ahora no se pueden enviar archivos: sin conexión.");
     AddACaption => ("Add a caption", "Adicione uma legenda", "Añade un comentario");
     PreviewEnded => ("Preview ended.", "Prévia encerrada.", "La vista previa terminó.");
