@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Universal fluent modifiers for layers and content elements.
 //!
 //! Translates semantic roles ([`SurfaceRole`], [`SpacingScale`], [`RadiusRole`])
@@ -21,6 +20,7 @@ pub enum SurfaceRole {
     Background,
     Sidebar,
     Secondary,
+    #[allow(dead_code, reason = "universal surface role")]
     Input,
     Elevated,
     Scrim,
@@ -66,6 +66,7 @@ impl SurfaceRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpacingScale {
     Zero,
+    #[allow(dead_code, reason = "universal spacing step")]
     Xxs,
     Xs,
     Sm,
@@ -104,6 +105,7 @@ pub enum RadiusRole {
     Lg,
     Xl,
     Full,
+    #[allow(dead_code, reason = "universal radius role")]
     BubbleTail,
 }
 
@@ -123,6 +125,7 @@ impl RadiusRole {
 }
 
 /// Fluent modifier methods shared across GPUI elements and universal containers.
+#[allow(dead_code, reason = "universal fluent modifiers")]
 pub trait LayeredElementExt: Styled + Sized {
     fn layer_surface(self, role: SurfaceRole, cx: &App) -> Self {
         self.bg(role.bg(cx)).text_color(role.fg(cx))

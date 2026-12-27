@@ -18,20 +18,34 @@ use wacore::time::Instant;
 
 use crate::theme::Metrics;
 
-/// Fixed animation duration for toggle switches (`120ms`).
-pub const TOGGLE_MS: u64 = 120;
-/// Fixed animation duration for popovers and menus (`115ms`).
-pub const POPOVER_MS: u64 = 115;
-/// Fixed animation duration for detail/conversation pane transitions (`135ms`).
-pub const DETAIL_MS: u64 = 135;
-/// Fixed animation duration for top-level page/destination transitions (`150ms`).
-pub const PAGE_MS: u64 = 150;
-/// Fixed animation duration for overlays and modal layers (`160ms`).
-pub const OVERLAY_MS: u64 = 160;
-/// Fixed animation duration for once-per-image media reveal (`200ms`).
-pub const MEDIA_FADE_MS: u64 = 200;
+/// Fixed animation duration for toggle switches (`160ms`).
+pub const TOGGLE_MS: u64 = 160;
+/// Fixed animation duration for popovers and menus (`170ms`).
+pub const POPOVER_MS: u64 = 170;
+/// Fixed animation duration for detail/conversation pane transitions (`190ms`).
+pub const DETAIL_MS: u64 = 190;
+/// Fixed animation duration for top-level page/destination transitions (`200ms`).
+pub const PAGE_MS: u64 = 200;
+/// Fixed animation duration for overlays and modal layers (`210ms`).
+pub const OVERLAY_MS: u64 = 210;
+/// Fixed animation duration for once-per-image media reveal (`220ms`).
+pub const MEDIA_FADE_MS: u64 = 220;
 
 const MAX_REVEALED_MEDIA_KEYS: usize = 2048;
+
+/// Smooth cubic-out deceleration curve (`1 - (1 - t)^3`), clamped to `[0.0, 1.0]`.
+///
+/// Distributes motion evenly across frames and lands softly with zero
+/// overshoot or harsh snap.
+pub fn ease_smooth(t: f32) -> f32 {
+    if !t.is_finite() || t <= 0.0 {
+        0.0
+    } else if t >= 1.0 {
+        1.0
+    } else {
+        (1.0 - (1.0 - t).powi(3)).clamp(0.0, 1.0)
+    }
+}
 
 /// Sharp exponential ease-out curve (`1 - 2^(-10t)`), clamped to `[0.0, 1.0]`.
 ///
@@ -54,6 +68,8 @@ pub enum TransitionKind {
     Page { direction: i8 },
     /// Conversation or detail pane switch (`from_trailing`: `true` enters from trailing edge).
     Detail { from_trailing: bool },
+    /// Drill-down drawer slide-in over an anchored solid surface (opacity stays `1.0`).
+    DrillDown { from_trailing: bool },
     /// Modal / floating overlay entrance.
     Overlay,
     /// Compact menu / popover entrance.
@@ -69,7 +85,7 @@ impl TransitionKind {
     pub const fn duration_ms(self) -> u64 {
         match self {
             Self::Page { .. } => PAGE_MS,
-            Self::Detail { .. } => DETAIL_MS,
+            Self::Detail { .. } | Self::DrillDown { .. } => DETAIL_MS,
             Self::Overlay => OVERLAY_MS,
             Self::Popover => POPOVER_MS,
             Self::MediaFade => MEDIA_FADE_MS,
@@ -103,7 +119,7 @@ impl TransitionKind {
                     metrics.motion_page_offset() * (remaining * sign)
                 };
                 TransitionFrame {
-                    opacity: 0.2 + 0.8 * progress,
+                    opacity: 0.90 + 0.10 * progress,
                     offset_x: Pixels::ZERO,
                     offset_y,
                     progress,
@@ -117,7 +133,21 @@ impl TransitionKind {
                     metrics.motion_detail_offset() * (remaining * sign)
                 };
                 TransitionFrame {
-                    opacity: 0.25 + 0.75 * progress,
+                    opacity: 0.92 + 0.08 * progress,
+                    offset_x,
+                    offset_y: Pixels::ZERO,
+                    progress,
+                }
+            }
+            Self::DrillDown { from_trailing } => {
+                let sign = if from_trailing { 1.0 } else { -1.0 };
+                let offset_x = if remaining <= 0.0 {
+                    Pixels::ZERO
+                } else {
+                    metrics.motion_drill_offset() * (remaining * sign)
+                };
+                TransitionFrame {
+                    opacity: 1.0,
                     offset_x,
                     offset_y: Pixels::ZERO,
                     progress,
@@ -127,10 +157,10 @@ impl TransitionKind {
                 let offset_y = if remaining <= 0.0 {
                     Pixels::ZERO
                 } else {
-                    metrics.motion_page_offset() * (0.5 * remaining)
+                    metrics.motion_page_offset() * remaining
                 };
                 TransitionFrame {
-                    opacity: progress,
+                    opacity: 0.55 + 0.45 * progress,
                     offset_x: Pixels::ZERO,
                     offset_y,
                     progress,
@@ -140,10 +170,10 @@ impl TransitionKind {
                 let offset_y = if remaining <= 0.0 {
                     Pixels::ZERO
                 } else {
-                    metrics.motion_page_offset() * (0.25 * remaining)
+                    metrics.motion_page_offset() * (0.5 * remaining)
                 };
                 TransitionFrame {
-                    opacity: progress,
+                    opacity: 0.65 + 0.35 * progress,
                     offset_x: Pixels::ZERO,
                     offset_y,
                     progress,
@@ -329,7 +359,9 @@ pub fn animate_layer(
     child: impl IntoElement,
 ) -> AnyElement {
     let base = match kind {
-        TransitionKind::Page { .. } | TransitionKind::Detail { .. } => div()
+        TransitionKind::Page { .. }
+        | TransitionKind::Detail { .. }
+        | TransitionKind::DrillDown { .. } => div()
             .flex_1()
             .min_w(Pixels::ZERO)
             .min_h(Pixels::ZERO)
@@ -344,7 +376,7 @@ pub fn animate_layer(
 
     base.with_animation(
         id,
-        Animation::new(kind.duration()).with_easing(ease_snap),
+        Animation::new(kind.duration()).with_easing(ease_smooth),
         move |el, delta| {
             let frame = kind.frame_at(delta, metrics);
             el.opacity(frame.opacity)
@@ -371,7 +403,7 @@ pub fn media_reveal(
         .child(child)
         .with_animation(
             id,
-            Animation::new(Duration::from_millis(MEDIA_FADE_MS)).with_easing(ease_snap),
+            Animation::new(Duration::from_millis(MEDIA_FADE_MS)).with_easing(ease_smooth),
             |el, delta| el.opacity(delta),
         )
         .into_any_element()
@@ -427,7 +459,7 @@ where
                 .bg(knob_bg)
                 .with_animation(
                     anim_id,
-                    Animation::new(Duration::from_millis(TOGGLE_MS)).with_easing(ease_snap),
+                    Animation::new(Duration::from_millis(TOGGLE_MS)).with_easing(ease_smooth),
                     move |el, delta| {
                         let offset = if checked {
                             travel * delta
@@ -480,14 +512,45 @@ mod tests {
     }
 
     #[test]
+    fn ease_smooth_bounds_and_monotonicity() {
+        assert_eq!(ease_smooth(-1.0), 0.0);
+        assert_eq!(ease_smooth(-0.0), 0.0);
+        assert_eq!(ease_smooth(0.0), 0.0);
+        assert_eq!(ease_smooth(f32::NAN), 0.0);
+        assert_eq!(ease_smooth(f32::NEG_INFINITY), 0.0);
+        assert_eq!(ease_smooth(1.0), 1.0);
+        assert_eq!(ease_smooth(2.5), 1.0);
+        assert_eq!(ease_smooth(f32::INFINITY), 0.0);
+
+        // Cubic-out distributes motion evenly rather than snapping in the first 2 frames.
+        let quarter = ease_smooth(0.25);
+        assert!(
+            quarter > 0.50 && quarter < 0.70,
+            "ease_smooth(0.25) should ease smoothly, got {quarter}"
+        );
+
+        let mut prev = 0.0;
+        for step in 0..=20 {
+            let t = step as f32 / 20.0;
+            let value = ease_smooth(t);
+            assert!(
+                value >= prev,
+                "ease_smooth must be monotonic: at {t}, {value} < {prev}"
+            );
+            assert!((0.0..=1.0).contains(&value));
+            prev = value;
+        }
+    }
+
+    #[test]
     fn transition_durations_match_universal_spec() {
         assert_eq!(
             TransitionKind::Toggle { checked: true }.duration_ms(),
             TOGGLE_MS
         );
-        assert_eq!(TOGGLE_MS, 120);
+        assert_eq!(TOGGLE_MS, 160);
         assert_eq!(TransitionKind::Popover.duration_ms(), POPOVER_MS);
-        assert_eq!(POPOVER_MS, 115);
+        assert_eq!(POPOVER_MS, 170);
         assert_eq!(
             TransitionKind::Detail {
                 from_trailing: true
@@ -495,13 +558,20 @@ mod tests {
             .duration_ms(),
             DETAIL_MS
         );
-        assert_eq!(DETAIL_MS, 135);
+        assert_eq!(
+            TransitionKind::DrillDown {
+                from_trailing: true
+            }
+            .duration_ms(),
+            DETAIL_MS
+        );
+        assert_eq!(DETAIL_MS, 190);
         assert_eq!(TransitionKind::Page { direction: 1 }.duration_ms(), PAGE_MS);
-        assert_eq!(PAGE_MS, 150);
+        assert_eq!(PAGE_MS, 200);
         assert_eq!(TransitionKind::Overlay.duration_ms(), OVERLAY_MS);
-        assert_eq!(OVERLAY_MS, 160);
+        assert_eq!(OVERLAY_MS, 210);
         assert_eq!(TransitionKind::MediaFade.duration_ms(), MEDIA_FADE_MS);
-        assert_eq!(MEDIA_FADE_MS, 200);
+        assert_eq!(MEDIA_FADE_MS, 220);
     }
 
     #[test]
@@ -515,8 +585,34 @@ mod tests {
             m16.motion_detail_offset(),
             m16_compact.motion_detail_offset()
         );
+        assert_eq!(m16.motion_drill_offset(), m16_compact.motion_drill_offset());
         assert_eq!(m24.motion_page_offset(), m16.motion_page_offset() * 1.5);
         assert_eq!(m24.motion_detail_offset(), m16.motion_detail_offset() * 1.5);
+        assert_eq!(m24.motion_drill_offset(), m16.motion_drill_offset() * 1.5);
+
+        // High opacity floors prevent frame-0 blinks on pane switches and drill-downs.
+        assert!(
+            TransitionKind::Page { direction: 1 }
+                .frame_at(0.0, m16)
+                .opacity
+                >= 0.90
+        );
+        assert!(
+            TransitionKind::Detail {
+                from_trailing: true
+            }
+            .frame_at(0.0, m16)
+            .opacity
+                >= 0.92
+        );
+        assert_eq!(
+            TransitionKind::DrillDown {
+                from_trailing: true
+            }
+            .frame_at(0.0, m16)
+            .opacity,
+            1.0
+        );
 
         let kinds = [
             TransitionKind::Page { direction: 1 },
@@ -525,6 +621,12 @@ mod tests {
                 from_trailing: true,
             },
             TransitionKind::Detail {
+                from_trailing: false,
+            },
+            TransitionKind::DrillDown {
+                from_trailing: true,
+            },
+            TransitionKind::DrillDown {
                 from_trailing: false,
             },
             TransitionKind::Overlay,

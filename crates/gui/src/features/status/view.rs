@@ -8,7 +8,7 @@ use gpui::StyledImage as _;
 use gpui::{
     Animation, AnimationExt as _, App, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    img, prelude::FluentBuilder as _, px,
+    img, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::{Input, InputState};
@@ -292,17 +292,18 @@ pub fn render_status_view(
 }
 
 fn render_segments(props: &StatusViewProps, cx: &App) -> impl IntoElement + use<> {
+    let metrics = cx.product().metrics;
     let on_scrim = parts::on_scrim(cx);
     let remaining = on_scrim.opacity(0.32);
 
     div()
         .w_full()
         .flex()
-        .gap(px(4.0))
+        .gap(metrics.space_xs())
         .children((0..props.count).map(|at| {
             let bar = div()
                 .flex_1()
-                .h(px(3.0))
+                .h(metrics.bar())
                 .rounded_full()
                 .overflow_hidden()
                 .bg(if at < props.index {
@@ -369,7 +370,7 @@ fn render_card_header(
                 .min_w(Pixels::ZERO)
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
+                .gap(metrics.hairline())
                 .child(
                     parts::one_line()
                         .text_size(metrics.text_body())
@@ -388,7 +389,7 @@ fn render_card_header(
             div()
                 .flex_shrink_0()
                 .px(metrics.space_sm())
-                .py(px(2.0))
+                .py(metrics.space_xxs())
                 .rounded_full()
                 .bg(parts::scrim(cx).opacity(0.32))
                 .font_family(cx.theme().mono_font_family.clone())
@@ -454,8 +455,8 @@ fn render_card_content(
                 .items_center()
                 .justify_center()
                 .text_center()
-                .text_size(px(30.0))
-                .line_height(px(38.0))
+                .text_size(metrics.text_display())
+                .line_height(metrics.line_height_display())
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(on_scrim)
                 .child(caption.clone().unwrap_or_else(|| {
@@ -475,7 +476,7 @@ fn render_card_content(
                     div()
                         .id("status-caption")
                         .absolute()
-                        .bottom(px(64.0))
+                        .bottom(metrics.avatar_call())
                         .left(metrics.space_lg())
                         .right(metrics.space_lg())
                         .max_h(metrics.text_secondary() * CAPTION_LINES)

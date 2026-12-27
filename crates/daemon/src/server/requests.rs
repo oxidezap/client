@@ -884,6 +884,25 @@ pub(super) async fn handle_request(
         ClientRequest::LeaveGroup { chat_jid } => {
             acted(dispatch(hub, commands, Action::LeaveGroup { chat_jid }).await)
         }
+        ClientRequest::CreateChatList { name, color } => {
+            acted(dispatch(hub, commands, Action::CreateChatList { name, color }).await)
+        }
+        ClientRequest::SetChatListMember {
+            label_id,
+            chat_jid,
+            member,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::SetChatListMember {
+                    label_id,
+                    chat_jid,
+                    member,
+                },
+            )
+            .await,
+        ),
     }
 }
 

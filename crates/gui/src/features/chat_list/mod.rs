@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Entity, FocusHandle, Focusable as _, IntoElement, ParentElement as _, Pixels, RenderOnce,
-    SharedString, Size, Styled as _, StyledImage as _, Window, div, prelude::*, size,
+    App, Entity, FocusHandle, IntoElement, ParentElement as _, Pixels, RenderOnce, SharedString,
+    Size, Styled as _, StyledImage as _, Window, div, prelude::*, size,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Disableable as _;
@@ -90,7 +90,7 @@ pub fn render_chat_list(
     {
         return panel.child(animate_layer(
             "create-channel-panel",
-            TransitionKind::Detail {
+            TransitionKind::DrillDown {
                 from_trailing: true,
             },
             metrics,
@@ -105,7 +105,7 @@ pub fn render_chat_list(
     {
         return panel.child(animate_layer(
             "new-chat-panel",
-            TransitionKind::Detail {
+            TransitionKind::DrillDown {
                 from_trailing: true,
             },
             metrics,
@@ -117,7 +117,7 @@ pub fn render_chat_list(
     {
         return panel.child(animate_layer(
             "find-channels-panel",
-            TransitionKind::Detail {
+            TransitionKind::DrillDown {
                 from_trailing: true,
             },
             metrics,
@@ -168,8 +168,9 @@ pub fn render_chat_list(
             })
             .when(props.destination == Destination::Chats, |el| {
                 el.child(render_filters(
-                    props.filter,
+                    props.filter.clone(),
                     props.unread_count,
+                    app.labels(),
                     entity.clone(),
                     metrics,
                     cx,
@@ -370,7 +371,7 @@ pub fn render_create_channel_emoji_modal(
                         .child(
                             div()
                                 .text_size(metrics.text_title())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .font_weight(gpui::FontWeight::NORMAL)
                                 .text_color(theme.foreground)
                                 .child("Emoji and sticker"),
                         ),
@@ -637,7 +638,7 @@ fn render_create_channel_panel(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(theme.foreground)
                         .child("New channel"),
                 ),
@@ -931,7 +932,7 @@ fn render_new_chat_panel(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(theme.foreground)
                         .child("New chat"),
                 ),
@@ -1064,13 +1065,21 @@ fn render_new_chat_panel(
                                                 .text_size(metrics.text_body())
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(theme.foreground)
-                                                .child(name),
+                                                .child(crate::emoji::render_inline_text(
+                                                    name.clone(),
+                                                    metrics.text_body() * 1.2,
+                                                )),
                                         )
-                                        .child(
-                                            parts::one_line()
-                                                .text_size(metrics.text_meta())
-                                                .text_color(parts::subtle(cx))
-                                                .child(jid),
+                                        .when_some(
+                                            crate::state::format_jid_phone(&jid),
+                                            |el, phone| {
+                                                el.child(
+                                                    parts::one_line()
+                                                        .text_size(metrics.text_meta())
+                                                        .text_color(parts::subtle(cx))
+                                                        .child(phone),
+                                                )
+                                            },
                                         ),
                                 )
                         })),
@@ -1085,50 +1094,15 @@ struct SidebarSearchField {
 }
 
 impl RenderOnce for SidebarSearchField {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let theme = cx.theme();
-        let metrics = self.metrics;
-
-        div()
-            .h(metrics.search_field_height())
-            .w_full()
-            .px(metrics.space_md())
-            .rounded_full()
-            .bg(cx.product().input())
-            .border_1()
-            .border_color(if is_focused {
-                theme.ring
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        crate::ui::SearchField::new(self.input, self.metrics).trailing(KeycapHint::new(
+            if cfg!(target_os = "macos") {
+                "⌘K"
             } else {
-                parts::border_subtle(cx)
-            })
-            .flex()
-            .items_center()
-            .gap(metrics.space_sm())
-            .child(
-                Icon::new(IconName::Search)
-                    .size(metrics.icon_small())
-                    .flex_shrink_0()
-                    .text_color(if is_focused {
-                        theme.primary
-                    } else {
-                        parts::subtle(cx)
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(Pixels::ZERO)
-                    .child(Input::new(&self.input).appearance(false).cleanable(true)),
-            )
-            .child(KeycapHint::new(
-                if cfg!(target_os = "macos") {
-                    "⌘K"
-                } else {
-                    "Ctrl K"
-                },
-                metrics,
-            ))
+                "Ctrl K"
+            },
+            self.metrics,
+        ))
     }
 }
 
@@ -1337,36 +1311,16 @@ fn render_find_channels_panel(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(theme.foreground)
                         .child("Find channels"),
                 ),
         )
         .children(input.map(|input| {
-            div().px(metrics.space_lg()).py(metrics.space_md()).child(
-                div()
-                    .w_full()
-                    .h(metrics.search_field_height())
-                    .px(metrics.space_md())
-                    .rounded_full()
-                    .bg(cx.product().input())
-                    .border_1()
-                    .border_color(parts::border_subtle(cx))
-                    .flex()
-                    .items_center()
-                    .gap(metrics.space_sm())
-                    .child(
-                        Icon::new(IconName::Search)
-                            .size(metrics.icon_small())
-                            .text_color(parts::subtle(cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(Pixels::ZERO)
-                            .child(Input::new(&input).appearance(false).cleanable(true)),
-                    ),
-            )
+            div()
+                .px(metrics.space_lg())
+                .py(metrics.space_md())
+                .child(crate::ui::SearchField::new(input.clone(), metrics))
         }))
         .child(
             ScrollPane::new("find-channels-results-scroll", metrics)
@@ -1485,12 +1439,7 @@ fn render_discover_channel_row(
                                 .child(name),
                         )
                         .when(verified, |el| {
-                            el.child(
-                                Icon::new(ProductIcon::VerifiedBadge)
-                                    .size(metrics.icon_small())
-                                    .flex_shrink_0()
-                                    .text_color(cx.product().verified_badge()),
-                            )
+                            el.child(crate::ui::VerifiedBadge::new(metrics))
                         }),
                 )
                 .child(
@@ -1607,10 +1556,13 @@ fn render_empty(
                 clear_entity.update(cx, |app, cx| app.clear_search(window, cx));
             })
     } else if props.destination == Destination::Chats && props.filter != ChatFilter::All {
-        EmptyState::new(match props.filter {
+        EmptyState::new(match &props.filter {
             ChatFilter::Unread => crate::tr!(NothingUnread),
+            ChatFilter::Favorites => "No favourite chats",
             ChatFilter::Groups => crate::tr!(NoGroups),
+            ChatFilter::Communities => "No communities",
             ChatFilter::Archived => crate::tr!(NoArchivedChats),
+            ChatFilter::Label(_) => "No chats in this list",
             ChatFilter::All => crate::tr!(NoChats),
         })
         .icon(IconName::Inbox)

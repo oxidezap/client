@@ -2383,6 +2383,54 @@ impl WhatsAppClient {
             return;
         }
 
+        // WebP sticker reactions (`StickerAnnotation`) carry their sticker payload
+        // on the inbound message; decode/download the WebP bytes so front ends
+        // render the actual sticker image rather than a placeholder icon.
+        if let Some(sticker) = base_msg.sticker_message.as_option()
+            && let Some(assoc) = msg
+                .message_context_info
+                .as_option()
+                .and_then(|mci| mci.message_association.as_option())
+            && assoc.association_type
+                == Some(wa::message_association::AssociationType::StickerAnnotation)
+            && let Some(parent_key) = assoc.parent_message_key.as_option()
+            && let Some(target_id) = parent_key.id.as_ref().filter(|id| !id.is_empty())
+        {
+            let chat = parent_key
+                .remote_jid
+                .as_deref()
+                .and_then(|jid| jid.parse::<Jid>().ok())
+                .unwrap_or_else(|| info.source.chat.clone());
+            if let Some(chat_jid) = names.chat_key(client, &chat).await {
+                let bytes = match client.download(sticker, Default::default()).await {
+                    Ok(data) if !data.is_empty() => Some(data),
+                    _ => sticker
+                        .png_thumbnail
+                        .as_deref()
+                        .filter(|b| !b.is_empty())
+                        .map(|b| b.to_vec()),
+                };
+                let emoji = match bytes {
+                    Some(data) => format!("webp:{}", oxidezap_core::base64::encode(&data)),
+                    None => "[sticker]".to_string(),
+                };
+                if emoji.starts_with("webp:")
+                    && let Some(store) = names.chat_store()
+                {
+                    let ts = oxidezap_core::time::now_utc();
+                    let _ = store.record_reaction(&chat, parent_key, &emoji, ts);
+                }
+                let reactor = names.identity(client, &info.source.sender).await;
+                let _ = ui_tx.send(UiEvent::ReactionReceived {
+                    chat_jid,
+                    message_id: target_id.clone(),
+                    sender: reactor.canonical_jid.clone(),
+                    emoji,
+                });
+            }
+            return;
+        }
+
         // The same question the store asks, so a live conversation and a
         // reloaded one agree. A poll update, an encrypted reaction or comment,
         // a pin or a keep-in-chat carries nothing to draw: published live it

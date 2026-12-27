@@ -5,7 +5,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use gpui::prelude::*;
-use gpui::{App, Entity, FontWeight, IntoElement, Pixels, SharedString, Size, div, px, size};
+use gpui::{App, Entity, FontWeight, IntoElement, Pixels, SharedString, Size, div, size};
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -327,11 +327,11 @@ fn render_title_bar(
 }
 
 fn render_plus_badge(ground: gpui::Hsla, metrics: Metrics, cx: &App) -> impl IntoElement + use<> {
-    let badge_sz = (metrics.icon() * 1.05).max(px(16.0));
+    let badge_sz = (metrics.icon() * 1.05).max(metrics.checkbox_size_sm());
     div()
         .absolute()
-        .bottom(-px(1.0))
-        .right(-px(1.0))
+        .bottom(-metrics.hairline())
+        .right(-metrics.hairline())
         .size(badge_sz)
         .rounded_full()
         .bg(cx.theme().primary)

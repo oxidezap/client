@@ -570,7 +570,12 @@ impl WhatsAppClient {
                     .await;
                 }
                 if request.full {
-                    let jids = stored_jids(&chat_store).await;
+                    let mut jids = stored_jids(&chat_store).await;
+                    if let Some(own_pn) = client.pn().map(|j| j.to_non_ad())
+                        && !jids.iter().any(|j| j.to_non_ad() == own_pn)
+                    {
+                        jids.insert(0, own_pn);
+                    }
                     let demands = jids
                         .into_iter()
                         .map(|jid| oxidezap_core::AvatarDemand {

@@ -45,7 +45,7 @@ pub fn render_pairing_view(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(cx.theme().foreground)
                         .child(crate::tr!(LinkYourPhone)),
                 )

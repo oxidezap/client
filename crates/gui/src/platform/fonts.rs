@@ -72,7 +72,7 @@ pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
 }
 
 /// Primary UI family bundled on both desktop and web.
-pub const FONT_UI: &str = "Google Sans";
+pub const FONT_UI: &str = "Open Sans";
 
 /// Monospace family bundled on both desktop and web for timestamps,
 /// counters, keycaps, code, and diagnostics.
@@ -91,12 +91,12 @@ const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 /// assets loaded by `on_demand`, never bytes embedded in the production WASM.
 const BUNDLED: &[(&str, &[u8])] = &[
     (
-        "GoogleSans",
-        include_bytes!("../../assets/fonts/google-sans/GoogleSans.ttf"),
+        "OpenSans",
+        include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
     ),
     (
-        "GoogleSans-Italic",
-        include_bytes!("../../assets/fonts/google-sans/GoogleSans-Italic.ttf"),
+        "OpenSans-Italic",
+        include_bytes!("../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
     ),
     (
         "IBMPlexSans-Regular",
@@ -685,7 +685,7 @@ mod tests {
             text_system
                 .add_fonts(vec![Cow::Borrowed(*bytes)])
                 .unwrap_or_else(|e| panic!("{name} did not load: {e}"));
-            let family = if name.starts_with("GoogleSans") {
+            let family = if name.starts_with("OpenSans") {
                 FONT_UI
             } else if name.starts_with("Akatab") {
                 "Akatab"
@@ -713,13 +713,13 @@ mod tests {
         ));
         backend.set_missing_glyph_sink(Some(sink.clone()));
         let system = gpui::TextSystem::new(backend);
-        // Load only non-GoogleSans bundled faces so Persian glyphs are initially
+        // Load only non-OpenSans bundled faces so Persian glyphs are initially
         // missing and we exercise the on-demand download refresh path.
         system
             .add_fonts(
                 BUNDLED
                     .iter()
-                    .filter(|(name, _)| !name.starts_with("GoogleSans"))
+                    .filter(|(name, _)| !name.starts_with("OpenSans"))
                     .map(|(_, b)| Cow::Borrowed(*b))
                     .collect(),
             )

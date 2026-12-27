@@ -120,105 +120,87 @@ impl ProductTheme {
     }
 
     /// Subtle divider / inner hairline border colour.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn border_subtle(&self) -> Hsla {
         self.hsla(self.palette.border_subtle)
     }
 
     /// Outermost navigation rail / mobile bottom bar surface.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn rail(&self) -> Hsla {
         self.hsla(self.palette.rail)
     }
 
     /// Interactive input field surface.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn input(&self) -> Hsla {
         self.hsla(self.palette.input)
     }
 
     /// Soft primary wash calibrated over `sidebar`.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn primary_soft(&self) -> Hsla {
         let ratio = if self.is_dark() { 0.16 } else { 0.11 };
         self.hsla(self.palette.sidebar.mix(self.palette.primary, ratio))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_sent(&self) -> Hsla {
         self.hsla(self.palette.message_sent)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn on_message_sent(&self) -> Hsla {
         self.hsla(self.palette.on_message_sent)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_sent_meta(&self) -> Hsla {
         self.hsla(self.palette.message_sent_meta())
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_sent_link(&self) -> Hsla {
         self.hsla(self.palette.bubble_link(true))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_received(&self) -> Hsla {
         self.hsla(self.palette.message_received)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn on_message_received(&self) -> Hsla {
         self.hsla(self.palette.on_message_received)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_received_meta(&self) -> Hsla {
         self.hsla(self.palette.message_received_meta())
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn message_received_link(&self) -> Hsla {
         self.hsla(self.palette.bubble_link(false))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn bubble_quote_bg(&self, from_me: bool) -> Hsla {
         self.hsla(self.palette.bubble_quote_bg(from_me))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn bubble_quote_speaker(&self, identity: &str, from_me: bool) -> Hsla {
         self.hsla(self.palette.bubble_quote_speaker(identity, from_me))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn unread_badge(&self) -> Hsla {
         self.hsla(self.palette.unread_badge)
     }
 
+    /// Verified channel/business badge colour derived from the active palette's `info` role.
     pub fn verified_badge(&self) -> Hsla {
-        gpui::hsla(204.0 / 360.0, 1.0, 0.48, 1.0)
+        self.hsla(self.palette.info)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn on_unread_badge(&self) -> Hsla {
         self.hsla(self.palette.on_unread_badge)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn read_tick(&self) -> Hsla {
         self.hsla(self.palette.read_tick)
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn bubble_read_tick(&self, from_me: bool) -> Hsla {
         self.hsla(self.palette.bubble_read_tick(from_me))
     }
 
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b components")]
     pub fn online(&self) -> Hsla {
         self.hsla(self.palette.online)
     }

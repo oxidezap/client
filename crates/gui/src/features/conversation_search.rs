@@ -1,64 +1,21 @@
 //! In-conversation search bar SubChild.
 
 use gpui::{
-    App, Entity, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use gpui_component::{Icon, IconName};
 
 use crate::state::{ConversationSearch, WhatsAppApp};
-use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{ActionButton, ResponsiveLayout, ScrollPane, SpacingScale, SurfaceRole, parts};
+use crate::theme::Metrics;
+use crate::ui::{
+    ActionButton, DrawerLayer, PageHeader, ResponsiveLayout, ScrollPane, SearchField, SpacingScale,
+    SurfaceRole, parts,
+};
 use gpui::prelude::FluentBuilder as _;
 use oxidezap_core::Chat;
-
-#[derive(IntoElement)]
-struct ConversationSearchField {
-    input: Entity<InputState>,
-    metrics: Metrics,
-}
-
-impl RenderOnce for ConversationSearchField {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
-        let theme = cx.theme();
-        let metrics = self.metrics;
-
-        div()
-            .h(metrics.search_field_height())
-            .w_full()
-            .px(metrics.space_md())
-            .rounded_full()
-            .bg(cx.product().input())
-            .border_1()
-            .border_color(if is_focused {
-                theme.ring
-            } else {
-                parts::border_subtle(cx)
-            })
-            .flex()
-            .items_center()
-            .gap(metrics.space_sm())
-            .child(
-                Icon::new(IconName::Search)
-                    .size(metrics.icon_small())
-                    .flex_shrink_0()
-                    .text_color(if is_focused {
-                        theme.primary
-                    } else {
-                        parts::subtle(cx)
-                    }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(Pixels::ZERO)
-                    .child(Input::new(&self.input).appearance(false).cleanable(true)),
-            )
-    }
-}
 
 #[allow(dead_code)]
 pub fn render_conversation_search(
@@ -89,10 +46,7 @@ pub fn render_conversation_search(
             div()
                 .flex_1()
                 .min_w(Pixels::ZERO)
-                .child(ConversationSearchField {
-                    input: input.clone(),
-                    metrics,
-                })
+                .child(SearchField::new(input.clone(), metrics))
         }))
         .children(status.map(|status| {
             div()
@@ -166,38 +120,19 @@ pub fn render_search_messages_page(
     let year = search.calendar_year;
     let month = search.calendar_month;
 
-    let header = div()
-        .flex_shrink_0()
-        .w_full()
-        .h(layout.header_height())
-        .px(metrics.space_lg())
-        .bg(SurfaceRole::Sidebar.bg(cx))
-        .border_b_1()
-        .border_color(border)
-        .flex()
-        .items_center()
-        .gap(metrics.space_md())
-        .child(
-            parts::icon_button(
-                "search-page-back",
-                Icon::new(IconName::ArrowLeft),
-                crate::tr!(CloseSearch),
-                layout.icon_button_size(),
-            )
-            .rounded_full()
-            .cursor_pointer()
-            .on_click(move |_, _window, cx| {
+    let header = PageHeader::new("Search messages", metrics)
+        .surface(SurfaceRole::Sidebar)
+        .height(layout.header_height())
+        .padding_x(SpacingScale::Lg)
+        .bordered(true)
+        .back_button(
+            "search-page-back",
+            crate::tr!(CloseSearch),
+            move |_, _window, cx| {
                 back_entity.update(cx, |app, cx| {
                     app.close_conversation_search(cx);
                 });
-            }),
-        )
-        .child(
-            div()
-                .text_size(metrics.text_title())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme.foreground)
-                .child("Search messages"),
+            },
         );
 
     let search_row = div()
@@ -228,10 +163,7 @@ pub fn render_search_messages_page(
             div()
                 .flex_1()
                 .min_w(Pixels::ZERO)
-                .child(ConversationSearchField {
-                    input: input.clone(),
-                    metrics,
-                })
+                .child(SearchField::new(input.clone(), metrics))
         }))
         .when_some(selected_date, |el, (y, m, d)| {
             el.child(
@@ -330,12 +262,12 @@ pub fn render_search_messages_page(
             }))
         });
 
-    div()
-        .size_full()
-        .bg(SurfaceRole::Background.bg(cx))
-        .flex()
-        .flex_col()
-        .child(header)
+    DrawerLayer::new(metrics)
+        .id("search-messages-page")
+        .fill(true)
+        .bordered(false)
+        .surface(SurfaceRole::Background)
+        .header(header)
         .child(search_row)
         .children(inline_calendar)
         .child(

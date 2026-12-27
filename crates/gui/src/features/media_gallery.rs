@@ -13,11 +13,9 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, FontWeight, Image, InteractiveElement as _, IntoElement, MouseButton,
     ObjectFit, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, px,
+    Styled as _, StyledImage as _, div, img,
 };
 use gpui_component::ActiveTheme as _;
-use gpui_component::Disableable as _;
-use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{Icon, IconName};
 use oxidezap_core::{Chat, ChatMessage, DownloadableMedia, MediaType};
@@ -25,7 +23,10 @@ use oxidezap_core::{Chat, ChatMessage, DownloadableMedia, MediaType};
 use crate::retained_image::RetainedImage;
 use crate::state::{MediaHubTab, MediaSentBy, MediaSortBy, WhatsAppApp};
 use crate::theme::Metrics;
-use crate::ui::{AvatarNode, ProductIcon, ResponsiveLayout, TransitionKind, animate_layer, parts};
+use crate::ui::{
+    AvatarNode, EmptyState, IconButton, ModalDialog, PageHeader, ProductIcon, ResponsiveLayout,
+    SearchField, SelectionCheckbox, SpacingScale, SurfaceRole, UnderlineTabBar, parts,
+};
 use crate::utils::{format_list_time, format_size, mime_to_image_format};
 
 const MAX_MEDIA_ITEMS: usize = 200;
@@ -56,8 +57,14 @@ pub fn render_media_hub_modal(
     let selected_count = selected.len();
     let scroll = app.media_hub_scroll().clone();
 
-    let modal_w_f32 = (f32::from(viewport.width) * 0.86).clamp(620.0, 960.0);
-    let modal_h_f32 = (f32::from(viewport.height) * 0.84).clamp(460.0, 740.0);
+    let modal_w_f32 = (f32::from(viewport.width) * 0.86).clamp(
+        f32::from(metrics.modal_min_width()),
+        f32::from(metrics.modal_max_width()),
+    );
+    let modal_h_f32 = (f32::from(viewport.height) * 0.84).clamp(
+        f32::from(metrics.modal_min_height()),
+        f32::from(metrics.modal_max_height()),
+    );
     let modal_w = Pixels::from(modal_w_f32);
     let modal_h = Pixels::from(modal_h_f32);
     let header_h = metrics.header_height() * 1.12;
@@ -108,81 +115,51 @@ pub fn render_media_hub_modal(
         .into_any_element(),
     };
 
-    let center_header: AnyElement = if search_open {
+    let center_header: AnyElement = if let Some(input) =
+        search_input.as_ref().filter(|_| search_open)
+    {
         let clear_entity = entity.clone();
         div()
             .flex_1()
-            .max_w(px(360.0))
+            .max_w(metrics.notice_width())
             .mx(metrics.space_lg())
-            .h(metrics.search_field_height())
-            .px(metrics.space_md())
-            .rounded_full()
-            .bg(theme.background)
-            .border_2()
-            .border_color(theme.primary)
-            .flex()
-            .items_center()
-            .gap(metrics.space_sm())
             .child(
-                Icon::new(IconName::Search)
-                    .size(metrics.icon_small())
-                    .flex_shrink_0()
-                    .text_color(theme.foreground),
-            )
-            .child(
-                div().flex_1().min_w(Pixels::ZERO).children(
-                    search_input
-                        .as_ref()
-                        .map(|input| Input::new(input).appearance(false)),
-                ),
-            )
-            .child(
-                div()
-                    .id("media-hub-search-clear")
-                    .cursor_pointer()
-                    .p(px(2.0))
-                    .rounded_full()
-                    .hover(|s| s.bg(theme.list_hover))
-                    .on_click(move |_, window, cx| {
+                SearchField::new(input.clone(), metrics)
+                    .primary_focus(true)
+                    .on_clear("media-hub-search-clear", move |_, window, cx| {
                         clear_entity.update(cx, |app, cx| app.clear_media_hub_search(window, cx));
-                    })
-                    .child(
-                        Icon::new(IconName::Close)
-                            .size(metrics.icon_small())
-                            .text_color(parts::subtle(cx)),
-                    ),
+                    }),
             )
             .into_any_element()
     } else {
-        div()
-            .flex()
-            .items_center()
-            .h_full()
-            .gap(metrics.space_lg())
-            .child(render_tab_btn(
+        let e_media = entity.clone();
+        let e_docs = entity.clone();
+        let e_links = entity.clone();
+        UnderlineTabBar::new(metrics)
+            .tab(
+                "media-hub-tab-Media",
                 "Media",
-                MediaHubTab::Media,
-                tab,
-                entity.clone(),
-                metrics,
-                cx,
-            ))
-            .child(render_tab_btn(
+                tab == MediaHubTab::Media,
+                move |_, _, cx| {
+                    e_media.update(cx, |app, cx| app.set_media_hub_tab(MediaHubTab::Media, cx));
+                },
+            )
+            .tab(
+                "media-hub-tab-Docs",
                 "Docs",
-                MediaHubTab::Docs,
-                tab,
-                entity.clone(),
-                metrics,
-                cx,
-            ))
-            .child(render_tab_btn(
+                tab == MediaHubTab::Docs,
+                move |_, _, cx| {
+                    e_docs.update(cx, |app, cx| app.set_media_hub_tab(MediaHubTab::Docs, cx));
+                },
+            )
+            .tab(
+                "media-hub-tab-Links",
                 "Links",
-                MediaHubTab::Links,
-                tab,
-                entity.clone(),
-                metrics,
-                cx,
-            ))
+                tab == MediaHubTab::Links,
+                move |_, _, cx| {
+                    e_links.update(cx, |app, cx| app.set_media_hub_tab(MediaHubTab::Links, cx));
+                },
+            )
             .into_any_element()
     };
 
@@ -193,153 +170,95 @@ pub fn render_media_hub_modal(
     let backdrop_entity = entity.clone();
     let card_dismiss_filter_entity = entity.clone();
 
-    let header = div()
-        .flex_shrink_0()
-        .h(header_h)
-        .w_full()
-        .px(metrics.space_xl())
-        .border_b_1()
-        .border_color(parts::border_subtle(cx))
-        .bg(theme.popover)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(metrics.space_md())
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .text_size(metrics.text_title())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Media"),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.text_meta())
-                        .text_color(parts::subtle(cx))
-                        .child(subtitle),
-                ),
+    let header = PageHeader::new("Media", metrics)
+        .subtitle(subtitle)
+        .surface(SurfaceRole::Elevated)
+        .height(header_h)
+        .padding_x(SpacingScale::Xl)
+        .bordered(true)
+        .center(center_header)
+        .trailing(
+            IconButton::new(
+                "media-hub-search-toggle",
+                Icon::new(IconName::Search)
+                    .size(metrics.icon())
+                    .text_color(theme.foreground),
+                metrics,
+            )
+            .active(search_open)
+            .tooltip("Search")
+            .on_click(move |_, window, cx| {
+                search_btn_entity.update(cx, |app, cx| app.toggle_media_hub_search(window, cx));
+            }),
         )
-        .child(
-            div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .min_w(Pixels::ZERO)
-                .child(center_header),
+        .trailing(
+            IconButton::new(
+                "media-hub-filter-btn",
+                render_filter_glyph(theme.foreground, metrics),
+                metrics,
+            )
+            .active(filter_open)
+            .tooltip("Filter & sort")
+            .stop_propagation(true)
+            .on_click(move |_, _, cx| {
+                filter_btn_entity.update(cx, |app, cx| app.toggle_media_hub_filter(cx));
+            }),
         )
-        .child(
+        .trailing(if selecting {
             div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(metrics.space_xs())
-                .child(
-                    parts::icon_button(
-                        "media-hub-search-toggle",
-                        Icon::new(IconName::Search),
-                        "Search",
-                        metrics.icon_button(),
-                    )
-                    .rounded_full()
-                    .cursor_pointer()
-                    .when(search_open, |el| el.bg(theme.list_hover))
-                    .on_click(move |_, window, cx| {
-                        search_btn_entity
-                            .update(cx, |app, cx| app.toggle_media_hub_search(window, cx));
-                    }),
-                )
-                .child(
-                    div()
-                        .id("media-hub-filter-btn")
-                        .size(metrics.icon_button())
-                        .rounded_full()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(filter_open, |el| el.bg(theme.list_hover))
-                        .hover(|s| s.bg(theme.list_hover))
-                        .tooltip(|window, cx| parts::smart_tooltip("Filter & sort", window, cx))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            filter_btn_entity.update(cx, |app, cx| app.toggle_media_hub_filter(cx));
-                        })
-                        .child(render_filter_glyph(theme.foreground)),
-                )
-                .child(if selecting {
-                    div()
-                        .id("media-hub-cancel-select")
-                        .px(metrics.space_md())
-                        .py(metrics.space_xs())
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_size(metrics.text_small())
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.foreground)
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_click(move |_, _, cx| {
-                            select_btn_entity
-                                .update(cx, |app, cx| app.toggle_media_hub_selecting(cx));
-                        })
-                        .child("Cancel")
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("media-hub-select-toggle")
-                        .size(metrics.icon_button())
-                        .rounded_full()
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .tooltip(|window, cx| parts::smart_tooltip("Select", window, cx))
-                        .on_click(move |_, _, cx| {
-                            select_btn_entity
-                                .update(cx, |app, cx| app.toggle_media_hub_selecting(cx));
-                        })
-                        .child(
-                            div()
-                                .size(px(16.0))
-                                .rounded(px(3.5))
-                                .border_1()
-                                .border_color(theme.foreground)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(px(11.0))
-                                        .text_color(theme.foreground),
-                                ),
-                        )
-                        .into_any_element()
+                .id("media-hub-cancel-select")
+                .px(metrics.space_md())
+                .py(metrics.space_xs())
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(metrics.text_small())
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .hover(|s| s.bg(theme.list_hover))
+                .on_click(move |_, _, cx| {
+                    select_btn_entity.update(cx, |app, cx| app.toggle_media_hub_selecting(cx));
                 })
-                .when(!selecting, |el| {
-                    el.child(
-                        parts::icon_button(
-                            "media-hub-close",
-                            Icon::new(IconName::Close),
-                            "Close",
-                            metrics.icon_button(),
-                        )
-                        .rounded_full()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            close_btn_entity.update(cx, |app, cx| app.close_media_hub(cx));
-                        }),
-                    )
+                .child("Cancel")
+                .into_any_element()
+        } else {
+            IconButton::new(
+                "media-hub-select-toggle",
+                div()
+                    .size(metrics.checkbox_size_sm())
+                    .rounded(metrics.radius_bubble_tail())
+                    .border_1()
+                    .border_color(theme.foreground)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Check)
+                            .size(metrics.icon_micro())
+                            .text_color(theme.foreground),
+                    ),
+                metrics,
+            )
+            .tooltip("Select")
+            .on_click(move |_, _, cx| {
+                select_btn_entity.update(cx, |app, cx| app.toggle_media_hub_selecting(cx));
+            })
+            .into_any_element()
+        })
+        .when(!selecting, |hdr| {
+            hdr.trailing(
+                IconButton::new(
+                    "media-hub-close",
+                    Icon::new(IconName::Close)
+                        .size(metrics.icon())
+                        .text_color(theme.foreground),
+                    metrics,
+                )
+                .tooltip("Close")
+                .on_click(move |_, _, cx| {
+                    close_btn_entity.update(cx, |app, cx| app.close_media_hub(cx));
                 }),
-        );
+            )
+        });
 
     let filter_popover = filter_open
         .then(|| render_filter_popover(sent_by, sort_by, entity.clone(), header_h, metrics, cx));
@@ -359,7 +278,7 @@ pub fn render_media_hub_modal(
             .flex()
             .items_center()
             .justify_between()
-            .child(div().w(px(80.0)))
+            .child(div().w(metrics.gallery_col_action()))
             .child(
                 div()
                     .text_size(metrics.text_small())
@@ -377,29 +296,29 @@ pub fn render_media_hub_modal(
                     .items_center()
                     .gap(metrics.space_xs())
                     .child(
-                        parts::icon_button(
+                        IconButton::new(
                             "media-hub-bulk-star",
-                            Icon::new(IconName::Star),
-                            "Star selected",
-                            metrics.icon_button(),
+                            Icon::new(IconName::Star)
+                                .size(metrics.icon())
+                                .text_color(theme.foreground),
+                            metrics,
                         )
-                        .rounded_full()
-                        .cursor_pointer()
                         .disabled(!can_act)
+                        .tooltip("Star selected")
                         .on_click(move |_, _, cx| {
                             star_entity.update(cx, |app, cx| app.media_hub_star_selected(cx));
                         }),
                     )
                     .child(
-                        parts::icon_button(
+                        IconButton::new(
                             "media-hub-bulk-forward",
-                            Icon::new(ProductIcon::Forward),
-                            "Forward selected",
-                            metrics.icon_button(),
+                            Icon::new(ProductIcon::Forward)
+                                .size(metrics.icon())
+                                .text_color(theme.foreground),
+                            metrics,
                         )
-                        .rounded_full()
-                        .cursor_pointer()
                         .disabled(!can_act)
+                        .tooltip("Forward selected")
                         .on_click(move |_, window, cx| {
                             fwd_entity
                                 .update(cx, |app, cx| app.media_hub_forward_selected(window, cx));
@@ -408,31 +327,19 @@ pub fn render_media_hub_modal(
             )
     });
 
-    let modal_card = div()
-        .id("media-hub-card")
-        .relative()
-        .w(modal_w)
-        .h(modal_h)
-        .max_w_full()
-        .max_h_full()
-        .rounded(metrics.radius_lg() * 1.15)
-        .bg(theme.popover)
-        .border_1()
-        .border_color(parts::border_subtle(cx))
-        .shadow_lg()
-        .overflow_hidden()
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
+    ModalDialog::new("media-hub", metrics)
+        .width(modal_w)
+        .height(modal_h)
+        .scrim_opacity(0.42)
+        .header(header)
+        .on_dismiss(move |_, _, cx| {
+            backdrop_entity.update(cx, |app, cx| app.close_media_hub(cx));
+        })
+        .on_card_click(move |_, _, cx| {
             if filter_open {
                 card_dismiss_filter_entity.update(cx, |app, cx| app.close_media_hub_filter(cx));
             }
         })
-        .flex()
-        .flex_col()
-        .child(header)
         .child(
             div()
                 .relative()
@@ -455,91 +362,37 @@ pub fn render_media_hub_modal(
                 ),
         )
         .children(footer)
-        .children(filter_popover);
-
-    div()
-        .id("media-hub-backdrop")
-        .occlude()
-        .absolute()
-        .inset_0()
-        .bg(parts::scrim(cx).opacity(0.42))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_scroll(|_, _, cx| cx.stop_propagation())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            backdrop_entity.update(cx, |app, cx| app.close_media_hub(cx));
-        })
-        .child(animate_layer(
-            "media-hub-anim",
-            TransitionKind::Overlay,
-            metrics,
-            modal_card,
-        ))
+        .children(filter_popover)
 }
 
-fn render_tab_btn(
-    label: &'static str,
-    tab: MediaHubTab,
-    active: MediaHubTab,
-    entity: Entity<WhatsAppApp>,
-    metrics: Metrics,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let is_active = tab == active;
-    div()
-        .id(SharedString::from(format!("media-hub-tab-{label}")))
-        .relative()
-        .h_full()
-        .px(metrics.space_md())
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(metrics.text_body())
-        .font_weight(if is_active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(if is_active {
-            theme.foreground
-        } else {
-            parts::subtle(cx)
-        })
-        .hover(|s| s.text_color(theme.foreground))
-        .on_click(move |_, _, cx| {
-            entity.update(cx, |app, cx| app.set_media_hub_tab(tab, cx));
-        })
-        .when(is_active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(2.5))
-                    .rounded_t_full()
-                    .bg(theme.primary),
-            )
-        })
-        .child(label)
-}
-
-fn render_filter_glyph(color: gpui::Hsla) -> impl IntoElement + use<> {
+fn render_filter_glyph(color: gpui::Hsla, metrics: Metrics) -> impl IntoElement + use<> {
     div()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(3.0))
-        .child(div().w(px(15.0)).h(px(1.8)).rounded_full().bg(color))
-        .child(div().w(px(11.0)).h(px(1.8)).rounded_full().bg(color))
-        .child(div().w(px(6.0)).h(px(1.8)).rounded_full().bg(color))
+        .gap(metrics.bar())
+        .child(
+            div()
+                .w(metrics.checkbox_size_sm())
+                .h(metrics.bar_thin())
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .w(metrics.space_lg())
+                .h(metrics.bar_thin())
+                .rounded_full()
+                .bg(color),
+        )
+        .child(
+            div()
+                .w(metrics.dot())
+                .h(metrics.bar_thin())
+                .rounded_full()
+                .bg(color),
+        )
 }
 
 fn render_filter_popover(
@@ -561,9 +414,9 @@ fn render_filter_popover(
         .id("media-hub-filter-popover")
         .occlude()
         .absolute()
-        .top(header_h - px(6.0))
+        .top(header_h - metrics.space_sm())
         .right(metrics.space_xl() * 1.4)
-        .w(px(192.0))
+        .w(metrics.gallery_filter_menu_width())
         .py(metrics.space_sm())
         .px(metrics.space_xs())
         .rounded(metrics.radius_lg())
@@ -575,7 +428,7 @@ fn render_filter_popover(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(metrics.space_xxs())
         .child(
             div()
                 .px(metrics.space_md())
@@ -625,7 +478,7 @@ fn render_filter_popover(
             div()
                 .my(metrics.space_xs())
                 .mx(metrics.space_sm())
-                .h(px(1.0))
+                .h(metrics.hairline())
                 .bg(parts::border_subtle(cx)),
         )
         .child(
@@ -694,7 +547,7 @@ fn render_radio_row(
         })
         .child(
             div()
-                .size(px(16.0))
+                .size(metrics.checkbox_size_sm())
                 .flex_shrink_0()
                 .rounded_full()
                 .border_2()
@@ -703,7 +556,12 @@ fn render_radio_row(
                 .items_center()
                 .justify_center()
                 .when(active, |el| {
-                    el.child(div().size(px(7.5)).rounded_full().bg(theme.foreground))
+                    el.child(
+                        div()
+                            .size(metrics.radio_dot())
+                            .rounded_full()
+                            .bg(theme.foreground),
+                    )
                 }),
         )
         .child(
@@ -802,22 +660,22 @@ fn render_media_tab(
         .into_any_element();
     }
 
-    let pad_x = 16.0_f32;
-    let gap = 4.0_f32;
-    let scrollbar_allowance = 14.0_f32;
+    let pad_x = f32::from(metrics.space_xl());
+    let gap = f32::from(metrics.space_xs());
+    let scrollbar_allowance = f32::from(metrics.icon_small());
     let cols = 5usize;
     let tile_w = ((modal_w - pad_x * 2.0 - scrollbar_allowance - gap * (cols as f32 - 1.0))
         / cols as f32)
         .floor()
-        .max(88.0);
-    let tile_sz = px(tile_w);
+        .max(f32::from(metrics.thumb_preview()));
+    let tile_sz = Pixels::from(tile_w);
 
     let groups = group_by_bucket(entries, !query.is_empty(), |e| e.timestamp);
     let theme = cx.theme();
 
     div()
         .w_full()
-        .px(px(pad_x))
+        .px(metrics.space_xl())
         .pb(metrics.space_xl())
         .flex()
         .flex_col()
@@ -834,13 +692,13 @@ fn render_media_tab(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(gap))
+                .gap(metrics.space_xs())
                 .pt(metrics.space_lg())
                 .children(label.map(|title| render_bucket_header(title, sublabel, metrics, cx)))
                 .children(rows.into_iter().map(|row| {
                     div()
                         .flex()
-                        .gap(px(gap))
+                        .gap(metrics.space_xs())
                         .children(row.into_iter().map(|entry| {
                             let key = (entry.chat_jid.clone(), entry.message_id.clone());
                             let is_selected = selected.contains(&key);
@@ -850,7 +708,6 @@ fn render_media_tab(
                             let scrim = parts::scrim(cx);
                             let on_scrim = parts::on_scrim(cx);
                             let primary_col = theme.primary;
-                            let primary_fg = theme.primary_foreground;
                             let fallback_bg = theme.secondary;
 
                             let media_layer: AnyElement = if let Some(cached) = entry.image {
@@ -926,31 +783,12 @@ fn render_media_tab(
                                     el.child(
                                         div()
                                             .absolute()
-                                            .top(px(6.0))
-                                            .left(px(6.0))
-                                            .size(px(20.0))
-                                            .rounded(px(4.0))
-                                            .border_2()
-                                            .border_color(if is_selected {
-                                                primary_col
-                                            } else {
-                                                on_scrim
-                                            })
-                                            .bg(if is_selected {
-                                                primary_col
-                                            } else {
-                                                scrim.opacity(0.45)
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(is_selected, |el| {
-                                                el.child(
-                                                    Icon::new(IconName::Check)
-                                                        .size(px(12.0))
-                                                        .text_color(primary_fg),
-                                                )
-                                            }),
+                                            .top(metrics.space_sm())
+                                            .left(metrics.space_sm())
+                                            .child(
+                                                SelectionCheckbox::indicator(is_selected, metrics)
+                                                    .on_scrim(true),
+                                            ),
                                     )
                                 })
                                 .child(
@@ -959,23 +797,23 @@ fn render_media_tab(
                                         .left_0()
                                         .right_0()
                                         .bottom_0()
-                                        .pt(px(18.0))
-                                        .pb(px(6.0))
-                                        .px(px(8.0))
+                                        .pt(metrics.space_xl())
+                                        .pb(metrics.space_sm())
+                                        .px(metrics.space_md())
                                         .bg(scrim.opacity(0.55))
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(metrics.space_xxs())
                                         .when_some(video_badge, |el, badge| {
                                             el.child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
+                                                    .gap(metrics.space_xs())
                                                     .when(entry.is_video && !entry.is_gif, |el| {
                                                         el.child(
                                                             Icon::new(ProductIcon::Video)
-                                                                .size(px(12.0))
+                                                                .size(metrics.icon_micro())
                                                                 .text_color(on_scrim),
                                                         )
                                                     })
@@ -1187,12 +1025,7 @@ fn render_docs_tab(
                             }
                         })
                         .when(selecting, |el| {
-                            el.child(render_row_checkbox(
-                                is_selected,
-                                theme.primary,
-                                theme.primary_foreground,
-                                theme.border,
-                            ))
+                            el.child(SelectionCheckbox::indicator(is_selected, metrics))
                         })
                         .child(
                             div()
@@ -1203,7 +1036,7 @@ fn render_docs_tab(
                                 .gap(metrics.space_md())
                                 .child(
                                     div()
-                                        .size(px(44.0))
+                                        .size(metrics.avatar_row())
                                         .flex_shrink_0()
                                         .rounded(metrics.radius_md())
                                         .bg(badge_bg)
@@ -1212,11 +1045,11 @@ fn render_docs_tab(
                                         .justify_center()
                                         .child(
                                             div()
-                                                .px(px(4.0))
-                                                .py(px(1.5))
-                                                .rounded(px(3.0))
+                                                .px(metrics.space_xs())
+                                                .py(metrics.space_xxs())
+                                                .rounded(metrics.radius_bubble_tail())
                                                 .bg(badge_fg)
-                                                .text_size(px(9.5))
+                                                .text_size(metrics.text_micro())
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(theme.popover)
                                                 .child(if entry.ext.len() > 4 {
@@ -1232,7 +1065,7 @@ fn render_docs_tab(
                                         .min_w(Pixels::ZERO)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(metrics.space_xxs())
                                         .child(
                                             parts::one_line()
                                                 .text_size(metrics.text_body())
@@ -1250,7 +1083,7 @@ fn render_docs_tab(
                         )
                         .child(
                             div()
-                                .w(px(210.0))
+                                .w(metrics.gallery_col_chat())
                                 .flex_shrink_0()
                                 .min_w(Pixels::ZERO)
                                 .text_size(metrics.text_small())
@@ -1262,7 +1095,7 @@ fn render_docs_tab(
                         )
                         .child(
                             div()
-                                .w(px(150.0))
+                                .w(metrics.gallery_col_date())
                                 .flex_shrink_0()
                                 .min_w(Pixels::ZERO)
                                 .flex()
@@ -1272,7 +1105,7 @@ fn render_docs_tab(
                                     AvatarNode::new(
                                         SharedString::from(format!("doc-av-{}", entry.message_id)),
                                         &entry.sender_name,
-                                        px(30.0),
+                                        metrics.avatar_inline(),
                                     )
                                     .group(entry.sender_is_group)
                                     .image(avatar_src)
@@ -1302,28 +1135,29 @@ fn render_docs_tab(
                         .when(!selecting, |el| {
                             el.child(
                                 div()
-                                    .w(px(68.0))
+                                    .w(metrics.gallery_col_action())
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(2.0))
+                                    .gap(metrics.space_xxs())
                                     .child(
-                                        parts::icon_button(
+                                        IconButton::new(
                                             SharedString::from(format!(
                                                 "hub-doc-dl-{}",
                                                 entry.message_id
                                             )),
-                                            Icon::new(IconName::ArrowDown),
-                                            "Download",
-                                            metrics.icon_button() * 0.85,
+                                            Icon::new(IconName::ArrowDown)
+                                                .size(metrics.icon_small())
+                                                .text_color(theme.foreground),
+                                            metrics,
                                         )
-                                        .rounded_full()
-                                        .cursor_pointer()
+                                        .size(metrics.icon_button() * 0.85)
                                         .disabled(dl_info.is_none())
+                                        .tooltip("Download")
+                                        .stop_propagation(true)
                                         .on_click(
                                             move |_, _, cx| {
-                                                cx.stop_propagation();
                                                 if let Some(downloadable) = dl_info.clone() {
                                                     dl_entity.update(cx, |app, cx| {
                                                         app.download_document_in_chat(
@@ -1520,14 +1354,14 @@ fn render_links_tab(
                             mime_to_image_format("image/jpeg").unwrap_or(gpui::ImageFormat::Jpeg);
                         let image = Arc::new(Image::from_bytes(format, bytes));
                         img(image)
-                            .size(px(44.0))
+                            .size(metrics.avatar_row())
                             .flex_shrink_0()
                             .rounded(metrics.radius_md())
                             .object_fit(ObjectFit::Cover)
                             .into_any_element()
                     } else {
                         div()
-                            .size(px(44.0))
+                            .size(metrics.avatar_row())
                             .flex_shrink_0()
                             .rounded(metrics.radius_md())
                             .bg(theme.secondary)
@@ -1576,12 +1410,7 @@ fn render_links_tab(
                             }
                         })
                         .when(selecting, |el| {
-                            el.child(render_row_checkbox(
-                                is_selected,
-                                theme.primary,
-                                theme.primary_foreground,
-                                theme.border,
-                            ))
+                            el.child(SelectionCheckbox::indicator(is_selected, metrics))
                         })
                         .child(
                             div()
@@ -1597,7 +1426,7 @@ fn render_links_tab(
                                         .min_w(Pixels::ZERO)
                                         .flex()
                                         .flex_col()
-                                        .gap(px(2.0))
+                                        .gap(metrics.space_xxs())
                                         .child(
                                             parts::one_line()
                                                 .text_size(metrics.text_body())
@@ -1615,7 +1444,7 @@ fn render_links_tab(
                         )
                         .child(
                             div()
-                                .w(px(210.0))
+                                .w(metrics.gallery_col_chat())
                                 .flex_shrink_0()
                                 .min_w(Pixels::ZERO)
                                 .text_size(metrics.text_small())
@@ -1627,7 +1456,7 @@ fn render_links_tab(
                         )
                         .child(
                             div()
-                                .w(px(150.0))
+                                .w(metrics.gallery_col_date())
                                 .flex_shrink_0()
                                 .min_w(Pixels::ZERO)
                                 .flex()
@@ -1637,7 +1466,7 @@ fn render_links_tab(
                                     AvatarNode::new(
                                         SharedString::from(format!("link-av-{}", entry.message_id)),
                                         &entry.sender_name,
-                                        px(30.0),
+                                        metrics.avatar_inline(),
                                     )
                                     .group(entry.sender_is_group)
                                     .image(avatar_src)
@@ -1667,27 +1496,28 @@ fn render_links_tab(
                         .when(!selecting, |el| {
                             el.child(
                                 div()
-                                    .w(px(68.0))
+                                    .w(metrics.gallery_col_action())
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_end()
-                                    .gap(px(2.0))
+                                    .gap(metrics.space_xxs())
                                     .child(
-                                        parts::icon_button(
+                                        IconButton::new(
                                             SharedString::from(format!(
                                                 "hub-link-open-{}",
                                                 entry.message_id
                                             )),
-                                            Icon::new(IconName::ExternalLink),
-                                            "Open link",
-                                            metrics.icon_button() * 0.85,
+                                            Icon::new(IconName::ExternalLink)
+                                                .size(metrics.icon_small())
+                                                .text_color(theme.foreground),
+                                            metrics,
                                         )
-                                        .rounded_full()
-                                        .cursor_pointer()
+                                        .size(metrics.icon_button() * 0.85)
+                                        .tooltip("Open link")
+                                        .stop_propagation(true)
                                         .on_click(
                                             move |_, _, cx| {
-                                                cx.stop_propagation();
                                                 cx.open_url(&open_url);
                                             },
                                         ),
@@ -1907,7 +1737,9 @@ fn render_table_header(
         .flex()
         .items_center()
         .gap(metrics.space_md())
-        .when(selecting, |el| el.child(div().w(px(18.0)).flex_shrink_0()))
+        .when(selecting, |el| {
+            el.child(div().w(metrics.checkbox_size()).flex_shrink_0())
+        })
         .child(
             div()
                 .flex_1()
@@ -1919,7 +1751,7 @@ fn render_table_header(
         )
         .child(
             div()
-                .w(px(210.0))
+                .w(metrics.gallery_col_chat())
                 .flex_shrink_0()
                 .text_size(metrics.text_small())
                 .font_weight(FontWeight::SEMIBOLD)
@@ -1928,38 +1760,15 @@ fn render_table_header(
         )
         .child(
             div()
-                .w(px(150.0))
+                .w(metrics.gallery_col_date())
                 .flex_shrink_0()
                 .text_size(metrics.text_small())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.foreground)
                 .child(col3),
         )
-        .when(!selecting, |el| el.child(div().w(px(68.0)).flex_shrink_0()))
-}
-
-fn render_row_checkbox(
-    checked: bool,
-    primary: gpui::Hsla,
-    primary_fg: gpui::Hsla,
-    border: gpui::Hsla,
-) -> impl IntoElement + use<> {
-    div()
-        .size(px(18.0))
-        .flex_shrink_0()
-        .rounded(px(4.0))
-        .border_2()
-        .border_color(if checked { primary } else { border })
-        .when(checked, |el| el.bg(primary))
-        .flex()
-        .items_center()
-        .justify_center()
-        .when(checked, |el| {
-            el.child(
-                Icon::new(IconName::Check)
-                    .size(px(12.0))
-                    .text_color(primary_fg),
-            )
+        .when(!selecting, |el| {
+            el.child(div().w(metrics.gallery_col_action()).flex_shrink_0())
         })
 }
 
@@ -1972,7 +1781,7 @@ fn render_bucket_header(
     div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(metrics.space_xxs())
         .pb(metrics.space_xs())
         .child(
             div()
@@ -1996,34 +1805,20 @@ fn render_hub_empty(
     title: &'static str,
     description: &'static str,
     metrics: Metrics,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement + use<> {
     div()
         .w_full()
-        .min_h(px(320.0))
+        .min_h(metrics.config_block_height())
         .flex()
-        .flex_col()
         .items_center()
         .justify_center()
-        .gap(metrics.space_md())
         .p(metrics.space_xxl())
         .child(
-            Icon::new(icon)
-                .size(metrics.icon() * 2.2)
-                .text_color(parts::subtle(cx)),
-        )
-        .child(
-            div()
-                .text_size(metrics.text_title())
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(cx.theme().foreground)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(metrics.text_small())
-                .text_color(parts::subtle(cx))
-                .child(description),
+            EmptyState::new(title)
+                .description(description)
+                .icon(Icon::new(icon))
+                .compact(true),
         )
 }
 

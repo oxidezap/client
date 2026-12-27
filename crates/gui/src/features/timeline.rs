@@ -15,7 +15,7 @@ use gpui_component::{Icon, IconName};
 use oxidezap_core::{MediaType, TypingSummary};
 
 use super::message_bubble::{
-    AudioProgress, BubbleProps, render_encryption_notice, render_message_bubble,
+    AudioProgress, BubbleProps, QuotedMediaPreview, render_encryption_notice, render_message_bubble,
 };
 use crate::state::{BubbleIds, MessageListCache, TimelineItem, WhatsAppApp};
 use crate::theme::{ActiveProductTheme as _, Metrics};
@@ -292,8 +292,10 @@ pub fn render_message_list(
                     .bg(cx.theme().popover)
                     .border_1()
                     .border_color(parts::border_subtle(cx))
+                    .shadow_md()
                     .cursor_pointer()
                     .hover(|s| s.bg(cx.theme().list_hover))
+                    .tooltip(|window, cx| parts::smart_tooltip("Scroll to bottom", window, cx))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -317,11 +319,10 @@ fn render_channel_ghost_skeleton(
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    use gpui::{Animation, AnimationExt as _, relative};
+    use gpui::{Animation, AnimationExt as _};
     use std::time::Duration;
 
     let card_bg = cx.theme().popover;
-    let bar = cx.theme().secondary;
     let border = parts::border_subtle(cx);
     let max_w = layout.channel_feed_max_width();
 
@@ -339,34 +340,37 @@ fn render_channel_ghost_skeleton(
             .gap(metrics.space_sm())
             .when(show_media, |el| {
                 el.child(
-                    div()
-                        .w_full()
-                        .h(gpui::px(180.0))
-                        .rounded(metrics.radius_md())
-                        .bg(bar),
+                    crate::ui::SkeletonShimmer::full_width(
+                        metrics.skeleton_media_height(),
+                        metrics,
+                    )
+                    .radius(crate::ui::RadiusRole::Md),
                 )
             })
             .child(
-                div()
-                    .w(relative(if ix == 0 { 0.85 } else { 0.72 }))
-                    .h(gpui::px(14.0))
-                    .rounded_full()
-                    .bg(bar),
+                crate::ui::SkeletonShimmer::relative_width(
+                    if ix == 0 { 0.85 } else { 0.72 },
+                    metrics.text_body(),
+                    metrics,
+                )
+                .radius(crate::ui::RadiusRole::Full),
             )
             .child(
-                div()
-                    .w(relative(if ix == 1 { 0.55 } else { 0.42 }))
-                    .h(gpui::px(12.0))
-                    .rounded_full()
-                    .bg(bar),
+                crate::ui::SkeletonShimmer::relative_width(
+                    if ix == 1 { 0.55 } else { 0.42 },
+                    metrics.text_small(),
+                    metrics,
+                )
+                .radius(crate::ui::RadiusRole::Full),
             )
             .child(
                 div().w_full().flex().justify_end().child(
-                    div()
-                        .w(gpui::px(38.0))
-                        .h(gpui::px(10.0))
-                        .rounded_full()
-                        .bg(bar),
+                    crate::ui::SkeletonShimmer::new(
+                        metrics.avatar_header(),
+                        metrics.text_micro(),
+                        metrics,
+                    )
+                    .radius(crate::ui::RadiusRole::Full),
                 ),
             )
             .with_animation(
@@ -406,6 +410,7 @@ fn render_channel_ghost_skeleton(
 }
 
 fn render_doodle_wallpaper(cx: &App) -> impl IntoElement + use<> {
+    let metrics = cx.product().metrics;
     div()
         .absolute()
         .inset_0()
@@ -421,8 +426,8 @@ fn render_doodle_wallpaper(cx: &App) -> impl IntoElement + use<> {
                 .children((0..2).map(|_| {
                     gpui::svg()
                         .path("icons/chat-doodle-wallpaper.svg")
-                        .w(gpui::px(720.0))
-                        .h(gpui::px(960.0))
+                        .w(metrics.wallpaper_tile_width())
+                        .h(metrics.wallpaper_tile_height())
                         .flex_shrink_0()
                         .text_color(parts::faint(cx))
                 }))
@@ -489,7 +494,54 @@ fn render_row(
                 });
             }
 
+            let sender_avatar_key = (is_group && !msg.is_from_me && *starts_run)
+                .then(|| {
+                    entity
+                        .read(cx)
+                        .sender_avatar_key_for(&msg.sender)
+                        .map(str::to_owned)
+                })
+                .flatten();
+            if is_group
+                && !msg.is_from_me
+                && *starts_run
+                && sender_avatar_key.is_none()
+                && !msg.sender.is_empty()
+            {
+                let demand_entity = entity.clone();
+                let demand_jid = msg.sender.clone();
+                cx.defer(move |cx| {
+                    demand_entity.update(cx, |app, _| app.demand_sender_avatar(&demand_jid));
+                });
+            }
+
             let app = entity.read(cx);
+            let quoted_media = msg.quoted.as_ref().and_then(|quote| {
+                let target_msg = messages.iter().find(|m| m.id == quote.message_id);
+                let (image, is_animated_sticker, duration_secs) = if let Some(target) = target_msg
+                    && let Some(m) = target.media.as_ref()
+                {
+                    let img = (!m.data.is_empty())
+                        .then(|| app.get_decoded_image(&target.id, m, cx))
+                        .flatten();
+                    (img, m.is_animated, m.duration_secs)
+                } else {
+                    (None, quote.is_animated, quote.duration_secs)
+                };
+                let image = image.or_else(|| {
+                    quote
+                        .thumbnail
+                        .as_deref()
+                        .and_then(|bytes| cached_quote_thumbnail(&quote.message_id, bytes))
+                });
+                (image.is_some() || duration_secs.is_some() || quote.kind.is_some()).then_some(
+                    QuotedMediaPreview {
+                        image,
+                        is_animated_sticker,
+                        duration_secs,
+                    },
+                )
+            });
             let decoded_image = msg.media.as_ref().and_then(|m| {
                 let cacheable = match m.media_type {
                     MediaType::Sticker | MediaType::Image => true,
@@ -545,6 +597,8 @@ fn render_row(
                     .quoted
                     .as_ref()
                     .is_some_and(|quote| quote.sender == "Me" || app.is_own_number(&quote.sender)),
+                quoted_media,
+                sender_avatar_key,
                 starts_run: *starts_run,
                 video_player_state: app.video_player_state(message_id),
                 video_frame,
@@ -570,6 +624,41 @@ fn render_row(
     }
 }
 
+fn cached_quote_thumbnail(
+    message_id: &str,
+    bytes: &[u8],
+) -> Option<crate::retained_image::RetainedImage> {
+    if bytes.is_empty() {
+        return None;
+    }
+    thread_local! {
+        static CACHE: std::cell::RefCell<indexmap::IndexMap<String, crate::retained_image::RetainedImage>> =
+            std::cell::RefCell::new(indexmap::IndexMap::new());
+    }
+    CACHE.with(|cell| {
+        if let Some(hit) = cell.borrow().get(message_id).cloned() {
+            return Some(hit);
+        }
+        let format = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            gpui::ImageFormat::Webp
+        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            gpui::ImageFormat::Png
+        } else {
+            gpui::ImageFormat::Jpeg
+        };
+        let retained = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
+            format,
+            bytes.to_vec(),
+        ));
+        let mut map = cell.borrow_mut();
+        if map.len() >= 128 {
+            map.shift_remove_index(0);
+        }
+        map.insert(message_id.to_owned(), retained.clone());
+        Some(retained)
+    })
+}
+
 fn render_date_divider(
     at: chrono::DateTime<chrono::Utc>,
     metrics: Metrics,
@@ -591,8 +680,9 @@ fn render_date_divider(
                 .bg(cx.theme().popover)
                 .border_1()
                 .border_color(parts::border_subtle(cx))
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_size(metrics.text_micro())
+                .shadow_sm()
+                .text_size(metrics.text_meta())
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(subtle)
                 .child(format_date_divider(&at)),
         )

@@ -131,9 +131,36 @@ impl WhatsAppApp {
                 }
             }
             UiEvent::AvatarReady { jid, key } => {
+                let is_own = self.is_own_number(&jid);
                 self.avatar_manager.on_avatar_ready(&jid, &key);
-                if let Some(chat) = self.find_chat_mut(&jid) {
+                let mut changed = false;
+                if key.is_empty() {
+                    changed |= self.sender_avatars.remove(&jid).is_some();
+                } else if self.sender_avatars.get(&jid).map(String::as_str) != Some(key.as_str()) {
+                    self.sender_avatars.insert(jid.clone(), key.clone());
+                    changed = true;
+                }
+                if is_own && self.self_avatar_key.as_deref() != Some(key.as_str()) {
+                    self.self_avatar_key = (!key.is_empty()).then(|| key.clone());
+                    changed = true;
+                }
+                if is_own {
+                    let own_indices: Vec<usize> = self
+                        .chats
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| self.is_own_number(&c.jid))
+                        .map(|(i, _)| i)
+                        .collect();
+                    for i in own_indices {
+                        std::sync::Arc::make_mut(&mut self.chats[i]).ready_avatar(key.clone());
+                        changed = true;
+                    }
+                } else if let Some(chat) = self.find_chat_mut(&jid) {
                     chat.ready_avatar(key);
+                    changed = true;
+                }
+                if changed {
                     self.invalidate_chat_cache();
                     cx.notify();
                 }
@@ -201,6 +228,9 @@ impl WhatsAppApp {
             UiEvent::Connected => {
                 self.recovery.update(cx, |recovering, _| recovering.stop());
                 self.app_state = AppState::Connected;
+                self.avatar_manager.reset_connection();
+                self.last_avatar_window_fingerprint = None;
+                self.demand_self_avatar();
                 cx.notify();
             }
             UiEvent::LoggedOut(message) => {
@@ -462,9 +492,12 @@ impl WhatsAppApp {
                         std::sync::Arc::make_mut(chat).is_favorite = fav;
                     }
                 }
+                self.invalidate_chat_cache();
                 cx.notify();
             }
-            UiEvent::LabelsUpdated { .. } => {
+            UiEvent::LabelsUpdated { labels } => {
+                self.labels = labels;
+                self.invalidate_chat_cache();
                 cx.notify();
             }
             UiEvent::ChatLabelsChanged {
@@ -473,6 +506,7 @@ impl WhatsAppApp {
             } => {
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
                     std::sync::Arc::make_mut(chat).label_ids = label_ids;
+                    self.invalidate_chat_cache();
                     cx.notify();
                 }
             }

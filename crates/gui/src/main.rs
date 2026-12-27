@@ -201,6 +201,7 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         }
     };
 
+    assets::log_nav_icon_diagnostics();
     let application = crate::platform::application().with_assets(assets::Assets);
 
     // Who owns the run loop is a platform question, and it is answered

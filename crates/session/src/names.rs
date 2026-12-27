@@ -86,9 +86,9 @@ pub(crate) mod priority {
 /// The two JIDs one person can be addressed by, and what to call them when
 /// nobody has a name.
 pub(crate) struct ChatIdentity {
-    /// The JID this conversation is keyed by everywhere: the LID when the
-    /// pair is known, so a chat migrated from a phone number does not split
-    /// in two.
+    /// The JID this conversation is keyed by on the wire/UI: the phone number
+    /// (`@s.whatsapp.net`) when the pair is known so front ends work with PN
+    /// or username while the backend absorbs LID aliases.
     pub canonical_jid: String,
     /// Both aliases, because address-book names are normally PN-keyed while
     /// push names may be LID-keyed.
@@ -189,33 +189,19 @@ impl NameBook {
         identity
     }
 
-    /// What a conversation is keyed by everywhere — the LID when the pair is
-    /// known — or `None` when nobody could say.
+    /// What a conversation is keyed by everywhere — the phone number when the
+    /// pair is known — or `None` when nobody could say.
     ///
-    /// `None` is not "there is no mapping": that is an answer, and it is the
-    /// phone number. It means the mapping store errored on a phone number, so
-    /// *which of a peer's two addresses this chat is filed under* is exactly
-    /// what nobody knows. Answering the phone number anyway is what routed a
-    /// read receipt into a second, PN-keyed copy of a conversation whose
-    /// messages live under the LID.
-    ///
-    /// Only a phone number can be an alias. A LID is already canonical, and a
-    /// group or a broadcast has no pair to look up, so their key is known
-    /// whatever the store did.
-    ///
-    /// What a caller does with `None` depends on what it is publishing: an
-    /// event that only annotates a row somebody already has — a receipt, a
-    /// presence, a reaction — is dropped and said out loud, because a row
-    /// keyed by a guess is somebody else's row; one that carries content the
-    /// user would otherwise never see falls back to the address as written,
-    /// which is no worse than the address the event arrived under.
+    /// Only a LID can be an alias needing resolution to its PN. A phone number
+    /// is already canonical, and a group or broadcast has no pair to look up,
+    /// so their key is known whatever the store did.
     pub(crate) async fn chat_key<S: LidPnSource + ?Sized>(
         &self,
         client: &S,
         jid: &Jid,
     ) -> Option<String> {
         let identity = self.identity(client, jid).await;
-        (identity.settled || !jid.is_pn()).then(|| identity.canonical_jid.clone())
+        (identity.settled || !jid.is_lid()).then(|| identity.canonical_jid.clone())
     }
 
     /// What to call whoever is at `jid`, and how much the answer is worth.
@@ -344,7 +330,7 @@ async fn build_identity<S: LidPnSource + ?Sized>(client: &S, jid: &Jid) -> ChatI
         Ok(Some(mapping)) => {
             let pn = Jid::pn(mapping.phone_number.as_ref());
             let lid = Jid::lid(mapping.lid.as_ref());
-            canonical = lid.clone();
+            canonical = pn.clone();
             fallback_jid = pn.clone();
             has_phone = true;
             contact_jids = vec![pn, lid];
@@ -592,7 +578,7 @@ mod tests {
         let book = book();
 
         let message_key = book.chat_key(&pairs, &jid(PEER)).await;
-        assert_eq!(message_key.as_deref(), Some(PEER_LID));
+        assert_eq!(message_key.as_deref(), Some(PEER));
 
         pairs.breaks();
         let receipt_key = book.chat_key(&pairs, &jid(PEER)).await;
@@ -604,38 +590,37 @@ mod tests {
         );
     }
 
-    /// And when nobody ever got an answer, there is no key: the phone number
-    /// is not a stand-in for it, because it is the other half of the very
-    /// pair that could not be read.
+    /// When a LID mapping lookup fails, there is no settled canonical PN key:
+    /// returning the raw LID would leak an alias into front-end state.
     #[tokio::test]
     async fn an_unreadable_pair_is_not_a_phone_number() {
         let pairs = Pairs::knowing("111000033334444", "559900000002");
         pairs.breaks();
         let book = book();
 
-        assert_eq!(book.chat_key(&pairs, &jid(STRANGER)).await, None);
+        assert_eq!(book.chat_key(&pairs, &jid(STRANGER_LID)).await, None);
 
         // And the failure is not remembered as one, so the next event asks
-        // again and gets the real key.
+        // again and gets the canonical PN key.
         pairs.heals();
         assert_eq!(
-            book.chat_key(&pairs, &jid(STRANGER)).await.as_deref(),
-            Some(STRANGER_LID)
+            book.chat_key(&pairs, &jid(STRANGER_LID)).await.as_deref(),
+            Some(STRANGER)
         );
     }
 
-    /// Only a phone number can be an alias. A LID is already what a chat is
-    /// keyed by and a group has no pair at all, so a store having a bad
-    /// moment does not cost them their key.
+    /// Only a LID needs resolution to a PN. A phone number and a group are
+    /// already canonical, so a store having a bad moment does not cost them
+    /// their key.
     #[tokio::test]
-    async fn a_lid_or_a_group_is_its_own_key_whatever_the_store_did() {
+    async fn a_pn_or_a_group_is_its_own_key_whatever_the_store_did() {
         let pairs = Pairs::knowing("111000011112222", "559900000001");
         pairs.breaks();
         let book = book();
 
         assert_eq!(
-            book.chat_key(&pairs, &jid(PEER_LID)).await.as_deref(),
-            Some(PEER_LID)
+            book.chat_key(&pairs, &jid(PEER)).await.as_deref(),
+            Some(PEER)
         );
         assert_eq!(
             book.chat_key(&pairs, &jid(GROUP)).await.as_deref(),
@@ -666,7 +651,7 @@ mod tests {
         book.forget();
         let after = book.identity(&pairs, &jid(PEER_LID)).await;
 
-        assert_eq!(after.canonical_jid, PEER_LID);
+        assert_eq!(after.canonical_jid, PEER);
         assert_eq!(after.fallback_name, "+559900000001");
         assert_eq!(
             pairs.reads.load(Ordering::Relaxed),

@@ -34,7 +34,9 @@ pub fn render_poll(
     } else {
         product.message_received_meta()
     };
-    let accent = product.hsla(product.palette.bubble_link(is_from_me));
+    let accent_rgb = product.palette.bubble_link(is_from_me);
+    let accent = product.hsla(accent_rgb);
+    let on_accent = product.hsla(product.palette.on(accent_rgb));
     let track = product.bubble_quote_bg(is_from_me);
 
     let counts = vote_counts.filter(|counts| counts.len() == poll.options.len());
@@ -104,7 +106,9 @@ pub fn render_poll(
                                         .w_full()
                                         .items_center()
                                         .gap(metrics.space_sm())
-                                        .child(render_radio(meta, accent, confirmed, metrics))
+                                        .child(render_radio(
+                                            meta, accent, on_accent, confirmed, metrics,
+                                        ))
                                         .child(
                                             div()
                                                 .flex_1()
@@ -153,6 +157,7 @@ pub fn render_poll(
 fn render_radio(
     border: Hsla,
     accent: Hsla,
+    on_accent: Hsla,
     selected: bool,
     metrics: Metrics,
 ) -> impl IntoElement + use<> {
@@ -172,7 +177,7 @@ fn render_radio(
                     .w(metrics.space_sm())
                     .h(metrics.space_sm())
                     .rounded_full()
-                    .bg(gpui::white()),
+                    .bg(on_accent),
             )
         })
 }

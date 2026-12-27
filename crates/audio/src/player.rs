@@ -37,9 +37,48 @@ mod cpal_output {
         time_scale: f32,
     }
 
+    enum StreamCmd {
+        Pause(std::sync::mpsc::SyncSender<Result<(), String>>),
+        Resume(std::sync::mpsc::SyncSender<Result<(), String>>),
+        Stop,
+    }
+
+    /// Owns a `cpal::Stream` on a dedicated OS thread so Windows WASAPI can
+    /// initialize its COM apartment (`COINIT_MULTITHREADED`) without colliding
+    /// with the GPUI main thread's STA apartment (`RPC_E_CHANGED_MODE`).
+    struct StreamHandle {
+        cmd_tx: std::sync::mpsc::Sender<StreamCmd>,
+    }
+
+    impl StreamHandle {
+        fn pause(&self) -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.cmd_tx
+                .send(StreamCmd::Pause(tx))
+                .map_err(|_| "audio output thread exited".to_string())?;
+            rx.recv()
+                .map_err(|_| "audio output thread exited".to_string())?
+        }
+
+        fn play(&self) -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.cmd_tx
+                .send(StreamCmd::Resume(tx))
+                .map_err(|_| "audio output thread exited".to_string())?;
+            rx.recv()
+                .map_err(|_| "audio output thread exited".to_string())?
+        }
+    }
+
+    impl Drop for StreamHandle {
+        fn drop(&mut self) {
+            let _ = self.cmd_tx.send(StreamCmd::Stop);
+        }
+    }
+
     /// Audio player for PTT voice messages.
     pub struct AudioPlayer {
-        stream: Option<Stream>,
+        stream: Option<StreamHandle>,
         started: Arc<PlaybackStart>,
         is_playing: Arc<AtomicBool>,
         position: Arc<AtomicUsize>,
@@ -328,10 +367,6 @@ mod cpal_output {
             self.time_scale = time_scale;
             self.total_samples = resampled.len() as u64;
 
-            let device = cpal::default_host()
-                .default_output_device()
-                .ok_or(PlayerError::NoOutputDevice)?;
-
             info!(
                 "Output config: {} Hz, {} channels, {:?}",
                 config.sample_rate, output_channels, sample_format
@@ -350,61 +385,95 @@ mod cpal_output {
             // instead of stranding whoever is awaiting completion.
             let completion_handle = completion_tx.clone();
             let audio_data = Arc::new(resampled);
+            let started = self.started.clone();
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), PlayerError>>(1);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<StreamCmd>();
 
-            let stream = match sample_format {
-                SampleFormat::F32 => build_stream::<f32>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                SampleFormat::I16 => build_stream::<i16>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                SampleFormat::U16 => build_stream::<u16>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                other => Err(PlayerError::StreamError(format!(
-                    "unsupported output sample format {other:?}"
-                ))),
-            };
-            let stream = match stream {
-                Ok(stream) => stream,
-                Err(e) => {
-                    self.completion_tx = completion_handle.lock().ok().and_then(|mut g| g.take());
-                    return Err(e);
-                }
+            // Build and start the stream on a fresh OS thread so Windows WASAPI
+            // never hits `RPC_E_CHANGED_MODE` on the UI thread's STA apartment.
+            let spawn_res = std::thread::Builder::new()
+                .name("oxidezap-audio-out".to_string())
+                .spawn(move || {
+                    let Some(device) = cpal::default_host().default_output_device() else {
+                        let _ = ready_tx.send(Err(PlayerError::NoOutputDevice));
+                        return;
+                    };
+                    let stream = match sample_format {
+                        SampleFormat::F32 => build_stream::<f32>(
+                            &device,
+                            config,
+                            audio_data,
+                            position,
+                            is_playing.clone(),
+                            finished,
+                            completion_tx,
+                            started,
+                        ),
+                        SampleFormat::I16 => build_stream::<i16>(
+                            &device,
+                            config,
+                            audio_data,
+                            position,
+                            is_playing.clone(),
+                            finished,
+                            completion_tx,
+                            started,
+                        ),
+                        SampleFormat::U16 => build_stream::<u16>(
+                            &device,
+                            config,
+                            audio_data,
+                            position,
+                            is_playing.clone(),
+                            finished,
+                            completion_tx,
+                            started,
+                        ),
+                        other => Err(PlayerError::StreamError(format!(
+                            "unsupported output sample format {other:?}"
+                        ))),
+                    };
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    is_playing.store(true, Ordering::Relaxed);
+                    if let Err(e) = stream.play() {
+                        is_playing.store(false, Ordering::Relaxed);
+                        let _ = ready_tx.send(Err(PlayerError::StreamError(e.to_string())));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            StreamCmd::Pause(reply) => {
+                                let _ = reply.send(stream.pause().map_err(|e| e.to_string()));
+                            }
+                            StreamCmd::Resume(reply) => {
+                                let _ = reply.send(stream.play().map_err(|e| e.to_string()));
+                            }
+                            StreamCmd::Stop => break,
+                        }
+                    }
+                });
+
+            let result = match spawn_res {
+                Ok(_) => ready_rx.recv().unwrap_or_else(|_| {
+                    Err(PlayerError::StreamError("audio thread failed".into()))
+                }),
+                Err(e) => Err(PlayerError::StreamError(e.to_string())),
             };
 
-            // Only now: the callback reads `is_playing` to decide whether it still
-            // owes a completion, and it cannot run before `play()` succeeds. Set it
-            // earlier and a failed start leaves the player claiming to play.
-            self.is_playing.store(true, Ordering::Relaxed);
-            if let Err(e) = stream.play() {
+            if let Err(e) = result {
                 self.is_playing.store(false, Ordering::Relaxed);
                 self.completion_tx = completion_handle.lock().ok().and_then(|mut g| g.take());
-                return Err(PlayerError::StreamError(e.to_string()));
+                return Err(e);
             }
 
-            self.stream = Some(stream);
+            self.stream = Some(StreamHandle { cmd_tx });
             info!("Audio playback started");
 
             Ok(())

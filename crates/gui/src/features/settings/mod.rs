@@ -102,7 +102,7 @@ fn render_nav(
                 .child(
                     div()
                         .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::BOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(cx.theme().foreground)
                         .child(crate::tr!(Settings)),
                 ),
@@ -268,7 +268,7 @@ fn render_header(
                     div()
                         .min_w(Pixels::ZERO)
                         .text_size(metrics.text_heading())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .font_weight(gpui::FontWeight::NORMAL)
                         .text_color(cx.theme().foreground)
                         .child(section.label()),
                 )

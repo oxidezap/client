@@ -68,7 +68,7 @@ fn render_progress(current: Step, cx: &App) -> impl IntoElement + use<> {
         .child(
             div()
                 .text_size(metrics.text_title())
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(cx.theme().foreground)
                 .child(current.title()),
         )

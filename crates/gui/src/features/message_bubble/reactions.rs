@@ -1,11 +1,12 @@
 //! Reactions, quick-react picker, and hover actions on a bubble.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gpui::{
-    App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    AnyElement, App, AppContext as _, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _,
+    Styled as _, StyledImage as _, Window, div, img, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::button::ButtonVariants as _;
@@ -13,9 +14,84 @@ use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::Scrollbar;
 use gpui_component::{Icon, IconName, Sizable as _};
 
+use crate::retained_image::RetainedImage;
 use crate::state::{BubbleIds, WhatsAppApp};
 use crate::theme::Metrics;
-use crate::ui::{ActionButton, ProductIcon, parts};
+use crate::ui::{ActionButton, ProductIcon, parts, sticker};
+
+/// Cache decoded WebP / image sticker reactions so reaction chips stay zero-alloc on redraw.
+fn webp_reaction_image(payload: &str) -> Option<RetainedImage> {
+    thread_local! {
+        static CACHE: RefCell<indexmap::IndexMap<String, RetainedImage>> =
+            RefCell::new(indexmap::IndexMap::new());
+    }
+    CACHE.with(|cell| {
+        if let Some(hit) = cell.borrow().get(payload).cloned() {
+            return Some(hit);
+        }
+        let b64 = payload
+            .strip_prefix("webp:")
+            .or_else(|| payload.strip_prefix("data:image/webp;base64,"))?;
+        let bytes = oxidezap_core::base64::decode(b64)?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let format = if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            gpui::ImageFormat::Webp
+        } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            gpui::ImageFormat::Png
+        } else {
+            gpui::ImageFormat::Jpeg
+        };
+        let retained = RetainedImage::new(gpui::Image::from_bytes(format, bytes));
+        let mut map = cell.borrow_mut();
+        if map.len() >= 64 {
+            map.shift_remove_index(0);
+        }
+        map.insert(payload.to_owned(), retained.clone());
+        Some(retained)
+    })
+}
+
+fn render_reaction_glyph(
+    emoji: &str,
+    id: SharedString,
+    size: Pixels,
+    metrics: Metrics,
+    cx: &App,
+) -> AnyElement {
+    if let Some(retained) = webp_reaction_image(emoji) {
+        let is_webp = retained.bytes.len() >= 12
+            && &retained.bytes[0..4] == b"RIFF"
+            && &retained.bytes[8..12] == b"WEBP";
+        let box_size = size * 1.4;
+        return div()
+            .size(box_size)
+            .flex_shrink_0()
+            .overflow_hidden()
+            .rounded(metrics.radius_sm())
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if is_webp {
+                sticker(id, retained).into_any_element()
+            } else {
+                img(retained.source(false))
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element()
+            })
+            .into_any_element();
+    }
+    if emoji == "[sticker]" {
+        Icon::new(ProductIcon::Sticker)
+            .size(metrics.text_body())
+            .text_color(cx.theme().foreground)
+            .into_any_element()
+    } else {
+        crate::emoji::Artwork::new(SharedString::from(emoji.to_owned()), size).into_any_element()
+    }
+}
 
 fn reaction_entry_count(senders: &[String]) -> u64 {
     senders
@@ -112,20 +188,21 @@ pub fn render_reactions(
                             app.toggle_reaction_details(&pill_id, cx);
                         });
                     })
-                    .children(sorted.into_iter().take(4).map(|(emoji, _)| {
-                        if emoji == "[sticker]" {
-                            Icon::new(ProductIcon::Sticker)
-                                .size(metrics.text_body())
-                                .text_color(cx.theme().foreground)
-                                .into_any_element()
-                        } else {
-                            crate::emoji::Artwork::new(
-                                SharedString::from(emoji),
-                                metrics.text_body(),
-                            )
-                            .into_any_element()
-                        }
-                    }))
+                    .children(
+                        sorted
+                            .into_iter()
+                            .take(4)
+                            .enumerate()
+                            .map(|(ix, (emoji, _))| {
+                                render_reaction_glyph(
+                                    &emoji,
+                                    SharedString::from(format!("rxn-webp-{message_id}-{ix}")),
+                                    metrics.icon() * 1.1,
+                                    metrics,
+                                    cx,
+                                )
+                            }),
+                    )
                     .when(is_channel || total_count > 1, |el| {
                         el.child(
                             div()
@@ -252,60 +329,62 @@ pub fn render_reaction_details_popover(
                                 .text_color(parts::subtle(cx)),
                         ),
                 )
-                .children(sorted.into_iter().map(|(emoji, count, is_ours)| {
-                    let react_entity = entity.clone();
-                    let react_id = message_id.to_string();
-                    let react_emoji = emoji.clone();
-                    let bg = if is_ours {
-                        parts::primary_soft(cx)
-                    } else {
-                        theme.popover
-                    };
-                    let border = if is_ours {
-                        theme.primary.opacity(0.45)
-                    } else {
-                        parts::border_subtle(cx)
-                    };
-                    div()
-                        .id(SharedString::from(format!(
-                            "rxn-detail-chip-{message_id}-{emoji}"
-                        )))
-                        .px(metrics.space_sm())
-                        .py(metrics.space_xxs())
-                        .rounded_full()
-                        .bg(bg)
-                        .border_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .flex()
-                        .items_center()
-                        .gap(metrics.space_xs())
-                        .on_click(move |_, window, cx| {
-                            react_entity.update(cx, |app, cx| {
-                                app.toggle_reaction(&react_id, &react_emoji, window, cx);
-                            });
-                        })
-                        .child(if emoji == "[sticker]" {
-                            Icon::new(ProductIcon::Sticker)
-                                .size(metrics.text_body())
-                                .text_color(theme.foreground)
-                                .into_any_element()
-                        } else {
-                            crate::emoji::Artwork::new(
-                                SharedString::from(emoji),
-                                metrics.text_body(),
-                            )
-                            .into_any_element()
-                        })
-                        .child(
+                .children(
+                    sorted
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, (emoji, count, is_ours))| {
+                            let react_entity = entity.clone();
+                            let react_id = message_id.to_string();
+                            let react_emoji = emoji.clone();
+                            let bg = if is_ours {
+                                parts::primary_soft(cx)
+                            } else {
+                                theme.popover
+                            };
+                            let border = if is_ours {
+                                theme.primary.opacity(0.45)
+                            } else {
+                                parts::border_subtle(cx)
+                            };
                             div()
-                                .text_size(metrics.text_micro())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child(format_compact_count(count)),
-                        )
-                })),
+                                .id(SharedString::from(format!(
+                                    "rxn-detail-chip-{message_id}-{ix}"
+                                )))
+                                .px(metrics.space_sm())
+                                .py(metrics.space_xxs())
+                                .rounded_full()
+                                .bg(bg)
+                                .border_1()
+                                .border_color(border)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.list_hover))
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space_xs())
+                                .on_click(move |_, window, cx| {
+                                    react_entity.update(cx, |app, cx| {
+                                        app.toggle_reaction(&react_id, &react_emoji, window, cx);
+                                    });
+                                })
+                                .child(render_reaction_glyph(
+                                    &emoji,
+                                    SharedString::from(format!(
+                                        "rxn-detail-webp-{message_id}-{ix}"
+                                    )),
+                                    metrics.icon() * 1.1,
+                                    metrics,
+                                    cx,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_micro())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(format_compact_count(count)),
+                                )
+                        }),
+                ),
         )
 }
 

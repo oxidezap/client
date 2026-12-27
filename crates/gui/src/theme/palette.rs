@@ -132,7 +132,6 @@ impl ThemeMode {
         }
     }
 
-    #[allow(dead_code, reason = "rendered by M3b Appearance pane")]
     pub fn label(self) -> &'static str {
         match self {
             Self::System => crate::tr!(ThemeModeSystem),
@@ -286,20 +285,17 @@ impl Palette {
     }
 
     /// Metadata ink (timestamps, edited tag, ticks) inside outgoing bubbles.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b bubble components")]
     pub fn message_sent_meta(&self) -> Rgb {
         self.message_sent.mix(self.on_message_sent, 0.72)
     }
 
     /// Metadata ink inside incoming bubbles.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b bubble components")]
     pub fn message_received_meta(&self) -> Rgb {
         self.message_received.mix(self.on_message_received, 0.68)
     }
 
     /// Link colour guaranteed >= 4.5:1 inside outgoing (`from_me == true`) or
     /// incoming (`from_me == false`) bubbles.
-    #[allow(dead_code, reason = "consumed by M2/M3a rich text links")]
     pub fn bubble_link(&self, from_me: bool) -> Rgb {
         let (surface, on_surface) = if from_me {
             (self.message_sent, self.on_message_sent)
@@ -316,7 +312,6 @@ impl Palette {
     }
 
     /// Embedded quote container ground inside a message bubble.
-    #[allow(dead_code, reason = "consumed by M3a quote & business bubbles")]
     pub fn bubble_quote_bg(&self, from_me: bool) -> Rgb {
         let (surface, on_surface) = if from_me {
             (self.message_sent, self.on_message_sent)
@@ -328,7 +323,6 @@ impl Palette {
 
     /// Sender hue inside an embedded quote card, falling back to the bubble's
     /// readable ink when contrast would dip below AA.
-    #[allow(dead_code, reason = "consumed by M3a quote & typing bubbles")]
     pub fn bubble_quote_speaker(&self, identity: &str, from_me: bool) -> Rgb {
         let quote_bg = self.bubble_quote_bg(from_me);
         let hue = self.speaker(identity);
@@ -343,7 +337,6 @@ impl Palette {
 
     /// Read/played double-check colour inside a bubble, guaranteed >= 3.0:1
     /// non-text contrast against the bubble surface.
-    #[allow(dead_code, reason = "consumed by M2/M3a status ticks & audio")]
     pub fn bubble_read_tick(&self, from_me: bool) -> Rgb {
         let (surface, on_surface) = if from_me {
             (self.message_sent, self.on_message_sent)
@@ -497,7 +490,7 @@ pub const EMERALD_DARK: Palette = Palette {
     primary: rgb(0x00a884),
     primary_strong: rgb(0x008069),
     on_primary: rgb(0x070c10),
-    ring: rgb(0x60a5fa),
+    ring: rgb(0x26b595),
     danger: rgb(0xf87171),
     warning: rgb(0xf59e0b),
     success: rgb(0x4ade80),
@@ -541,7 +534,7 @@ pub const EMERALD_LIGHT: Palette = Palette {
     primary: rgb(0x00755f),
     primary_strong: rgb(0x005e4c),
     on_primary: rgb(0xffffff),
-    ring: rgb(0x1d4ed8),
+    ring: rgb(0x005e4c),
     danger: rgb(0xb91c1c),
     warning: rgb(0x9a4d00),
     success: rgb(0x157347),
@@ -596,7 +589,7 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
         apply_row_states(p);
     };
 
-    match preset {
+    let mut p = match preset {
         Preset::Emerald => p,
         Preset::MicaSlate => {
             let tint = if is_dark {
@@ -679,12 +672,6 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
                 rgb(0x0b1120)
             } else {
                 rgb(0xffffff)
-            };
-            // Keep keyboard focus ring distinct from primary in Fluent Cobalt.
-            p.ring = if is_dark {
-                rgb(0x38bdf8)
-            } else {
-                rgb(0x4338ca)
             };
             p.message_sent = if is_dark {
                 rgb(0x1e3a8a)
@@ -1028,7 +1015,11 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
             p.on_unread_badge = p.on_primary;
             p
         }
+    };
+    if preset != Preset::Emerald {
+        p.ring = p.primary_strong;
     }
+    p
 }
 
 #[cfg(test)]

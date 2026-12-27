@@ -18,7 +18,7 @@ use crate::state::{DeleteConfirmation, OfflineRecovery, PreviewFile, WhatsAppApp
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
     ActionButton, AvatarNode, BannerStrip, Card, OverlayLayer, ProductIcon, RadiusRole, ScrollPane,
-    SpacingScale, SurfaceRole, TransitionKind, animate_layer, parts,
+    SelectionCheckbox, SpacingScale, SurfaceRole, TransitionKind, animate_layer, parts,
 };
 
 /// What the send-confirmation modal draws, borrowed for the frame.
@@ -442,9 +442,6 @@ pub fn render_forward_pick(
     let modal_w = Pixels::from((f32::from(viewport.width) * 0.90).clamp(360.0, 440.0));
     let modal_h = Pixels::from((f32::from(viewport.height) * 0.80).clamp(400.0, 620.0));
     let row_h = metrics.chat_row_height() * 0.86;
-    let primary_fg = theme.primary_foreground;
-    let border_col = theme.border;
-    let primary_col = theme.primary;
 
     let rows = targets.into_iter().map(|target| {
         let is_selected = selected.contains(&target.jid);
@@ -473,25 +470,7 @@ pub fn render_forward_pick(
             .on_click(move |_, _, cx| {
                 row_entity.update(cx, |app, cx| app.toggle_forward_target(&row_jid, cx));
             })
-            .child(
-                div()
-                    .size(gpui::px(18.0))
-                    .flex_shrink_0()
-                    .rounded(gpui::px(4.0))
-                    .border_2()
-                    .border_color(if is_selected { primary_col } else { border_col })
-                    .when(is_selected, |el| el.bg(primary_col))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(is_selected, |el| {
-                        el.child(
-                            Icon::new(IconName::Check)
-                                .size(gpui::px(12.0))
-                                .text_color(primary_fg),
-                        )
-                    }),
-            )
+            .child(SelectionCheckbox::indicator(is_selected, metrics))
             .child(
                 AvatarNode::new(
                     target.jid.clone(),
@@ -800,7 +779,7 @@ pub fn render_sticker_pack_info_modal(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(gpui::px(2.0))
+                                .gap(metrics.space_xxs())
                                 .child(
                                     div()
                                         .text_size(metrics.text_title())
@@ -826,7 +805,7 @@ pub fn render_sticker_pack_info_modal(
                         .child(div().flex().flex_wrap().gap(metrics.space_md()).children(
                             (0..tiles_count).map(|ix| {
                                 div()
-                                    .size(gpui::px(84.0))
+                                    .size(metrics.thumb_preview())
                                     .rounded(metrics.radius_md())
                                     .bg(theme.secondary)
                                     .overflow_hidden()

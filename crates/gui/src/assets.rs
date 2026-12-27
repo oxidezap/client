@@ -25,6 +25,32 @@ pub struct CustomIcons;
 #[include = "icons/**/*.svg"]
 struct ComponentIcons;
 
+/// Log whether every WhatsApp-style navigation-rail SVG asset is embedded in the binary.
+/// Keeping this helper in `assets.rs` also ensures `RustEmbed` re-scans
+/// `assets/icons/**/*.svg` whenever nav icons are added or updated.
+pub fn log_nav_icon_diagnostics() {
+    use crate::ui::ProductIcon;
+    for icon in [
+        ProductIcon::NavChats,
+        ProductIcon::NavCalls,
+        ProductIcon::NavStatus,
+        ProductIcon::NavChannels,
+        ProductIcon::NavCommunities,
+        ProductIcon::NavMedia,
+        ProductIcon::NavArchived,
+    ] {
+        let path = icon.path();
+        match CustomIcons::get(path) {
+            Some(file) => {
+                log::info!(target: "gpui_diag", "nav icon OK: {path} ({} bytes)", file.data.len());
+            }
+            None => {
+                log::error!(target: "gpui_diag", "nav icon MISSING from RustEmbed: {path}");
+            }
+        }
+    }
+}
+
 /// Combined asset source that first checks our custom icons,
 /// then falls back to gpui-component's set.
 pub struct Assets;

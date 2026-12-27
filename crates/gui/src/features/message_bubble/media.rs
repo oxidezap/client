@@ -514,22 +514,38 @@ fn render_download_placeholder(
                 )
             } else {
                 el.child(
-                    Icon::new(IconName::ArrowDown)
-                        .size(metrics.icon())
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
                     div()
-                        .max_w_full()
+                        .size(metrics.icon_button())
+                        .rounded_full()
+                        .bg(cx.theme().background.opacity(0.65))
+                        .border_1()
+                        .border_color(parts::border_subtle(cx))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .gap(metrics.space_sm())
-                        .text_size(metrics.text_small())
-                        .text_color(cx.theme().muted_foreground)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(label)
+                        .child(
+                            Icon::new(IconName::ArrowDown)
+                                .size(metrics.icon())
+                                .text_color(cx.theme().foreground),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(Pixels::ZERO)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(metrics.space_xxs())
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(Pixels::ZERO)
+                                .text_center()
+                                .text_size(metrics.text_small())
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label),
+                        )
                         .children(format_bytes(size).map(|size| {
                             div()
                                 .font_family(cx.theme().mono_font_family.clone())

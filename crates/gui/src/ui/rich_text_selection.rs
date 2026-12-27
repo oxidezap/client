@@ -360,17 +360,20 @@ pub(super) struct SelectableRichText {
     styled_text: StyledText,
     links: Vec<Range<usize>>,
     link_targets: Arc<[SharedString]>,
+    emoji: Arc<[Range<usize>]>,
     selection_key: MessageSelection,
     document_order: u64,
 }
 
 impl SelectableRichText {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         id: impl Into<ElementId>,
         text: SharedString,
         styled_text: StyledText,
         links: Vec<Range<usize>>,
         link_targets: Arc<[SharedString]>,
+        emoji: Arc<[Range<usize>]>,
         selection_key: impl Into<MessageSelection>,
         document_order: u64,
     ) -> Self {
@@ -380,6 +383,7 @@ impl SelectableRichText {
             styled_text,
             links,
             link_targets,
+            emoji,
             selection_key: selection_key.into(),
             document_order,
         }
@@ -872,6 +876,48 @@ impl Element for SelectableRichText {
             window,
             cx,
         );
+
+        if !self.emoji.is_empty() && crate::platform::fonts::emoji_bytes().is_some() {
+            let line_height = layout.line_height();
+            for range in self.emoji.iter() {
+                let Some(cluster) = self.text.get(range.clone()) else {
+                    continue;
+                };
+                let Some(image) = crate::emoji::image(cluster, window, cx) else {
+                    continue;
+                };
+                let Some(Ok(render_image)) = image.use_data(false, window, cx) else {
+                    continue;
+                };
+                let quad = selection_quad_bounds(&self.text, range.clone(), &layout)
+                    .into_iter()
+                    .next()
+                    .or_else(|| {
+                        layout
+                            .position_for_index(range.start)
+                            .map(|pos| Bounds::new(pos, gpui::size(line_height, line_height)))
+                    });
+                let Some(quad) = quad else {
+                    continue;
+                };
+                let side = (line_height * 0.96).max(quad.size.width * 0.96);
+                let center = quad.center();
+                let target = Bounds::new(
+                    Point::new(center.x - side.half(), center.y - side.half()),
+                    gpui::size(side, side),
+                );
+                let image_bounds =
+                    gpui::ObjectFit::Contain.get_bounds(target, render_image.size(0));
+                let _ = window.paint_image(
+                    target,
+                    image_bounds,
+                    Corners::default(),
+                    render_image,
+                    0,
+                    false,
+                );
+            }
+        }
 
         if self.links.is_empty() {
             return;

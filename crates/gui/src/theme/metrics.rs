@@ -290,6 +290,8 @@ tokens! {
     // Steps around the base rather than absolute sizes, so hierarchy survives
     // zoom.
 
+    /// Full-screen status / display headlines.
+    text_display = scaled(30.0);
     /// Screen and dialog titles.
     text_title = scaled(20.0);
     /// Section headings, a caller's name on the call card.
@@ -309,20 +311,18 @@ tokens! {
 
     // ---- line heights -------------------------------------------------
 
+    /// Line height for `text_display`.
+    line_height_display = scaled(38.0);
     /// Line height for `text_title`.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
     line_height_title = scaled(26.0);
     /// Line height for `text_heading`.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
     line_height_heading = scaled(22.0);
     /// Line height for `text_body` in bubbles and prose.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
     line_height_body = scaled(20.5);
     /// Line height for `text_secondary`.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
+    #[allow(dead_code, reason = "typography scale step")]
     line_height_secondary = scaled(18.0);
     /// Line height for `text_meta` / `text_micro`.
-    #[allow(dead_code, reason = "consumed by M2/M3a/M3b typography")]
     line_height_meta = scaled(14.0);
 
     // ---- chat list ----------------------------------------------------
@@ -363,17 +363,27 @@ tokens! {
     composer_height_mobile = dense(54.0);
     /// The floor for a pointer target on touch.
     touch_target = dense(48.0);
-    #[allow(
-        dead_code,
-        reason = "consumed by M3a search bar"
-    )]
     search_field_height = dense(36.0);
     filter_chip_height = dense(28.0);
     /// A quiet icon button in a header or toolbar.
     icon_button = dense(34.0);
+    /// Standard multi-select checkbox frame.
+    checkbox_size = dense(18.0);
+    /// Compact checkbox / radio indicator frame.
+    checkbox_size_sm = dense(16.0);
     /// The glyph inside an icon button.
     icon = scaled(17.0);
     icon_small = scaled(14.0);
+    /// Small checkmark / badge glyph inside compact controls.
+    icon_micro = scaled(12.0);
+    /// Inner dot of a radio indicator.
+    radio_dot = scaled(8.0);
+    /// Cursor offset for floating tooltips.
+    tooltip_offset = scaled(14.0);
+    /// Horizontal edge margin where tooltips flip leftward.
+    tooltip_flip_x = scaled(180.0);
+    /// Vertical edge margin where tooltips flip upward.
+    tooltip_flip_y = scaled(72.0);
     /// A glyph over media: bigger than a toolbar's, because the wash behind
     /// it is a picture rather than a surface.
     icon_media = scaled(20.0);
@@ -548,31 +558,51 @@ tokens! {
     /// Retains the existing 300px nominal media size at the reference rem.
     sticker_size = scaled(300.0);
 
+    // ---- thumbnails, cards, skeletons & modals ------------------------
+
+    /// Square cover thumbnail for sticker packs and compact media rows.
+    thumb_md = dense(56.0);
+    /// Square thumbnail for link previews.
+    thumb_lg = dense(76.0);
+    /// Preview thumbnail in paste/forward confirmation modals.
+    thumb_preview = dense(84.0);
+    /// Nominal width of a sticker pack card inside a message bubble.
+    sticker_pack_card_width = scaled(268.0);
+    /// Height of a media placeholder block inside a loading skeleton card.
+    skeleton_media_height = dense(180.0);
+    /// Repeat tile dimensions for the timeline doodle wallpaper.
+    wallpaper_tile_width = scaled(720.0);
+    wallpaper_tile_height = scaled(960.0);
+    /// Viewport-clamped bounds for centered modal dialogs.
+    modal_min_width = scaled(620.0);
+    modal_max_width = scaled(960.0);
+    modal_min_height = scaled(460.0);
+    modal_max_height = scaled(740.0);
+    /// Fixed table column widths in the Media Hub Docs/Links views.
+    gallery_col_chat = dense(210.0);
+    gallery_col_date = dense(150.0);
+    gallery_col_action = dense(68.0);
+    /// Width of the Media Hub filter & sort popover menu.
+    gallery_filter_menu_width = dense(192.0);
+
     // ---- datetime picker & plugin panel -------------------------------
 
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_calendar_width = scaled(264.0);
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_time_col_width = scaled(176.0);
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_cell_height = scaled(20.8);
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_digit_width = scaled(28.8);
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_grid_gap = scaled(1.6);
-    #[allow(dead_code, reason = "consumed by M2 datetime_picker")]
     datetime_card_radius = scaled(6.4);
-    #[allow(dead_code, reason = "consumed by M3b plugin_ui")]
     composer_plugin_panel_width = scaled(496.0);
 
     // ---- motion -------------------------------------------------------
 
     /// Page-level directional slide displacement, scaled with base font only.
-    #[allow(dead_code, reason = "consumed by crate::ui::motion once wired in main.rs")]
-    motion_page_offset = scaled(12.0);
+    motion_page_offset = scaled(8.0);
     /// Detail/pane directional slide displacement, scaled with base font only.
-    #[allow(dead_code, reason = "consumed by crate::ui::motion once wired in main.rs")]
-    motion_detail_offset = scaled(14.0);
+    motion_detail_offset = scaled(10.0);
+    /// Drill-down drawer horizontal slide displacement, scaled with base font only.
+    motion_drill_offset = scaled(22.0);
 
     // ---- other --------------------------------------------------------
 

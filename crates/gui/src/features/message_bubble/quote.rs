@@ -1,17 +1,30 @@
-//! The quote bar inside a reply bubble.
+//! The quote bar inside a reply bubble, including media thumbnails for
+//! images, videos, audio duration badges, and static/animated WebP stickers.
 
 use gpui::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
+    prelude::FluentBuilder as _,
 };
-use oxidezap_core::{QuotedMessage, plain_message_text};
+use gpui_component::Icon;
+use oxidezap_core::{QuotedKind, QuotedMessage, format_duration, plain_message_text};
 
-use crate::state::WhatsAppApp;
+use crate::retained_image::RetainedImage;
+use crate::state::{WhatsAppApp, format_jid_phone};
 use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::parts;
+use crate::ui::{ProductIcon, parts, sticker};
+
+/// Decoded media preview attached to a quoted message bar.
+#[derive(Clone, Default)]
+pub struct QuotedMediaPreview {
+    pub image: Option<RetainedImage>,
+    pub is_animated_sticker: bool,
+    pub duration_secs: Option<u32>,
+}
 
 pub fn render_quote(
     quoted: &QuotedMessage,
+    media_preview: Option<QuotedMediaPreview>,
     sender_is_self: bool,
     is_from_me: bool,
     entity: Entity<WhatsAppApp>,
@@ -28,23 +41,177 @@ pub fn render_quote(
     } else {
         product.message_received_meta()
     };
-    let name: SharedString = crate::i18n::Language::current()
+    let raw_name = crate::i18n::Language::current()
         .quote_author(quoted, sender_is_self)
-        .to_owned()
-        .into();
-    let summary: SharedString =
-        plain_message_text(crate::i18n::Language::current().quoted_summary(quoted))
-            .into_owned()
-            .into();
+        .to_owned();
+    let sender_phone = (!sender_is_self)
+        .then(|| format_jid_phone(&quoted.sender))
+        .flatten();
+    let author_label =
+        if sender_phone.is_some() && !raw_name.starts_with('+') && !raw_name.starts_with('~') {
+            format!("~ {raw_name}")
+        } else {
+            raw_name
+        };
+
+    let duration = media_preview
+        .as_ref()
+        .and_then(|p| p.duration_secs)
+        .or(quoted.duration_secs);
+    let is_animated_sticker = media_preview
+        .as_ref()
+        .is_some_and(|p| p.is_animated_sticker)
+        || quoted.is_animated;
+
+    let base_summary =
+        plain_message_text(crate::i18n::Language::current().quoted_summary(quoted)).into_owned();
+    let summary = match (quoted.kind, duration) {
+        (Some(QuotedKind::Audio), Some(secs)) if quoted.preview.is_empty() => {
+            format!("{} ({})", base_summary, format_duration(secs))
+        }
+        (Some(QuotedKind::Video), Some(secs)) if quoted.preview.is_empty() => {
+            format!("{} ({})", base_summary, format_duration(secs))
+        }
+        (Some(QuotedKind::Sticker), _) if quoted.preview.is_empty() && is_animated_sticker => {
+            "Sticker".to_string()
+        }
+        _ => base_summary,
+    };
+
+    let kind_icon = quoted.kind.map(|kind| match kind {
+        QuotedKind::Image => ProductIcon::Image,
+        QuotedKind::Video => ProductIcon::Film,
+        QuotedKind::Audio => ProductIcon::Mic,
+        QuotedKind::Document => ProductIcon::FileText,
+        QuotedKind::Sticker => ProductIcon::Sticker,
+    });
+
+    let thumb_size = metrics.thumb_md();
+    let trailing_preview = match quoted.kind {
+        Some(QuotedKind::Image) => {
+            let preview_el =
+                if let Some(cached) = media_preview.as_ref().and_then(|p| p.image.clone()) {
+                    img(cached.source(false))
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .size_full()
+                        .bg(quote_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(ProductIcon::Image)
+                                .size(metrics.icon())
+                                .text_color(summary_color),
+                        )
+                        .into_any_element()
+                };
+            Some(
+                div()
+                    .size(thumb_size)
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(preview_el)
+                    .into_any_element(),
+            )
+        }
+        Some(QuotedKind::Video) => {
+            let scrim = parts::scrim(cx);
+            let on_scrim = parts::on_scrim(cx);
+            let preview_el =
+                if let Some(cached) = media_preview.as_ref().and_then(|p| p.image.clone()) {
+                    img(cached.source(false))
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div().size_full().bg(quote_bg).into_any_element()
+                };
+            Some(
+                div()
+                    .relative()
+                    .size(thumb_size)
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(preview_el)
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .size(metrics.icon() * 1.35)
+                                    .rounded_full()
+                                    .bg(scrim)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(ProductIcon::Play)
+                                            .size(metrics.icon_small() * 0.85)
+                                            .text_color(on_scrim),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        }
+        Some(QuotedKind::Sticker) => {
+            let sticker_id = SharedString::from(format!("quote-sticker-{target}"));
+            let preview_el =
+                if let Some(cached) = media_preview.as_ref().and_then(|p| p.image.clone()) {
+                    let is_webp = cached.bytes.len() >= 12
+                        && &cached.bytes[0..4] == b"RIFF"
+                        && &cached.bytes[8..12] == b"WEBP";
+                    if is_webp {
+                        sticker(sticker_id, cached).into_any_element()
+                    } else {
+                        img(cached.source(false))
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Contain)
+                            .into_any_element()
+                    }
+                } else {
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(ProductIcon::Sticker)
+                                .size(metrics.icon())
+                                .text_color(summary_color),
+                        )
+                        .into_any_element()
+                };
+            Some(
+                div()
+                    .size(thumb_size)
+                    .flex_shrink_0()
+                    .p(metrics.space_xxs())
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(preview_el)
+                    .into_any_element(),
+            )
+        }
+        _ => None,
+    };
 
     div()
         .id(SharedString::from(format!("quote-{target}")))
         .w_full()
+        .overflow_hidden()
         .flex()
         .items_stretch()
-        .gap(metrics.space_md())
-        .px(metrics.space_sm())
-        .py(metrics.space_xs())
         .rounded(metrics.radius_sm())
         .bg(quote_bg)
         .border_1()
@@ -53,26 +220,71 @@ pub fn render_quote(
             div()
                 .w(metrics.selection_bar_width())
                 .flex_shrink_0()
-                .rounded_full()
                 .bg(speaker),
         )
         .child(
             parts::detail_stack()
+                .px(metrics.space_sm())
+                .py(metrics.space_xs())
                 .gap(metrics.space_xxs())
                 .child(
                     div()
-                        .text_size(metrics.text_small())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(speaker)
-                        .child(name),
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_sm())
+                        .child(
+                            div()
+                                .min_w(Pixels::ZERO)
+                                .overflow_hidden()
+                                .text_size(metrics.text_small())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(speaker)
+                                .child(crate::emoji::render_inline_text(
+                                    author_label,
+                                    metrics.text_small() * 1.28,
+                                )),
+                        )
+                        .when_some(sender_phone, |el, phone| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(metrics.text_micro())
+                                    .text_color(summary_color)
+                                    .child(phone),
+                            )
+                        }),
                 )
                 .child(
-                    parts::one_line()
-                        .text_size(metrics.text_secondary())
-                        .text_color(summary_color)
-                        .child(summary),
+                    div()
+                        .w_full()
+                        .min_w(Pixels::ZERO)
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_xs())
+                        .when_some(kind_icon, |el, icon| {
+                            el.child(
+                                Icon::new(icon)
+                                    .size(metrics.icon_small())
+                                    .flex_shrink_0()
+                                    .text_color(summary_color),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(Pixels::ZERO)
+                                .text_size(metrics.text_secondary())
+                                .text_color(summary_color)
+                                .child(crate::emoji::render_inline_text(
+                                    summary,
+                                    metrics.text_secondary() * 1.32,
+                                )),
+                        ),
                 ),
         )
+        .children(trailing_preview)
         .cursor_pointer()
         .hover(move |s| s.bg(quote_bg.opacity(0.85)))
         .on_click(move |_, window, cx| {

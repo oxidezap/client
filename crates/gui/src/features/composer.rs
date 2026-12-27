@@ -491,7 +491,7 @@ impl InputAreaView {
         let entity = cx.entity().clone();
         let record_entity = entity.clone();
         let attach_entity = entity.clone();
-        let _is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let is_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let has_text = self
             .input
             .read(cx)
@@ -507,7 +507,7 @@ impl InputAreaView {
                 }
             })
             .w_full()
-            .min_h(gpui::px(48.0))
+            .min_h(metrics.touch_target())
             .flex()
             .items_center()
             .gap(metrics.space_xs())
@@ -515,7 +515,11 @@ impl InputAreaView {
             .bg(cx.theme().sidebar)
             .shadow_md()
             .border_1()
-            .border_color(parts::border_subtle(cx))
+            .border_color(if is_focused {
+                cx.theme().primary
+            } else {
+                parts::border_subtle(cx)
+            })
             .px(metrics.space_md())
             .py(metrics.space_xs())
             .child(

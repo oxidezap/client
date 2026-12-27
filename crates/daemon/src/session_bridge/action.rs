@@ -250,6 +250,17 @@ pub enum Action {
     LeaveGroup {
         chat_jid: String,
     },
+    /// Create a custom WhatsApp App State chat list.
+    CreateChatList {
+        name: String,
+        color: Option<i32>,
+    },
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    },
 }
 
 /// What a session's teardown leaves the account in.

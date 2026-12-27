@@ -2,8 +2,8 @@
 
 use gpui::{
     AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
+    div, prelude::FluentBuilder as _,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::checkbox::Checkbox;
@@ -250,6 +250,7 @@ pub fn render_connected_view(
         .as_ref()
         .map(|a| a.name.clone())
         .unwrap_or_else(|| "Profile".to_string());
+    let _ = account_name;
     let self_avatar_source = app
         .self_avatar_key()
         .or_else(|| {
@@ -304,13 +305,13 @@ pub fn render_connected_view(
             Destination::Media => 0,
         };
         let icon = match dest {
-            Destination::Chats => Icon::new(ProductIcon::MessageSquare),
-            Destination::Calls => Icon::new(ProductIcon::Phone),
-            Destination::Status => Icon::new(ProductIcon::CircleDashed),
-            Destination::Channels => Icon::new(ProductIcon::Channels),
-            Destination::Communities => Icon::new(ProductIcon::Users),
-            Destination::Archived => Icon::new(IconName::Inbox),
-            Destination::Media => Icon::new(ProductIcon::Image),
+            Destination::Chats => Icon::new(ProductIcon::NavChats),
+            Destination::Calls => Icon::new(ProductIcon::NavCalls),
+            Destination::Status => Icon::new(ProductIcon::NavStatus),
+            Destination::Channels => Icon::new(ProductIcon::NavChannels),
+            Destination::Communities => Icon::new(ProductIcon::NavCommunities),
+            Destination::Archived => Icon::new(ProductIcon::NavArchived),
+            Destination::Media => Icon::new(ProductIcon::NavMedia),
         };
         let entity = entity.clone();
         NavRailItem::new(dest.id(), dest.label(), icon)
@@ -327,7 +328,7 @@ pub fn render_connected_view(
             NavRailItem::new(
                 Destination::Archived.id(),
                 Destination::Archived.label(),
-                Icon::new(IconName::Inbox),
+                Icon::new(ProductIcon::NavArchived),
             )
             .selected(destination == Destination::Archived)
             .badge(unread_archived)
@@ -351,7 +352,7 @@ pub fn render_connected_view(
                     crate::ui::parts::smart_tooltip(Destination::Media.label(), window, cx)
                 })
                 .child({
-                    let glyph = (metrics.icon() * 1.28).min(metrics.icon_button() * 0.66);
+                    let glyph = (metrics.icon() * 1.18).min(metrics.icon_button() * 0.58);
                     div()
                         .id("nav-media")
                         .size(metrics.icon_button())
@@ -367,7 +368,7 @@ pub fn render_connected_view(
                         .on_click(move |_, window, cx| {
                             media_entity.update(cx, |app, cx| app.open_media_hub(window, cx));
                         })
-                        .child(Icon::new(ProductIcon::Image).size(glyph).text_color(
+                        .child(Icon::new(ProductIcon::NavMedia).size(glyph).text_color(
                             if media_selected {
                                 cx.theme().primary
                             } else {
@@ -376,7 +377,38 @@ pub fn render_connected_view(
                         ))
                 }),
         )
-        .footer(
+        .footer({
+            let profile_size = metrics.icon_button() * 0.96;
+            let profile_el = match self_avatar_source {
+                Some(source) => div()
+                    .size(profile_size)
+                    .rounded_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(parts::border_subtle(cx))
+                    .child(
+                        gpui::img(source)
+                            .size_full()
+                            .rounded_full()
+                            .object_fit(gpui::ObjectFit::Cover),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .size(profile_size)
+                    .rounded_full()
+                    .bg(cx.theme().secondary)
+                    .border_1()
+                    .border_color(parts::border_subtle(cx))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::User)
+                            .size(metrics.icon())
+                            .text_color(parts::subtle(cx)),
+                    )
+                    .into_any_element(),
+            };
             div()
                 .id("nav-profile")
                 .cursor_pointer()
@@ -386,16 +418,8 @@ pub fn render_connected_view(
                 .on_click(move |_, window, cx| {
                     profile_entity.update(cx, |app, cx| app.open_settings(window, cx));
                 })
-                .child(
-                    crate::ui::AvatarNode::new(
-                        "self-profile",
-                        &account_name,
-                        metrics.icon_button() * 0.96,
-                    )
-                    .image(self_avatar_source)
-                    .on(SurfaceRole::Rail.bg(cx)),
-                ),
-        );
+                .child(profile_el)
+        });
 
     let sidebar_el = if destination == Destination::Communities {
         crate::features::communities::render_communities_sidebar(
@@ -450,8 +474,26 @@ pub fn render_connected_view(
         )
         .into_any_element()
     });
+    let new_list_modal = app.is_new_list_modal_open().then(|| {
+        render_new_list_modal(app, entity.clone(), layout.viewport(), metrics, cx)
+            .into_any_element()
+    });
     let selected_chat = open_chat.as_deref().and_then(|jid| app.chat_named(jid));
     let members = open_chat.as_deref().and_then(|jid| app.group_members(jid));
+    let manage_members_modal = app.group_info().filter(|g| g.members_modal_open).map(|gi| {
+        let group_name = selected_chat.map(|c| c.name.as_str()).unwrap_or("Group");
+        crate::features::group_info::render_manage_members_modal(
+            gi,
+            group_name,
+            app.group_members(&gi.jid),
+            app,
+            entity.clone(),
+            layout.viewport(),
+            metrics,
+            cx,
+        )
+        .into_any_element()
+    });
 
     let stage_el = if destination == Destination::Calls {
         render_calls_empty_stage(entity.clone(), metrics, cx).into_any_element()
@@ -461,6 +503,29 @@ pub fn render_connected_view(
         } else {
             render_status_view(status_view, entity.clone(), layout, cx).into_any_element()
         }
+    } else if let Some(contact_info) = app.contact_info() {
+        crate::features::contact_info::render_contact_info(
+            contact_info,
+            app.chat_named(&contact_info.jid),
+            app.sender_avatar_key_for(&contact_info.jid),
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
+    } else if let Some(group_info) = app.group_info()
+        && let Some(chat) = app.chat_named(&group_info.jid)
+    {
+        crate::features::group_info::render_group_info(
+            group_info,
+            chat,
+            app.group_members(&group_info.jid),
+            app,
+            entity.clone(),
+            layout,
+            cx,
+        )
+        .into_any_element()
     } else if app.is_channel_info_open()
         && let Some(chat) = selected_chat
         && chat.jid.ends_with("@newsletter")
@@ -587,8 +652,8 @@ pub fn render_connected_view(
                         .absolute()
                         .top_0()
                         .bottom_0()
-                        .right(-gpui::px(3.0))
-                        .w(gpui::px(6.0))
+                        .right(-metrics.bar())
+                        .w(metrics.dot())
                         .cursor_col_resize()
                         .flex()
                         .items_center()
@@ -601,7 +666,7 @@ pub fn render_connected_view(
                         })
                         .child(
                             div()
-                                .w(gpui::px(2.0))
+                                .w(metrics.bar_thin())
                                 .h_full()
                                 .when(resizing, |el| el.bg(handle_color))
                                 .when(!resizing, |el| {
@@ -637,8 +702,92 @@ pub fn render_connected_view(
         .children(media_hub)
         .children(sticker_pack_info)
         .children(cc_emoji_modal)
+        .children(new_list_modal)
+        .children(manage_members_modal)
         .children(viewer)
         .children(forward_pick)
+}
+
+fn render_new_list_modal(
+    app: &WhatsAppApp,
+    entity: Entity<WhatsAppApp>,
+    viewport: gpui::Size<Pixels>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let Some(input) = app.new_list_input().cloned() else {
+        return div().into_any_element();
+    };
+    let busy = app.is_new_list_busy();
+    let can_submit = !busy && !input.read(cx).value().trim().is_empty();
+    let close_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let submit_entity = entity;
+
+    let card_w = (viewport.width - metrics.space_xxxl() * 2.0)
+        .min(metrics.modal_min_width() * 1.1)
+        .max(metrics.modal_min_width() * 0.85);
+
+    crate::ui::ModalDialog::new("new-list-modal", metrics)
+        .width(card_w)
+        .on_dismiss(move |_, _, cx| {
+            close_entity.update(cx, |app, cx| app.close_new_list_modal(cx));
+        })
+        .header(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .border_b_1()
+                .border_color(parts::border_subtle(cx))
+                .text_size(metrics.text_strong())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(cx.theme().foreground)
+                .child("New list"),
+        )
+        .child(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .flex()
+                .flex_col()
+                .gap(metrics.space_md())
+                .child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Create a custom list to organise your chats."),
+                )
+                .child(Input::new(&input).w_full().disabled(busy)),
+        )
+        .footer(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_md())
+                .border_t_1()
+                .border_color(parts::border_subtle(cx))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(metrics.space_sm())
+                .child(
+                    crate::ui::ActionButton::new("new-list-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(move |_, _window, cx| {
+                            cancel_entity.update(cx, |app, cx| app.close_new_list_modal(cx));
+                        }),
+                )
+                .child(
+                    crate::ui::ActionButton::new("new-list-create")
+                        .primary()
+                        .label(if busy { "Creating…" } else { "Create" })
+                        .disabled(!can_submit)
+                        .on_click(move |_, _window, cx| {
+                            submit_entity.update(cx, |app, cx| app.submit_new_list(cx));
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_status_post(
@@ -1045,7 +1194,7 @@ fn render_calls_sidebar(
             .flex()
             .flex_col()
             .bg(theme.sidebar)
-            // Bold title + green call-plus button (no bottom border)
+            // Title + green call-plus button (no bottom border)
             .child(
                 div()
                     .h(metrics.sidebar_header_height())
@@ -1057,7 +1206,7 @@ fn render_calls_sidebar(
                     .child(
                         div()
                             .text_size(metrics.text_title())
-                            .font_weight(gpui::FontWeight::BOLD)
+                            .font_weight(gpui::FontWeight::NORMAL)
                             .text_color(theme.foreground)
                             .child("Calls"),
                     )

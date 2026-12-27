@@ -13,43 +13,53 @@ use log::info;
 use wacore_binary::jid::observe_str;
 
 /// Which conversations the sidebar is showing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ChatFilter {
     #[default]
     All,
     Unread,
+    Favorites,
     Groups,
+    Communities,
     Archived,
+    Label(String),
 }
 
 impl ChatFilter {
-    pub const ALL: [Self; 4] = [Self::All, Self::Unread, Self::Groups, Self::Archived];
-
-    pub fn id(self) -> &'static str {
+    pub fn id(&self) -> String {
         match self {
-            Self::All => "all",
-            Self::Unread => "unread",
-            Self::Groups => "groups",
-            Self::Archived => "archived",
+            Self::All => "all".to_string(),
+            Self::Unread => "unread".to_string(),
+            Self::Favorites => "favorites".to_string(),
+            Self::Groups => "groups".to_string(),
+            Self::Communities => "communities".to_string(),
+            Self::Archived => "archived".to_string(),
+            Self::Label(id) => format!("label-{id}"),
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> &'static str {
         match self {
             Self::All => crate::tr!(All),
             Self::Unread => crate::tr!(Unread),
+            Self::Favorites => "Favourites",
             Self::Groups => crate::tr!(Groups),
+            Self::Communities => "Communities",
             Self::Archived => crate::tr!(Archived),
+            Self::Label(_) => "List",
         }
     }
 
     /// Whether `chat` belongs under this filter.
-    pub fn matches(self, chat: &Chat) -> bool {
+    pub fn matches(&self, chat: &Chat) -> bool {
         match self {
             Self::All => !chat.archived,
             Self::Unread => !chat.archived && (chat.unread_count > 0 || chat.manually_unread),
+            Self::Favorites => !chat.archived && chat.is_favorite,
             Self::Groups => !chat.archived && chat.is_group,
+            Self::Communities => !chat.archived && chat.group_hierarchy.is_some(),
             Self::Archived => chat.archived,
+            Self::Label(id) => !chat.archived && chat.label_ids.iter().any(|l| l == id),
         }
     }
 }

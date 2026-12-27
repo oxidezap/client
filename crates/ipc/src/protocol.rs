@@ -1646,6 +1646,18 @@ pub enum ClientRequest {
     LeaveGroup {
         chat_jid: String,
     },
+    /// Create a custom WhatsApp App State chat list.
+    CreateChatList {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<i32>,
+    },
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    },
 }
 
 /// Correlates a request with the answer it gets back.
@@ -2547,6 +2559,7 @@ mod tests {
             sender_name: "quem quer que seja".into(),
             preview: "a linha citada".into(),
             kind: None,
+            ..Default::default()
         };
         // Read back rather than constructed: the download type is spelled in a
         // crate this one does not depend on, and the bytes are the subject

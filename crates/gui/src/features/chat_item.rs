@@ -180,17 +180,26 @@ pub fn render_chat_item_with_reveal(
         .id(SharedString::from(format!("chat-ctx-{jid}")))
         .w_full()
         .context_menu(move |menu, _window, cx| {
-            let (ctx_archived, ctx_muted, ctx_pinned) = ctx_entity
+            let (ctx_archived, ctx_muted, ctx_pinned, ctx_fav, ctx_labels) = ctx_entity
                 .read(cx)
                 .chat_named(&ctx_jid)
-                .map_or((false, false, false), |c| {
-                    (c.archived, c.muted_until.is_some(), c.pinned_at.is_some())
+                .map_or((false, false, false, false, Vec::new()), |c| {
+                    (
+                        c.archived,
+                        c.muted_until.is_some(),
+                        c.pinned_at.is_some(),
+                        c.is_favorite,
+                        c.label_ids.clone(),
+                    )
                 });
+            let available_labels = ctx_entity.read(cx).labels().to_vec();
             let is_channel = ctx_jid.ends_with("@newsletter");
             let info_entity = ctx_entity.clone();
             let info_jid = ctx_jid.clone();
             let pin_entity = ctx_entity.clone();
             let pin_jid = ctx_jid.clone();
+            let fav_entity = ctx_entity.clone();
+            let fav_jid = ctx_jid.clone();
             let arch_entity = ctx_entity.clone();
             let arch_jid = ctx_jid.clone();
             let mute_entity = ctx_entity.clone();
@@ -278,42 +287,89 @@ pub fn render_chat_item_with_reveal(
                     );
             }
 
-            menu.item(
-                PopupMenuItem::new(if ctx_archived {
-                    "Unarchive chat"
-                } else {
-                    "Archive chat"
-                })
-                .icon(IconName::Inbox)
-                .on_click(move |_, _window, cx| {
-                    arch_entity.update(cx, |app, cx| app.toggle_chat_archive(arch_jid.clone(), cx));
-                }),
-            )
-            .item(
-                PopupMenuItem::new(if ctx_muted {
-                    "Unmute notifications"
-                } else {
-                    "Mute notifications"
-                })
-                .icon(IconName::Bell)
-                .on_click(move |_, _window, cx| {
-                    mute_entity.update(cx, |app, cx| {
-                        app.toggle_channel_mute(mute_jid.clone(), !ctx_muted, cx);
-                    });
-                }),
-            )
-            .item(
-                PopupMenuItem::new(if ctx_unread {
-                    "Mark as read"
-                } else {
-                    "Mark as unread"
-                })
-                .icon(Icon::from(ProductIcon::MessageSquare))
-                .on_click(move |_, _window, cx| {
-                    unread_entity
-                        .update(cx, |app, cx| app.toggle_chat_unread(unread_jid.clone(), cx));
-                }),
-            )
+            let mut menu = menu
+                .item(
+                    PopupMenuItem::new(if ctx_pinned { "Unpin chat" } else { "Pin chat" })
+                        .icon(Icon::from(ProductIcon::Pin))
+                        .on_click(move |_, _window, cx| {
+                            pin_entity.update(cx, |app, cx| {
+                                app.toggle_chat_pin(pin_jid.clone(), cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(if ctx_fav {
+                        "Remove from Favourites"
+                    } else {
+                        "Add to Favourites"
+                    })
+                    .icon(IconName::Heart)
+                    .on_click(move |_, _window, cx| {
+                        fav_entity.update(cx, |app, cx| {
+                            app.toggle_chat_favorite(fav_jid.clone(), cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if ctx_archived {
+                        "Unarchive chat"
+                    } else {
+                        "Archive chat"
+                    })
+                    .icon(IconName::Inbox)
+                    .on_click(move |_, _window, cx| {
+                        arch_entity
+                            .update(cx, |app, cx| app.toggle_chat_archive(arch_jid.clone(), cx));
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if ctx_muted {
+                        "Unmute notifications"
+                    } else {
+                        "Mute notifications"
+                    })
+                    .icon(IconName::Bell)
+                    .on_click(move |_, _window, cx| {
+                        mute_entity.update(cx, |app, cx| {
+                            app.toggle_channel_mute(mute_jid.clone(), !ctx_muted, cx);
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(if ctx_unread {
+                        "Mark as read"
+                    } else {
+                        "Mark as unread"
+                    })
+                    .icon(Icon::from(ProductIcon::MessageSquare))
+                    .on_click(move |_, _window, cx| {
+                        unread_entity
+                            .update(cx, |app, cx| app.toggle_chat_unread(unread_jid.clone(), cx));
+                    }),
+                );
+
+            if !available_labels.is_empty() {
+                menu = menu.separator();
+                for label in &available_labels {
+                    let is_in_list = ctx_labels.iter().any(|id| id == &label.id);
+                    let label_entity = ctx_entity.clone();
+                    let label_jid = ctx_jid.clone();
+                    let label_id = label.id.clone();
+                    let item_text = if is_in_list {
+                        format!("Remove from {}", label.name)
+                    } else {
+                        format!("Add to {}", label.name)
+                    };
+                    menu = menu.item(PopupMenuItem::new(item_text).on_click(
+                        move |_, _window, cx| {
+                            label_entity.update(cx, |app, cx| {
+                                app.toggle_chat_label(label_jid.clone(), label_id.clone(), cx);
+                            });
+                        },
+                    ));
+                }
+            }
+            menu
         })
         .child(
             ListRow::new(SharedString::from(format!("chat-{jid}")), metrics)
@@ -365,8 +421,12 @@ fn render_name_row(
                 .items_center()
                 .gap(metrics.space_xs())
                 .child(
-                    parts::one_line()
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_xs())
                         .min_w(Pixels::ZERO)
+                        .overflow_hidden()
                         .text_size(metrics.text_body())
                         .text_color(if row.hierarchy_context {
                             cx.theme().muted_foreground
@@ -384,15 +444,13 @@ fn render_name_row(
                                 .text_color(cx.theme().primary)
                                 .child(format!("#{ordinal}"))
                         }))
-                        .child(name),
+                        .child(crate::emoji::render_inline_text(
+                            name.to_string(),
+                            metrics.text_body() * 1.25,
+                        )),
                 )
                 .when(row.verified, |el| {
-                    el.child(
-                        Icon::new(ProductIcon::VerifiedBadge)
-                            .size(metrics.icon_small())
-                            .flex_shrink_0()
-                            .text_color(cx.product().verified_badge()),
-                    )
+                    el.child(crate::ui::VerifiedBadge::new(metrics))
                 }),
         )
         .children(
@@ -517,10 +575,15 @@ fn render_preview(preview: &Preview, is_group: bool, metrics: Metrics, cx: &App)
             .text_color(cx.theme().muted_foreground)
             .children(status.map(|status| status_ticks(status, metrics.icon_small(), cx)))
             .children(prefix.as_ref().map(|prefix| {
-                parts::one_line()
-                    .min_w(Pixels::ZERO)
+                div()
+                    .flex_shrink_0()
+                    .max_w(metrics.sidebar_width() * 0.5)
+                    .overflow_hidden()
                     .text_color(parts::subtle(cx))
-                    .child(format!("{prefix}:"))
+                    .child(crate::emoji::render_inline_text(
+                        format!("{prefix}:"),
+                        metrics.text_secondary() * 1.32,
+                    ))
             }))
             .children(glyph.map(|glyph| {
                 icon_for(glyph)
@@ -587,55 +650,14 @@ fn format_count(count: u32) -> String {
 }
 
 fn render_preview_text_with_emoji(content: String, metrics: Metrics) -> impl IntoElement + use<> {
-    let ranges = crate::emoji::ranges(&content);
-    if ranges.is_empty() {
-        return parts::one_line()
-            .flex_1()
-            .min_w(Pixels::ZERO)
-            .child(content)
-            .into_any_element();
-    }
-    let mut parts_el: Vec<AnyElement> = Vec::with_capacity(ranges.len() * 2 + 1);
-    let mut cursor = 0usize;
-    for range in ranges {
-        if range.start > cursor {
-            parts_el.push(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(content[cursor..range.start].to_string())
-                    .into_any_element(),
-            );
-        }
-        parts_el.push(
-            crate::emoji::Artwork::new(
-                SharedString::from(content[range.clone()].to_string()),
-                metrics.text_secondary(),
-            )
-            .into_any_element(),
-        );
-        cursor = range.end;
-    }
-    if cursor < content.len() {
-        parts_el.push(
-            div()
-                .min_w(Pixels::ZERO)
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(content[cursor..].to_string())
-                .into_any_element(),
-        );
-    }
     div()
-        .flex()
-        .items_center()
         .flex_1()
         .min_w(Pixels::ZERO)
         .overflow_hidden()
-        .whitespace_nowrap()
-        .children(parts_el)
-        .into_any_element()
+        .child(crate::emoji::render_inline_text(
+            content,
+            metrics.text_secondary() * 1.42,
+        ))
 }
 
 fn icon_for(glyph: PreviewGlyph) -> Icon {

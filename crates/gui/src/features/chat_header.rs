@@ -12,8 +12,10 @@ use gpui_component::{Icon, IconName};
 use oxidezap_core::{Availability, Chat, GroupRoster, TypingSummary};
 
 use crate::state::{WhatsAppApp, display_name};
-use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{AvatarNode, Presence, ProductIcon, ResponsiveLayout, SurfaceRole, parts};
+use crate::theme::Metrics;
+use crate::ui::{
+    AvatarNode, IconButton, Presence, ProductIcon, ResponsiveLayout, SurfaceRole, parts,
+};
 
 fn is_callable_user(jid: &str) -> bool {
     jid.parse::<wacore_binary::jid::Jid>()
@@ -134,6 +136,7 @@ pub fn render_chat_header(
         ))
     } else {
         subtitle(chat, typing, availability, members)
+            .or_else(|| is_own_number.then(|| ("Message yourself".to_string(), false)))
     };
     let presence = if chat.is_group || is_channel {
         None
@@ -158,14 +161,15 @@ pub fn render_chat_header(
         .gap(metrics.space_lg())
         .when(layout.show_back_button(), |el| {
             el.child(
-                parts::icon_button(
+                IconButton::new(
                     "back",
-                    Icon::new(IconName::ArrowLeft),
-                    crate::tr!(BackToChats),
-                    layout.icon_button_size(),
+                    Icon::new(IconName::ArrowLeft)
+                        .size(metrics.icon())
+                        .text_color(cx.theme().foreground),
+                    metrics,
                 )
-                .rounded_full()
-                .cursor_pointer()
+                .size(layout.icon_button_size())
+                .tooltip(crate::tr!(BackToChats))
                 .on_click(move |_, _window, cx| {
                     back_entity.update(cx, |app, cx| app.navigate_back(cx));
                 }),
@@ -198,12 +202,32 @@ pub fn render_chat_header(
             }
         });
 
+    let header_jid = chat.jid.clone();
+    let header_name = name.to_string();
     let title_col = parts::detail_stack()
         .id("chat-header-title")
         .gap(metrics.space_xxs())
         .when(is_channel, |el| {
+            let channel_entity = info_entity.clone();
             el.cursor_pointer().on_click(move |_, _window, cx| {
-                info_entity.update(cx, |app, cx| app.open_channel_info(cx));
+                channel_entity.update(cx, |app, cx| app.open_channel_info(cx));
+            })
+        })
+        .when(chat.is_group && !is_channel, |el| {
+            let group_entity = info_entity.clone();
+            let group_jid = header_jid.clone();
+            el.cursor_pointer().on_click(move |_, _window, cx| {
+                group_entity.update(cx, |app, cx| {
+                    app.open_group_info(group_jid.clone(), cx);
+                });
+            })
+        })
+        .when(!is_channel && !chat.is_group, |el| {
+            let contact_entity = info_entity.clone();
+            el.cursor_pointer().on_click(move |_, _window, cx| {
+                contact_entity.update(cx, |app, cx| {
+                    app.open_contact_info(header_jid.clone(), header_name.clone(), cx);
+                });
             })
         })
         .child(
@@ -212,31 +236,20 @@ pub fn render_chat_header(
                 .items_center()
                 .gap(metrics.space_xs())
                 .child(
-                    parts::one_line()
-                        .text_size(if sub.is_none() {
-                            metrics.text_title()
-                        } else {
-                            metrics.text_strong()
-                        })
-                        .line_height(if sub.is_none() {
-                            metrics.line_height_title()
-                        } else {
-                            metrics.line_height_heading()
-                        })
-                        .font_weight(if sub.is_none() {
-                            gpui::FontWeight::BOLD
-                        } else {
-                            gpui::FontWeight::SEMIBOLD
-                        })
+                    div()
+                        .min_w(Pixels::ZERO)
+                        .overflow_hidden()
+                        .text_size(metrics.text_strong())
+                        .line_height(metrics.line_height_heading())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
-                        .child(name),
+                        .child(crate::emoji::render_inline_text(
+                            name.to_string(),
+                            metrics.text_strong() * 1.22,
+                        )),
                 )
                 .when(channel_verified, |el| {
-                    el.child(
-                        Icon::new(ProductIcon::VerifiedBadge)
-                            .size(metrics.icon_small())
-                            .text_color(cx.product().verified_badge()),
-                    )
+                    el.child(crate::ui::VerifiedBadge::new(metrics))
                 }),
         )
         .when_some(sub, |el, (text, is_typing)| {
@@ -369,14 +382,13 @@ fn render_actions(
                     crate::tr!(MuteChannel)
                 };
                 el.child(
-                    parts::icon_button(
+                    IconButton::new(
                         "channel-mute-toggle",
-                        icon,
-                        tooltip,
-                        layout.icon_button_size(),
+                        icon.size(metrics.icon()).text_color(cx.theme().foreground),
+                        metrics,
                     )
-                    .rounded_full()
-                    .cursor_pointer()
+                    .size(layout.icon_button_size())
+                    .tooltip(tooltip)
                     .on_click(move |_, _window, cx| {
                         mute_entity.update(cx, |app, cx| {
                             app.toggle_channel_mute(mute_jid.clone(), !channel_muted, cx);
@@ -387,14 +399,15 @@ fn render_actions(
         )
         .when(is_channel_admin, |el| {
             el.child(
-                parts::icon_button(
+                IconButton::new(
                     "channel-copy-link",
-                    Icon::new(IconName::Copy),
-                    "Copy channel link",
-                    layout.icon_button_size(),
+                    Icon::new(IconName::Copy)
+                        .size(metrics.icon())
+                        .text_color(cx.theme().foreground),
+                    metrics,
                 )
-                .rounded_full()
-                .cursor_pointer()
+                .size(layout.icon_button_size())
+                .tooltip("Copy channel link")
                 .on_click(move |_, _window, cx| {
                     link_entity.update(cx, |app, cx| {
                         app.copy_channel_link(&link_jid, cx);
@@ -404,14 +417,15 @@ fn render_actions(
         })
         .when(is_channel || layout.show_call_buttons(), |el| {
             el.child(
-                parts::icon_button(
+                IconButton::new(
                     "search-in-chat",
-                    Icon::new(IconName::Search),
-                    crate::tr!(SearchInConversation),
-                    layout.icon_button_size(),
+                    Icon::new(IconName::Search)
+                        .size(metrics.icon())
+                        .text_color(cx.theme().foreground),
+                    metrics,
                 )
-                .rounded_full()
-                .cursor_pointer()
+                .size(layout.icon_button_size())
+                .tooltip(crate::tr!(SearchInConversation))
                 .on_click(move |_, window, cx| {
                     search_entity.update(cx, |app, cx| app.toggle_conversation_search(window, cx));
                 }),
@@ -419,27 +433,29 @@ fn render_actions(
         })
         .when(callable && layout.show_call_buttons(), |el| {
             el.child(
-                parts::icon_button(
+                IconButton::new(
                     "voice-call",
-                    Icon::new(ProductIcon::Phone),
-                    crate::tr!(VoiceCall),
-                    layout.icon_button_size(),
+                    Icon::new(ProductIcon::Phone)
+                        .size(metrics.icon())
+                        .text_color(cx.theme().foreground),
+                    metrics,
                 )
-                .rounded_full()
-                .cursor_pointer()
+                .size(layout.icon_button_size())
+                .tooltip(crate::tr!(VoiceCall))
                 .on_click(move |_, _window, cx| {
                     call_entity.update(cx, |app, cx| app.start_call(call_jid.clone(), false, cx));
                 }),
             )
             .child(
-                parts::icon_button(
+                IconButton::new(
                     "video-call",
-                    Icon::new(ProductIcon::Video),
-                    crate::tr!(VideoCall),
-                    layout.icon_button_size(),
+                    Icon::new(ProductIcon::Video)
+                        .size(metrics.icon())
+                        .text_color(cx.theme().foreground),
+                    metrics,
                 )
-                .rounded_full()
-                .cursor_pointer()
+                .size(layout.icon_button_size())
+                .tooltip(crate::tr!(VideoCall))
                 .on_click(move |_, _window, cx| {
                     video_entity.update(cx, |app, cx| app.start_call(video_jid.clone(), true, cx));
                 }),

@@ -377,6 +377,7 @@ pub(super) async fn quoted_for_reply(
         sender_name: String::new(),
         preview: stored.text.unwrap_or_default(),
         kind: quoted_kind_of(&stored.kind),
+        ..Default::default()
     })
 }
 

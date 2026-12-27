@@ -13,7 +13,8 @@ use oxidezap_core::{ChannelRole, Chat};
 use crate::state::WhatsAppApp;
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
-    AvatarNode, ProductIcon, ResponsiveLayout, ScrollPane, SpacingScale, SurfaceRole, parts,
+    AvatarNode, DrawerLayer, PageHeader, ProductIcon, ResponsiveLayout, ScrollPane, SpacingScale,
+    SurfaceRole, VerifiedBadge, parts,
 };
 
 /// Compact follower count for headers (`18.3m followers`, `492k followers`, `0 followers`).
@@ -160,44 +161,19 @@ pub fn render_channel_info(
             .into_any_element()
     };
 
-    div()
+    DrawerLayer::new(metrics)
         .id("channel-info-panel")
-        .flex_1()
-        .min_w(Pixels::ZERO)
-        .h_full()
-        .flex()
-        .flex_col()
-        .bg(theme.background)
-        // Top header bar: "← Channel info" (no bottom border)
-        .child(
-            div()
-                .h(metrics.header_height())
-                .w_full()
-                .px(metrics.space_lg())
-                .flex()
-                .items_center()
-                .gap(metrics.space_md())
-                .bg(theme.background)
-                .child(
-                    parts::icon_button(
-                        "channel-info-back",
-                        Icon::new(IconName::ArrowLeft),
-                        "Back",
-                        layout.icon_button_size(),
-                    )
-                    .rounded_full()
-                    .cursor_pointer()
-                    .on_click(move |_, _window, cx| {
-                        back_entity.update(cx, |app, cx| app.close_channel_info(cx));
-                    }),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.text_title())
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("Channel info"),
-                ),
+        .fill(true)
+        .bordered(false)
+        .surface(SurfaceRole::Background)
+        .header(
+            PageHeader::new("Channel info", metrics)
+                .surface(SurfaceRole::Background)
+                .height(metrics.header_height())
+                .padding_x(SpacingScale::Lg)
+                .back_button("channel-info-back", "Back", move |_, _window, cx| {
+                    back_entity.update(cx, |app, cx| app.close_channel_info(cx));
+                }),
         )
         // Scrollable body with universal scrollbar
         .child(
@@ -239,13 +215,7 @@ pub fn render_channel_info(
                                                 .text_color(theme.foreground)
                                                 .child(name),
                                         )
-                                        .when(verified, |el| {
-                                            el.child(
-                                                Icon::new(ProductIcon::VerifiedBadge)
-                                                    .size(metrics.icon_small())
-                                                    .text_color(cx.product().verified_badge()),
-                                            )
-                                        }),
+                                        .when(verified, |el| el.child(VerifiedBadge::new(metrics))),
                                 )
                                 .child(
                                     div()

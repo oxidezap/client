@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 /// pruned, and a reply must still render its quote. [`Self::message_id`] is
 /// what lets the UI jump to the original *when* it is present, and the
 /// snapshot is what it falls back to when it is not.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotedMessage {
     /// The source chat for a quote sent to another conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -26,6 +30,15 @@ pub struct QuotedMessage {
     pub preview: String,
     /// What the original was, when it was not text.
     pub kind: Option<QuotedKind>,
+    /// Embedded preview thumbnail (JPEG/PNG/WebP bytes) carried by the quoted proto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<Vec<u8>>,
+    /// Duration in seconds for quoted voice/audio or video messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u32>,
+    /// Whether a quoted sticker is animated WebP.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_animated: bool,
 }
 
 /// The non-text shape of a quoted message, so the quote can say `Photo`
@@ -94,6 +107,7 @@ mod tests {
             sender_name: "Ana".to_string(),
             preview: preview.to_string(),
             kind,
+            ..Default::default()
         }
     }
 

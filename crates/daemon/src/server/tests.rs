@@ -875,6 +875,7 @@ async fn a_picked_file_reaches_the_session_as_it_was_described() {
             sender_name: "quem quer que seja".into(),
             preview: "a linha citada".into(),
             kind: None,
+            ..Default::default()
         }),
     };
     let answer = handle_request(

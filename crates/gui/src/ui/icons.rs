@@ -53,11 +53,18 @@ pub enum ProductIcon {
     VerifiedBadge,
     Unfollow,
     Edit,
+    NavChats,
+    NavCalls,
+    NavStatus,
+    NavChannels,
+    NavCommunities,
+    NavMedia,
+    NavArchived,
 }
 
 impl ProductIcon {
     /// Every icon, so tests can verify every asset resolves.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 45] = [
         Self::Phone,
         Self::PhoneOff,
         Self::Video,
@@ -96,6 +103,13 @@ impl ProductIcon {
         Self::VerifiedBadge,
         Self::Unfollow,
         Self::Edit,
+        Self::NavChats,
+        Self::NavCalls,
+        Self::NavStatus,
+        Self::NavChannels,
+        Self::NavCommunities,
+        Self::NavMedia,
+        Self::NavArchived,
     ];
 
     /// Path inside the embedded asset bundle.
@@ -139,6 +153,13 @@ impl ProductIcon {
             Self::VerifiedBadge => "icons/verified-badge.svg",
             Self::Unfollow => "icons/unfollow.svg",
             Self::Edit => "icons/edit.svg",
+            Self::NavChats => "icons/nav-chats.svg",
+            Self::NavCalls => "icons/nav-calls.svg",
+            Self::NavStatus => "icons/nav-status.svg",
+            Self::NavChannels => "icons/nav-channels.svg",
+            Self::NavCommunities => "icons/nav-communities.svg",
+            Self::NavMedia => "icons/nav-media.svg",
+            Self::NavArchived => "icons/nav-archived.svg",
         }
     }
 }

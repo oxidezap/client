@@ -54,6 +54,135 @@ fn glyph_png(face: &[u8], glyph: usize) -> Option<&[u8]> {
 struct ArtworkCache(indexmap::IndexMap<String, crate::retained_image::RetainedImage>);
 impl gpui::Global for ArtworkCache {}
 
+pub(crate) fn image(
+    text: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<crate::retained_image::RetainedImage> {
+    image_with_face(text, crate::platform::fonts::emoji_bytes(), window, cx)
+}
+
+fn image_with_face(
+    text: &str,
+    face: Option<&[u8]>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<crate::retained_image::RetainedImage> {
+    if let Some(cached) = cx.default_global::<ArtworkCache>().0.get(text).cloned() {
+        return Some(cached);
+    }
+    let face = face?;
+    let runs = [gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(FAMILY),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let line = window
+        .text_system()
+        .layout_line(text, window.rem_size(), &runs, None);
+    let glyph = line
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)?;
+    let png = glyph_png(face, glyph.id.0 as usize)?;
+    let image = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png.to_vec(),
+    ));
+    let cache = &mut cx.default_global::<ArtworkCache>().0;
+    if cache.len() == 256 {
+        cache.shift_remove_index(0);
+    }
+    cache.insert(text.to_owned(), image.clone());
+    Some(image)
+}
+
+/// If `text` consists solely of 1 to 3 emoji clusters (ignoring whitespace),
+/// returns those clusters so bubbles can display them large and crisp.
+pub(crate) fn emoji_only_clusters(text: &str) -> Option<Vec<gpui::SharedString>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.is_ascii() {
+        return None;
+    }
+    let mut clusters = Vec::with_capacity(3);
+    for cluster in trimmed.graphemes(true) {
+        if cluster.chars().all(char::is_whitespace) {
+            continue;
+        }
+        if cluster.contains('\u{fe0e}') || emojis::get(cluster).is_none() {
+            return None;
+        }
+        if clusters.len() == 3 {
+            return None;
+        }
+        clusters.push(gpui::SharedString::from(cluster.to_owned()));
+    }
+    (!clusters.is_empty()).then_some(clusters)
+}
+
+/// Render a single-line string with inline bundled PNG emoji artwork so labels,
+/// sender names, quotes, and previews stay sharp across every platform.
+pub(crate) fn render_inline_text(
+    content: String,
+    emoji_size: gpui::Pixels,
+) -> impl gpui::IntoElement + use<> {
+    use gpui::prelude::*;
+    let spans = ranges(&content);
+    if spans.is_empty() {
+        return gpui::div()
+            .min_w(gpui::Pixels::ZERO)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(content)
+            .into_any_element();
+    }
+    let mut parts_el: Vec<gpui::AnyElement> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for range in spans {
+        if range.start > cursor {
+            parts_el.push(
+                gpui::div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(content[cursor..range.start].to_string())
+                    .into_any_element(),
+            );
+        }
+        parts_el.push(
+            Artwork::new(
+                gpui::SharedString::from(content[range.clone()].to_string()),
+                emoji_size,
+            )
+            .into_any_element(),
+        );
+        cursor = range.end;
+    }
+    if cursor < content.len() {
+        parts_el.push(
+            gpui::div()
+                .min_w(gpui::Pixels::ZERO)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(content[cursor..].to_string())
+                .into_any_element(),
+        );
+    }
+    gpui::div()
+        .flex()
+        .items_center()
+        .min_w(gpui::Pixels::ZERO)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .children(parts_el)
+        .into_any_element()
+}
+
 /// Controls use images, with a bounded cache and the normal image retirement
 /// leases. Shaping resolves joiners and modifiers before selecting the PNG.
 /// Missing artwork falls back to Unicode text rather than hiding the emoji.
@@ -80,37 +209,7 @@ fn picture_with_face(
     cx: &mut gpui::App,
 ) -> gpui::Div {
     use gpui::prelude::*;
-    let cached = cx.default_global::<ArtworkCache>().0.get(text).cloned();
-    let artwork = cached.or_else(|| {
-        let face = face?;
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font(FAMILY),
-            color: gpui::Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        let line = window
-            .text_system()
-            .layout_line(text, window.rem_size(), &runs, None);
-        let glyph = line
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)?;
-        let png = glyph_png(face, glyph.id.0 as usize)?;
-        let image = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            png.to_vec(),
-        ));
-        let cache = &mut cx.default_global::<ArtworkCache>().0;
-        if cache.len() == 128 {
-            cache.shift_remove_index(0);
-        }
-        cache.insert(text.to_owned(), image.clone());
-        Some(image)
-    });
+    let artwork = image_with_face(text, face, window, cx);
     gpui::div()
         .size(size)
         .flex_shrink_0()

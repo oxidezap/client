@@ -190,10 +190,15 @@ fn update_chat_preview_for_reaction(
             .unwrap_or_else(|| "Someone".to_string())
     };
 
-    let preview = if snippet.is_empty() {
-        format!("{actor} reacted {emoji}")
+    let display_emoji = if emoji.starts_with("webp:") || emoji == "[sticker]" {
+        "🎭"
     } else {
-        format!("{actor} reacted {emoji} to: \"{snippet}\"")
+        emoji
+    };
+    let preview = if snippet.is_empty() {
+        format!("{actor} reacted {display_emoji}")
+    } else {
+        format!("{actor} reacted {display_emoji} to: \"{snippet}\"")
     };
 
     diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))

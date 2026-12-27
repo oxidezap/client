@@ -247,28 +247,96 @@ impl WhatsAppClient {
                                 () = crate::exec::sleep(Self::RELOAD_DEBOUNCE) => {}
                             }
                         } else if scope.everything() {
-                            if let Ok(favorites) = chat_store.favorites().await {
-                                let should_emit = match &last_favorites {
-                                    None => !favorites.is_empty(),
-                                    Some(prev) => prev != &favorites,
-                                };
-                                if should_emit {
-                                    last_favorites = Some(favorites.clone());
-                                    let _ =
-                                        ui_tx.send(UiEvent::FavoritesUpdated { jids: favorites });
+                            if let Some(own_pn) = client.pn().map(|j| j.to_non_ad_string())
+                                && let Ok(descriptors) = chat_store
+                                    .avatar_descriptors_for(std::slice::from_ref(&own_pn))
+                                    .await
+                                && let Some(descriptor) = descriptors.into_iter().next()
+                                && !descriptor.cache_key.is_empty()
+                            {
+                                let _ = ui_tx.send(UiEvent::AvatarReady {
+                                    jid: own_pn,
+                                    key: descriptor.cache_key,
+                                });
+                            }
+                            let mut fav_set: Vec<String> =
+                                chat_store.favorites().await.unwrap_or_default();
+                            let mut label_catalog: Vec<oxidezap_core::ChatLabel> = chat_store
+                                .all_labels()
+                                .await
+                                .map(|ls| ls.into_iter().map(Into::into).collect())
+                                .unwrap_or_default();
+                            let mut label_memberships: std::collections::HashMap<
+                                String,
+                                Vec<String>,
+                            > = std::collections::HashMap::new();
+                            if let Ok(guard) = client.labels().guard()
+                                && let Ok(view) = guard.view_all().await
+                            {
+                                let fav_label_id = view
+                                    .labels
+                                    .iter()
+                                    .find(|l| {
+                                        l.list_type_enum()
+                                            == Some(
+                                                whatsapp_rust::waproto::whatsapp::sync_action_value::label_edit_action::ListType::FAVORITES,
+                                            )
+                                    })
+                                    .map(|l| l.id.clone());
+                                for label in &view.labels {
+                                    if label.is_custom()
+                                        && !label_catalog.iter().any(|c| c.id == label.id)
+                                    {
+                                        label_catalog.push(oxidezap_core::ChatLabel {
+                                            id: label.id.clone(),
+                                            name: label.name.clone(),
+                                            color: label.color.unwrap_or(0) as u32,
+                                            predefined_id: label.predefined_id,
+                                        });
+                                    }
+                                }
+                                for membership in &view.memberships {
+                                    let canonical = names
+                                        .identity(&client, &membership.chat_jid)
+                                        .await
+                                        .canonical_jid
+                                        .clone();
+                                    if fav_label_id.as_deref() == Some(membership.label_id.as_str())
+                                    {
+                                        if !fav_set.contains(&canonical) {
+                                            fav_set.push(canonical.clone());
+                                        }
+                                    } else {
+                                        let entry = label_memberships.entry(canonical).or_default();
+                                        if !entry.contains(&membership.label_id) {
+                                            entry.push(membership.label_id.clone());
+                                        }
+                                    }
                                 }
                             }
-                            if let Ok(labels) = chat_store.all_labels().await {
-                                let labels: Vec<oxidezap_core::ChatLabel> =
-                                    labels.into_iter().map(Into::into).collect();
-                                let should_emit = match &last_labels {
-                                    None => !labels.is_empty(),
-                                    Some(prev) => prev != &labels,
-                                };
-                                if should_emit {
-                                    last_labels = Some(labels.clone());
-                                    let _ = ui_tx.send(UiEvent::LabelsUpdated { labels });
-                                }
+                            let should_emit_fav = match &last_favorites {
+                                None => !fav_set.is_empty(),
+                                Some(prev) => prev != &fav_set,
+                            };
+                            if should_emit_fav {
+                                last_favorites = Some(fav_set.clone());
+                                let _ = ui_tx.send(UiEvent::FavoritesUpdated { jids: fav_set });
+                            }
+                            let should_emit_labels = match &last_labels {
+                                None => !label_catalog.is_empty(),
+                                Some(prev) => prev != &label_catalog,
+                            };
+                            if should_emit_labels {
+                                last_labels = Some(label_catalog.clone());
+                                let _ = ui_tx.send(UiEvent::LabelsUpdated {
+                                    labels: label_catalog,
+                                });
+                            }
+                            for (chat_jid, label_ids) in label_memberships {
+                                let _ = ui_tx.send(UiEvent::ChatLabelsChanged {
+                                    chat_jid,
+                                    label_ids,
+                                });
                             }
                         }
                     }

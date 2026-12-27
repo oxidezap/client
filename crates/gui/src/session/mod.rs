@@ -344,6 +344,7 @@ enum Awaiting {
     Channel(oneshot::Sender<Result<Chat, Failure>>),
     Channels(oneshot::Sender<Result<Vec<Chat>, Failure>>),
     ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
+    ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
@@ -435,6 +436,7 @@ impl Awaiting {
             Self::Channel(tx) => tx.is_closed(),
             Self::Channels(tx) => tx.is_closed(),
             Self::ChannelMessages(tx) => tx.is_closed(),
+            Self::ChatInfo(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
@@ -490,6 +492,9 @@ impl Awaiting {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::ChannelMessages(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::ChatInfo(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Mutation(tx) => {
@@ -1345,6 +1350,52 @@ impl SessionHandle {
     pub fn mark_chat_unread(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(ClientRequest::MarkUnread { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Load detailed metadata for a chat or contact (name, phone, about, common groups).
+    pub fn load_chat_info(
+        &self,
+        chat_jid: String,
+    ) -> oneshot::Receiver<Result<oxidezap_core::ChatInfo, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadChatInfo { chat_jid },
+            Awaiting::ChatInfo(tx),
+        );
+        rx
+    }
+
+    /// Create a custom WhatsApp App State chat list.
+    pub fn create_chat_list(
+        &self,
+        name: String,
+        color: Option<i32>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CreateChatList { name, color },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    pub fn set_chat_list_member(
+        &self,
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SetChatListMember {
+                label_id,
+                chat_jid,
+                member,
+            },
+            Awaiting::Mutation(tx),
+        );
         rx
     }
 

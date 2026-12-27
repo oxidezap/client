@@ -453,6 +453,15 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("channel messages arrived for a cancelled request"),
             },
+            DaemonMessage::ChatInfo { id, info } => match take_pending(self.pending, id) {
+                Some(Awaiting::ChatInfo(tx)) => {
+                    let _ = tx.send(Ok(*info));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected chat info answer"))
+                }
+                None => debug!("chat info arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));

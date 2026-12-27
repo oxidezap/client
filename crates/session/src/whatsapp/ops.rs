@@ -777,6 +777,7 @@ impl WhatsAppClient {
             }
             let is_animated = raw_bytes.windows(4).any(|w| w == b"ANIM");
             let file_len = raw_bytes.len() as u64;
+            let webp_reaction = format!("webp:{}", oxidezap_core::base64::encode(&raw_bytes));
             let uploaded = live
                 .client
                 .upload(
@@ -824,9 +825,9 @@ impl WhatsAppClient {
                 .await
                 .map_err(|e| e.to_string())?;
             let now = oxidezap_core::time::now_utc();
-            if let Err(err) = live
-                .chat_store
-                .record_reaction(&chat, &parent_key, "[sticker]", now)
+            if let Err(err) =
+                live.chat_store
+                    .record_reaction(&chat, &parent_key, &webp_reaction, now)
             {
                 log::warn!("sent sticker reaction could not be persisted locally: {err}");
             }

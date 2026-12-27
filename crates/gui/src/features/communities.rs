@@ -47,7 +47,7 @@ pub fn render_communities_sidebar(
     if app.is_new_community_open() {
         return panel.child(animate_layer(
             "communities-new-panel",
-            TransitionKind::Detail {
+            TransitionKind::DrillDown {
                 from_trailing: true,
             },
             metrics,

@@ -202,6 +202,7 @@ impl From<ReplyDraft> for oxidezap_core::QuotedMessage {
             sender_name: draft.sender_name,
             preview: draft.preview,
             kind: draft.kind,
+            ..Default::default()
         }
     }
 }
@@ -742,6 +743,13 @@ pub struct WhatsAppApp {
     chat_cache_version: std::cell::Cell<u64>,
     mobile_panel: MobilePanel,
     chat_filter: ChatFilter,
+    labels: Vec<oxidezap_core::ChatLabel>,
+    sender_avatars: HashMap<String, String>,
+    contact_info: Option<ContactInfoState>,
+    group_info: Option<GroupInfoState>,
+    new_list_modal_open: bool,
+    new_list_input: Option<Entity<InputState>>,
+    new_list_busy: bool,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
     edit_draft: Option<editing::EditDraft>,
@@ -1147,29 +1155,32 @@ impl WhatsAppApp {
             .find(|c| self.is_own_number(&c.jid))
             .cloned();
         if let Some(chat) = &own_chat {
-            self.avatar_manager
-                .demand_chat(&crate::session::avatar::ChatDemand {
-                    jid: chat.jid.clone(),
-                    picture_id: chat.avatar_picture_id.clone(),
-                    cache_key: chat.avatar_cache_key.clone(),
-                });
+            if chat.avatar_cache_key.is_some() || matches!(self.app_state, AppState::Connected) {
+                self.avatar_manager
+                    .demand_chat(&crate::session::avatar::ChatDemand {
+                        jid: chat.jid.clone(),
+                        picture_id: chat.avatar_picture_id.clone(),
+                        cache_key: chat.avatar_cache_key.clone(),
+                    });
+                demanded = true;
+            }
             if self.self_avatar_key.is_none() && chat.avatar_cache_key.is_some() {
                 self.self_avatar_key = chat.avatar_cache_key.clone();
             }
-            demanded = true;
         }
-        let own_jid_str = own_chat.as_ref().map(|c| c.jid.as_str());
-        for raw in [self.account_jid.clone(), self.account_lid.clone()]
-            .into_iter()
-            .flatten()
+        // Only issue a network demand for the bare PN once connected so startup
+        // while Connecting doesn't trigger a 300s failure cooldown.
+        if matches!(self.app_state, AppState::Connected)
+            && let Some(raw) = self.account_jid.clone()
         {
             let bare = bare_jid(&raw);
+            let own_jid_str = own_chat.as_ref().map(|c| c.jid.as_str());
             if own_jid_str != Some(bare.as_str()) {
                 self.avatar_manager
                     .demand_chat(&crate::session::avatar::ChatDemand {
                         jid: bare,
                         picture_id: None,
-                        cache_key: None,
+                        cache_key: self.self_avatar_key.clone(),
                     });
                 demanded = true;
             }
@@ -1252,15 +1263,36 @@ impl WhatsAppApp {
                     FromDaemon::Avatar { jid, key } => entity.update(cx, |app, cx| {
                         app.last_avatar_window_fingerprint = None;
                         app.avatar_manager.on_avatar_ready(&jid, &key);
+                        let is_own = app.is_own_number(&jid);
                         let mut changed = false;
-                        if app.is_own_number(&jid)
-                            && app.self_avatar_key.as_deref() != Some(key.as_str())
+                        if key.is_empty() {
+                            changed |= app.sender_avatars.remove(&jid).is_some();
+                        } else if app.sender_avatars.get(&jid).map(String::as_str)
+                            != Some(key.as_str())
                         {
-                            info!(target: "gpui_diag", "self_avatar resolved: jid={jid} key={key}");
-                            app.self_avatar_key = Some(key.clone());
+                            app.sender_avatars.insert(jid.clone(), key.clone());
                             changed = true;
                         }
-                        if let Some(chat) = app.find_chat_mut(&jid) {
+                        if is_own && app.self_avatar_key.as_deref() != Some(key.as_str()) {
+                            app.self_avatar_key = (!key.is_empty()).then(|| key.clone());
+                            changed = true;
+                        }
+                        if is_own {
+                            let own_indices: Vec<usize> = app
+                                .chats
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| app.is_own_number(&c.jid))
+                                .map(|(i, _)| i)
+                                .collect();
+                            for &i in &own_indices {
+                                Arc::make_mut(&mut app.chats[i]).ready_avatar(key.clone());
+                                changed = true;
+                            }
+                            if !own_indices.is_empty() {
+                                app.invalidate_chat_cache();
+                            }
+                        } else if let Some(chat) = app.find_chat_mut(&jid) {
                             chat.ready_avatar(key.clone());
                             app.invalidate_chat_cache();
                             changed = true;
@@ -1455,6 +1487,13 @@ impl WhatsAppApp {
             chat_cache_version: std::cell::Cell::new(0),
             mobile_panel: MobilePanel::default(),
             chat_filter: ChatFilter::default(),
+            labels: Vec::new(),
+            sender_avatars: HashMap::new(),
+            contact_info: None,
+            group_info: None,
+            new_list_modal_open: false,
+            new_list_input: None,
+            new_list_busy: false,
             collapsed_communities: HashSet::new(),
             reply_to: None,
             edit_draft: None,
@@ -2732,7 +2771,269 @@ impl WhatsAppApp {
     }
 
     pub fn chat_filter(&self) -> ChatFilter {
-        self.chat_filter
+        self.chat_filter.clone()
+    }
+
+    pub fn labels(&self) -> &[oxidezap_core::ChatLabel] {
+        &self.labels
+    }
+
+    pub fn contact_info(&self) -> Option<&ContactInfoState> {
+        self.contact_info.as_ref()
+    }
+
+    pub fn group_info(&self) -> Option<&GroupInfoState> {
+        self.group_info.as_ref()
+    }
+
+    pub fn open_group_info(&mut self, jid: String, cx: &mut Context<Self>) {
+        let bare = bare_jid(&jid);
+        self.channel_info_open = false;
+        self.contact_info = None;
+        self.group_info = Some(GroupInfoState {
+            jid: bare.clone(),
+            desc_expanded: false,
+            members_modal_open: false,
+            members_search: None,
+            info: None,
+            loading: true,
+        });
+        cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.load_chat_info(bare.clone());
+            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    if let Some(state) = app.group_info.as_mut()
+                        && state.jid == bare
+                    {
+                        state.loading = false;
+                        if let Ok(Ok(info)) = res {
+                            state.info = Some(info);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn close_group_info(&mut self, cx: &mut Context<Self>) {
+        if self.group_info.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_group_info_desc(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.group_info.as_mut() {
+            state.desc_expanded = !state.desc_expanded;
+            cx.notify();
+        }
+    }
+
+    pub fn open_group_members_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.group_info.as_mut() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search members…"));
+            state.members_search = Some(input);
+            state.members_modal_open = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_group_members_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.group_info.as_mut() {
+            state.members_modal_open = false;
+            state.members_search = None;
+            cx.notify();
+        }
+    }
+
+    pub fn open_contact_info(&mut self, jid: String, name: String, cx: &mut Context<Self>) {
+        let bare = bare_jid(&jid);
+        let phone = format_jid_phone(&bare);
+        self.channel_info_open = false;
+        self.group_info = None;
+        self.contact_info = Some(ContactInfoState {
+            jid: bare.clone(),
+            name,
+            phone,
+            info: None,
+            loading: true,
+        });
+        self.demand_sender_avatar(&bare);
+        cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.load_chat_info(bare.clone());
+            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    if let Some(state) = app.contact_info.as_mut()
+                        && state.jid == bare
+                    {
+                        state.loading = false;
+                        if let Ok(Ok(info)) = res {
+                            if state.phone.is_none() {
+                                state.phone = info
+                                    .phone
+                                    .as_deref()
+                                    .and_then(format_jid_phone)
+                                    .or_else(|| info.phone.clone());
+                            }
+                            state.info = Some(info);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn close_contact_info(&mut self, cx: &mut Context<Self>) {
+        if self.contact_info.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn copy_phone_number(&mut self, phone: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(phone.to_string()));
+        self.notify_user("Phone number copied", notices::Tone::Info, cx);
+        cx.notify();
+    }
+
+    pub fn open_chat_with_contact(
+        &mut self,
+        jid: String,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bare = bare_jid(&jid);
+        self.contact_info = None;
+        if self.find_chat(&bare).is_none() {
+            let mut chat = Chat::new(bare.clone());
+            chat.name = name;
+            self.chats.push(Arc::new(chat));
+            self.chats.sort_by(|a, b| chats::chat_list_order(a, b));
+            self.invalidate_chat_cache();
+        }
+        self.set_destination(Destination::Chats, window, cx);
+        self.select_chat(bare, ChatOpen::ToCompose, window, cx);
+    }
+
+    pub fn sender_avatar_key_for(&self, jid: &str) -> Option<&str> {
+        let bare = bare_jid(jid);
+        if self.is_own_number(&bare) {
+            return self.self_avatar_key.as_deref();
+        }
+        if let Some(chat) = self.chat_named(&bare)
+            && let Some(key) = chat.avatar_cache_key.as_deref()
+        {
+            return Some(key);
+        }
+        self.sender_avatars.get(&bare).map(String::as_str)
+    }
+
+    pub fn demand_sender_avatar(&mut self, jid: &str) {
+        if !matches!(self.app_state, AppState::Connected) {
+            return;
+        }
+        let bare = bare_jid(jid);
+        if bare.is_empty() || bare == "Me" {
+            return;
+        }
+        let cache_key = self.sender_avatar_key_for(&bare).map(str::to_owned);
+        let picture_id = self
+            .chat_named(&bare)
+            .and_then(|c| c.avatar_picture_id.clone());
+        self.avatar_manager
+            .demand_chat(&crate::session::avatar::ChatDemand {
+                jid: bare,
+                picture_id,
+                cache_key,
+            });
+        if let Some(session) = &self.client {
+            self.avatar_manager.flush_demands(session);
+        }
+    }
+
+    pub fn is_new_list_modal_open(&self) -> bool {
+        self.new_list_modal_open
+    }
+
+    pub fn new_list_input(&self) -> Option<&Entity<InputState>> {
+        self.new_list_input.as_ref()
+    }
+
+    pub fn is_new_list_busy(&self) -> bool {
+        self.new_list_busy
+    }
+
+    pub fn open_new_list_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("List name (e.g. Work, Family)"));
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.new_list_input = Some(input);
+        self.new_list_busy = false;
+        self.new_list_modal_open = true;
+        cx.notify();
+    }
+
+    pub fn close_new_list_modal(&mut self, cx: &mut Context<Self>) {
+        self.new_list_modal_open = false;
+        self.new_list_busy = false;
+        self.new_list_input = None;
+        cx.notify();
+    }
+
+    pub fn submit_new_list(&mut self, cx: &mut Context<Self>) {
+        if self.new_list_busy {
+            return;
+        }
+        let name = self
+            .new_list_input
+            .as_ref()
+            .map(|input| input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let Some(client) = &self.client else {
+            return;
+        };
+        self.new_list_busy = true;
+        cx.notify();
+        let reply = client.create_chat_list(name.clone(), None);
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                app.new_list_busy = false;
+                match res {
+                    Ok(Ok(())) => {
+                        app.new_list_modal_open = false;
+                        app.new_list_input = None;
+                        app.notify_user(
+                            format!("List \"{name}\" created"),
+                            notices::Tone::Info,
+                            cx,
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not create list", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_chat_filter(&mut self, filter: ChatFilter, cx: &mut Context<Self>) {
@@ -4786,11 +5087,128 @@ pub enum MediaSortBy {
 }
 
 #[derive(Clone)]
+pub struct ContactInfoState {
+    pub jid: String,
+    pub name: String,
+    pub phone: Option<String>,
+    pub info: Option<oxidezap_core::ChatInfo>,
+    pub loading: bool,
+}
+
+#[derive(Clone)]
+pub struct GroupInfoState {
+    pub jid: String,
+    pub desc_expanded: bool,
+    pub members_modal_open: bool,
+    pub members_search: Option<Entity<InputState>>,
+    pub info: Option<oxidezap_core::ChatInfo>,
+    pub loading: bool,
+}
+
+#[derive(Clone)]
 pub struct StickerPackInfoModal {
     pub chat_jid: String,
     pub message_id: String,
     pub pack: oxidezap_core::StickerPackContent,
     pub cover: Option<RetainedImage>,
+}
+
+/// Format a WhatsApp PN JID (`"557197108211@s.whatsapp.net"`) or raw digits into
+/// a readable international phone string (`"+55 71 9710 8211"`). Returns `None`
+/// for groups, channels, LIDs, or non-numeric addresses.
+pub fn format_jid_phone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let user = if let Some((u, domain)) = trimmed.split_once('@') {
+        if domain != "s.whatsapp.net" && domain != "c.us" {
+            return None;
+        }
+        u.split(':').next().unwrap_or(u)
+    } else {
+        trimmed.strip_prefix('+').unwrap_or(trimmed)
+    };
+    let digits: String = user.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() < 7 || digits.len() > 15 {
+        return None;
+    }
+    let cc_len = if digits.starts_with('1') || digits.starts_with('7') {
+        1
+    } else if matches!(
+        &digits[..2],
+        "20" | "27"
+            | "30"
+            | "31"
+            | "32"
+            | "33"
+            | "34"
+            | "36"
+            | "39"
+            | "40"
+            | "41"
+            | "43"
+            | "44"
+            | "45"
+            | "46"
+            | "47"
+            | "48"
+            | "49"
+            | "51"
+            | "52"
+            | "53"
+            | "54"
+            | "55"
+            | "56"
+            | "57"
+            | "58"
+            | "60"
+            | "61"
+            | "62"
+            | "63"
+            | "64"
+            | "65"
+            | "66"
+            | "81"
+            | "82"
+            | "84"
+            | "86"
+            | "90"
+            | "91"
+            | "92"
+            | "93"
+            | "94"
+            | "95"
+            | "98"
+    ) {
+        2
+    } else {
+        3
+    };
+    let (cc, rest) = digits.split_at(cc_len.min(digits.len()));
+    let mut groups: Vec<&str> = Vec::new();
+    match rest.len() {
+        10 => {
+            groups.push(&rest[..3]);
+            groups.push(&rest[3..6]);
+            groups.push(&rest[6..]);
+        }
+        9 => {
+            groups.push(&rest[..2]);
+            groups.push(&rest[2..5]);
+            groups.push(&rest[5..]);
+        }
+        8 => {
+            groups.push(&rest[..4]);
+            groups.push(&rest[4..]);
+        }
+        _ => {
+            let mut i = 0;
+            while i < rest.len() {
+                let end = (i + 3).min(rest.len());
+                groups.push(&rest[i..end]);
+                i = end;
+            }
+        }
+    }
+    Some(format!("+{cc} {}", groups.join(" ")))
 }
 
 fn bare_jid(raw: &str) -> String {

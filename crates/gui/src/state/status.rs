@@ -278,6 +278,8 @@ impl WhatsAppApp {
         } else {
             None
         };
+        self.chats
+            .sort_by(|a, b| super::chats::chat_list_order(a, b));
         self.invalidate_chat_cache();
         cx.notify();
 
@@ -286,13 +288,12 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| match res {
-                    Ok(Ok(())) => {
-                        log::info!(target: "gpui_diag", "pin_chat ok: jid={jid} pin={new_pinned}");
-                    }
+                    Ok(Ok(())) => {}
                     Ok(Err(err)) => {
-                        log::warn!(target: "gpui_diag", "pin_chat failed: jid={jid} err={err}");
                         if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
                             std::sync::Arc::make_mut(chat).pinned_at = previous;
+                            app.chats
+                                .sort_by(|a, b| super::chats::chat_list_order(a, b));
                             app.invalidate_chat_cache();
                         }
                         app.notify_user(
@@ -302,8 +303,83 @@ impl WhatsAppApp {
                         );
                         cx.notify();
                     }
-                    Err(_) => {
-                        log::warn!(target: "gpui_diag", "pin_chat cancelled: jid={jid}");
+                    Err(_) => {}
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn toggle_chat_favorite(&mut self, jid: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let previous = chat.is_favorite;
+        let new_fav = !previous;
+        chat.is_favorite = new_fav;
+        self.invalidate_chat_cache();
+        cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.set_chat_list_member("favorites".to_string(), jid.clone(), new_fav);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    if let Ok(Err(err)) = res {
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).is_favorite = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong("Could not update Favourites", &err),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn toggle_chat_label(&mut self, jid: String, label_id: String, cx: &mut Context<Self>) {
+        let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = std::sync::Arc::make_mut(chat);
+        let was_member = chat.label_ids.iter().any(|l| l == &label_id);
+        let now_member = !was_member;
+        if now_member {
+            chat.label_ids.push(label_id.clone());
+        } else {
+            chat.label_ids.retain(|l| l != &label_id);
+        }
+        self.invalidate_chat_cache();
+        cx.notify();
+
+        if let Some(client) = &self.client {
+            let reply = client.set_chat_list_member(label_id.clone(), jid.clone(), now_member);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    if let Ok(Err(err)) = res {
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            let chat = std::sync::Arc::make_mut(chat);
+                            if was_member && !chat.label_ids.iter().any(|l| l == &label_id) {
+                                chat.label_ids.push(label_id.clone());
+                            } else if !was_member {
+                                chat.label_ids.retain(|l| l != &label_id);
+                            }
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            super::notices::what_went_wrong("Could not update list", &err),
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
                     }
                 });
             })
@@ -780,6 +856,7 @@ impl WhatsAppApp {
                     .media
                     .as_ref()
                     .and_then(|media| QuotedKind::of(&media.media_type)),
+                ..Default::default()
             },
             input: input.clone(),
         });

@@ -7,7 +7,6 @@
 use gpui::{
     Anchor, AnyView, App, AppContext as _, Context, Div, ElementId, Hsla, IntoElement,
     ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, anchored, div, point,
-    px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Icon;
@@ -169,12 +168,13 @@ impl Render for SmartTooltip {
 /// Construct a [`SmartTooltip`] positioned at the cursor with surrounding-aware
 /// edge flipping so it avoids hiding or bumping into adjacent elements.
 pub fn smart_tooltip(text: impl Into<SharedString>, window: &Window, cx: &mut App) -> AnyView {
+    let metrics = cx.product().metrics;
     let mouse = window.mouse_position();
     let viewport = window.viewport_size();
-    let offset_x = px(14.0);
-    let offset_y = px(14.0);
-    let near_right = mouse.x > viewport.width - px(180.0);
-    let near_bottom = mouse.y > viewport.height - px(72.0);
+    let offset_x = metrics.tooltip_offset();
+    let offset_y = metrics.tooltip_offset();
+    let near_right = mouse.x > viewport.width - metrics.tooltip_flip_x();
+    let near_bottom = mouse.y > viewport.height - metrics.tooltip_flip_y();
 
     let (corner, pos) = match (near_right, near_bottom) {
         (false, false) => (

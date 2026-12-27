@@ -143,7 +143,7 @@ impl gpui::Render for EmojiPicker {
                     .bg(cx.product().input())
                     .border_1()
                     .border_color(if search_focused {
-                        cx.theme().ring
+                        cx.theme().primary
                     } else {
                         parts::border_subtle(cx)
                     })

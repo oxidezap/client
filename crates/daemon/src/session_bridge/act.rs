@@ -1188,6 +1188,39 @@ impl Bridge {
                 });
                 None
             }
+            Action::CreateChatList { name, color } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.create_chat_list(name, color);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(_)) => CommandOutcome::Accepted,
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::SetChatListMember {
+                label_id,
+                chat_jid,
+                member,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                run_command_ack(
+                    reply,
+                    permit,
+                    client.set_chat_list_member(label_id, chat_jid, member),
+                );
+                None
+            }
             action => Some((action, reply)),
         }
     }
@@ -1355,6 +1388,10 @@ impl Bridge {
                             let chats: Vec<ChatDto> = page
                                 .items
                                 .into_iter()
+                                .filter(|chat| {
+                                    !chat.jid.ends_with("@newsletter")
+                                        && chat.jid != oxidezap_core::STATUS_BROADCAST_JID
+                                })
                                 .filter(|chat| match &query {
                                     None => true,
                                     Some(q) => {
@@ -3010,7 +3047,9 @@ impl Bridge {
             | Action::LoadStarredMessages { .. }
             | Action::LoadSharedMedia { .. }
             | Action::LoadChatInfo { .. }
-            | Action::LeaveGroup { .. } => {
+            | Action::LeaveGroup { .. }
+            | Action::CreateChatList { .. }
+            | Action::SetChatListMember { .. } => {
                 unreachable!("addressed actions are handled in begin_slow")
             }
             Action::SendText(oxidezap_ipc::SendText {

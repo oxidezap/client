@@ -358,6 +358,7 @@ impl Commands for Bridge {
                 sender_name: String::new(),
                 preview: String::new(),
                 kind: None,
+                ..Default::default()
             }),
         }))
     }

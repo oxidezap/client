@@ -1,13 +1,19 @@
 //! Custom client-side window frame and title bar for Windows & Linux
 //! (modeled directly after Thrum's `window_chrome.rs`), using theme tokens.
+//!
+//! Window-frame geometry (title-bar height, corner radius, shadow inset,
+//! caption button hitboxes, resize edge strips, and vector caption glyph
+//! paths) intentionally uses named OS-pixel constants so hit-testing and
+//! desktop window chrome match native OS metrics rather than text zoom.
 
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, CursorStyle, Decorations, Hsla, MouseButton, PathBuilder,
-    Pixels, Point, ResizeEdge, SharedString, Window, WindowControlArea, canvas, div, hsla, point,
-    prelude::*, px, rgb,
+    Pixels, Point, ResizeEdge, SharedString, Window, WindowControlArea, canvas, div, point,
+    prelude::*, px,
 };
 use gpui_component::ActiveTheme as _;
 
+use crate::theme::ActiveProductTheme as _;
 use crate::ui::{SurfaceRole, parts};
 
 pub const TITLE_BAR_HEIGHT: f32 = 32.0;
@@ -156,8 +162,8 @@ pub fn window_frame(window: &mut Window, cx: &App, content: impl IntoElement) ->
     let pad_b = if tiling.bottom { px(0.0) } else { inset };
     let pad_l = if tiling.left { px(0.0) } else { inset };
 
-    let key_shadow = hsla(0.0, 0.0, 0.0, if is_dark { 0.30 } else { 0.12 });
-    let ambient_shadow = hsla(0.0, 0.0, 0.0, if is_dark { 0.14 } else { 0.05 });
+    let key_shadow = parts::scrim(cx).opacity(if is_dark { 0.30 } else { 0.12 });
+    let ambient_shadow = parts::scrim(cx).opacity(if is_dark { 0.14 } else { 0.05 });
 
     div()
         .relative()
@@ -237,6 +243,7 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
     let is_macos = cfg!(target_os = "macos");
     let is_maximized = window.is_maximized();
     let radii = window_frame_radii(window);
+    let metrics = cx.product().metrics;
     let left_inset = if is_macos { px(76.0) } else { px(6.0) };
 
     let bars = network.signal_bars();
@@ -269,11 +276,11 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
                     div()
                         .id("window-app-title")
                         .h(px(22.0))
-                        .px(px(8.0))
+                        .px(metrics.space_md())
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.5))
+                        .gap(metrics.space_sm())
+                        .text_size(metrics.text_meta())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
                         .child(
@@ -286,12 +293,12 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
                 .child(
                     div()
                         .id("window-network-pill")
-                        .ml(px(4.0))
+                        .ml(metrics.space_xs())
                         .h(px(22.0))
-                        .px(px(6.0))
+                        .px(metrics.space_sm())
                         .flex()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(metrics.space_xs())
                         .child(
                             div()
                                 .flex()
@@ -307,7 +314,7 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(metrics.text_micro())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(label_color)
                                 .child(network.label()),
@@ -381,17 +388,17 @@ fn caption_button(
     let is_close = icon == CaptionIcon::Close;
     let idle_fg = parts::subtle(cx);
     let hover_bg = if is_close {
-        Hsla::from(rgb(0xE81123))
+        cx.theme().danger
     } else {
         cx.theme().list_hover
     };
     let active_bg = if is_close {
-        Hsla::from(rgb(0xC42B1C))
+        cx.theme().danger_active
     } else {
         cx.theme().list_active
     };
     let hover_fg = if is_close {
-        Hsla::from(rgb(0xFFFFFF))
+        cx.theme().danger_foreground
     } else {
         cx.theme().foreground
     };

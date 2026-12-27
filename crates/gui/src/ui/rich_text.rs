@@ -241,6 +241,7 @@ pub fn render_message_segment_with_tone(
             StyledText::new(parsed.text.clone()),
             Vec::new(),
             Arc::default(),
+            Arc::default(),
             selection_key,
             document_order,
         )
@@ -268,6 +269,7 @@ pub fn render_message_segment_with_tone(
             .with_highlights(highlights)
             .with_font_family_overrides(code),
         Vec::new(),
+        Arc::default(),
         Arc::default(),
         selection_key,
         document_order,
@@ -346,18 +348,30 @@ fn render_with_links(
             .emoji
             .get(emoji_ix)
             .is_some_and(|range| range.start <= start && start < range.end);
+        let has_emoji_artwork = crate::platform::fonts::emoji_bytes().is_some();
         if emphasis.is_plain() && !linked && !is_emoji {
             continue;
         }
-        if linked {
-            highlights.push((start..end, link_style(emphasis, metrics, ink)));
-        } else {
-            highlights.push((start..end, style_for(emphasis, metrics)));
-        }
-        if is_emoji {
+        if is_emoji && has_emoji_artwork {
+            let mut style = if linked {
+                link_style(emphasis, metrics, ink)
+            } else {
+                style_for(emphasis, metrics)
+            };
+            style.color = Some(gpui::transparent_black());
+            highlights.push((start..end, style));
             code.push((start..end, crate::emoji::FAMILY.into()));
-        } else if emphasis.code {
-            code.push((start..end, mono.clone()));
+        } else {
+            if linked {
+                highlights.push((start..end, link_style(emphasis, metrics, ink)));
+            } else {
+                highlights.push((start..end, style_for(emphasis, metrics)));
+            }
+            if is_emoji {
+                code.push((start..end, crate::emoji::FAMILY.into()));
+            } else if emphasis.code {
+                code.push((start..end, mono.clone()));
+            }
         }
     }
     let styled = StyledText::new(text.clone())
@@ -371,6 +385,7 @@ fn render_with_links(
         styled,
         ranges,
         targets,
+        parsed.emoji.clone(),
         selection_key,
         document_order,
     )

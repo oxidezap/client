@@ -118,8 +118,9 @@ impl ParentElement for SplitShell {
 }
 
 impl RenderOnce for SplitShell {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let metrics = *self.layout.metrics();
+        let bg = cx.theme().background;
         let mut split = AdaptiveSplit::new(self.layout).sidebar_border(self.sidebar_border);
 
         if let Some(rail) = self.rail {
@@ -129,8 +130,19 @@ impl RenderOnce for SplitShell {
             split = split.sidebar(sidebar);
         }
         if let Some(stage) = self.stage {
+            // Anchor a solid ground behind the stage so content glides into
+            // place without ever flashing an empty canvas during transitions.
             let stage_el = match self.stage_transition {
-                Some((id, kind)) => animate_layer(id, kind, metrics, stage),
+                Some((id, kind)) => div()
+                    .flex_1()
+                    .min_w(Pixels::ZERO)
+                    .min_h(Pixels::ZERO)
+                    .h_full()
+                    .bg(bg)
+                    .overflow_hidden()
+                    .flex()
+                    .child(animate_layer(id, kind, metrics, stage))
+                    .into_any_element(),
                 None => stage,
             };
             split = split.stage(stage_el);
@@ -138,7 +150,13 @@ impl RenderOnce for SplitShell {
         split = split.children(self.extra_children);
 
         match self.transition {
-            Some((id, kind)) => animate_layer(id, kind, metrics, split),
+            Some((id, kind)) => div()
+                .size_full()
+                .bg(bg)
+                .overflow_hidden()
+                .flex()
+                .child(animate_layer(id, kind, metrics, split))
+                .into_any_element(),
             None => split.into_any_element(),
         }
     }
@@ -701,7 +719,11 @@ impl RenderOnce for NavRailLayer {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(metrics.space_sm())
+            .gap(if is_mobile {
+                metrics.space_md()
+            } else {
+                metrics.space_lg()
+            })
             .bg(SurfaceRole::Rail.bg(cx))
             .text_color(SurfaceRole::Rail.fg(cx))
             .border_color(parts::border_subtle(cx));
@@ -750,7 +772,7 @@ impl RenderOnce for NavRailLayer {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(metrics.space_sm())
+                        .gap(metrics.space_md())
                         .children(self.footer_children),
                 )
             })
@@ -768,7 +790,7 @@ fn render_nav_item(
     let id = item.id;
     let is_current = item.selected;
     let badge = item.badge;
-    let glyph_size = (metrics.icon() * 1.28).min(target * 0.66);
+    let glyph_size = (metrics.icon() * 1.18).min(target * 0.58);
     let label = item.label;
     let on_click = item.on_click;
 
@@ -814,8 +836,8 @@ fn render_nav_item(
                     .debug_selector(move || selector.to_string())
                     .absolute()
                     .whitespace_nowrap()
-                    .top(metrics.space_xs())
-                    .right(metrics.space_xs())
+                    .top(-metrics.space_xxs())
+                    .right(-metrics.space_xxs())
                     .min_w(metrics.space_lg() * 1.35)
                     .h(metrics.space_lg() * 1.35)
                     .px(metrics.space_xs())
@@ -823,6 +845,8 @@ fn render_nav_item(
                     .items_center()
                     .justify_center()
                     .rounded_full()
+                    .border_2()
+                    .border_color(SurfaceRole::Rail.bg(cx))
                     .bg(product.unread_badge())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_size(metrics.text_micro())

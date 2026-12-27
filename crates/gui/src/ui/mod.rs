@@ -24,9 +24,10 @@ pub use datetime_picker::{DateTimeState, DateTimeUpdate, month_grid_days, render
 #[allow(unused_imports)]
 pub use elements::{
     ActionButton, AvatarNode, AvatarPresence, BadgePill, BannerStrip, ButtonTone, Card,
-    DrawerLayer, EmptyState, FilterBar, KeycapHint, ListRow, MediaFrame, NoticeToast, NoticeTone,
-    PageHeader, Panel, Presence, RichTextNode, STATUS_RING_FULL_AT, ScrollPane, Section,
-    ShortcutHint, SkeletonShimmer, StatusTicks, ToggleRow, avatar_inner_size, filter_chip,
+    DrawerLayer, EmptyState, FilterBar, IconButton, KeycapHint, ListRow, MediaFrame, ModalDialog,
+    NoticeToast, NoticeTone, PageHeader, Panel, Presence, RichTextNode, STATUS_RING_FULL_AT,
+    ScrollPane, SearchField, Section, SelectionCheckbox, ShortcutHint, SkeletonShimmer,
+    StatusTicks, ToggleRow, UnderlineTabBar, VerifiedBadge, avatar_inner_size, filter_chip,
 };
 pub use icons::ProductIcon;
 #[allow(unused_imports)]
@@ -39,8 +40,8 @@ pub use modifiers::{LayeredElementExt, RadiusRole, SpacingScale, SurfaceRole};
 #[allow(unused_imports)]
 pub use motion::{
     DETAIL_MS, MEDIA_FADE_MS, MediaRevealTracker, OVERLAY_MS, PAGE_MS, POPOVER_MS, TOGGLE_MS,
-    TransitionFrame, TransitionKind, TransitionTracker, animate_layer, ease_snap, media_reveal,
-    media_reveal_settled, toggle_switch,
+    TransitionFrame, TransitionKind, TransitionTracker, animate_layer, ease_smooth, ease_snap,
+    media_reveal, media_reveal_settled, toggle_switch,
 };
 #[allow(unused_imports)]
 pub use responsive::{

@@ -23,16 +23,20 @@ use crate::retained_image::RetainedImage;
 use crate::state::{
     BubbleIds, CopyMessage, DeleteSentMessage, EditMessage, ForwardMessage, OpenMessageLink,
     ReactToMessage, ReplyToMessage, RetryMessage, SelectMessage, WhatsAppApp, can_delete_sent,
-    can_edit_text,
+    can_edit_text, format_jid_phone,
 };
 use crate::theme::{ActiveProductTheme as _, Metrics};
-use crate::ui::{ActionButton, BubbleText, ResponsiveLayout, RichTextNode, StatusTicks, parts};
+use crate::ui::{
+    ActionButton, AvatarNode, BubbleText, IconButton, ProductIcon, ResponsiveLayout, RichTextNode,
+    SelectionCheckbox, StatusTicks, parts,
+};
 use crate::utils::format_time_local;
 use crate::video::VideoPlayerState;
 
 pub use media::decode_sticker;
 #[allow(unused_imports)]
 pub(crate) use media::sticker_payload_is_valid;
+pub use quote::QuotedMediaPreview;
 pub use system::{render_encryption_notice, render_notice};
 
 use media::{MediaProps, render_media_content, resolve_media_dimensions};
@@ -52,6 +56,8 @@ pub struct BubbleProps {
     pub is_group: bool,
     pub is_own_number: bool,
     pub quoted_sender_is_self: bool,
+    pub quoted_media: Option<QuotedMediaPreview>,
+    pub sender_avatar_key: Option<String>,
     pub starts_run: bool,
     pub video_player_state: Option<VideoPlayerState>,
     pub video_frame: Option<Arc<RenderImage>>,
@@ -113,7 +119,45 @@ pub fn render_message_bubble(
 
     let sender_name: Option<SharedString> = (props.is_group && !is_from_me && props.starts_run)
         .then(|| SharedString::from(message.author_label().into_owned()));
+    let sender_phone: Option<String> = (props.is_group && !is_from_me && props.starts_run)
+        .then(|| format_jid_phone(&message.sender))
+        .flatten();
     let sender_hue = cx.product().speaker(&message.sender);
+    let show_group_avatar_gutter =
+        props.is_group && !is_from_me && !props.chat_jid.ends_with("@newsletter");
+    let group_avatar_gutter = show_group_avatar_gutter.then(|| {
+        let av_size = metrics.avatar_inline();
+        if props.starts_run {
+            let av_source = props
+                .sender_avatar_key
+                .as_deref()
+                .and_then(crate::session::get_avatar_image);
+            let av_label = message.author_label().into_owned();
+            let av_jid = message.sender.clone();
+            let av_entity = entity.clone();
+            let av_name = av_label.clone();
+            div()
+                .id(SharedString::from(format!("bubble-av-{message_id}")))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .rounded_full()
+                .hover(|s| s.opacity(0.88))
+                .on_click(move |_, _window, cx| {
+                    cx.stop_propagation();
+                    av_entity.update(cx, |app, cx| {
+                        app.open_contact_info(av_jid.clone(), av_name.clone(), cx);
+                    });
+                })
+                .child(
+                    AvatarNode::new(message.sender.clone(), &av_label, av_size)
+                        .image(av_source)
+                        .on(cx.theme().background),
+                )
+                .into_any_element()
+        } else {
+            div().w(av_size).flex_shrink_0().into_any_element()
+        }
+    });
 
     let product = cx.product();
     let (bubble_bg, bubble_fg) = if is_from_me {
@@ -187,6 +231,70 @@ pub fn render_message_bubble(
         }
     };
 
+    let show_quick_actions =
+        !is_channel && props.selecting.is_none() && !message.revoked && !failed;
+    let quick_actions = show_quick_actions.then(|| {
+        let react_entity = entity.clone();
+        let react_id = message_id.clone();
+        let reply_entity = entity.clone();
+        let reply_id = message_id.clone();
+        let btn_size = metrics.icon_button() * 0.8;
+        let icon_color = parts::subtle(cx);
+        div()
+            .invisible()
+            .group_hover(ids.group.clone(), |s| s.visible())
+            .flex_shrink_0()
+            .self_center()
+            .flex()
+            .items_center()
+            .gap(metrics.space_xxs())
+            .px(metrics.space_xxs())
+            .rounded_full()
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(parts::border_subtle(cx))
+            .shadow_sm()
+            .child(
+                IconButton::new(
+                    SharedString::from(format!("quick-react-{message_id}")),
+                    gpui_component::Icon::new(ProductIcon::Smile)
+                        .size(metrics.icon_small())
+                        .text_color(icon_color),
+                    metrics,
+                )
+                .size(btn_size)
+                .tooltip(crate::tr!(React))
+                .stop_propagation(true)
+                .on_click(move |_, _window, cx| {
+                    react_entity.update(cx, |app, cx| {
+                        app.toggle_reaction_picker(&react_id, cx);
+                    });
+                }),
+            )
+            .child(
+                IconButton::new(
+                    SharedString::from(format!("quick-reply-{message_id}")),
+                    gpui_component::Icon::new(ProductIcon::Reply)
+                        .size(metrics.icon_small())
+                        .text_color(icon_color),
+                    metrics,
+                )
+                .size(btn_size)
+                .tooltip(crate::tr!(Reply))
+                .stop_propagation(true)
+                .on_click(move |_, window, cx| {
+                    reply_entity.update(cx, |app, cx| {
+                        app.begin_reply(&reply_id, window, cx);
+                    });
+                }),
+            )
+    });
+    let (leading_actions, trailing_actions) = if is_from_me {
+        (quick_actions, None)
+    } else {
+        (None, quick_actions)
+    };
+
     div()
         .id(ids.row.clone())
         .w_full()
@@ -207,29 +315,30 @@ pub fn render_message_bubble(
         } else {
             metrics.bubble_gap_grouped()
         })
-        .items_end()
-        .gap(metrics.space_md())
+        .when(show_group_avatar_gutter, |el| el.items_start())
+        .when(!show_group_avatar_gutter, |el| el.items_end())
+        .gap(metrics.space_sm())
         .when_some(props.selecting, |el, ticked| {
             let toggle = entity.clone();
             let toggle_id = message_id.clone();
             let toggle_box = toggle.clone();
             let toggle_box_id = toggle_id.clone();
-            use gpui_component::switch::Switch;
             el.cursor_pointer()
                 .on_click(move |_, _, cx| {
                     toggle.update(cx, |app, cx| app.toggle_selected(&toggle_id, cx));
                 })
                 .child(
-                    Switch::new(ids.select.clone())
-                        .accessibility_label(crate::tr!(SelectMessages))
-                        .checked(ticked)
-                        .on_click(move |_: &bool, _, cx| {
+                    SelectionCheckbox::new(ids.select.clone(), ticked, metrics).on_click(
+                        move |_, _, cx| {
                             cx.stop_propagation();
                             toggle_box
                                 .update(cx, |app, cx| app.toggle_selected(&toggle_box_id, cx));
-                        }),
+                        },
+                    ),
                 )
         })
+        .children(group_avatar_gutter)
+        .children(leading_actions)
         .child(
             v_flex()
                 .min_w(Pixels::ZERO)
@@ -260,17 +369,88 @@ pub fn render_message_bubble(
                         .when(failed, |el| el.border_1().border_color(cx.theme().danger))
                         .child(
                             v_flex()
-                                .gap(metrics.space_md())
+                                .gap(metrics.space_sm())
                                 .children(sender_name.map(|name| {
+                                    let raw_name = name.to_string();
+                                    let display_name = if sender_phone.is_some()
+                                        && !raw_name.starts_with('+')
+                                        && !raw_name.starts_with('~')
+                                    {
+                                        format!("~ {raw_name}")
+                                    } else {
+                                        raw_name.clone()
+                                    };
+                                    let name_entity = entity.clone();
+                                    let name_jid = message.sender.clone();
+                                    let name_for_info = raw_name;
+                                    let phone_entity = entity.clone();
                                     div()
-                                        .text_size(metrics.text_small())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(sender_hue)
-                                        .child(name)
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(metrics.space_md())
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "bubble-sender-{message_id}"
+                                                )))
+                                                .min_w(Pixels::ZERO)
+                                                .overflow_hidden()
+                                                .cursor_pointer()
+                                                .text_size(metrics.text_small())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(sender_hue)
+                                                .hover(|s| s.underline())
+                                                .on_click(move |_, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    name_entity.update(cx, |app, cx| {
+                                                        app.open_contact_info(
+                                                            name_jid.clone(),
+                                                            name_for_info.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(crate::emoji::render_inline_text(
+                                                    display_name,
+                                                    metrics.text_small() * 1.32,
+                                                )),
+                                        )
+                                        .when_some(sender_phone.clone(), |el, num| {
+                                            let copy_num = num.clone();
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "bubble-phone-{message_id}"
+                                                    )))
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .cursor_pointer()
+                                                    .text_size(metrics.text_micro())
+                                                    .text_color(parts::subtle(cx))
+                                                    .hover(|s| s.underline())
+                                                    .tooltip(|window, cx| {
+                                                        parts::smart_tooltip(
+                                                            "Click to copy number",
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_click(move |_, _window, cx| {
+                                                        cx.stop_propagation();
+                                                        phone_entity.update(cx, |app, cx| {
+                                                            app.copy_phone_number(&copy_num, cx);
+                                                        });
+                                                    })
+                                                    .child(num),
+                                            )
+                                        })
                                 }))
                                 .children(message.quoted.as_ref().map(|quoted| {
                                     render_quote(
                                         quoted,
+                                        props.quoted_media.clone(),
                                         props.quoted_sender_is_self,
                                         is_from_me,
                                         entity.clone(),
@@ -379,29 +559,56 @@ pub fn render_message_bubble(
                                     let show_body = message.poll.is_none()
                                         && !has_sticker_pack
                                         && !content.is_empty();
+                                    let big_emojis = (show_body
+                                        && message.media.is_none()
+                                        && !has_album
+                                        && content.link_targets().is_empty())
+                                    .then(|| crate::emoji::emoji_only_clusters(content.text()))
+                                    .flatten();
                                     let use_inline_meta = show_body
+                                        && big_emojis.is_none()
                                         && !is_channel
                                         && !message.content.contains('\n')
-                                        && message.content.chars().count() <= 32;
+                                        && message.content.chars().count() <= 44;
                                     let body_el = show_body.then(|| {
-                                        div()
-                                            .when(use_inline_meta, |el| el.flex_1())
-                                            .when(!use_inline_meta, |el| el.w_full())
-                                            .min_w(Pixels::ZERO)
-                                            .text_size(metrics.text_body())
-                                            .line_height(metrics.line_height_body())
-                                            .text_color(bubble_fg)
-                                            .child(
-                                                RichTextNode::new(
-                                                    content.clone(),
-                                                    ids.selection_key.clone(),
-                                                    props
-                                                        .selection_order
-                                                        .saturating_mul(3)
-                                                        .saturating_add(1),
+                                        if let Some(clusters) = big_emojis {
+                                            let size = if clusters.len() == 1 {
+                                                metrics.text_body() * 3.0
+                                            } else {
+                                                metrics.text_body() * 2.2
+                                            };
+                                            div()
+                                                .w_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(metrics.space_xs())
+                                                .py(metrics.space_sm())
+                                                .children(clusters.into_iter().map(|cluster| {
+                                                    crate::emoji::Artwork::new(cluster, size)
+                                                }))
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .when(use_inline_meta, |el| el.flex_1())
+                                                .when(!use_inline_meta, |el| el.w_full())
+                                                .min_w(Pixels::ZERO)
+                                                .text_size(metrics.text_body())
+                                                .line_height(metrics.line_height_body())
+                                                .text_color(bubble_fg)
+                                                .child(
+                                                    RichTextNode::new(
+                                                        content.clone(),
+                                                        ids.selection_key.clone(),
+                                                        props
+                                                            .selection_order
+                                                            .saturating_mul(3)
+                                                            .saturating_add(1),
+                                                    )
+                                                    .from_me(is_from_me),
                                                 )
-                                                .from_me(is_from_me),
-                                            )
+                                                .into_any_element()
+                                        }
                                     });
                                     let meta_el = render_meta(
                                         time,
@@ -495,6 +702,7 @@ pub fn render_message_bubble(
                     },
                 ),
         )
+        .children(trailing_actions)
         .context_menu(move |menu, _window, _cx| {
             if is_channel {
                 let mut menu = menu;
@@ -915,7 +1123,7 @@ fn render_link_preview_card(
         let thumb_img = if let Some(cached) = decoded_image {
             Some(
                 gpui::img(cached.source(false))
-                    .size(gpui::px(76.0))
+                    .size(metrics.thumb_lg())
                     .flex_shrink_0()
                     .object_fit(gpui::ObjectFit::Cover)
                     .into_any_element(),
@@ -926,7 +1134,7 @@ fn render_link_preview_card(
                     .unwrap_or(gpui::ImageFormat::Jpeg);
                 let image = std::sync::Arc::new(gpui::Image::from_bytes(format, bytes));
                 gpui::img(image)
-                    .size(gpui::px(76.0))
+                    .size(metrics.thumb_lg())
                     .flex_shrink_0()
                     .object_fit(gpui::ObjectFit::Cover)
                     .into_any_element()
@@ -1084,14 +1292,14 @@ fn render_sticker_pack_card(
 
     let thumb = if let Some(cached) = cover {
         gpui::img(cached.source(false))
-            .size(gpui::px(56.0))
+            .size(metrics.thumb_md())
             .flex_shrink_0()
             .rounded(metrics.radius_sm())
             .object_fit(gpui::ObjectFit::Cover)
             .into_any_element()
     } else {
         div()
-            .size(gpui::px(56.0))
+            .size(metrics.thumb_md())
             .flex_shrink_0()
             .rounded(metrics.radius_sm())
             .bg(if is_from_me {
@@ -1111,7 +1319,7 @@ fn render_sticker_pack_card(
     };
 
     div()
-        .w(gpui::px(268.0))
+        .w(metrics.sticker_pack_card_width())
         .max_w_full()
         .flex()
         .flex_col()
@@ -1132,7 +1340,7 @@ fn render_sticker_pack_card(
                         .min_w(Pixels::ZERO)
                         .flex()
                         .flex_col()
-                        .gap(gpui::px(2.0))
+                        .gap(metrics.space_xxs())
                         .child(
                             parts::one_line()
                                 .text_size(metrics.text_body())
