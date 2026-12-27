@@ -1262,6 +1262,14 @@ pub(super) async fn handle_wire_request(
         | WireRequest::SetGroupSetting { .. }
         | WireRequest::CreateCommunity { .. }
         | WireRequest::ListCommunitySubgroups { .. }
+        | WireRequest::SetGroupPicture { .. }
+        | WireRequest::RemoveGroupPicture { .. }
+        | WireRequest::GetGroupInviteInfo { .. }
+        | WireRequest::AcceptGroupInviteV4 { .. }
+        | WireRequest::SetCommunityAllowSuggestions { .. }
+        | WireRequest::TransferCommunityOwnership { .. }
+        | WireRequest::LeaveCommunity { .. }
+        | WireRequest::DeactivateCommunity { .. }
         | WireRequest::LinkCommunityGroup { .. }
         | WireRequest::SendCommunityAnnouncement { .. }
         | WireRequest::ListGroupJoinRequests { .. }
@@ -1273,6 +1281,7 @@ pub(super) async fn handle_wire_request(
         | WireRequest::JoinChannel { .. }
         | WireRequest::LeaveChannel { .. }
         | WireRequest::CreateChannel { .. }
+        | WireRequest::UpdateChannel { .. }
         | WireRequest::DeleteChannel { .. }
         | WireRequest::SetChannelMute { .. }
         | WireRequest::LoadChannelMessages { .. }

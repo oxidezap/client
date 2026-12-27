@@ -2150,6 +2150,80 @@ impl Bridge {
                     }
                 });
             }
+            WireRequest::SetGroupPicture {
+                group_jid,
+                file_path,
+            } => {
+                let task = client.set_group_picture(group_jid, file_path);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::RemoveGroupPicture { group_jid } => {
+                let task = client.remove_group_picture(group_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::GetGroupInviteInfo { invite_code } => {
+                let task = client.get_group_invite_info(invite_code);
+                run_wire(answer_to.clone(), id, reply, permit, task, |group| {
+                    DaemonResponse::Group(group_details_to_dto(group))
+                });
+            }
+            WireRequest::AcceptGroupInviteV4 {
+                chat_jid,
+                message_id,
+                group_jid,
+                invite_code,
+                expiration,
+                admin_jid,
+            } => {
+                let task = client.accept_group_invite_v4(
+                    chat_jid,
+                    message_id,
+                    group_jid,
+                    invite_code,
+                    expiration,
+                    admin_jid,
+                );
+                run_wire(answer_to.clone(), id, reply, permit, task, |joined| {
+                    DaemonResponse::GroupJoined {
+                        jid: joined.jid,
+                        pending_approval: joined.pending_approval,
+                    }
+                });
+            }
+            WireRequest::SetCommunityAllowSuggestions {
+                community_jid,
+                enabled,
+            } => {
+                let task = client.set_community_allow_suggestions(community_jid, enabled);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::TransferCommunityOwnership {
+                community_jid,
+                new_owner_jid,
+            } => {
+                let task = client.transfer_community_ownership(community_jid, new_owner_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::LeaveCommunity { community_jid } => {
+                let task = client.leave_community(community_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::DeactivateCommunity { community_jid } => {
+                let task = client.deactivate_community(community_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
             WireRequest::LinkCommunityGroup {
                 community_jid,
                 group_jid,
@@ -2244,6 +2318,16 @@ impl Bridge {
             }
             WireRequest::CreateChannel { name, description } => {
                 let task = client.create_channel(name, description);
+                run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
+                    DaemonResponse::Channel(channel_view_to_dto(channel))
+                });
+            }
+            WireRequest::UpdateChannel {
+                channel_jid,
+                name,
+                description,
+            } => {
+                let task = client.update_channel(channel_jid, name, description);
                 run_wire(answer_to.clone(), id, reply, permit, task, |channel| {
                     DaemonResponse::Channel(channel_view_to_dto(channel))
                 });

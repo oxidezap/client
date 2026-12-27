@@ -610,8 +610,16 @@ pub enum GroupsSubcommand {
     Leave(GroupJidArg),
     /// Show or reset the invite link
     Invite(GroupInviteArgs),
+    /// Inspect group metadata from an invite URL or code without joining
+    InviteInfo(GroupJoinArgs),
     /// Join a group through its invite code
     Join(GroupJoinArgs),
+    /// Accept a Group Invite V4 message (from stored message or explicit fields)
+    AcceptInviteV4(GroupAcceptInviteV4Args),
+    /// Set a group or community's profile picture from a local image file
+    SetPicture(GroupSetPictureArgs),
+    /// Remove a group or community's profile picture
+    RemovePicture(GroupJidArg),
     /// Set announce-only and locked modes
     Permissions(GroupPermissionsArgs),
     /// Edit one group setting (announce, locked, approval, add_mode, link_mode, ephemeral, no_forwarded)
@@ -637,8 +645,38 @@ pub struct GroupInviteArgs {
 
 #[derive(Args)]
 pub struct GroupJoinArgs {
-    /// Invite code (the part after chat.whatsapp.com/)
+    /// Invite code or chat.whatsapp.com URL
     pub code: String,
+}
+
+#[derive(Args)]
+pub struct GroupSetPictureArgs {
+    /// Group or community JID (@g.us)
+    pub jid: String,
+    /// Path to image file (JPEG or PNG)
+    pub file: String,
+}
+
+#[derive(Args)]
+pub struct GroupAcceptInviteV4Args {
+    /// Chat JID containing the stored Group Invite V4 message
+    #[usage(long)]
+    pub chat: Option<String>,
+    /// Stored Group Invite V4 message ID
+    #[usage(long)]
+    pub id: Option<String>,
+    /// Group JID (when passing explicit V4 fields)
+    #[usage(long)]
+    pub group: Option<String>,
+    /// V4 invite code (when passing explicit V4 fields)
+    #[usage(long)]
+    pub code: Option<String>,
+    /// Invite expiration timestamp in unix seconds
+    #[usage(long)]
+    pub expiration: Option<i64>,
+    /// Admin JID or phone number who sent the V4 invite
+    #[usage(long)]
+    pub admin: Option<String>,
 }
 
 #[derive(Args)]
@@ -896,6 +934,8 @@ pub enum ChannelsSubcommand {
     Question(ChannelQuestionArgs),
     /// Create a new channel
     Create(ChannelCreateArgs),
+    /// Edit an owned channel's name and/or description
+    Edit(ChannelEditArgs),
     /// Delete an owned channel
     Delete(ChannelShowArgs),
     /// Mute notifications for a channel
@@ -911,6 +951,18 @@ pub struct ChannelCreateArgs {
     /// Channel name
     pub name: String,
     /// Optional channel description
+    #[usage(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ChannelEditArgs {
+    /// Owned channel JID (@newsletter)
+    pub jid: String,
+    /// New channel name
+    #[usage(long)]
+    pub name: Option<String>,
+    /// New channel description
     #[usage(long)]
     pub description: Option<String>,
 }
@@ -1245,6 +1297,30 @@ pub enum CommunitiesSubcommand {
     Link(CommunityLinkArgs),
     /// Send a text message to a community's announcement group
     Announce(CommunityAnnounceArgs),
+    /// Allow or disallow non-admin members from suggesting new subgroups (on/off)
+    AllowSuggestions(CommunityAllowSuggestionsArgs),
+    /// Transfer community ownership (superadmin role) to another member
+    TransferOwner(CommunityTransferOwnerArgs),
+    /// Leave (exit) a community
+    Leave(CommunityJidArgs),
+    /// Deactivate (delete) a community; subgroups are unlinked but not deleted
+    Deactivate(CommunityJidArgs),
+}
+
+#[derive(Args)]
+pub struct CommunityAllowSuggestionsArgs {
+    /// Community JID (@g.us)
+    pub jid: String,
+    /// on/off (or true/false)
+    pub enabled: String,
+}
+
+#[derive(Args)]
+pub struct CommunityTransferOwnerArgs {
+    /// Community JID (@g.us)
+    pub community: String,
+    /// New owner JID or phone number
+    pub new_owner: String,
 }
 
 #[derive(Args)]

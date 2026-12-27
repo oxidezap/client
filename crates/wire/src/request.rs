@@ -424,6 +424,13 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
     },
+    UpdateChannel {
+        channel_jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
     DeleteChannel {
         channel_jid: String,
     },
@@ -496,6 +503,52 @@ pub enum ClientRequest {
         group_jid: String,
         unlink: bool,
     },
+    /// Set a group's or community's profile picture from a local image file.
+    SetGroupPicture {
+        group_jid: String,
+        file_path: String,
+    },
+    /// Remove a group's or community's profile picture.
+    RemoveGroupPicture {
+        group_jid: String,
+    },
+    /// Fetch group metadata from an invite URL or code without joining.
+    GetGroupInviteInfo {
+        invite_code: String,
+    },
+    /// Accept a Group Invite V4 message (either from stored message lookup or explicit fields).
+    AcceptGroupInviteV4 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expiration: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin_jid: Option<String>,
+    },
+    /// Allow or disallow non-admin members from suggesting new subgroups in a community.
+    SetCommunityAllowSuggestions {
+        community_jid: String,
+        enabled: bool,
+    },
+    /// Transfer community ownership (superadmin role) to another member.
+    TransferCommunityOwnership {
+        community_jid: String,
+        new_owner_jid: String,
+    },
+    /// Exit (leave) a community.
+    LeaveCommunity {
+        community_jid: String,
+    },
+    /// Deactivate (delete) a community; subgroups are unlinked but not deleted.
+    DeactivateCommunity {
+        community_jid: String,
+    },
     /// Post a text message to the community's announcement group.
     SendCommunityAnnouncement {
         community_jid: String,
@@ -556,6 +609,7 @@ impl ClientRequest {
             | Self::CheckContact { .. }
             | Self::GetContact { .. }
             | Self::GetGroupInfo { .. }
+            | Self::GetGroupInviteInfo { .. }
             | Self::ListGroupJoinRequests { .. }
             | Self::GetProfile { .. }
             | Self::GetBusinessProfile { .. }
@@ -612,13 +666,21 @@ impl ClientRequest {
             | Self::RefreshContacts { .. }
             | Self::SetGroupPermissions { .. }
             | Self::SetGroupSetting { .. }
+            | Self::SetGroupPicture { .. }
+            | Self::RemoveGroupPicture { .. }
+            | Self::AcceptGroupInviteV4 { .. }
             | Self::CreateCommunity { .. }
             | Self::LinkCommunityGroup { .. }
+            | Self::SetCommunityAllowSuggestions { .. }
+            | Self::TransferCommunityOwnership { .. }
+            | Self::LeaveCommunity { .. }
+            | Self::DeactivateCommunity { .. }
             | Self::SendCommunityAnnouncement { .. }
             | Self::ManageGroupJoinRequest { .. }
             | Self::JoinChannel { .. }
             | Self::LeaveChannel { .. }
             | Self::CreateChannel { .. }
+            | Self::UpdateChannel { .. }
             | Self::DeleteChannel { .. }
             | Self::SetChannelMute { .. }
             | Self::StarMessage { .. }

@@ -462,6 +462,14 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::ListCommunitySubgroups { .. }
         | R::LinkCommunityGroup { .. }
         | R::SendCommunityAnnouncement { .. }
+        | R::SetGroupPicture { .. }
+        | R::RemoveGroupPicture { .. }
+        | R::GetGroupInviteInfo { .. }
+        | R::AcceptGroupInviteV4 { .. }
+        | R::SetCommunityAllowSuggestions { .. }
+        | R::TransferCommunityOwnership { .. }
+        | R::LeaveCommunity { .. }
+        | R::DeactivateCommunity { .. }
         | R::ListGroupJoinRequests { .. }
         | R::ManageGroupJoinRequest { .. }
         | R::ListChannels
@@ -471,6 +479,7 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::JoinChannel { .. }
         | R::LeaveChannel { .. }
         | R::CreateChannel { .. }
+        | R::UpdateChannel { .. }
         | R::DeleteChannel { .. }
         | R::SetChannelMute { .. }
         | R::LoadChannelMessages { .. }

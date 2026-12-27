@@ -1406,6 +1406,75 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::GroupsSubcommand::InviteInfo(info)) => {
+                let resp = client.request(ClientRequest::GetGroupInviteInfo {
+                    invite_code: info.code,
+                })?;
+                if let DaemonResponse::Group(g) = resp {
+                    print_result(output_mode, &g, |group| {
+                        println!("Subject:      {}", group.subject);
+                        println!("JID:          {}", group.jid);
+                        println!("Participants: {}", group.participant_count);
+                        println!("Admins:       {}", group.admin_count);
+                        println!(
+                            "Owner:        {}",
+                            group.owner_jid.as_deref().unwrap_or("(unknown)")
+                        );
+                        println!(
+                            "Description:  {}",
+                            group.description.as_deref().unwrap_or("")
+                        );
+                        println!("Community:    {}", group.is_community);
+                        println!("Approval:     {}", group.membership_approval);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::AcceptInviteV4(a)) => {
+                let resp = client.request(ClientRequest::AcceptGroupInviteV4 {
+                    chat_jid: a.chat,
+                    message_id: a.id,
+                    group_jid: a.group,
+                    invite_code: a.code,
+                    expiration: a.expiration,
+                    admin_jid: a.admin,
+                })?;
+                if let DaemonResponse::GroupJoined {
+                    jid,
+                    pending_approval,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({ "jid": jid, "pending_approval": pending_approval }),
+                        |_| {
+                            if pending_approval {
+                                println!("V4 invite accepted for {jid}, awaiting admin approval.");
+                            } else {
+                                println!("Joined group via V4 invite: {jid}");
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::SetPicture(p)) => {
+                client.request(ClientRequest::SetGroupPicture {
+                    group_jid: p.jid,
+                    file_path: p.file,
+                })?;
+                print_action(output_mode, "group_picture_set", || {
+                    println!("Group picture updated.");
+                });
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::RemovePicture(r)) => {
+                client.request(ClientRequest::RemoveGroupPicture { group_jid: r.jid })?;
+                print_action(output_mode, "group_picture_removed", || {
+                    println!("Group picture removed.");
+                });
+                Ok(())
+            }
             Some(args::GroupsSubcommand::Join(j)) => {
                 let resp = client.request(ClientRequest::JoinGroup {
                     invite_code: j.code,
@@ -1816,6 +1885,56 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::CommunitiesSubcommand::AllowSuggestions(a)) => {
+                let enabled = match a.enabled.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" | "all" => true,
+                    "off" | "false" | "0" | "no" | "admins" => false,
+                    other => {
+                        return Err(oxidezap_wire::ApiError::invalid_argument(format!(
+                            "expected on/off or true/false, got {other:?}"
+                        )));
+                    }
+                };
+                client.request(ClientRequest::SetCommunityAllowSuggestions {
+                    community_jid: a.jid,
+                    enabled,
+                })?;
+                print_action(output_mode, "community_suggestions_updated", || {
+                    println!(
+                        "Community subgroup suggestions: {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::TransferOwner(t)) => {
+                client.request(ClientRequest::TransferCommunityOwnership {
+                    community_jid: t.community,
+                    new_owner_jid: t.new_owner,
+                })?;
+                print_action(output_mode, "community_ownership_transferred", || {
+                    println!("Community ownership transferred.");
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Leave(l)) => {
+                client.request(ClientRequest::LeaveCommunity {
+                    community_jid: l.jid,
+                })?;
+                print_action(output_mode, "community_left", || {
+                    println!("Left community.");
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Deactivate(d)) => {
+                client.request(ClientRequest::DeactivateCommunity {
+                    community_jid: d.jid,
+                })?;
+                print_action(output_mode, "community_deactivated", || {
+                    println!("Community deactivated.");
+                });
+                Ok(())
+            }
             None => Ok(()),
         },
         Commands::Profile(profile) => match profile.command {
@@ -2088,6 +2207,22 @@ fn execute_command(
                 if let DaemonResponse::Channel(ch) = resp {
                     print_result(output_mode, &ch, |channel| {
                         println!("Created channel: {} ({})", channel.name, channel.jid);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Edit(e)) => {
+                let resp = client.request(ClientRequest::UpdateChannel {
+                    channel_jid: e.jid,
+                    name: e.name,
+                    description: e.description,
+                })?;
+                if let DaemonResponse::Channel(ch) = resp {
+                    print_result(output_mode, &ch, |channel| {
+                        println!("Updated channel: {} ({})", channel.name, channel.jid);
+                        if let Some(desc) = channel.description.as_deref() {
+                            println!("Description: {desc}");
+                        }
                     });
                 }
                 Ok(())

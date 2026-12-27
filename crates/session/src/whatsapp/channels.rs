@@ -28,6 +28,10 @@ const QUERY_NEWSLETTERS_DIRECTORY: MexDoc = MexDoc {
     name: "NewslettersDirectoryList",
     id: "6190824427689257",
 };
+const QUERY_NEWSLETTERS_DIRECTORY_SEARCH: MexDoc = MexDoc {
+    name: wacore::iq::mex_operations::fetch_newsletter_directory_search_results::NAME,
+    id: wacore::iq::mex_operations::fetch_newsletter_directory_search_results::DOC_ID,
+};
 
 /// Minimum stored post count before a channel is considered hydrated during
 /// background backfill.
@@ -296,12 +300,11 @@ pub(super) async fn fetch_and_store_channel_messages(
         } else if let Some(wa_msg) = msg.message.as_ref() {
             let base = oxidezap_chat_store::normalized_message(wa_msg);
             let kind = oxidezap_chat_store::message_kind(base).to_string();
-            let text = wa_msg
+            let text = base
                 .conversation
                 .clone()
                 .or_else(|| {
-                    wa_msg
-                        .extended_text_message
+                    base.extended_text_message
                         .as_option()
                         .and_then(|m| m.text.clone())
                 })
@@ -453,100 +456,16 @@ pub(super) async fn discover_channels(
     let mut any_succeeded = false;
     let mut last_error: Option<String> = None;
 
-    // 1. Recommended newsletters query.
-    let rec_req = MexRequest::new_raw(
-        QUERY_RECOMMENDED_NEWSLETTERS,
-        &[],
-        json!({
-            "input": {
-                "limit": fetch_limit,
-                "country_codes": ["US", "GB", "NG", "IN", "BR"],
-            }
-        }),
-    );
-    match client.mex().execute(rec_req).await {
-        Ok(resp) => {
-            any_succeeded = true;
-            if let Some(data) = resp.data
-                && let Some(items) = data
-                    .get("xwa2_newsletters_recommended")
-                    .and_then(|v| v.as_array())
-            {
-                for item in items {
-                    if let Some(view) = parse_mex_channel(item, &followed, "Recommended") {
-                        push_view(view, "Recommended", &mut out, &mut seen);
-                    }
-                }
-            }
-        }
-        Err(err) => {
-            last_error = Some(err.to_string());
-        }
-    }
-
-    // 2. Directory list query across requested or default views.
-    let views: Vec<(String, String)> =
-        match view.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(v) => {
-                let up = v.to_uppercase();
-                vec![(up.clone(), v.to_string())]
-            }
-            None => vec![
-                ("POPULAR".into(), "Popular".into()),
-                ("TRENDING".into(), "Trending".into()),
-                ("FEATURED".into(), "Featured".into()),
-            ],
-        };
-
-    for (api_view, label) in views {
-        let dir_req = MexRequest::new_raw(
-            QUERY_NEWSLETTERS_DIRECTORY,
-            &[],
-            json!({
-                "input": {
-                    "view": api_view,
-                    "limit": fetch_limit,
-                    "filters": {
-                        "country_codes": ["US", "GB", "NG", "IN", "BR"],
-                    }
-                }
-            }),
-        );
-        match client.mex().execute(dir_req).await {
-            Ok(resp) => {
-                any_succeeded = true;
-                if let Some(data) = resp.data
-                    && let Some(items) = data
-                        .get("xwa2_newsletters_directory_list")
-                        .and_then(|v| v.get("result"))
-                        .and_then(|v| v.as_array())
-                {
-                    for item in items {
-                        if let Some(view) = parse_mex_channel(item, &followed, &label) {
-                            push_view(view, &label, &mut out, &mut seen);
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                last_error = Some(err.to_string());
-            }
-        }
-    }
-
-    // 3. Direct invite URL/code resolution when query looks like one.
     if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // 1. Direct invite URL/code resolution when query looks like one.
         let looks_like_invite =
             q.contains("whatsapp.com/channel/") || (q.len() >= 16 && !q.contains(' '));
-        let mut matched_invite_jid: Option<String> = None;
-        let extracted_code = looks_like_invite.then(|| extract_invite_code(q));
-        if let Some(code) = extracted_code.as_deref() {
-            match client.newsletter().get_metadata_by_invite(code).await {
+        if looks_like_invite {
+            let code = extract_invite_code(q);
+            match client.newsletter().get_metadata_by_invite(&code).await {
                 Ok(meta) => {
                     any_succeeded = true;
-                    let jid_str = meta.jid.to_string();
-                    matched_invite_jid = Some(jid_str.clone());
-                    let is_following = followed.contains(&jid_str);
+                    let is_following = followed.contains(&meta.jid.to_string());
                     push_view(
                         channel_view_of(meta, is_following),
                         "Explore channels",
@@ -560,27 +479,119 @@ pub(super) async fn discover_channels(
             }
         }
 
-        let needle = q.to_lowercase();
-        let code_needle = extracted_code.as_deref().map(str::to_lowercase);
-        out.retain(|ch| {
-            matched_invite_jid.as_deref() == Some(ch.jid.as_str())
-                || ch.name.to_lowercase().contains(&needle)
-                || ch
-                    .description
-                    .as_deref()
-                    .is_some_and(|d| d.to_lowercase().contains(&needle))
-                || ch
-                    .category
-                    .as_deref()
-                    .is_some_and(|c| c.to_lowercase().contains(&needle))
-                || ch.invite_code.as_deref().is_some_and(|i| {
-                    let lower = i.to_lowercase();
-                    lower.contains(&needle)
-                        || code_needle
-                            .as_deref()
-                            .is_some_and(|cn| lower == cn || lower.contains(cn))
-                })
-        });
+        // 2. Server-side directory search query.
+        let search_req = MexRequest::new_raw(
+            QUERY_NEWSLETTERS_DIRECTORY_SEARCH,
+            &[],
+            json!({
+                "fetch_status_metadata": false,
+                "input": {
+                    "search_text": q,
+                    "limit": fetch_limit,
+                }
+            }),
+        );
+        match client.mex().execute(search_req).await {
+            Ok(resp) => {
+                any_succeeded = true;
+                if let Some(data) = resp.data
+                    && let Some(items) = data
+                        .get("xwa2_newsletters_directory_search")
+                        .and_then(|v| v.get("result"))
+                        .and_then(|v| v.as_array())
+                {
+                    for item in items {
+                        if let Some(view) = parse_mex_channel(item, &followed, "Search") {
+                            push_view(view, "Search", &mut out, &mut seen);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+    } else {
+        // 1. Recommended newsletters query.
+        let rec_req = MexRequest::new_raw(
+            QUERY_RECOMMENDED_NEWSLETTERS,
+            &[],
+            json!({
+                "input": {
+                    "limit": fetch_limit,
+                    "country_codes": ["US", "GB", "NG", "IN", "BR"],
+                }
+            }),
+        );
+        match client.mex().execute(rec_req).await {
+            Ok(resp) => {
+                any_succeeded = true;
+                if let Some(data) = resp.data
+                    && let Some(items) = data
+                        .get("xwa2_newsletters_recommended")
+                        .and_then(|v| v.as_array())
+                {
+                    for item in items {
+                        if let Some(view) = parse_mex_channel(item, &followed, "Recommended") {
+                            push_view(view, "Recommended", &mut out, &mut seen);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+
+        // 2. Directory list query across requested or default views.
+        let views: Vec<(String, String)> =
+            match view.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(v) => {
+                    let up = v.to_uppercase();
+                    vec![(up.clone(), v.to_string())]
+                }
+                None => vec![
+                    ("POPULAR".into(), "Popular".into()),
+                    ("TRENDING".into(), "Trending".into()),
+                    ("FEATURED".into(), "Featured".into()),
+                ],
+            };
+
+        for (api_view, label) in views {
+            let dir_req = MexRequest::new_raw(
+                QUERY_NEWSLETTERS_DIRECTORY,
+                &[],
+                json!({
+                    "input": {
+                        "view": api_view,
+                        "limit": fetch_limit,
+                        "filters": {
+                            "country_codes": ["US", "GB", "NG", "IN", "BR"],
+                        }
+                    }
+                }),
+            );
+            match client.mex().execute(dir_req).await {
+                Ok(resp) => {
+                    any_succeeded = true;
+                    if let Some(data) = resp.data
+                        && let Some(items) = data
+                            .get("xwa2_newsletters_directory_list")
+                            .and_then(|v| v.get("result"))
+                            .and_then(|v| v.as_array())
+                    {
+                        for item in items {
+                            if let Some(view) = parse_mex_channel(item, &followed, &label) {
+                                push_view(view, &label, &mut out, &mut seen);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                }
+            }
+        }
     }
 
     if !any_succeeded {

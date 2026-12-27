@@ -351,7 +351,9 @@ impl WhatsAppClient {
                         "all" | "all_member_add" => MemberAddMode::AllMemberAdd,
                         other => return Err(format!("expected admins|all, got {other:?}")),
                     };
-                    groups.set_member_add_mode(&group, mode).await
+                    let target =
+                        resolve_community_announcement_if_parent(&live.client, &group).await;
+                    groups.set_member_add_mode(&target, mode).await
                 }
                 "link_mode" | "member_link_mode" => {
                     let _ = MemberLinkMode::AdminLink;
@@ -477,6 +479,324 @@ impl WhatsAppClient {
                 }
             }
             Ok(())
+        })
+    }
+
+    /// Set a group or community's profile picture from a local image file.
+    pub fn set_group_picture(
+        &self,
+        group_jid: String,
+        file_path: String,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let group: Jid = group_jid
+                .parse()
+                .map_err(|_| "not a group address".to_string())?;
+            let bytes = std::fs::read(&file_path)
+                .map_err(|e| format!("could not read {file_path}: {e}"))?;
+            if bytes.is_empty() {
+                return Err("image file is empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .groups()
+                .set_profile_picture(&group, bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Remove a group or community's profile picture.
+    pub fn remove_group_picture(&self, group_jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let group: Jid = group_jid
+                .parse()
+                .map_err(|_| "not a group address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .groups()
+                .remove_profile_picture(&group)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Fetch group metadata from an invite URL or code without joining.
+    pub fn get_group_invite_info(&self, invite_code: String) -> Task<Result<GroupDetails, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let meta = live
+                .client
+                .groups()
+                .get_invite_info(&invite_code)
+                .await
+                .map_err(|e| e.to_string())?;
+            let admin_count = meta.participants.iter().filter(|p| p.is_admin()).count();
+            let non_admin_count = meta.participants.len().saturating_sub(admin_count);
+            let participants = meta
+                .participants
+                .iter()
+                .map(|p| GroupParticipantView {
+                    jid: p.jid.to_string(),
+                    is_admin: p.is_admin(),
+                    is_superadmin: p.is_super_admin(),
+                    name: None,
+                    is_self: false,
+                    is_contact: false,
+                    status_count: 0,
+                })
+                .collect();
+            let participant_count = meta
+                .participant_count
+                .map(|c| c as usize)
+                .unwrap_or(meta.participants.len());
+            Ok(GroupDetails {
+                jid: meta.id.to_string(),
+                subject: meta.subject.clone().unwrap_or_default(),
+                description: meta.description.clone(),
+                owner_jid: meta.creator.as_ref().map(|j| j.to_string()).or_else(|| {
+                    meta.participants
+                        .iter()
+                        .find(|p| p.is_super_admin())
+                        .map(|p| p.jid.to_string())
+                }),
+                participant_count,
+                participants,
+                announce_only: meta.is_announcement,
+                locked: meta.is_locked,
+                creation_time_secs: meta.creation_time,
+                picture_url: None,
+                my_role: None,
+                admin_count,
+                non_admin_count,
+                membership_approval: meta.membership_approval,
+                member_add_mode: meta.member_add_mode.map(|m| m.as_str().to_string()),
+                member_link_mode: meta.member_link_mode.map(|m| m.as_str().to_string()),
+                ephemeral_seconds: meta.ephemeral.and_then(|e| e.expiration),
+                no_frequently_forwarded: meta.no_frequently_forwarded,
+                is_community: meta.is_parent_group,
+                parent_community_jid: meta.parent_group_jid.as_ref().map(|j| j.to_string()),
+                is_announcement_group: meta.is_default_sub_group,
+                is_general_chat: meta.is_general_chat,
+                stats: None,
+                lists: Vec::new(),
+                member_changes: Vec::new(),
+            })
+        })
+    }
+
+    /// Accept a Group Invite V4 message (either from a stored `group_invite_message`
+    /// identified by `(chat_jid, message_id)` or explicit V4 parameters).
+    pub fn accept_group_invite_v4(
+        &self,
+        chat_jid: Option<String>,
+        message_id: Option<String>,
+        group_jid: Option<String>,
+        invite_code: Option<String>,
+        expiration: Option<i64>,
+        admin_jid: Option<String>,
+    ) -> Task<Result<JoinGroupView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let (resolved_group, resolved_code, resolved_exp, resolved_admin) = if let (
+                Some(chat_s),
+                Some(msg_id),
+            ) =
+                (chat_jid.as_deref(), message_id.as_deref())
+            {
+                let chat: Jid = chat_s
+                    .parse()
+                    .map_err(|_| "invalid --chat JID".to_string())?;
+                let stored = live
+                    .chat_store
+                    .message(&chat, msg_id)
+                    .await
+                    .map_err(|e| format!("database query failed: {e}"))?
+                    .ok_or_else(|| "invite message not found in local store".to_string())?;
+                let proto = stored
+                    .message
+                    .as_deref()
+                    .ok_or_else(|| "invite message has no protobuf payload".to_string())?;
+                let base = oxidezap_chat_store::normalized_message(proto);
+                let invite = base
+                    .group_invite_message
+                    .as_option()
+                    .ok_or_else(|| "message is not a group_invite_message (v4)".to_string())?;
+                let g = group_jid
+                    .or_else(|| invite.group_jid.clone())
+                    .ok_or_else(|| "group_invite_message is missing group_jid".to_string())?;
+                let c = invite_code
+                    .or_else(|| invite.invite_code.clone())
+                    .ok_or_else(|| "group_invite_message is missing invite_code".to_string())?;
+                let exp = expiration.or(invite.invite_expiration).unwrap_or(0);
+                let admin = match admin_jid {
+                    Some(a) => parse_participant(&a)?,
+                    None => stored.sender_jid,
+                };
+                (
+                    g.parse::<Jid>()
+                        .map_err(|_| "invalid group_jid".to_string())?,
+                    c,
+                    exp,
+                    admin,
+                )
+            } else {
+                let g = group_jid
+                    .ok_or_else(|| "provide --chat + --id or --group/--code/--admin".to_string())?
+                    .parse::<Jid>()
+                    .map_err(|_| "invalid --group JID".to_string())?;
+                let c = invite_code.ok_or_else(|| "missing --code".to_string())?;
+                let exp = expiration.unwrap_or(0);
+                let admin = parse_participant(
+                    admin_jid
+                        .as_deref()
+                        .ok_or_else(|| "missing --admin".to_string())?,
+                )?;
+                (g, c, exp, admin)
+            };
+
+            match live
+                .client
+                .groups()
+                .join_with_invite_v4(
+                    &resolved_group,
+                    &resolved_code,
+                    resolved_exp,
+                    &resolved_admin,
+                )
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                whatsapp_rust::JoinGroupResult::Joined(jid) => Ok(JoinGroupView {
+                    jid: jid.to_string(),
+                    pending_approval: false,
+                }),
+                whatsapp_rust::JoinGroupResult::PendingApproval(jid) => Ok(JoinGroupView {
+                    jid: jid.to_string(),
+                    pending_approval: true,
+                }),
+            }
+        })
+    }
+
+    /// Allow or disallow non-admin members from suggesting new subgroups in a community.
+    pub fn set_community_allow_suggestions(
+        &self,
+        community_jid: String,
+        enabled: bool,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .community()
+                .set_allow_subgroup_suggestions(&community, enabled)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Transfer community ownership (superadmin role) to another participant.
+    pub fn transfer_community_ownership(
+        &self,
+        community_jid: String,
+        new_owner_jid: String,
+    ) -> Task<Result<(), String>> {
+        use whatsapp_rust::features::MexRequest;
+        use whatsapp_rust::wacore::iq::mex::MexDoc;
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let new_owner = parse_participant(&new_owner_jid)?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let doc = MexDoc {
+                name: whatsapp_rust::wacore::iq::mex_operations::transfer_community_ownership::NAME,
+                id: whatsapp_rust::wacore::iq::mex_operations::transfer_community_ownership::DOC_ID,
+            };
+            let req = MexRequest::new_raw(
+                doc,
+                &[],
+                serde_json::json!({
+                    "input": {
+                        "group_id": community.to_string(),
+                        "users": [
+                            {
+                                "id": new_owner.to_string(),
+                                "role": "SUPERADMIN"
+                            }
+                        ]
+                    }
+                }),
+            );
+            let resp = live
+                .client
+                .mex()
+                .execute(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(errors) = resp.errors.filter(|e| !e.is_empty()) {
+                return Err(format!("transfer ownership rejected: {:?}", errors));
+            }
+            Ok(())
+        })
+    }
+
+    /// Leave (exit) a community.
+    pub fn leave_community(&self, community_jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .community()
+                .leave(&community)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Deactivate (delete) a community. Subgroups are unlinked but not deleted.
+    pub fn deactivate_community(&self, community_jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            live.client
+                .community()
+                .deactivate(&community)
+                .await
+                .map_err(|e| e.to_string())
         })
     }
 
@@ -637,10 +957,14 @@ impl WhatsAppClient {
             };
             let groups = live.client.groups();
             let answers = match action {
-                ParticipantChange::Add => groups
-                    .add_participants(&group, &[participant])
-                    .await
-                    .map_err(|e| e.to_string())?,
+                ParticipantChange::Add => {
+                    let target =
+                        resolve_community_announcement_if_parent(&live.client, &group).await;
+                    groups
+                        .add_participants(&target, &[participant])
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
                 ParticipantChange::Remove => groups
                     .remove_participants(&group, &[participant])
                     .await
@@ -933,6 +1257,22 @@ pub struct JoinGroupView {
 /// person that number belongs to. What is allowed is a valid JID, or a string
 /// built from `+`, digits, spaces, `-`, `(` and `)` with at least eight
 /// digits, which is what a phone number looks like however it is written.
+/// In WhatsApp Communities, `member_add_mode` and adding new members live on
+/// the community's announcement subgroup rather than the parent group JID.
+async fn resolve_community_announcement_if_parent(
+    client: &whatsapp_rust::Client,
+    group: &Jid,
+) -> Jid {
+    if let Ok(meta) = client.groups().fetch_metadata(group).await
+        && meta.is_parent_group
+        && let Ok(subgroups) = client.community().get_subgroups(group).await
+        && let Some(announce) = subgroups.into_iter().find(|s| s.is_default_sub_group)
+    {
+        return announce.id;
+    }
+    group.clone()
+}
+
 fn parse_participant(raw: &str) -> Result<Jid, String> {
     if let Ok(jid) = raw.parse::<Jid>() {
         return Ok(jid);

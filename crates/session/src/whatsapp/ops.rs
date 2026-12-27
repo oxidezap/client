@@ -2417,6 +2417,39 @@ impl WhatsAppClient {
         })
     }
 
+    /// Update an owned channel's name and/or description.
+    pub fn update_channel(
+        &self,
+        channel_jid: String,
+        name: Option<String>,
+        description: Option<String>,
+    ) -> Task<Result<ChannelView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            if name.is_none() && description.is_none() {
+                return Err("provide --name and/or --description".to_string());
+            }
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let meta = live
+                .client
+                .newsletter()
+                .update(&channel, name.as_deref(), description.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let view = super::channels::channel_view_of(meta, true);
+            live.chat_store
+                .upsert_channel_metadata(vec![super::channels::store_tuple(&view)])
+                .map_err(|e| e.to_string())?;
+            live.chat_store.flush().await.map_err(|e| e.to_string())?;
+            Ok(view)
+        })
+    }
+
     /// Create a new channel owned by this account.
     pub fn create_channel(
         &self,
