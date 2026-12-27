@@ -257,12 +257,18 @@ pub(crate) enum WriterMsg {
         writes: Vec<(String, bool)>,
         expected: Option<crate::types::ChannelMuteSnapshot>,
     },
-    ChannelMetadata(Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>),
+    ChannelMetadata {
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+        expected: Option<crate::types::ChannelFollowSnapshot>,
+    },
     ChannelFollowing {
         jid: String,
         following: bool,
     },
-    ReconcileSubscribedChannels(Vec<String>),
+    ReconcileSubscribedChannels {
+        subscribed_jids: Vec<String>,
+        expected: Option<crate::types::ChannelFollowSnapshot>,
+    },
     ChannelMessages {
         chat_jid: String,
         posts: Vec<crate::types::StoredChannelPost>,
@@ -469,6 +475,8 @@ impl EventHandler for ChatStoreHandler {
             EventKind::DeleteMessageForMeUpdate,
             EventKind::GroupUpdate,
             EventKind::ScheduledMessageRevealed,
+            EventKind::CallLogSync,
+            EventKind::CallLogHistory,
         ])
     }
 }
@@ -1291,6 +1299,12 @@ impl ChatStore {
 
     /// Upsert rich metadata for followed/owned channels and ensure each has a
     /// `chats` row so the chat list includes them immediately.
+    ///
+    /// Unconditional: for writes that are themselves the follow decision
+    /// (join/create). A metadata *response* must go through
+    /// [`apply_channel_metadata`](Self::apply_channel_metadata) with a
+    /// snapshot taken before the request, or it can undo a follow/unfollow
+    /// made while the request was in flight.
     pub fn upsert_channel_metadata(
         &self,
         channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
@@ -1299,7 +1313,31 @@ impl ChatStore {
             return Ok(());
         }
         self.tx
-            .send(WriterMsg::ChannelMetadata(channels))
+            .send(WriterMsg::ChannelMetadata {
+                channels,
+                expected: None,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a metadata response only where the pre-request follow state
+    /// still matches `expected` (see
+    /// [`channel_follow_snapshot`](Self::channel_follow_snapshot)).
+    /// Descriptive metadata refreshes either way; a newer follow decision
+    /// is preserved.
+    pub fn apply_channel_metadata(
+        &self,
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+        expected: crate::types::ChannelFollowSnapshot,
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMetadata {
+                channels,
+                expected: Some(expected),
+            })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 
@@ -1313,9 +1351,33 @@ impl ChatStore {
     /// Reconcile local channel follow state against a complete authoritative
     /// `list_subscribed()` snapshot: any stored `@newsletter` currently marked
     /// `following = 1` that is absent from `subscribed_jids` is marked `following = 0`.
+    ///
+    /// Unconditional: a response that was in flight while the user followed
+    /// a channel must use
+    /// [`apply_subscribed_channels`](Self::apply_subscribed_channels) with
+    /// a pre-request snapshot instead, or the new follow is undone.
     pub fn reconcile_subscribed_channels(&self, subscribed_jids: Vec<String>) -> Result<()> {
         self.tx
-            .send(WriterMsg::ReconcileSubscribedChannels(subscribed_jids))
+            .send(WriterMsg::ReconcileSubscribedChannels {
+                subscribed_jids,
+                expected: None,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// [`reconcile_subscribed_channels`](Self::reconcile_subscribed_channels)
+    /// against a pre-request follow snapshot: channels whose follow
+    /// decision is newer than the snapshot keep it.
+    pub fn apply_subscribed_channels(
+        &self,
+        subscribed_jids: Vec<String>,
+        expected: crate::types::ChannelFollowSnapshot,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ReconcileSubscribedChannels {
+                subscribed_jids,
+                expected: Some(expected),
+            })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 
@@ -1673,20 +1735,23 @@ mod migration_tests {
         result
     }
 
-    /// Isolate this migration's downgrade edge from later independent
-    /// migrations, rather than assuming a fixed latest version or count.
-    fn rewind_to_retirement_migration(
+    /// Isolate one migration's downgrade edge from later independent
+    /// migrations, rather than assuming a fixed latest version or count:
+    /// revert until `version` is the newest applied chat migration, so the
+    /// next single revert rewinds exactly that migration. `version` is the
+    /// ledger form (Diesel strips the directory date's hyphens).
+    fn rewind_to_migration(
         conn: &mut diesel::SqliteConnection,
+        version: &str,
     ) -> std::result::Result<(), StoreError> {
         use diesel::migration::{Migration, MigrationSource};
         use diesel::sqlite::Sqlite;
         let migrations: Vec<Box<dyn Migration<Sqlite>>> =
             MIGRATIONS.migrations().map_err(StoreError::Migration)?;
-        // Diesel strips the directory date's hyphens in the shared ledger.
         let target = migrations
             .iter()
-            .find(|migration| migration.name().version().to_string() == "20261026000001")
-            .expect("the account retirement migration is embedded")
+            .find(|migration| migration.name().version().to_string() == version)
+            .expect("the target migration is embedded")
             .name()
             .version()
             .as_owned();
@@ -1694,7 +1759,7 @@ mod migration_tests {
             let applied = conn.applied_migrations().map_err(StoreError::Migration)?;
             assert!(
                 applied.contains(&target),
-                "retirement migration must remain applied"
+                "target migration must remain applied"
             );
             let newer = migrations.iter().any(|migration| {
                 let version = migration.name().version();
@@ -1705,6 +1770,12 @@ mod migration_tests {
             }
             revert_last_chat_migration(conn)?;
         }
+    }
+
+    fn rewind_to_retirement_migration(
+        conn: &mut diesel::SqliteConnection,
+    ) -> std::result::Result<(), StoreError> {
+        rewind_to_migration(conn, "20261026000001")
     }
 
     #[tokio::test]
@@ -2087,6 +2158,10 @@ mod migration_tests {
         store
             .shared()
             .run(|conn| {
+                // The fallback migration is not the latest; rewind to it
+                // before reverting, or the re-migration below never reruns
+                // the fallback this test exercises.
+                rewind_to_migration(conn, "20261223110000")?;
                 revert_last_chat_migration(conn)?;
                 for sql in [
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'legacy@s.whatsapp.net', 7, 0, 0)",

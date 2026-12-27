@@ -57,11 +57,11 @@ pub use store::ChatStore;
 pub use store::retirement::AccountRetirement;
 pub use store::shared_history::PendingHistoryBundle;
 pub use types::{
-    ArrivalCursor, AvatarDescriptor, ChannelMuteSnapshot, ChatArchiveFilter, ChatCursor, ChatEntry,
-    ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry, GroupHierarchyWrite,
-    LabelEntry, MediaRef, MessageCoverage, MessageCursor, MessageKind, MessageStatus,
-    PinInChatWrite, ReactionEntry, ReceiptEntry, SharedMediaFilter, StoreChange, StoredChannelPost,
-    StoredMessage, StoredPollVote,
+    ArrivalCursor, AvatarDescriptor, ChannelFollowSnapshot, ChannelMuteSnapshot, ChatArchiveFilter,
+    ChatCursor, ChatEntry, ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry,
+    GroupHierarchyWrite, LabelEntry, MediaRef, MessageCoverage, MessageCursor, MessageKind,
+    MessageStatus, PinInChatWrite, ReactionEntry, ReceiptEntry, SharedMediaFilter, StoreChange,
+    StoredChannelPost, StoredMessage, StoredPollVote,
 };
 
 mod business;

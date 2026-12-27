@@ -833,6 +833,7 @@ fn apply_call_log_record(
         cs,
     )?;
     super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
+    super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
     cs.chats = true;
     cs.message_chats.insert(chat);
     Ok(())

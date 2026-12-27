@@ -205,6 +205,7 @@ diesel::table! {
         following -> Integer,
         category -> Nullable<Text>,
         updated_at -> BigInt,
+        follow_revision -> BigInt,
     }
 }
 

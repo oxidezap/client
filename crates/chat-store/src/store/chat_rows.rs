@@ -93,13 +93,13 @@ fn refresh_preview(
     Ok(true)
 }
 
-struct ChatHead {
-    timestamp_ms: i64,
-    preview: Option<String>,
-    kind: Option<String>,
+pub(super) struct ChatHead {
+    pub(super) timestamp_ms: i64,
+    pub(super) preview: Option<String>,
+    pub(super) kind: Option<String>,
 }
 
-fn newest_chat_head(
+pub(super) fn newest_chat_head(
     conn: &mut SqliteConnection,
     device_id: i32,
     chat: &str,
@@ -176,6 +176,29 @@ pub(super) fn recompute_chat_preview(
         ))
         .execute(conn)?;
     Ok(())
+}
+
+/// Advance the activity timestamp to the newest stored message, never back.
+///
+/// Backfill paths that insert rows without a live `bump_chat` (channel posts,
+/// synced call logs) leave a preference-only chat row at `last_message_ts = 0`:
+/// the preview shows, but the chat sorts as if it never had activity and
+/// displays no time. Deletions deliberately do NOT call this — they keep the
+/// activity position WhatsApp keeps — so it only ever raises the timestamp.
+pub(super) fn advance_chat_activity_to_newest(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<bool> {
+    let Some(head) = newest_chat_head(conn, device_id, chat)? else {
+        return Ok(false);
+    };
+    let updated = diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::last_message_ts.lt(head.timestamp_ms)),
+    )
+    .set(schema::chats::last_message_ts.eq(head.timestamp_ms))
+    .execute(conn)?;
+    Ok(updated > 0)
 }
 
 /// Re-derive the chat head when the server replaces an optimistic outgoing
@@ -467,6 +490,33 @@ pub(super) fn delete_chat_rows(
             false => query.filter(m::starred.eq(false)),
         }
     };
+    // The ids this action actually deletes, captured first: satellite rows
+    // (reactions, receipts, pins, votes, channel post meta) are cleaned up
+    // for exactly these messages. A satellite whose message is merely
+    // absent is not proof the message was cleared — pins and votes sync
+    // ahead of the message body — so an orphan outside the action's range
+    // survives for the message that has not loaded yet.
+    let victim_ids: Vec<String> = {
+        let query = m::messages
+            .filter(m::device_id.eq(device_id).and(m::chat_jid.eq(chat)))
+            .into_boxed();
+        let query = match delete_starred {
+            true => query,
+            false => query.filter(m::starred.eq(false)),
+        };
+        let query = match bound {
+            None => query,
+            Some(bound) => match &bound.keys {
+                None => query.filter(m::timestamp_ms.le(bound.second_end_ms)),
+                Some(keys) => query.filter(
+                    m::timestamp_ms.lt(bound.second_start_ms).or(m::timestamp_ms
+                        .le(bound.second_end_ms)
+                        .and(m::msg_id.eq_any(keys.clone()))),
+                ),
+            },
+        };
+        query.select(m::msg_id).load(conn)?
+    };
     // A ranged action only covers messages up to its boundary; rows we
     // materialized after it (live/offline traffic) survive. With a keyed
     // boundary, same-second siblings the action does not name survive too.
@@ -496,43 +546,106 @@ pub(super) fn delete_chat_rows(
     // Keep evidence for newer/starred outgoing rows that survived this action.
     // Unowned observations must not attach to a later redelivery of deleted rows.
     super::offline_receipts::forget_unowned(conn, device_id, chat)?;
-    // Satellites of messages that no longer exist.
-    diesel::sql_query(
-        "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ? AND msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
-    diesel::sql_query(
-        "DELETE FROM message_receipts WHERE device_id = ? AND chat_jid = ? AND msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
-    diesel::sql_query(
-        "DELETE FROM pin_in_chat_message WHERE device_id = ? AND chat_jid = ? AND target_msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
-    diesel::sql_query(
-        "DELETE FROM poll_votes WHERE device_id = ? AND chat_jid = ? AND poll_msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
+    delete_message_satellites(conn, device_id, chat, &victim_ids, bound)?;
+    Ok(())
+}
+
+/// Satellite cleanup for [`delete_chat_rows`]: rows naming a deleted message
+/// go with it; orphan rows (message never materialized) go only when the
+/// action covers them — an unranged clear covers everything, a ranged one
+/// covers orphans timestamped inside its range or named by its boundary
+/// keys. Table and column names are static literals from this list.
+fn delete_message_satellites(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    victim_ids: &[String],
+    bound: Option<&RangeBound>,
+) -> QueryResult<()> {
+    use diesel::sql_types::{BigInt, Integer, Text};
+    // (table, target column, satellite timestamp column if it has one)
+    const SATELLITES: &[(&str, &str, Option<&str>)] = &[
+        ("reactions", "msg_id", Some("ts_ms")),
+        ("message_receipts", "msg_id", Some("ts_ms")),
+        ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
+        ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),
+        ("channel_post_meta", "message_id", None),
+    ];
+    for (table, target, ts_col) in SATELLITES {
+        for chunk in victim_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut query = diesel::sql_query(format!(
+                "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
+                 AND {target} IN ({placeholders})"
+            ))
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(chat)
+            .into_boxed();
+            for id in chunk {
+                query = query.bind::<Text, _>(id);
+            }
+            query.execute(conn)?;
+        }
+        // Orphans: the message row is absent, so only the action's own
+        // coverage can condemn the satellite.
+        let orphan = format!(
+            "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? AND {target} NOT IN \
+             (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+        );
+        match bound {
+            None => {
+                diesel::sql_query(orphan)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .execute(conn)?;
+            }
+            Some(bound) => {
+                let Some(ts_col) = ts_col else {
+                    // No timestamp to place the orphan inside the range;
+                    // keep it for a message that may still load.
+                    continue;
+                };
+                match &bound.keys {
+                    None => {
+                        diesel::sql_query(format!("{orphan} AND {ts_col} <= ?"))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<BigInt, _>(bound.second_end_ms)
+                            .execute(conn)?;
+                    }
+                    Some(keys) => {
+                        diesel::sql_query(format!("{orphan} AND {ts_col} < ?"))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<BigInt, _>(bound.second_start_ms)
+                            .execute(conn)?;
+                        // Orphans the boundary names explicitly are covered
+                        // whatever their own timestamp says.
+                        for chunk in keys.chunks(500) {
+                            let placeholders = vec!["?"; chunk.len()].join(",");
+                            let mut query = diesel::sql_query(format!(
+                                "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
+                                 AND {target} IN ({placeholders})"
+                            ))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .into_boxed();
+                            for id in chunk {
+                                query = query.bind::<Text, _>(id);
+                            }
+                            query.execute(conn)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
