@@ -345,7 +345,7 @@ impl Language {
 /// "y" becomes "e" before an /i/ sound. "ia", "ie" and "io" (with or without
 /// "h") start with a /y/ sound instead, as in "y Iago" or "y hielo".
 fn spanish_and(next: &str) -> &'static str {
-    let next = next.to_lowercase();
+    let next = next.trim_start().to_lowercase();
     let rest = next.strip_prefix('h').unwrap_or(&next);
     let diphthong = ["ia", "ie", "io"]
         .iter()
@@ -486,6 +486,7 @@ mod tests {
             ("Hilda", "e"),
             ("Hielo", "y"),
             ("Iago", "y"),
+            (" Isabel", "e"),
         ] {
             let other = person(name, 5, false);
             assert_eq!(
