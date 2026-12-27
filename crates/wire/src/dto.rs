@@ -68,6 +68,37 @@ pub struct MessageDto {
     /// Scheduled message envelope metadata when `kind` is `"scheduled_message"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<MessageScheduledDto>,
+    /// Album metadata for an album header or media child belonging to an album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<Box<MessageAlbumDto>>,
+    /// Sticker pack metadata when `kind` is `"sticker_pack"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_pack: Option<Box<MessageStickerPackDto>>,
+}
+
+/// Album metadata carried on `MessageDto`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageAlbumDto {
+    #[serde(default)]
+    pub expected_image_count: u32,
+    #[serde(default)]
+    pub expected_video_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_album_id: Option<String>,
+}
+
+/// Sticker pack metadata carried on `MessageDto`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageStickerPackDto {
+    pub pack_id: String,
+    pub name: String,
+    pub publisher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub sticker_count: u32,
 }
 
 /// Structured shared contact parsed from a vCard message.

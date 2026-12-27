@@ -564,6 +564,8 @@ pub struct ReactionEntry {
     pub sender_jid: Jid,
     pub emoji: String,
     pub timestamp: DateTime<Utc>,
+    /// Present for synthetic aggregate channel reaction counts (`sender_jid = "count:<N>[:<emoji>]"`).
+    pub count: Option<u64>,
 }
 
 /// Per-user delivery/read state of one message (group "read by" lists).

@@ -168,6 +168,14 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         ("event", None)
     } else if msg.scheduled.is_some() {
         ("scheduled_message", None)
+    } else if msg
+        .album
+        .as_ref()
+        .is_some_and(|a| a.parent_album_id.is_none())
+    {
+        ("album", None)
+    } else if msg.sticker_pack.is_some() {
+        ("sticker_pack", None)
     } else {
         ("text", None)
     };
@@ -256,6 +264,23 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             .map(|s| oxidezap_wire::dto::MessageScheduledDto {
                 reveal_key_id: s.reveal_key_id,
             }),
+        album: msg.album.map(|a| {
+            Box::new(oxidezap_wire::dto::MessageAlbumDto {
+                expected_image_count: a.expected_image_count,
+                expected_video_count: a.expected_video_count,
+                parent_album_id: a.parent_album_id,
+            })
+        }),
+        sticker_pack: msg.sticker_pack.map(|p| {
+            Box::new(oxidezap_wire::dto::MessageStickerPackDto {
+                pack_id: p.pack_id,
+                name: p.name,
+                publisher: p.publisher,
+                description: p.description,
+                caption: p.caption,
+                sticker_count: p.sticker_count,
+            })
+        }),
     }
 }
 

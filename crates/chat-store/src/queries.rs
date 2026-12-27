@@ -3044,10 +3044,18 @@ impl ChatStore {
         // per sender wins.
         let mut by_message: HashMap<String, HashMap<String, (i64, ReactionEntry)>> = HashMap::new();
         for (msg_id, sender, emoji, ts) in rows {
+            let (sender_jid, count) = if let Some(rest) = sender.strip_prefix("count:") {
+                let n_str = rest.split(':').next().unwrap_or("");
+                let parsed = n_str.parse::<u64>().ok();
+                (Jid::default(), parsed)
+            } else {
+                (parse_jid(&sender), None)
+            };
             let entry = ReactionEntry {
-                sender_jid: parse_jid(&sender),
+                sender_jid,
                 emoji,
                 timestamp: ms_to_utc(ts).unwrap_or_default(),
+                count,
             };
             match by_message.entry(msg_id).or_default().entry(sender) {
                 std::collections::hash_map::Entry::Occupied(mut held) => {

@@ -303,9 +303,9 @@ pub(super) fn store_channel_messages(
             }
         }
 
-        // Persist aggregate channel reaction totals (`sender_jid = "count:<N>"`)
-        // so reloaded/backfilled channel posts retain their reaction counts,
-        // and clear any stale rows when a refresh reports zero reactions.
+        // Persist aggregate channel reaction totals (`sender_jid = "count:<N>:<emoji>"`)
+        // so reloaded/backfilled channel posts retain their reaction counts without
+        // colliding when two emojis share a count, and clear stale rows on empty refresh.
         {
             use schema::reactions::dsl as r;
             let existing: Vec<(String, String)> = r::reactions
@@ -322,7 +322,7 @@ pub(super) fn store_channel_messages(
                 .reactions
                 .iter()
                 .filter(|(code, count)| *count > 0 && !code.is_empty())
-                .map(|(code, count)| (code.clone(), format!("count:{count}")))
+                .map(|(code, count)| (code.clone(), format!("count:{count}:{code}")))
                 .collect();
             desired.sort();
             let mut existing_sorted = existing;
@@ -538,5 +538,43 @@ mod tests {
             rx_after.is_empty(),
             "expected stale count:% rows to clear, got {rx_after:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn channel_reactions_with_equal_counts_both_persist_without_jid_parse() {
+        let sqlite = SqliteStore::open(&format!(
+            "file:channels_rx_equal_test_{}?mode=memory&cache=shared",
+            std::process::id()
+        ))
+        .await
+        .unwrap();
+        sqlite
+            .database()
+            .provision_device(sqlite.device_id())
+            .await
+            .unwrap();
+        let store = ChatStore::new(&sqlite).await.unwrap();
+        let ch = "120363000000000010@newsletter";
+        let jid: wacore_binary::jid::Jid = ch.parse().unwrap();
+
+        let post = StoredChannelPost {
+            message_id: "M2".into(),
+            server_id: 202,
+            timestamp_ms: 1_700_000_002_000,
+            is_from_me: false,
+            kind: "text".into(),
+            text: Some("equal counts".into()),
+            proto: None,
+            views_count: Some(10),
+            revoked: false,
+            edited_at_ms: None,
+            reactions: vec![("👍".into(), 5), ("🔥".into(), 5)],
+        };
+        store.store_channel_messages(ch.into(), vec![post]).unwrap();
+        store.flush().await.unwrap();
+
+        let rx = store.reactions(&jid, "M2").await.unwrap();
+        assert_eq!(rx.len(), 2);
+        assert!(rx.iter().all(|r| r.count == Some(5)));
     }
 }

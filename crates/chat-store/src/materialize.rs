@@ -113,8 +113,12 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "product"
     } else if base.event_message.is_set() {
         "event"
+    } else if base.call_log_messsage.is_set() || base.scheduled_call_creation_message.is_set() {
+        "call"
     } else if base.group_invite_message.is_set() {
         "group_invite"
+    } else if base.newsletter_admin_invite_message.is_set() {
+        "newsletter_admin_invite"
     } else if base.template_message.is_set() || base.highly_structured_message.is_set() {
         "template"
     } else if base.template_button_reply_message.is_set() {
@@ -477,6 +481,65 @@ pub(crate) fn extract_text(base: &wa::Message) -> Option<String> {
                 format!("{name}\n{desc}")
             });
         }
+    }
+    if let Some(invite) = base.newsletter_admin_invite_message.as_option() {
+        let name = invite
+            .newsletter_name
+            .as_deref()
+            .unwrap_or("Channel")
+            .trim();
+        let caption = invite.caption.as_deref().unwrap_or("").trim();
+        return Some(if caption.is_empty() {
+            format!("Channel admin invite: {name}")
+        } else {
+            format!("Channel admin invite: {name}\n{caption}")
+        });
+    }
+    if let Some(call) = base.call_log_messsage.as_option() {
+        let is_video = call.is_video.unwrap_or(false);
+        let kind_word = if is_video { "video call" } else { "voice call" };
+        let label = match call.call_outcome {
+            Some(wa::message::call_log_message::CallOutcome::MISSED) => {
+                format!("Missed {kind_word}")
+            }
+            Some(wa::message::call_log_message::CallOutcome::REJECTED) => {
+                format!("Declined {kind_word}")
+            }
+            Some(wa::message::call_log_message::CallOutcome::FAILED) => {
+                format!("Failed {kind_word}")
+            }
+            Some(wa::message::call_log_message::CallOutcome::CONNECTED) => {
+                let dur = call.duration_secs.unwrap_or(0);
+                if dur > 0 {
+                    format!(
+                        "{} ({}s)",
+                        if is_video { "Video call" } else { "Voice call" },
+                        dur
+                    )
+                } else if is_video {
+                    "Video call".to_string()
+                } else {
+                    "Voice call".to_string()
+                }
+            }
+            _ => {
+                if is_video {
+                    "Video call".to_string()
+                } else {
+                    "Voice call".to_string()
+                }
+            }
+        };
+        return Some(label);
+    }
+    if let Some(sc) = base.scheduled_call_creation_message.as_option() {
+        let title = sc.title.as_deref().unwrap_or("Scheduled call").trim();
+        return Some(format!("Scheduled call: {title}"));
+    }
+    if let Some(album) = base.album_message.as_option() {
+        let total =
+            album.expected_image_count.unwrap_or(0) + album.expected_video_count.unwrap_or(0);
+        return Some(format!("Album ({total} items)"));
     }
     crate::sticker_pack_text(base).or_else(|| {
         base.text_content()

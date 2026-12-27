@@ -137,6 +137,12 @@ pub enum DaemonResponse {
         reveal_key_id: String,
         acknowledgement: String,
     },
+    ChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+        message_id: String,
+        invite_expiration: Option<i64>,
+    },
     HistoryCoverage {
         chat_jid: String,
         oldest_ts: Option<i64>,

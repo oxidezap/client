@@ -923,10 +923,18 @@ impl WhatsAppClient {
             // makes a reloaded row draw them the way the live one did.
             let mut latest: Vec<(String, String)> = Vec::new();
             for entry in entries {
-                let who = names.identity(client, &entry.sender_jid).await;
-                match latest.iter_mut().find(|(jid, _)| *jid == who.canonical_jid) {
+                let canonical = if let Some(n) = entry.count {
+                    format!("count:{n}")
+                } else {
+                    names
+                        .identity(client, &entry.sender_jid)
+                        .await
+                        .canonical_jid
+                        .clone()
+                };
+                match latest.iter_mut().find(|(jid, _)| *jid == canonical) {
                     Some((_, emoji)) => *emoji = entry.emoji,
-                    None => latest.push((who.canonical_jid.clone(), entry.emoji)),
+                    None => latest.push((canonical, entry.emoji)),
                 }
             }
             // Through `add_reaction` rather than into the map, because the

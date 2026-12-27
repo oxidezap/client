@@ -408,6 +408,8 @@ pub(super) async fn fetch_and_store_channel_messages(
             contacts: Vec::new(),
             event: None,
             scheduled: None,
+            album: None,
+            sticker_pack: None,
         });
     }
 

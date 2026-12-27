@@ -374,8 +374,45 @@ pub enum SendSubcommand {
     Status(SendStatusArgs),
     /// Send a WebP sticker
     Sticker(SendStickerArgs),
+    /// Send a grouped media album (2+ photos/videos)
+    Album(SendAlbumArgs),
+    /// Send a bundled WebP sticker pack
+    StickerPack(SendStickerPackArgs),
     /// Answer an interactive list message by selecting a row
     Select(SendSelectArgs),
+}
+
+#[derive(Args)]
+pub struct SendAlbumArgs {
+    /// Recipient phone number or JID
+    #[usage(long)]
+    pub to: String,
+    /// Optional caption attached to the first item
+    #[usage(long)]
+    pub caption: Option<String>,
+    /// Media file paths (at least 2: jpg, png, webp, mp4)
+    pub files: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct SendStickerPackArgs {
+    /// Recipient phone number or JID
+    #[usage(long)]
+    pub to: String,
+    /// Pack display name
+    #[usage(long)]
+    pub name: String,
+    /// Pack publisher name
+    #[usage(long)]
+    pub publisher: String,
+    /// Optional pack description
+    #[usage(long)]
+    pub description: Option<String>,
+    /// Optional message caption
+    #[usage(long)]
+    pub caption: Option<String>,
+    /// WebP sticker file paths (at least 1)
+    pub files: Vec<String>,
 }
 
 #[derive(Args)]
@@ -1053,6 +1090,10 @@ pub enum ChannelsSubcommand {
     Edit(ChannelEditArgs),
     /// Delete an owned channel
     Delete(ChannelShowArgs),
+    /// Create a channel admin invite and send a NewsletterAdminInviteMessage to a user
+    InviteAdmin(ChannelInviteAdminArgs),
+    /// Revoke a pending channel admin invite for a user
+    RevokeAdminInvite(ChannelRevokeAdminInviteArgs),
     /// Mute notifications for a channel
     Mute(ChannelShowArgs),
     /// Unmute notifications for a channel
@@ -1103,6 +1144,25 @@ pub struct ChannelQuestionArgs {
     pub jid: String,
     /// Question prompt text
     pub question: String,
+}
+
+#[derive(Args)]
+pub struct ChannelInviteAdminArgs {
+    /// Owned channel JID (@newsletter)
+    pub channel: String,
+    /// Target user JID
+    pub user: String,
+    /// Optional invite message caption
+    #[usage(long)]
+    pub caption: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ChannelRevokeAdminInviteArgs {
+    /// Owned channel JID (@newsletter)
+    pub channel: String,
+    /// Target user JID
+    pub user: String,
 }
 
 #[derive(Args)]

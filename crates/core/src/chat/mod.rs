@@ -16,7 +16,8 @@ mod retain;
 pub use group_hierarchy::{GroupHierarchy, SubgroupKind};
 pub use media::{DownloadableMedia, MediaContent, MediaType, OutgoingMedia, PickerSticker};
 pub use message::{
-    ChatMessage, EventContent, PollContent, Resend, ScheduledContent, SharedContact,
+    AlbumContent, ChatMessage, EventContent, PollContent, Resend, ScheduledContent, SharedContact,
+    StickerPackContent,
 };
 pub use retain::ReleasedMedia;
 

@@ -611,10 +611,29 @@ fn execute_command(
                 })?;
                 if let DaemonResponse::Chats { chats, .. } = resp {
                     print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} NAME", "JID", "UNREAD");
-                        println!("{:-<32} {:-<6} {:-<20}", "", "", "");
+                        println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
+                        println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
                         for c in items {
-                            println!("{:<32} {:<6} {}", c.jid, c.unread_count, c.name);
+                            let preview = match c.last_message_preview.as_deref() {
+                                Some(p)
+                                    if p.starts_with("Missed voice call")
+                                        || p.starts_with("Missed video call")
+                                        || p.starts_with("Voice call")
+                                        || p.starts_with("Video call")
+                                        || p.starts_with("Declined voice call")
+                                        || p.starts_with("Declined video call")
+                                        || p.starts_with("Group call started")
+                                        || p.starts_with("Scheduled call") =>
+                                {
+                                    format!("[call] {p}")
+                                }
+                                Some(p) => p.to_string(),
+                                None => String::new(),
+                            };
+                            println!(
+                                "{:<32} {:<6} {:<24} {}",
+                                c.jid, c.unread_count, c.name, preview
+                            );
                         }
                     });
                 }
@@ -754,10 +773,29 @@ fn execute_command(
                 })?;
                 if let DaemonResponse::Chats { chats, .. } = resp {
                     print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} NAME", "JID", "UNREAD");
-                        println!("{:-<32} {:-<6} {:-<20}", "", "", "");
+                        println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
+                        println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
                         for c in items {
-                            println!("{:<32} {:<6} {}", c.jid, c.unread_count, c.name);
+                            let preview = match c.last_message_preview.as_deref() {
+                                Some(p)
+                                    if p.starts_with("Missed voice call")
+                                        || p.starts_with("Missed video call")
+                                        || p.starts_with("Voice call")
+                                        || p.starts_with("Video call")
+                                        || p.starts_with("Declined voice call")
+                                        || p.starts_with("Declined video call")
+                                        || p.starts_with("Group call started")
+                                        || p.starts_with("Scheduled call") =>
+                                {
+                                    format!("[call] {p}")
+                                }
+                                Some(p) => p.to_string(),
+                                None => String::new(),
+                            };
+                            println!(
+                                "{:<32} {:<6} {:<24} {}",
+                                c.jid, c.unread_count, c.name, preview
+                            );
                         }
                     });
                 }
@@ -795,6 +833,25 @@ fn execute_command(
                             } else if let Some(sched) = &m.scheduled {
                                 let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
                                 println!("[{}] {prefix}[scheduled key={key}]", m.id);
+                            } else if let Some(album) = &m.album {
+                                if let Some(parent) = &album.parent_album_id {
+                                    println!(
+                                        "[{}] {prefix}[album item parent={parent}] {}",
+                                        m.id, m.kind
+                                    );
+                                } else {
+                                    println!(
+                                        "[{}] {prefix}[album {} img / {} vid]",
+                                        m.id,
+                                        album.expected_image_count,
+                                        album.expected_video_count
+                                    );
+                                }
+                            } else if let Some(pack) = &m.sticker_pack {
+                                println!(
+                                    "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
+                                    m.id, pack.name, pack.publisher, pack.sticker_count
+                                );
                             } else {
                                 let text = m.text.as_deref().unwrap_or(&m.kind);
                                 println!("[{}] {prefix}{text}", m.id);
@@ -849,6 +906,25 @@ fn execute_command(
                             } else if let Some(sched) = &m.scheduled {
                                 let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
                                 println!("[{}] {prefix}[scheduled key={key}]", m.id);
+                            } else if let Some(album) = &m.album {
+                                if let Some(parent) = &album.parent_album_id {
+                                    println!(
+                                        "[{}] {prefix}[album item parent={parent}] {}",
+                                        m.id, m.kind
+                                    );
+                                } else {
+                                    println!(
+                                        "[{}] {prefix}[album {} img / {} vid]",
+                                        m.id,
+                                        album.expected_image_count,
+                                        album.expected_video_count
+                                    );
+                                }
+                            } else if let Some(pack) = &m.sticker_pack {
+                                println!(
+                                    "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
+                                    m.id, pack.name, pack.publisher, pack.sticker_count
+                                );
                             } else {
                                 let text = m.text.as_deref().unwrap_or(&m.kind);
                                 println!("[{}] {prefix}{text}", m.id);
@@ -1283,6 +1359,35 @@ fn execute_command(
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
                         println!("Sticker sent with ID: {id}")
+                    });
+                }
+                Ok(())
+            }
+            Some(args::SendSubcommand::Album(a)) => {
+                let resp = client.request(ClientRequest::SendAlbum {
+                    to: a.to,
+                    file_paths: a.files,
+                    caption: a.caption,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Album sent with parent ID: {id}")
+                    });
+                }
+                Ok(())
+            }
+            Some(args::SendSubcommand::StickerPack(p)) => {
+                let resp = client.request(ClientRequest::SendStickerPack {
+                    to: p.to,
+                    name: p.name,
+                    publisher: p.publisher,
+                    files: p.files,
+                    description: p.description,
+                    caption: p.caption,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Sticker pack sent with ID: {id}")
                     });
                 }
                 Ok(())
@@ -2400,6 +2505,47 @@ fn execute_command(
                 client.request(ClientRequest::DeleteChannel { channel_jid: d.jid })?;
                 print_action(output_mode, "channel_deleted", || {
                     println!("Channel deleted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::InviteAdmin(i)) => {
+                let resp = client.request(ClientRequest::InviteChannelAdmin {
+                    channel_jid: i.channel,
+                    user_jid: i.user,
+                    caption: i.caption,
+                })?;
+                if let DaemonResponse::ChannelAdminInvite {
+                    channel_jid,
+                    user_jid,
+                    message_id,
+                    invite_expiration,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({
+                            "channel_jid": channel_jid,
+                            "user_jid": user_jid,
+                            "message_id": message_id,
+                            "invite_expiration": invite_expiration,
+                        }),
+                        |_| {
+                            println!("Admin invite sent to {user_jid} (ID: {message_id})");
+                            if let Some(exp) = invite_expiration {
+                                println!("Expires at: {exp}");
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::RevokeAdminInvite(r)) => {
+                client.request(ClientRequest::RevokeChannelAdminInvite {
+                    channel_jid: r.channel,
+                    user_jid: r.user,
+                })?;
+                print_action(output_mode, "channel_admin_invite_revoked", || {
+                    println!("Channel admin invite revoked.");
                 });
                 Ok(())
             }

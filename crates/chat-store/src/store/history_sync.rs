@@ -545,7 +545,7 @@ pub(super) fn apply_history_message(
             }
             MessageOp::HistoryBundle | MessageOp::Ignore => {}
         }
-    } else if let Some(stub_text) = format_stub_message(wmi) {
+    } else if let Some((stub_kind, stub_text)) = format_stub_message(wmi) {
         insert_message(
             conn,
             device_id,
@@ -556,7 +556,7 @@ pub(super) fn apply_history_message(
                 sender_jid: sender,
                 from_me,
                 timestamp_ms: ts_ms,
-                kind: "system",
+                kind: stub_kind,
                 text: Some(&stub_text),
                 proto: None,
                 proto_codec: 0,
@@ -595,42 +595,57 @@ pub(super) fn apply_history_message(
 }
 
 /// Convert a `WebMessageInfo::message_stub_type` (system / call / group event
-/// carrying no `message` payload) into human-readable preview text.
-fn format_stub_message(wmi: &wa::WebMessageInfo) -> Option<String> {
+/// carrying no `message` payload) into `(kind, human-readable preview text)`.
+fn format_stub_message(wmi: &wa::WebMessageInfo) -> Option<(&'static str, String)> {
     use wa::web_message_info::StubType;
     let stub = wmi.message_stub_type?;
     let param0 = wmi.message_stub_parameters.first().map(String::as_str);
-    let text = match stub {
-        StubType::REVOKE => "This message was deleted".to_string(),
-        StubType::GROUP_CREATE => match param0 {
-            Some(subject) if !subject.is_empty() => format!("Created group \"{subject}\""),
-            _ => "Created this group".to_string(),
-        },
-        StubType::GROUP_CHANGE_SUBJECT => match param0 {
-            Some(subject) if !subject.is_empty() => {
-                format!("Changed the subject to \"{subject}\"")
-            }
-            _ => "Changed the group subject".to_string(),
-        },
-        StubType::GROUP_CHANGE_ICON => "Changed this group's icon".to_string(),
-        StubType::GROUP_CHANGE_DESCRIPTION => "Changed the group description".to_string(),
-        StubType::GROUP_CHANGE_INVITE_LINK => "Reset this group's invite link".to_string(),
+    let (kind, text) = match stub {
+        StubType::REVOKE => ("system", "This message was deleted".to_string()),
+        StubType::GROUP_CREATE => (
+            "system",
+            match param0 {
+                Some(subject) if !subject.is_empty() => format!("Created group \"{subject}\""),
+                _ => "Created this group".to_string(),
+            },
+        ),
+        StubType::GROUP_CHANGE_SUBJECT => (
+            "system",
+            match param0 {
+                Some(subject) if !subject.is_empty() => {
+                    format!("Changed the subject to \"{subject}\"")
+                }
+                _ => "Changed the group subject".to_string(),
+            },
+        ),
+        StubType::GROUP_CHANGE_ICON => ("system", "Changed this group's icon".to_string()),
+        StubType::GROUP_CHANGE_DESCRIPTION => {
+            ("system", "Changed the group description".to_string())
+        }
+        StubType::GROUP_CHANGE_INVITE_LINK => {
+            ("system", "Reset this group's invite link".to_string())
+        }
         StubType::GROUP_PARTICIPANT_ADD
         | StubType::GROUP_PARTICIPANT_INVITE
-        | StubType::GROUP_PARTICIPANT_ADD_REQUEST_JOIN => "You were added".to_string(),
-        StubType::GROUP_PARTICIPANT_REMOVE => "Removed a member".to_string(),
-        StubType::GROUP_PARTICIPANT_LEAVE => "Left the group".to_string(),
-        StubType::GROUP_PARTICIPANT_PROMOTE => "You're now an admin".to_string(),
-        StubType::GROUP_PARTICIPANT_DEMOTE => "You're no longer an admin".to_string(),
+        | StubType::GROUP_PARTICIPANT_ADD_REQUEST_JOIN => ("system", "You were added".to_string()),
+        StubType::GROUP_PARTICIPANT_REMOVE => ("system", "Removed a member".to_string()),
+        StubType::GROUP_PARTICIPANT_LEAVE => ("system", "Left the group".to_string()),
+        StubType::GROUP_PARTICIPANT_PROMOTE => ("system", "You're now an admin".to_string()),
+        StubType::GROUP_PARTICIPANT_DEMOTE => ("system", "You're no longer an admin".to_string()),
         StubType::CALL_MISSED_VOICE | StubType::CALL_MISSED_GROUP_VOICE => {
-            "Missed voice call".to_string()
+            ("call", "Missed voice call".to_string())
         }
         StubType::CALL_MISSED_VIDEO | StubType::CALL_MISSED_GROUP_VIDEO => {
-            "Missed video call".to_string()
+            ("call", "Missed video call".to_string())
         }
-        StubType::CHANGE_EPHEMERAL_SETTING => "Updated disappearing messages".to_string(),
-        StubType::VIEWED_ONCE => "Opened view-once message".to_string(),
+        StubType::LINKED_GROUP_CALL_START => ("call", "Group call started".to_string()),
+        StubType::SCHEDULED_CALL_START_MESSAGE => ("call", "Scheduled call started".to_string()),
+        StubType::SCHEDULED_CALL_CANCEL => ("call", "Scheduled call cancelled".to_string()),
+        StubType::CHANGE_EPHEMERAL_SETTING => {
+            ("system", "Updated disappearing messages".to_string())
+        }
+        StubType::VIEWED_ONCE => ("system", "Opened view-once message".to_string()),
         _ => return None,
     };
-    Some(text)
+    Some((kind, text))
 }

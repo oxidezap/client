@@ -68,6 +68,11 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         .then_some(stored.message.as_deref())
         .flatten()
         .and_then(scheduled_of);
+    let album = (!stored.revoked)
+        .then_some(stored.message.as_deref())
+        .flatten()
+        .and_then(album_of);
+    let sticker_pack = base_message.and_then(sticker_pack_of);
     let pack = base_message.and_then(oxidezap_chat_store::sticker_pack_text);
     let content = match (&stored.text, stored.revoked) {
         (_, true) => "[Message deleted]".to_string(),
@@ -146,7 +151,49 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         contacts: parsed_contacts,
         event,
         scheduled,
+        album,
+        sticker_pack,
     }
+}
+
+/// Extract album header counts or child-to-parent link from a message proto.
+pub(super) fn album_of(proto: &wa::Message) -> Option<oxidezap_core::AlbumContent> {
+    let base = oxidezap_chat_store::normalized_message(proto);
+    if let Some(album) = base.album_message.as_option() {
+        return Some(oxidezap_core::AlbumContent {
+            expected_image_count: album.expected_image_count.unwrap_or(0),
+            expected_video_count: album.expected_video_count.unwrap_or(0),
+            parent_album_id: None,
+        });
+    }
+    let assoc = oxidezap_chat_store::message_association(proto)?;
+    if assoc.association_type == Some(wa::message_association::AssociationType::MEDIA_ALBUM)
+        && let Some(parent_id) = assoc
+            .parent_message_key
+            .as_option()
+            .and_then(|k| k.id.clone())
+            .filter(|id| !id.is_empty())
+    {
+        return Some(oxidezap_core::AlbumContent {
+            expected_image_count: 0,
+            expected_video_count: 0,
+            parent_album_id: Some(parent_id),
+        });
+    }
+    None
+}
+
+/// Extract structured sticker pack metadata from a normalized message.
+pub(super) fn sticker_pack_of(base: &wa::Message) -> Option<oxidezap_core::StickerPackContent> {
+    let pack = base.sticker_pack_message.as_option()?;
+    Some(oxidezap_core::StickerPackContent {
+        pack_id: pack.sticker_pack_id.clone().unwrap_or_default(),
+        name: pack.name.clone().unwrap_or_default(),
+        publisher: pack.publisher.clone().unwrap_or_default(),
+        description: pack.pack_description.clone().filter(|s| !s.is_empty()),
+        caption: pack.caption.clone().filter(|s| !s.is_empty()),
+        sticker_count: pack.stickers.len() as u32,
+    })
 }
 
 /// Extract structured vCard contacts from a normalized message.

@@ -1989,6 +1989,48 @@ impl Bridge {
                     },
                 );
             }
+            WireRequest::SendAlbum {
+                to,
+                file_paths,
+                caption,
+            } => {
+                let task = client.send_album(to, file_paths, caption);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendStickerPack {
+                to,
+                name,
+                publisher,
+                files,
+                description,
+                caption,
+            } => {
+                let task =
+                    client.send_sticker_pack(to, name, publisher, files, description, caption);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
             WireRequest::SendListResponse {
                 to,
                 title,
@@ -2488,6 +2530,37 @@ impl Bridge {
             }
             WireRequest::DeleteChannel { channel_jid } => {
                 let task = client.delete_channel(channel_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::InviteChannelAdmin {
+                channel_jid,
+                user_jid,
+                caption,
+            } => {
+                let ch = channel_jid.clone();
+                let u = user_jid.clone();
+                let task = client.invite_channel_admin(channel_jid, user_jid, caption);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    move |(message_id, invite_expiration)| DaemonResponse::ChannelAdminInvite {
+                        channel_jid: ch,
+                        user_jid: u,
+                        message_id,
+                        invite_expiration,
+                    },
+                );
+            }
+            WireRequest::RevokeChannelAdminInvite {
+                channel_jid,
+                user_jid,
+            } => {
+                let task = client.revoke_channel_admin_invite(channel_jid, user_jid);
                 run_wire(answer_to.clone(), id, reply, permit, task, |()| {
                     DaemonResponse::Ack
                 });

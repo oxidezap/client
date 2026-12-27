@@ -525,6 +525,10 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::RespondEvent { .. }
         | R::ScheduleMessage { .. }
         | R::UnscheduleMessage { .. }
+        | R::SendAlbum { .. }
+        | R::SendStickerPack { .. }
+        | R::InviteChannelAdmin { .. }
+        | R::RevokeChannelAdminInvite { .. }
         | R::SendStatus { .. }
         | R::ReshareStatus { .. }
         | R::DeleteStatus { .. }

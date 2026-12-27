@@ -89,6 +89,37 @@ pub struct ChatMessage {
     /// Metadata for a sealed scheduled message envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<ScheduledContent>,
+    /// Album metadata when this is an album header or media child belonging to an album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<AlbumContent>,
+    /// Sticker pack metadata when this is a `sticker_pack_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_pack: Option<StickerPackContent>,
+}
+
+/// Album metadata carried by an `album_message` header or its child media items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumContent {
+    #[serde(default)]
+    pub expected_image_count: u32,
+    #[serde(default)]
+    pub expected_video_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_album_id: Option<String>,
+}
+
+/// Sticker pack metadata parsed from `sticker_pack_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPackContent {
+    pub pack_id: String,
+    pub name: String,
+    pub publisher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub sticker_count: u32,
 }
 
 /// Structured contact card parsed from `contact_message` / `contacts_array_message`.
@@ -201,6 +232,8 @@ impl ChatMessage {
             contacts: Vec::new(),
             event: None,
             scheduled: None,
+            album: None,
+            sticker_pack: None,
         }
     }
 
@@ -241,6 +274,8 @@ impl ChatMessage {
             contacts: Vec::new(),
             event: None,
             scheduled: None,
+            album: None,
+            sticker_pack: None,
         }
     }
 

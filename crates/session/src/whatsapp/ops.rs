@@ -798,7 +798,8 @@ impl WhatsAppClient {
             let mut assoc = wa::MessageAssociation::default();
             assoc.association_type =
                 Some(wa::message_association::AssociationType::StickerAnnotation);
-            assoc.parent_message_key = whatsapp_rust::protobuf::MessageField::some(parent_key);
+            assoc.parent_message_key =
+                whatsapp_rust::protobuf::MessageField::some(parent_key.clone());
 
             let mut mci = wa::MessageContextInfo::default();
             mci.message_association = whatsapp_rust::protobuf::MessageField::some(assoc);
@@ -819,13 +820,321 @@ impl WhatsAppClient {
 
             let res = live
                 .client
-                .send_message(chat, msg)
+                .send_message(chat.clone(), msg)
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok((
-                res.message_id.to_string(),
-                whatsapp_rust::wacore::time::now_millis(),
-            ))
+            let now = oxidezap_core::time::now_utc();
+            if let Err(err) = live
+                .chat_store
+                .record_reaction(&chat, &parent_key, "[sticker]", now)
+            {
+                log::warn!("sent sticker reaction could not be persisted locally: {err}");
+            }
+            let _ = live.chat_store.flush().await;
+            Ok((res.message_id.to_string(), now.timestamp_millis()))
+        })
+    }
+
+    /// Send a grouped media album (2+ photos/videos) linked to a parent `AlbumMessage`.
+    pub fn send_album(
+        &self,
+        to: String,
+        file_paths: Vec<String>,
+        caption: Option<String>,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            if file_paths.len() < 2 {
+                return Err("an album requires at least 2 media files".to_string());
+            }
+            let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
+            let mut items = Vec::with_capacity(file_paths.len());
+            let mut expected_image_count = 0u32;
+            let mut expected_video_count = 0u32;
+            for raw in &file_paths {
+                let path = std::path::PathBuf::from(raw);
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let (kind, mime_type) = match ext.as_str() {
+                    "jpg" | "jpeg" => {
+                        expected_image_count += 1;
+                        (
+                            oxidezap_core::OutgoingMedia::Image,
+                            "image/jpeg".to_string(),
+                        )
+                    }
+                    "png" => {
+                        expected_image_count += 1;
+                        (oxidezap_core::OutgoingMedia::Image, "image/png".to_string())
+                    }
+                    "webp" => {
+                        expected_image_count += 1;
+                        (
+                            oxidezap_core::OutgoingMedia::Image,
+                            "image/webp".to_string(),
+                        )
+                    }
+                    "mp4" | "m4v" | "mov" => {
+                        expected_video_count += 1;
+                        (oxidezap_core::OutgoingMedia::Video, "video/mp4".to_string())
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported album media extension .{other}; use jpg, png, webp, or mp4"
+                        ));
+                    }
+                };
+                let file_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("album_item")
+                    .to_string();
+                items.push((path, kind, mime_type, file_name));
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+
+            // 1. Send the parent AlbumMessage header first.
+            let mut album_proto = wa::Message::default();
+            album_proto.album_message = whatsapp_rust::protobuf::MessageField::some({
+                let mut a = wa::message::AlbumMessage::default();
+                a.expected_image_count = Some(expected_image_count);
+                a.expected_video_count = Some(expected_video_count);
+                a
+            });
+            let parent_id = live.client.generate_message_id();
+            let now = oxidezap_core::time::now_utc();
+            super::record_outgoing(
+                &live.chat_store,
+                &chat,
+                parent_id.as_str(),
+                &album_proto,
+                &live.resolve_chat_names,
+            )?;
+            let parent_opts =
+                whatsapp_rust::SendOptions::default().with_message_id(parent_id.clone());
+            live.client
+                .send(whatsapp_rust::SendRequest::new(&chat, album_proto).with_options(parent_opts))
+                .await
+                .map_err(|e| {
+                    super::mark_send_failed(&live.chat_store, &chat, parent_id.as_str());
+                    e.to_string()
+                })?;
+
+            // 2. Upload & send each media item linked via AssociationType::MEDIA_ALBUM.
+            let mut parent_key = wa::MessageKey::default();
+            parent_key.remote_jid = Some(chat.to_string());
+            parent_key.from_me = Some(true);
+            parent_key.id = Some(parent_id.as_str().to_string());
+            let mut caption_slot = caption;
+
+            for (path, kind, mime_type, file_name) in items {
+                let data = crate::exec::unblock(move || std::fs::read(&path))
+                    .await
+                    .map_err(|e| format!("failed to read album item: {e}"))?
+                    .map_err(|e| format!("failed to read album item: {e}"))?;
+                if data.is_empty() {
+                    return Err("album media file is empty".to_string());
+                }
+                let item_caption = caption_slot.take();
+                let file = super::OutgoingFile {
+                    data,
+                    kind,
+                    mime_type,
+                    file_name,
+                    caption: item_caption,
+                };
+                let (shape, mut file) =
+                    crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
+                        .await
+                        .map_err(|e| format!("could not prepare album item: {e}"))??;
+                let raw_bytes = std::mem::take(&mut file.data);
+                let (media_type, upload_opts) = file.upload_options();
+                let uploaded = live
+                    .client
+                    .upload(raw_bytes, media_type, upload_opts)
+                    .await
+                    .map(super::outgoing::Uploaded::from)
+                    .map_err(|e| e.to_string())?;
+                let mut child_msg = super::outgoing::message(&file, shape, uploaded, None);
+                let mut assoc = wa::MessageAssociation::default();
+                assoc.association_type =
+                    Some(wa::message_association::AssociationType::MEDIA_ALBUM);
+                assoc.parent_message_key =
+                    whatsapp_rust::protobuf::MessageField::some(parent_key.clone());
+                child_msg
+                    .message_context_info
+                    .get_or_insert_default()
+                    .message_association = whatsapp_rust::protobuf::MessageField::some(assoc);
+
+                let child_id = live.client.generate_message_id();
+                super::record_outgoing(
+                    &live.chat_store,
+                    &chat,
+                    child_id.as_str(),
+                    &child_msg,
+                    &live.resolve_chat_names,
+                )?;
+                let child_opts =
+                    whatsapp_rust::SendOptions::default().with_message_id(child_id.clone());
+                live.client
+                    .send(
+                        whatsapp_rust::SendRequest::new(&chat, child_msg).with_options(child_opts),
+                    )
+                    .await
+                    .map_err(|e| {
+                        super::mark_send_failed(&live.chat_store, &chat, child_id.as_str());
+                        e.to_string()
+                    })?;
+            }
+            let _ = live.chat_store.flush().await;
+            Ok((parent_id.into_string(), now.timestamp_millis()))
+        })
+    }
+
+    /// Bundle WebP files into a ZIP and send a `StickerPackMessage`.
+    pub fn send_sticker_pack(
+        &self,
+        to: String,
+        name: String,
+        publisher: String,
+        files: Vec<String>,
+        description: Option<String>,
+        caption: Option<String>,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            use whatsapp_rust::download::MediaType;
+            use whatsapp_rust::wacore::sticker_pack::{
+                MediaUploadInfo, StickerInput, StickerPackMetadata, build_sticker_pack_message,
+                create_sticker_pack_zip,
+            };
+
+            if files.is_empty() {
+                return Err("a sticker pack requires at least one WebP file".to_string());
+            }
+            let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let mut raw_stickers = Vec::with_capacity(files.len());
+            for path in files {
+                let bytes = crate::exec::unblock(move || std::fs::read(&path))
+                    .await
+                    .map_err(|e| format!("failed to read sticker file: {e}"))?
+                    .map_err(|e| format!("failed to read sticker file: {e}"))?;
+                if bytes.is_empty() {
+                    return Err("sticker file is empty".to_string());
+                }
+                raw_stickers.push(bytes);
+            }
+            let pack_id = format!("pack-{}", live.client.generate_message_id().as_str());
+            let inputs: Vec<StickerInput<'_>> = raw_stickers
+                .iter()
+                .map(|b| StickerInput::new(b.as_slice()))
+                .collect();
+            let cover = raw_stickers[0].as_slice();
+            let zip_result = create_sticker_pack_zip(&pack_id, &inputs, cover)
+                .map_err(|e| format!("failed to build sticker pack zip: {e}"))?;
+
+            // Encode a small JPEG thumbnail from the cover WebP (fallback to minimal 1x1 JPEG).
+            let thumb_bytes = crate::exec::unblock({
+                let cover_owned = raw_stickers[0].clone();
+                move || -> Vec<u8> {
+                    if let Ok(img) = image::load_from_memory(&cover_owned) {
+                        let mut out = std::io::Cursor::new(Vec::new());
+                        if img
+                            .thumbnail(252, 252)
+                            .write_to(&mut out, image::ImageFormat::Jpeg)
+                            .is_ok()
+                        {
+                            return out.into_inner();
+                        }
+                    }
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    let fallback = image::RgbImage::from_pixel(1, 1, image::Rgb([255, 255, 255]));
+                    let _ = fallback.write_to(&mut out, image::ImageFormat::Jpeg);
+                    out.into_inner()
+                }
+            })
+            .await
+            .map_err(|e| format!("failed to build sticker pack thumbnail: {e}"))?;
+
+            let zip_upload = live
+                .client
+                .upload(
+                    zip_result.zip_bytes.clone(),
+                    MediaType::StickerPack,
+                    whatsapp_rust::UploadOptions::default(),
+                )
+                .await
+                .map_err(|e| format!("failed to upload sticker pack zip: {e}"))?;
+            let thumb_upload = live
+                .client
+                .upload(
+                    thumb_bytes,
+                    MediaType::StickerPackThumbnail,
+                    whatsapp_rust::UploadOptions::default().with_media_key(zip_upload.media_key),
+                )
+                .await
+                .map_err(|e| format!("failed to upload sticker pack thumbnail: {e}"))?;
+
+            let zip_info = MediaUploadInfo::new(
+                zip_upload.direct_path,
+                zip_upload.media_key,
+                zip_upload.file_sha256,
+                zip_upload.file_enc_sha256,
+                zip_upload.file_length,
+                zip_upload.media_key_timestamp,
+            );
+            let thumb_info = MediaUploadInfo::new(
+                thumb_upload.direct_path,
+                thumb_upload.media_key,
+                thumb_upload.file_sha256,
+                thumb_upload.file_enc_sha256,
+                thumb_upload.file_length,
+                thumb_upload.media_key_timestamp,
+            );
+            let mut meta = StickerPackMetadata::new(pack_id, name, publisher);
+            if let Some(d) = description {
+                meta = meta.with_description(d);
+            }
+            if let Some(c) = caption {
+                meta = meta.with_caption(c);
+            }
+            let msg = build_sticker_pack_message(&zip_result, &zip_info, &thumb_info, meta)
+                .map_err(|e| format!("failed to build sticker pack message: {e}"))?;
+
+            let msg_id = live.client.generate_message_id();
+            super::record_outgoing(
+                &live.chat_store,
+                &chat,
+                msg_id.as_str(),
+                &msg,
+                &live.resolve_chat_names,
+            )?;
+            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
+            match live
+                .client
+                .send(whatsapp_rust::SendRequest::new(&chat, msg).with_options(options))
+                .await
+            {
+                Ok(_) => {
+                    let _ = live.chat_store.flush().await;
+                    Ok((
+                        msg_id.into_string(),
+                        whatsapp_rust::wacore::time::now_millis(),
+                    ))
+                }
+                Err(e) => {
+                    super::mark_send_failed(&live.chat_store, &chat, msg_id.as_str());
+                    Err(e.to_string())
+                }
+            }
         })
     }
 
@@ -3029,6 +3338,136 @@ impl WhatsAppClient {
         })
     }
 
+    /// Create a newsletter admin invite via MEX and send a `NewsletterAdminInviteMessage`.
+    pub fn invite_channel_admin(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    ) -> Task<Result<(String, Option<i64>), String>> {
+        use whatsapp_rust::features::MexRequest;
+        use whatsapp_rust::wacore::iq::mex::MexDoc;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let user: Jid = user_jid
+                .parse()
+                .map_err(|_| "not a valid user JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let doc = MexDoc {
+                name: whatsapp_rust::wacore::iq::mex_operations::create_newsletter_admin_invite::NAME,
+                id: whatsapp_rust::wacore::iq::mex_operations::create_newsletter_admin_invite::DOC_ID,
+            };
+            let req = MexRequest::new_raw(
+                doc,
+                &[],
+                serde_json::json!({
+                    "newsletter_id": channel.to_string(),
+                    "user_id": user.to_string(),
+                }),
+            );
+            let resp = live
+                .client
+                .mex()
+                .execute(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            let invite_expiration = resp
+                .data
+                .as_ref()
+                .and_then(|d| {
+                    d.pointer("/xwa2_newsletter_admin_invite_create/invite_expiration_time")
+                })
+                .and_then(|v| v.as_i64());
+            let newsletter_name = live
+                .client
+                .newsletter()
+                .get_metadata(&channel)
+                .await
+                .map(|m| m.name)
+                .unwrap_or_else(|_| channel_jid.clone());
+
+            let mut invite = wa::message::NewsletterAdminInviteMessage::default();
+            invite.newsletter_jid = Some(channel.to_string());
+            invite.newsletter_name = Some(newsletter_name);
+            invite.caption = caption;
+            invite.invite_expiration = invite_expiration;
+            let mut msg = wa::Message::default();
+            msg.newsletter_admin_invite_message =
+                whatsapp_rust::protobuf::MessageField::some(invite);
+
+            let msg_id = live.client.generate_message_id();
+            super::record_outgoing(
+                &live.chat_store,
+                &user,
+                msg_id.as_str(),
+                &msg,
+                &live.resolve_chat_names,
+            )?;
+            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
+            match live
+                .client
+                .send(whatsapp_rust::SendRequest::new(&user, msg).with_options(options))
+                .await
+            {
+                Ok(_) => {
+                    let _ = live.chat_store.flush().await;
+                    Ok((msg_id.into_string(), invite_expiration))
+                }
+                Err(e) => {
+                    super::mark_send_failed(&live.chat_store, &user, msg_id.as_str());
+                    Err(e.to_string())
+                }
+            }
+        })
+    }
+
+    /// Revoke a pending newsletter admin invite via MEX.
+    pub fn revoke_channel_admin_invite(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+    ) -> Task<Result<(), String>> {
+        use whatsapp_rust::features::MexRequest;
+        use whatsapp_rust::wacore::iq::mex::MexDoc;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "not a channel address".to_string())?;
+            let user: Jid = user_jid
+                .parse()
+                .map_err(|_| "not a valid user JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let doc = MexDoc {
+                name: whatsapp_rust::wacore::iq::mex_operations::revoke_newsletter_admin_invite::NAME,
+                id: whatsapp_rust::wacore::iq::mex_operations::revoke_newsletter_admin_invite::DOC_ID,
+            };
+            let req = MexRequest::new_raw(
+                doc,
+                &[],
+                serde_json::json!({
+                    "newsletter_id": channel.to_string(),
+                    "user_id": user.to_string(),
+                }),
+            );
+            live.client
+                .mex()
+                .execute(req)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
     /// Mute or unmute updates (`MUTE_ADMIN_ACTIVITY`) for a channel.
     /// Clear all messages in a chat while keeping the chat row in the list.
     pub fn clear_chat(&self, chat_jid: String, delete_starred: bool) -> Task<Result<(), String>> {
@@ -4618,10 +5057,7 @@ async fn channel_reaction_breakdown(
         && let Ok(rows) = live.chat_store.reactions(chat, msg_id).await
     {
         for r in rows {
-            let s = r.sender_jid.to_string();
-            if let Some(n_str) = s.strip_prefix("count:")
-                && let Ok(n) = n_str.parse::<u64>()
-            {
+            if let Some(n) = r.count {
                 totals.insert(r.emoji, (n, r.timestamp.timestamp_millis()));
             }
         }

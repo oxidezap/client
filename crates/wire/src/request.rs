@@ -242,6 +242,24 @@ pub enum ClientRequest {
         to: String,
         file_path: String,
     },
+    /// Send a grouped media album (2+ photos/videos).
+    SendAlbum {
+        to: String,
+        file_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+    /// Send a bundled WebP sticker pack message.
+    SendStickerPack {
+        to: String,
+        name: String,
+        publisher: String,
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
     /// Answer an interactive list message by selecting one of its rows.
     SendListResponse {
         to: String,
@@ -479,6 +497,18 @@ pub enum ClientRequest {
     DeleteChannel {
         channel_jid: String,
     },
+    /// Create a channel admin invite via MEX and send a `NewsletterAdminInviteMessage` to `user_jid`.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite for `user_jid`.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
     SetChannelMute {
         channel_jid: String,
         muted: bool,
@@ -712,6 +742,10 @@ impl ClientRequest {
             | Self::DeleteStatus { .. }
             | Self::ViewStatus { .. }
             | Self::SendSticker { .. }
+            | Self::SendAlbum { .. }
+            | Self::SendStickerPack { .. }
+            | Self::InviteChannelAdmin { .. }
+            | Self::RevokeChannelAdminInvite { .. }
             | Self::SendListResponse { .. }
             | Self::SetContactAlias { .. }
             | Self::TagContact { .. }
