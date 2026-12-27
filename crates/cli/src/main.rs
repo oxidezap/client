@@ -1484,7 +1484,12 @@ fn execute_command(
                         println!("Subject:      {}", group.subject);
                         println!("JID:          {}", group.jid);
                         println!("Participants: {}", group.participant_count);
-                        println!("Admins:       {}", group.admin_count);
+                        println!(
+                            "Admins:       {}",
+                            group
+                                .admin_count
+                                .map_or_else(|| "unknown".to_string(), |c| c.to_string())
+                        );
                         println!(
                             "Owner:        {}",
                             group.owner_jid.as_deref().unwrap_or("(unknown)")
@@ -1653,34 +1658,27 @@ fn execute_command(
                             if poll.is_quiz { " [quiz]" } else { "" }
                         );
                         for opt in &poll.options {
-                            if opt.voters.is_empty() && opt.anonymous_votes == 0 {
-                                println!(
-                                    "  [{}] {} ({} votes)",
-                                    opt.index, opt.name, opt.vote_count
-                                );
-                            } else if opt.voters.is_empty() {
-                                println!(
-                                    "  [{}] {} ({} votes, {} anonymous)",
-                                    opt.index, opt.name, opt.vote_count, opt.anonymous_votes
-                                );
-                            } else if opt.anonymous_votes > 0 {
-                                println!(
-                                    "  [{}] {} ({} votes: {}, +{} anonymous)",
-                                    opt.index,
-                                    opt.name,
-                                    opt.vote_count,
-                                    opt.voters.join(", "),
-                                    opt.anonymous_votes
-                                );
-                            } else {
-                                println!(
-                                    "  [{}] {} ({} votes: {})",
-                                    opt.index,
-                                    opt.name,
-                                    opt.vote_count,
-                                    opt.voters.join(", ")
-                                );
+                            // Unknown tallies print as unknown, never as
+                            // zero votes or zero anonymous voters.
+                            let votes = opt.vote_count.map_or_else(
+                                || "votes unknown".to_string(),
+                                |c| format!("{c} votes"),
+                            );
+                            let mut detail = votes;
+                            if !opt.voters.is_empty() {
+                                detail.push_str(": ");
+                                detail.push_str(&opt.voters.join(", "));
                             }
+                            match opt.anonymous_votes {
+                                Some(anon) if anon > 0 => {
+                                    detail.push_str(&format!(", +{anon} anonymous"));
+                                }
+                                None if opt.vote_count.is_some() => {
+                                    detail.push_str(", anonymous unknown");
+                                }
+                                _ => {}
+                            }
+                            println!("  [{}] {} ({detail})", opt.index, opt.name);
                         }
                     });
                 }

@@ -2221,17 +2221,13 @@ impl Bridge {
                         reactions: view
                             .reactions
                             .into_iter()
-                            .map(
-                                |(sender_jid, sender_name, is_contact, emoji, timestamp_ms)| {
-                                    oxidezap_wire::dto::ReactionDto {
-                                        sender_jid,
-                                        sender_name,
-                                        is_contact,
-                                        emoji,
-                                        timestamp_ms,
-                                    }
-                                },
-                            )
+                            .map(|r| oxidezap_wire::dto::ReactionDto {
+                                sender_jid: r.sender_jid,
+                                sender_name: r.sender_name,
+                                is_contact: r.is_contact,
+                                emoji: r.emoji,
+                                timestamp_ms: r.timestamp_ms,
+                            })
                             .collect(),
                     }
                 });
@@ -4112,7 +4108,7 @@ fn group_details_to_dto(group: oxidezap_session::GroupDetails) -> GroupDto {
 
 /// A stored poll as the protocol's poll, including decrypted vote tallies.
 fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
-    let mut tallies = poll.tallies.into_iter();
+    let mut tallies = poll.tallies.map(Vec::into_iter);
     PollDto {
         id: poll.id,
         chat_jid: poll.chat_jid,
@@ -4122,14 +4118,15 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
             .into_iter()
             .enumerate()
             .map(|(index, name)| {
-                let (vote_count, voters) = tallies.next().unwrap_or((0, Vec::new()));
-                let anonymous_votes = vote_count.saturating_sub(voters.len() as u32);
+                // A missing tally stays unknown; only a present tally
+                // carries a count, voters and an anonymous remainder.
+                let tally = tallies.as_mut().and_then(Iterator::next);
                 PollOptionDto {
                     index: index as u32,
                     name,
-                    vote_count,
-                    voters,
-                    anonymous_votes,
+                    vote_count: tally.as_ref().map(|t| t.count),
+                    voters: tally.as_ref().map_or_else(Vec::new, |t| t.voters.clone()),
+                    anonymous_votes: tally.and_then(|t| t.anonymous),
                 }
             })
             .collect(),

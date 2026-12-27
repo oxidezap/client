@@ -159,7 +159,9 @@ pub struct ReactionDto {
     #[serde(default)]
     pub is_contact: bool,
     pub emoji: String,
-    pub timestamp_ms: i64,
+    /// `None` when the source does not say when the reaction happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_ms: Option<i64>,
 }
 
 /// Per-user delivery/read/played receipt for a message or group status.
@@ -204,10 +206,12 @@ pub struct GroupDto {
     /// `superadmin`, `admin` or `member` for this account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_role: Option<String>,
-    #[serde(default)]
-    pub admin_count: usize,
-    #[serde(default)]
-    pub non_admin_count: usize,
+    /// `None` when the participant list is partial and a role split
+    /// derived from it would misstate the roster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_admin_count: Option<usize>,
     #[serde(default)]
     pub membership_approval: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,10 +306,13 @@ pub struct PollDto {
 pub struct PollOptionDto {
     pub index: u32,
     pub name: String,
-    pub vote_count: u32,
+    /// `None` when tallies could not be read: unavailable is not zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vote_count: Option<u32>,
     pub voters: Vec<String>,
-    #[serde(default)]
-    pub anonymous_votes: u32,
+    /// `None` when the unnamed remainder is unknown, not anonymous.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anonymous_votes: Option<u32>,
 }
 
 /// A poll carried on a message, as the creation describes it.
@@ -552,4 +559,42 @@ pub struct DoctorDto {
     pub database_bytes: u64,
     pub media_cache_dir: String,
     pub media_cache_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_counts_stay_absent_on_the_wire() {
+        // Unknown is not zero: absent fields decode as None, and None
+        // serializes back to absent rather than a fabricated count.
+        let poll: PollOptionDto =
+            serde_json::from_str(r#"{"index":0,"name":"a","voters":[]}"#).expect("decode");
+        assert_eq!(poll.vote_count, None);
+        assert_eq!(poll.anonymous_votes, None);
+        let json = serde_json::to_string(&poll).expect("encode");
+        assert!(!json.contains("vote_count"), "{json}");
+        assert!(!json.contains("anonymous_votes"), "{json}");
+
+        let group: GroupDto = serde_json::from_str(
+            r#"{"jid":"1@g.us","subject":"s","description":null,"owner_jid":null,"participant_count":3,"announce_only":false,"locked":false,"participants":[]}"#,
+        )
+        .expect("decode");
+        assert_eq!(group.admin_count, None);
+        assert_eq!(group.non_admin_count, None);
+
+        let reaction: ReactionDto =
+            serde_json::from_str(r#"{"sender_jid":"1@s.whatsapp.net","emoji":"x"}"#)
+                .expect("decode");
+        assert_eq!(reaction.timestamp_ms, None);
+        // A known zero still round-trips as zero, distinct from unknown.
+        let zero = PollOptionDto {
+            vote_count: Some(0),
+            anonymous_votes: Some(0),
+            ..poll
+        };
+        let json = serde_json::to_string(&zero).expect("encode");
+        assert!(json.contains(r#""vote_count":0"#), "{json}");
+    }
 }

@@ -208,7 +208,9 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
                 sender_name: None,
                 is_contact: false,
                 emoji: emoji.clone(),
-                timestamp_ms: msg.timestamp.timestamp_millis(),
+                // The core reaction map carries no per-reaction time;
+                // the message time is not the reaction time.
+                timestamp_ms: None,
             });
         }
     }
