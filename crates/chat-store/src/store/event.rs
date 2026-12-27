@@ -505,6 +505,15 @@ pub(super) fn apply_event(
                     ),
                 )
                 .execute(conn)?;
+                diesel::delete(
+                    schema::pin_in_chat_message::table.filter(
+                        schema::pin_in_chat_message::device_id
+                            .eq(device_id)
+                            .and(schema::pin_in_chat_message::chat_jid.eq(&chat))
+                            .and(schema::pin_in_chat_message::target_msg_id.eq(&update.message_id)),
+                    ),
+                )
+                .execute(conn)?;
             }
             // The deleted row may have been the chat's preview.
             recompute_chat_preview(conn, device_id, &chat)?;

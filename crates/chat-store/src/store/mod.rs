@@ -262,6 +262,7 @@ pub(crate) enum WriterMsg {
         jid: String,
         following: bool,
     },
+    ReconcileSubscribedChannels(Vec<String>),
     ChannelMessages {
         chat_jid: String,
         posts: Vec<crate::types::StoredChannelPost>,
@@ -1298,6 +1299,15 @@ impl ChatStore {
     pub fn set_channel_following(&self, jid: String, following: bool) -> Result<()> {
         self.tx
             .send(WriterMsg::ChannelFollowing { jid, following })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Reconcile local channel follow state against a complete authoritative
+    /// `list_subscribed()` snapshot: any stored `@newsletter` currently marked
+    /// `following = 1` that is absent from `subscribed_jids` is marked `following = 0`.
+    pub fn reconcile_subscribed_channels(&self, subscribed_jids: Vec<String>) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ReconcileSubscribedChannels(subscribed_jids))
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 

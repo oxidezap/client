@@ -159,24 +159,363 @@ impl WhatsAppClient {
                 .fetch_metadata(&group)
                 .await
                 .map_err(|e| e.to_string())?;
+            let mine = own_jids(&live.client);
+            let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000);
+            let status_counts = live
+                .chat_store
+                .active_status_counts(since_ms)
+                .await
+                .unwrap_or_default();
+            let mut participants = Vec::with_capacity(meta.participants.len());
+            let mut my_role = None;
+            let (mut admin_count, mut non_admin_count) = (0usize, 0usize);
+            for p in &meta.participants {
+                let is_self = [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|j| mine.contains(&j.to_non_ad_string()));
+                if p.is_admin() {
+                    admin_count += 1;
+                } else {
+                    non_admin_count += 1;
+                }
+                if is_self {
+                    my_role = Some(if p.is_super_admin() {
+                        "superadmin"
+                    } else if p.is_admin() {
+                        "admin"
+                    } else {
+                        "member"
+                    });
+                }
+                let aliases: Vec<Jid> = [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let mut is_contact = false;
+                let mut name = None;
+                for alias in &aliases {
+                    if let Ok(Some(c)) = live.chat_store.contact(alias).await {
+                        let saved = c
+                            .full_name
+                            .clone()
+                            .or(c.first_name.clone())
+                            .or(c.business_name.clone());
+                        if saved.is_some() {
+                            is_contact = true;
+                        }
+                        name = name.or(saved).or(c.push_name);
+                    }
+                }
+                if name.is_none() && !is_self {
+                    name = live.names.known(&live.client, &p.jid, None).await;
+                }
+                let status_count = aliases
+                    .iter()
+                    .filter_map(|j| status_counts.get(&j.to_non_ad_string()))
+                    .copied()
+                    .max()
+                    .unwrap_or(0);
+                participants.push(GroupParticipantView {
+                    jid: p.jid.to_string(),
+                    is_admin: p.is_admin(),
+                    is_superadmin: p.is_super_admin(),
+                    name,
+                    is_self,
+                    is_contact,
+                    status_count,
+                });
+            }
+
+            let picture_url = live
+                .client
+                .groups()
+                .get_profile_pictures(
+                    vec![group.clone()],
+                    whatsapp_rust::wacore::iq::groups::PictureType::Preview,
+                )
+                .await
+                .ok()
+                .and_then(|v| v.into_iter().find_map(|p| p.url));
+
+            let stats = live.chat_store.chat_media_stats(&group).await.ok();
+
+            let lists = match live.client.labels().view_all().await {
+                Ok(view) => {
+                    let group_str = group.to_non_ad_string();
+                    view.memberships
+                        .iter()
+                        .filter(|m| m.chat_jid.to_non_ad_string() == group_str)
+                        .filter_map(|m| {
+                            view.labels
+                                .iter()
+                                .find(|l| l.id == m.label_id)
+                                .map(|l| l.name.clone())
+                        })
+                        .collect()
+                }
+                Err(_) => Vec::new(),
+            };
+
+            let member_changes = live
+                .chat_store
+                .messages(&group, None, 300)
+                .await
+                .map(|rows| {
+                    rows.into_iter()
+                        .rev()
+                        .filter_map(|m| m.group_membership.as_ref().map(|e| e.summary()))
+                        .take(15)
+                        .collect::<Vec<String>>()
+                })
+                .unwrap_or_default();
+
             Ok(GroupDetails {
                 jid: meta.id.to_string(),
-                subject: meta.subject.unwrap_or_default(),
-                description: meta.description,
-                owner_jid: meta.creator.map(|j| j.to_string()),
+                subject: meta.subject.clone().unwrap_or_default(),
+                description: meta.description.clone(),
+                owner_jid: meta.creator.as_ref().map(|j| j.to_string()),
                 participant_count: meta.participants.len(),
-                participants: meta
-                    .participants
-                    .iter()
-                    .map(|p| GroupParticipantView {
-                        jid: p.jid.to_string(),
-                        is_admin: p.is_admin(),
-                        is_superadmin: p.is_super_admin(),
-                    })
-                    .collect(),
+                participants,
                 announce_only: meta.is_announcement,
                 locked: meta.is_locked,
+                creation_time_secs: meta.creation_time,
+                picture_url,
+                my_role: my_role.map(str::to_string),
+                admin_count,
+                non_admin_count,
+                membership_approval: meta.membership_approval,
+                member_add_mode: meta.member_add_mode.map(|m| m.as_str().to_string()),
+                member_link_mode: meta.member_link_mode.map(|m| m.as_str().to_string()),
+                ephemeral_seconds: meta.ephemeral.and_then(|e| e.expiration),
+                no_frequently_forwarded: meta.no_frequently_forwarded,
+                is_community: meta.is_parent_group,
+                parent_community_jid: meta.parent_group_jid.as_ref().map(|j| j.to_string()),
+                is_announcement_group: meta.is_default_sub_group,
+                is_general_chat: meta.is_general_chat,
+                stats,
+                lists,
+                member_changes,
             })
+        })
+    }
+
+    /// Edit one group property (announce, locked, approval, add-mode,
+    /// link-mode, ephemeral, no-forwarded).
+    pub fn set_group_setting(
+        &self,
+        group_jid: String,
+        setting: String,
+        value: String,
+    ) -> Task<Result<(), String>> {
+        use whatsapp_rust::wacore::iq::groups::{
+            MemberAddMode, MemberLinkMode, MembershipApprovalMode,
+        };
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let group: Jid = group_jid
+                .parse()
+                .map_err(|_| "not a group address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let on = || -> Result<bool, String> {
+                match value.trim().to_ascii_lowercase().as_str() {
+                    "true" | "on" | "1" | "yes" => Ok(true),
+                    "false" | "off" | "0" | "no" => Ok(false),
+                    other => Err(format!("expected on/off, got {other:?}")),
+                }
+            };
+            let groups = live.client.groups();
+            match setting.trim().to_ascii_lowercase().as_str() {
+                "announce" | "restricted" => groups.set_announce(&group, on()?).await,
+                "locked" => groups.set_locked(&group, on()?).await,
+                "approval" | "membership_approval" => {
+                    let mode = if on()? {
+                        MembershipApprovalMode::On
+                    } else {
+                        MembershipApprovalMode::Off
+                    };
+                    groups.set_membership_approval(&group, mode).await
+                }
+                "add_mode" | "member_add_mode" => {
+                    let mode = match value.trim() {
+                        "admins" | "admin_add" => MemberAddMode::AdminAdd,
+                        "all" | "all_member_add" => MemberAddMode::AllMemberAdd,
+                        other => return Err(format!("expected admins|all, got {other:?}")),
+                    };
+                    groups.set_member_add_mode(&group, mode).await
+                }
+                "link_mode" | "member_link_mode" => {
+                    let _ = MemberLinkMode::AdminLink;
+                    let mode = match value.trim() {
+                        "admins" | "admin_link" => MemberLinkMode::AdminLink,
+                        "all" | "all_member_link" => MemberLinkMode::AllMemberLink,
+                        other => return Err(format!("expected admins|all, got {other:?}")),
+                    };
+                    groups.set_member_link_mode(&group, mode).await
+                }
+                "ephemeral" | "disappearing" => {
+                    let secs: u32 = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid seconds: {value}"))?;
+                    groups.set_ephemeral(&group, secs).await
+                }
+                "no_forwarded" | "no_frequently_forwarded" => {
+                    groups.set_no_frequently_forwarded(&group, on()?).await
+                }
+                other => return Err(format!("unknown group setting {other:?}")),
+            }
+            .map_err(|e| e.to_string())
+        })
+    }
+
+    /// Create a community (parent group).
+    pub fn create_community(
+        &self,
+        name: String,
+        description: Option<String>,
+    ) -> Task<Result<String, String>> {
+        use whatsapp_rust::features::CreateCommunityOptions;
+        use whatsapp_rust::wacore::iq::groups::GroupDescription;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let mut options = CreateCommunityOptions::new(name).map_err(|e| e.to_string())?;
+            if let Some(text) = description.filter(|d| !d.trim().is_empty()) {
+                options = options
+                    .with_description(GroupDescription::new(text).map_err(|e| e.to_string())?);
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let created = live
+                .client
+                .community()
+                .create(options)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(created.metadata.id.to_string())
+        })
+    }
+
+    /// Subgroups of a community.
+    pub fn list_community_subgroups(
+        &self,
+        community_jid: String,
+    ) -> Task<Result<Vec<CommunitySubgroupView>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let subgroups = live
+                .client
+                .community()
+                .get_subgroups(&community)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(subgroups
+                .into_iter()
+                .map(|s| CommunitySubgroupView {
+                    jid: s.id.to_string(),
+                    subject: s.subject,
+                    participant_count: s.participant_count.unwrap_or_default(),
+                    is_announcement: s.is_default_sub_group,
+                    is_general_chat: s.is_general_chat,
+                    is_hidden: s.is_hidden_group,
+                })
+                .collect())
+        })
+    }
+
+    /// Link (or unlink) an existing group to a community.
+    pub fn link_community_group(
+        &self,
+        community_jid: String,
+        group_jid: String,
+        unlink: bool,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            let group: Jid = group_jid
+                .parse()
+                .map_err(|_| "not a group address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let community_api = live.client.community();
+            if unlink {
+                let res = community_api
+                    .unlink_subgroups(&community, &[group], false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(f) = res.failed_groups.first() {
+                    return Err(format!("unlink failed for {} (code {})", f.jid, f.code));
+                }
+            } else {
+                let res = community_api
+                    .link_subgroups(&community, &[group])
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if let Some(f) = res.failed_groups.first() {
+                    return Err(format!("link failed for {} (code {})", f.jid, f.code));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Post text to a community's announcement group.
+    pub fn send_community_announcement(
+        &self,
+        community_jid: String,
+        text: String,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let community: Jid = community_jid
+                .parse()
+                .map_err(|_| "not a community address".to_string())?;
+            if text.trim().is_empty() {
+                return Err("announcement text must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let subgroups = live
+                .client
+                .community()
+                .get_subgroups(&community)
+                .await
+                .map_err(|e| e.to_string())?;
+            let announce = subgroups
+                .into_iter()
+                .find(|s| s.is_default_sub_group)
+                .map(|s| s.id)
+                .ok_or_else(|| "community has no announcement group".to_string())?;
+            let result = live
+                .client
+                .send_text(announce.clone(), text)
+                .await
+                .map_err(|e| e.to_string())?;
+            let now = oxidezap_core::time::now_utc();
+            let _ = live.chat_store.record_outgoing(
+                &announce,
+                result.message_id.as_str(),
+                &result.message,
+                now,
+            );
+            Ok((result.message_id.to_string(), now.timestamp_millis()))
         })
     }
 
@@ -515,6 +854,34 @@ pub struct GroupDetails {
     pub participants: Vec<GroupParticipantView>,
     pub announce_only: bool,
     pub locked: bool,
+    pub creation_time_secs: Option<u64>,
+    pub picture_url: Option<String>,
+    pub my_role: Option<String>,
+    pub admin_count: usize,
+    pub non_admin_count: usize,
+    pub membership_approval: bool,
+    pub member_add_mode: Option<String>,
+    pub member_link_mode: Option<String>,
+    pub ephemeral_seconds: Option<u32>,
+    pub no_frequently_forwarded: bool,
+    pub is_community: bool,
+    pub parent_community_jid: Option<String>,
+    pub is_announcement_group: bool,
+    pub is_general_chat: bool,
+    pub stats: Option<oxidezap_chat_store::ChatMediaStats>,
+    pub lists: Vec<String>,
+    pub member_changes: Vec<String>,
+}
+
+/// One subgroup of a community.
+#[derive(Debug, Clone)]
+pub struct CommunitySubgroupView {
+    pub jid: String,
+    pub subject: String,
+    pub participant_count: u32,
+    pub is_announcement: bool,
+    pub is_general_chat: bool,
+    pub is_hidden: bool,
 }
 
 /// One member with its role.
@@ -523,6 +890,10 @@ pub struct GroupParticipantView {
     pub jid: String,
     pub is_admin: bool,
     pub is_superadmin: bool,
+    pub name: Option<String>,
+    pub is_self: bool,
+    pub is_contact: bool,
+    pub status_count: u32,
 }
 
 /// What to do to a group participant.

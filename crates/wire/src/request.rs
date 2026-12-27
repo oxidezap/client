@@ -72,6 +72,19 @@ pub enum ClientRequest {
         #[serde(default = "default_limit")]
         limit: usize,
     },
+    StarMessage {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    ClearChat {
+        chat_jid: String,
+        #[serde(default)]
+        delete_starred: bool,
+    },
+    DeleteChat {
+        chat_jid: String,
+    },
     EditMessage {
         chat_jid: String,
         message_id: String,
@@ -126,6 +139,19 @@ pub enum ClientRequest {
         options: Vec<String>,
         #[serde(default = "default_poll_selectable")]
         selectable_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correct_index: Option<usize>,
+    },
+    /// Post a native WhatsApp Channel Question (`QuestionMessage`) to an owned channel.
+    SendChannelQuestion {
+        channel_jid: String,
+        question: String,
+    },
+    /// Send a WebP sticker reaction (`STICKER_ANNOTATION`) attached to a message.
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        file_path: String,
     },
     VotePoll {
         chat_jid: String,
@@ -141,6 +167,33 @@ pub enum ClientRequest {
     },
     SendStatus {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+    },
+    /// List active 24h status updates (personal, group, and channel statuses).
+    ListStatuses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_jid: Option<String>,
+        #[serde(default)]
+        reshared_only: bool,
+    },
+    /// Reshare an existing status (personal, group, or channel status) to your own status.
+    ReshareStatus {
+        origin_jid: String,
+        status_id: String,
+    },
+    /// Delete (revoke) one of your own status updates.
+    DeleteStatus {
+        status_id: String,
+    },
+    /// Mark a status update as viewed and send a read receipt.
+    ViewStatus {
+        origin_jid: String,
+        status_id: String,
     },
     SendSticker {
         to: String,
@@ -189,6 +242,49 @@ pub enum ClientRequest {
     ArchiveChat {
         chat_jid: String,
         archive: bool,
+    },
+    /// Fetch per-user delivery/read receipts and reactions for a message or status.
+    GetMessageReceipts {
+        chat_jid: String,
+        message_id: String,
+    },
+    /// Pin or unpin a message inside a chat (`PinInChatMessage`).
+    PinMessage {
+        chat_jid: String,
+        message_id: String,
+        pin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u32>,
+    },
+    /// Set a chat's disappearing messages timer (seconds; 0 disables).
+    SetChatDisappearing {
+        chat_jid: String,
+        duration_seconds: u32,
+    },
+
+    /// List WhatsApp AI bots from the server's bot directory.
+    ListBots,
+    // --- Lists (App State: Favourites & Custom Lists / Labels) ---
+    ListChatLists,
+    CreateChatList {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<i32>,
+    },
+    DeleteChatList {
+        label_id: String,
+    },
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    },
+
+    // --- Privacy & Advanced Privacy ---
+    GetPrivacySettings,
+    SetPrivacySetting {
+        category: String,
+        value: String,
     },
 
     // --- Media ---
@@ -377,6 +473,34 @@ pub enum ClientRequest {
     },
 
     // --- Groups extra ---
+    /// Edit one group property: announce, locked, approval, add-mode, link-mode,
+    /// ephemeral, no-forwarded.
+    SetGroupSetting {
+        group_jid: String,
+        setting: String,
+        value: String,
+    },
+    /// Create a community (parent group).
+    CreateCommunity {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// List subgroups of a community.
+    ListCommunitySubgroups {
+        community_jid: String,
+    },
+    /// Link (or unlink) an existing group to a community.
+    LinkCommunityGroup {
+        community_jid: String,
+        group_jid: String,
+        unlink: bool,
+    },
+    /// Post a text message to the community's announcement group.
+    SendCommunityAnnouncement {
+        community_jid: String,
+        text: String,
+    },
     SetGroupPermissions {
         group_jid: String,
         announce_only: bool,
@@ -441,9 +565,14 @@ impl ClientRequest {
             | Self::GetChannelInfo { .. }
             | Self::DiscoverChannels { .. }
             | Self::GetChannelByInvite { .. }
-            | Self::LoadChannelMessages { .. }
             | Self::ListCalls { .. }
             | Self::HistoryCoverage { .. }
+            | Self::GetMessageReceipts { .. }
+            | Self::ListStatuses { .. }
+            | Self::ListCommunitySubgroups { .. }
+            | Self::ListBots
+            | Self::ListChatLists
+            | Self::GetPrivacySettings
             | Self::GetStorageUsage
             | Self::DoctorCheck
             | Self::ListAccounts => Access::Read,
@@ -457,6 +586,7 @@ impl ClientRequest {
             Self::GetGroupInviteLink { reset: false, .. } => Access::Read,
 
             Self::GetGroupInviteLink { reset: true, .. }
+            | Self::LoadChannelMessages { .. }
             | Self::RequestPairCode { .. }
             | Self::EditMessage { .. }
             | Self::RevokeMessage { .. }
@@ -466,9 +596,14 @@ impl ClientRequest {
             | Self::SendAudio { .. }
             | Self::SendReaction { .. }
             | Self::SendPoll { .. }
+            | Self::SendChannelQuestion { .. }
+            | Self::SendStickerReaction { .. }
             | Self::VotePoll { .. }
             | Self::SendLocation { .. }
             | Self::SendStatus { .. }
+            | Self::ReshareStatus { .. }
+            | Self::DeleteStatus { .. }
+            | Self::ViewStatus { .. }
             | Self::SendSticker { .. }
             | Self::SendListResponse { .. }
             | Self::SetContactAlias { .. }
@@ -476,12 +611,25 @@ impl ClientRequest {
             | Self::UntagContact { .. }
             | Self::RefreshContacts { .. }
             | Self::SetGroupPermissions { .. }
+            | Self::SetGroupSetting { .. }
+            | Self::CreateCommunity { .. }
+            | Self::LinkCommunityGroup { .. }
+            | Self::SendCommunityAnnouncement { .. }
             | Self::ManageGroupJoinRequest { .. }
             | Self::JoinChannel { .. }
             | Self::LeaveChannel { .. }
             | Self::CreateChannel { .. }
             | Self::DeleteChannel { .. }
             | Self::SetChannelMute { .. }
+            | Self::StarMessage { .. }
+            | Self::PinMessage { .. }
+            | Self::SetChatDisappearing { .. }
+            | Self::CreateChatList { .. }
+            | Self::DeleteChatList { .. }
+            | Self::SetChatListMember { .. }
+            | Self::SetPrivacySetting { .. }
+            | Self::ClearChat { .. }
+            | Self::DeleteChat { .. }
             | Self::CleanupChats
             | Self::PurgeMessages { .. }
             | Self::MarkRead { .. }

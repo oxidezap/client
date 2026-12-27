@@ -1143,6 +1143,8 @@ pub struct LoadSharedMediaRequest {
     pub tab: SharedMediaTab,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<String>,
     pub limit: u32,
 }
 
@@ -1154,11 +1156,18 @@ pub struct PinnedMessagesResult {
     pub pins: Vec<PinnedMessage>,
 }
 
+/// One starred message paired with its owning conversation JID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarredMessage {
+    pub chat_jid: String,
+    pub message: ChatMessage,
+}
+
 /// Starred messages query response. See [`DaemonMessage::StarredMessages`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StarredMessagesResult {
     pub id: RequestId,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<StarredMessage>,
 }
 
 /// Shared media / docs / links query response. See [`DaemonMessage::SharedMedia`].
@@ -3038,6 +3047,7 @@ mod tests {
                 chat_jid: "559900000001@s.whatsapp.net".into(),
                 tab: SharedMediaTab::Links,
                 before_ms: Some(1_700_000_000_000),
+                before_id: Some("3EB0LINK".into()),
                 limit: 40,
             })),
             ClientRequest::LoadChatInfo {
@@ -3114,7 +3124,10 @@ mod tests {
             })),
             DaemonMessage::StarredMessages(Box::new(StarredMessagesResult {
                 id: 5,
-                messages: vec![msg],
+                messages: vec![StarredMessage {
+                    chat_jid: "120363000000000001@newsletter".into(),
+                    message: msg,
+                }],
             })),
             DaemonMessage::SharedMedia(Box::new(SharedMediaResult {
                 id: 6,

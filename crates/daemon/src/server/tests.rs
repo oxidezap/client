@@ -2478,6 +2478,7 @@ async fn wire_phase56_requests_reach_the_session() {
             question: "almoço?".into(),
             options: vec!["pizza".into(), "sushi".into()],
             selectable_count: 1,
+            correct_index: None,
         },
         WireRequest::VotePoll {
             chat_jid: chat.clone(),
@@ -2500,6 +2501,9 @@ async fn wire_phase56_requests_reach_the_session() {
         },
         WireRequest::SendStatus {
             text: "bom dia".into(),
+            group_jid: None,
+            media_path: None,
+            mentions: Vec::new(),
         },
         WireRequest::SendSticker {
             to: chat.clone(),
@@ -2939,6 +2943,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
             chat_jid: "1@s.whatsapp.net".into(),
             tab: oxidezap_core::SharedMediaTab::Media,
             before_ms: None,
+            before_id: None,
             limit: 30,
         })),
         ClientRequest::LoadChatInfo {

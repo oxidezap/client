@@ -141,6 +141,266 @@ impl From<ChannelView> for oxidezap_core::Chat {
     }
 }
 
+/// One AI bot entry from WhatsApp's bot directory.
+#[derive(Debug, Clone)]
+pub struct BotEntryView {
+    pub jid: String,
+    pub persona_id: String,
+    pub card_title: Option<String>,
+    pub is_default: bool,
+}
+
+/// Embedded music metadata attached to a status update.
+#[derive(Debug, Clone)]
+pub struct StatusMusicView {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub artist_attribution: Option<String>,
+    pub song_id: Option<String>,
+}
+
+/// One active 24h status update across personal, group, and channel statuses.
+#[derive(Debug, Clone)]
+pub struct StatusItemView {
+    pub id: String,
+    pub origin_jid: String,
+    pub sender_jid: String,
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub timestamp_ms: i64,
+    pub kind: String,
+    pub text: Option<String>,
+    pub is_reshared: bool,
+    pub music: Option<StatusMusicView>,
+    pub mentioned_jids: Vec<String>,
+    pub reaction_count: u32,
+    pub viewer_count: u32,
+    pub viewed: bool,
+}
+
+fn music_view_of(em: &wa::EmbeddedMusic) -> Option<StatusMusicView> {
+    if em.title.is_none() && em.author.is_none() && em.song_id.is_none() {
+        return None;
+    }
+    Some(StatusMusicView {
+        title: em.title.clone(),
+        artist: em.author.clone(),
+        artist_attribution: em.artist_attribution.clone(),
+        song_id: em.song_id.clone(),
+    })
+}
+
+fn extract_status_metadata(msg: &wa::Message) -> (bool, Option<StatusMusicView>, Vec<String>) {
+    let inner = msg
+        .group_status_message_v2
+        .as_option()
+        .and_then(|w| w.message.as_option())
+        .or_else(|| {
+            msg.group_status_message
+                .as_option()
+                .and_then(|w| w.message.as_option())
+        })
+        .unwrap_or_else(|| msg.get_base_message());
+
+    let ctx = inner
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.context_info.as_option())
+        .or_else(|| {
+            inner
+                .image_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            inner
+                .video_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            inner
+                .audio_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        });
+
+    let is_reshared = ctx
+        .and_then(|c| c.status_attribution_type)
+        .is_some_and(|t| {
+            matches!(
+                t,
+                wa::context_info::StatusAttributionType::ResharedFromMention
+                    | wa::context_info::StatusAttributionType::ResharedFromPost
+                    | wa::context_info::StatusAttributionType::ResharedFromPostManyTimes
+                    | wa::context_info::StatusAttributionType::ForwardedFromStatus
+            )
+        });
+
+    let mentioned_jids = ctx.map(|c| c.mentioned_jid.clone()).unwrap_or_default();
+
+    let music = inner
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.music_metadata.as_option())
+        .and_then(music_view_of)
+        .or_else(|| {
+            inner
+                .music_message
+                .as_option()
+                .and_then(|m| m.embedded_music.as_option())
+                .and_then(music_view_of)
+        })
+        .or_else(|| {
+            inner.video_message.as_option().and_then(|v| {
+                v.annotations.iter().find_map(|a| {
+                    a.embedded_content
+                        .as_option()
+                        .and_then(|ec| match ec.content.as_ref()? {
+                            wa::embedded_content::Content::EmbeddedMusic(em) => music_view_of(em),
+                            _ => None,
+                        })
+                })
+            })
+        })
+        .or_else(|| {
+            inner.image_message.as_option().and_then(|im| {
+                im.annotations.iter().find_map(|a| {
+                    a.embedded_content
+                        .as_option()
+                        .and_then(|ec| match ec.content.as_ref()? {
+                            wa::embedded_content::Content::EmbeddedMusic(em) => music_view_of(em),
+                            _ => None,
+                        })
+                })
+            })
+        });
+
+    (is_reshared, music, mentioned_jids)
+}
+
+/// One per-user receipt (delivered/read/played) on a message or status.
+#[derive(Debug, Clone)]
+pub struct MessageReceiptView {
+    pub user_jid: String,
+    pub name: Option<String>,
+    pub status: String,
+    pub timestamp_ms: i64,
+}
+
+/// Receipts and reactions for a single message or status update.
+#[derive(Debug, Clone, Default)]
+pub struct MessageReceiptsView {
+    pub receipts: Vec<MessageReceiptView>,
+    pub reactions: Vec<(String, Option<String>, bool, String, i64)>,
+}
+
+/// One WhatsApp chat list / label materialized from App State (`regular`).
+#[derive(Debug, Clone)]
+pub struct ChatListLabelView {
+    pub id: String,
+    pub name: String,
+    pub list_type: String,
+    pub is_custom: bool,
+    pub color: Option<i32>,
+    pub order_index: Option<i32>,
+    pub chat_jids: Vec<String>,
+}
+
+/// Account privacy and advanced privacy settings.
+#[derive(Debug, Clone, Default)]
+pub struct PrivacySettingsView {
+    pub last_seen: Option<String>,
+    pub online: Option<String>,
+    pub profile_photo: Option<String>,
+    pub about: Option<String>,
+    pub groups: Option<String>,
+    pub read_receipts: Option<String>,
+    pub call_add: Option<String>,
+    pub messages: Option<String>,
+    pub defense: Option<String>,
+    pub disable_link_previews: Option<bool>,
+}
+
+/// Build a `SyncActionMessageRange` anchored at the latest stored message in `local_chat`.
+///
+/// WhatsApp mobile/desktop requires a non-empty `messageRange` (with unix-second
+/// timestamps) to apply `clearChat` and `deleteChat` across linked devices.
+pub(super) async fn latest_message_range(
+    chat_store: &oxidezap_chat_store::ChatStore,
+    local_chat: &Jid,
+    app_state_chat: &Jid,
+) -> wa::sync_action_value::SyncActionMessageRange {
+    let latest = chat_store
+        .messages(local_chat, None, 5)
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().max_by_key(|m| m.timestamp));
+    if let Some(stored) = latest {
+        let ts_secs = stored.timestamp.timestamp();
+        let participant = if app_state_chat.is_group() && !stored.from_me {
+            Some(stored.sender_jid.clone())
+        } else {
+            None
+        };
+        let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+        range.last_message_timestamp = Some(ts_secs);
+        if let Ok(msg_id) = whatsapp_rust::MessageId::new(stored.id)
+            && let Ok(target) = whatsapp_rust::MessageRef::new(
+                app_state_chat,
+                msg_id,
+                participant.as_ref(),
+                stored.from_me,
+            )
+        {
+            let mut msg = wa::sync_action_value::SyncActionMessage::default();
+            msg.key = whatsapp_rust::protobuf::MessageField::some(target.to_raw_key());
+            msg.timestamp = Some(ts_secs);
+            range.messages.push(msg);
+        }
+        return range;
+    }
+    let now_secs = whatsapp_rust::wacore::time::now_millis() / 1000;
+    let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+    range.last_message_timestamp = Some(now_secs);
+    range
+}
+
+fn label_list_type_name(label: &whatsapp_rust::wacore::types::labels::ChatLabel) -> String {
+    use wa::sync_action_value::label_edit_action::ListType;
+    match label.list_type_enum() {
+        Some(ListType::UNREAD) => "unread".into(),
+        Some(ListType::GROUPS) => "groups".into(),
+        Some(ListType::FAVORITES) => "favorites".into(),
+        Some(ListType::PREDEFINED) => "predefined".into(),
+        Some(ListType::CUSTOM) => "custom".into(),
+        Some(ListType::COMMUNITY) => "communities".into(),
+        Some(ListType::NONE) => {
+            if label.is_custom() {
+                "custom".into()
+            } else {
+                "none".into()
+            }
+        }
+        Some(other) => format!("{other:?}").to_lowercase(),
+        None => {
+            if label.is_custom() {
+                "custom".into()
+            } else {
+                "other".into()
+            }
+        }
+    }
+}
+
+fn parse_bool_setting(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        other => Err(format!("expected true/false, got {other:?}")),
+    }
+}
+
 /// How much history the store holds.
 #[derive(Debug, Clone, Copy)]
 pub struct HistoryCoverage {
@@ -330,13 +590,15 @@ impl WhatsAppClient {
         })
     }
 
-    /// Create a poll. Returns the server-assigned message id and timestamp.
+    /// Create a poll or quiz in a chat, group, or owned channel (`@newsletter`).
+    /// Returns the server-assigned message id and timestamp.
     pub fn create_poll(
         &self,
         to: String,
         question: String,
         options: Vec<String>,
         selectable_count: u32,
+        correct_index: Option<usize>,
     ) -> Task<Result<(String, i64), String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
@@ -350,17 +612,256 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let created = live
+            let msg_id = if chat.is_newsletter() {
+                if let Some(correct_idx) = correct_index {
+                    let correct_name = options
+                        .get(correct_idx)
+                        .ok_or_else(|| format!("correct_index {correct_idx} out of range"))?;
+                    let mut correct_opt = wa::message::poll_creation_message::Option::default();
+                    correct_opt.option_name = Some(correct_name.clone());
+                    let hash = whatsapp_rust::wacore::poll::compute_option_hash(correct_name);
+                    let hash_hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                    correct_opt.option_hash = Some(hash_hex);
+
+                    let poll_options = options
+                        .iter()
+                        .map(|o| {
+                            let mut opt = wa::message::poll_creation_message::Option::default();
+                            opt.option_name = Some(o.clone());
+                            opt
+                        })
+                        .collect();
+                    let mut creation = wa::message::PollCreationMessage::default();
+                    creation.name = Some(question);
+                    creation.options = poll_options;
+                    creation.selectable_options_count = Some(1);
+                    creation.poll_content_type = Some(wa::message::PollContentType::TEXT);
+                    creation.poll_type = Some(wa::message::PollType::QUIZ);
+                    creation.correct_answer =
+                        whatsapp_rust::protobuf::MessageField::some(correct_opt);
+                    let mut msg = wa::Message::default();
+                    msg.poll_creation_message_v3 =
+                        whatsapp_rust::protobuf::MessageField::some(creation);
+                    live.client
+                        .send_message(chat, msg)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .message_id
+                        .to_string()
+                } else {
+                    live.client
+                        .newsletter()
+                        .send_poll(&chat, &question, &options, selectable_count.max(1))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .message_id
+                        .to_string()
+                }
+            } else if let Some(correct_idx) = correct_index {
+                live.client
+                    .polls()
+                    .create_quiz(&chat, &question, &options, correct_idx)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .send_result()
+                    .message_id
+                    .to_string()
+            } else {
+                live.client
+                    .polls()
+                    .create(&chat, &question, &options, selectable_count.max(1))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .send_result()
+                    .message_id
+                    .to_string()
+            };
+            Ok((msg_id, whatsapp_rust::wacore::time::now_millis()))
+        })
+    }
+
+    /// Post a native WhatsApp Channel Question (`QuestionMessage`) to an owned channel.
+    pub fn send_channel_question(
+        &self,
+        channel_jid: String,
+        question: String,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "invalid channel JID".to_string())?;
+            if !channel.is_newsletter() {
+                return Err("channel question requires a @newsletter JID".to_string());
+            }
+            let question = question.trim();
+            if question.is_empty() {
+                return Err("question text must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let mut ctx = wa::ContextInfo::default();
+            ctx.is_question = Some(true);
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(question.to_owned());
+            ext.preview_type = Some(wa::message::extended_text_message::PreviewType::None);
+            ext.context_info = whatsapp_rust::protobuf::MessageField::some(ctx);
+            let mut inner = wa::Message::default();
+            inner.extended_text_message = whatsapp_rust::protobuf::MessageField::some(ext);
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = whatsapp_rust::protobuf::MessageField::some(inner);
+            let mut msg = wa::Message::default();
+            msg.question_message = whatsapp_rust::protobuf::MessageField::some(wrapper);
+
+            let res = live
                 .client
-                .polls()
-                .create(&chat, &question, &options, selectable_count.max(1))
+                .send_message(channel, msg)
                 .await
                 .map_err(|e| e.to_string())?;
-            let result = created.send_result();
             Ok((
-                result.message_id.to_string(),
+                res.message_id.to_string(),
                 whatsapp_rust::wacore::time::now_millis(),
             ))
+        })
+    }
+
+    /// Send a WebP sticker reaction (`STICKER_ANNOTATION`) attached to a message.
+    pub fn send_sticker_reaction(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        file_path: String,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let stored = live
+                .chat_store
+                .message(&chat, &message_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "target message not found in local store".to_string())?;
+            let path = std::path::PathBuf::from(&file_path);
+            let raw_bytes = crate::exec::unblock(move || std::fs::read(&path))
+                .await
+                .map_err(|e| format!("failed to read webp file: {e}"))?
+                .map_err(|e| format!("failed to read webp file: {e}"))?;
+            if raw_bytes.is_empty() {
+                return Err("webp file is empty".to_string());
+            }
+            let is_animated = raw_bytes.windows(4).any(|w| w == b"ANIM");
+            let file_len = raw_bytes.len() as u64;
+            let uploaded = live
+                .client
+                .upload(
+                    raw_bytes,
+                    whatsapp_rust::download::MediaType::Sticker,
+                    whatsapp_rust::upload::UploadOptions::default(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut parent_key = wa::MessageKey::default();
+            parent_key.remote_jid = Some(chat.to_non_ad_string());
+            parent_key.from_me = Some(stored.from_me);
+            parent_key.id = Some(message_id);
+            if chat.is_group() && !stored.from_me {
+                parent_key.participant = Some(stored.sender_jid.to_non_ad_string());
+            }
+
+            let mut assoc = wa::MessageAssociation::default();
+            assoc.association_type =
+                Some(wa::message_association::AssociationType::StickerAnnotation);
+            assoc.parent_message_key = whatsapp_rust::protobuf::MessageField::some(parent_key);
+
+            let mut mci = wa::MessageContextInfo::default();
+            mci.message_association = whatsapp_rust::protobuf::MessageField::some(assoc);
+
+            let mut sticker = wa::message::StickerMessage::default();
+            sticker.url = Some(uploaded.url);
+            sticker.direct_path = Some(uploaded.direct_path);
+            sticker.media_key = Some(uploaded.media_key.to_vec());
+            sticker.mimetype = Some("image/webp".to_string());
+            sticker.file_enc_sha256 = Some(uploaded.file_enc_sha256.to_vec());
+            sticker.file_sha256 = Some(uploaded.file_sha256.to_vec());
+            sticker.file_length = Some(file_len);
+            sticker.is_animated = Some(is_animated);
+
+            let mut msg = wa::Message::default();
+            msg.message_context_info = whatsapp_rust::protobuf::MessageField::some(mci);
+            msg.sticker_message = whatsapp_rust::protobuf::MessageField::some(sticker);
+
+            let res = live
+                .client
+                .send_message(chat, msg)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((
+                res.message_id.to_string(),
+                whatsapp_rust::wacore::time::now_millis(),
+            ))
+        })
+    }
+
+    /// Delete (revoke) one of your own status updates across recipients.
+    pub fn delete_status(&self, status_id: String) -> Task<Result<(), String>> {
+        use whatsapp_rust::features::StatusSendOptions;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let (recipients, privacy) =
+                status_audience(&live.client, &live.chat_store, Vec::new()).await?;
+            let msg_id = whatsapp_rust::MessageId::new(status_id.clone())
+                .map_err(|e| format!("invalid status id: {e}"))?;
+            live.client
+                .status()
+                .revoke(
+                    msg_id,
+                    &recipients,
+                    StatusSendOptions::default().with_privacy(privacy),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Mark a status update as viewed and send a read receipt to its author.
+    pub fn view_status(&self, origin_jid: String, status_id: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000 * 7);
+            let rows = live
+                .chat_store
+                .active_statuses(since_ms, Some(origin_jid.clone()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (_, stored) = rows
+                .into_iter()
+                .find(|(_, s)| s.id == status_id)
+                .ok_or_else(|| format!("status {status_id} not found in {origin_jid}"))?;
+            if !stored.from_me {
+                let chat: Jid = origin_jid
+                    .parse()
+                    .map_err(|_| "invalid origin JID".to_string())?;
+                live.client
+                    .mark_as_read(&chat, Some(&stored.sender_jid), &[status_id.as_str()])
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         })
     }
 
@@ -629,6 +1130,744 @@ impl WhatsAppClient {
             {
                 log::warn!("published status could not be cached: {error}");
             }
+            Ok((result.message_id.to_string(), now.timestamp_millis()))
+        })
+    }
+
+    /// Publish a text Group Status update (`GroupStatusMessageV2` with
+    /// `ContextInfo.is_group_status = true`) to a WhatsApp group.
+    pub fn send_group_status(
+        &self,
+        group_jid: String,
+        text: String,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let group: Jid = group_jid
+                .parse()
+                .map_err(|_| "invalid group JID".to_string())?;
+            if !group.is_group() {
+                return Err("group status requires a @g.us group JID".to_string());
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("status text must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(text.to_owned());
+            ext.background_argb = Some(0xFF1F_7A5C);
+            ext.text_argb = Some(0xFFFF_FFFF);
+            ext.font = Some(wa::message::extended_text_message::FontType::System);
+            let mut ctx = wa::ContextInfo::default();
+            ctx.is_group_status = Some(true);
+            ext.context_info = whatsapp_rust::protobuf::MessageField::some(ctx);
+
+            let mut inner = wa::Message::default();
+            inner.extended_text_message = whatsapp_rust::protobuf::MessageField::some(ext);
+
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = whatsapp_rust::protobuf::MessageField::some(inner);
+
+            let mut message = wa::Message::default();
+            message.group_status_message_v2 = whatsapp_rust::protobuf::MessageField::some(wrapper);
+
+            let result = live
+                .client
+                .send_message(group.clone(), message.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let now = oxidezap_core::time::now_utc();
+            if let Err(error) =
+                live.chat_store
+                    .record_outgoing(&group, result.message_id.as_str(), &message, now)
+            {
+                log::warn!("published group status could not be cached: {error}");
+            }
+            Ok((result.message_id.to_string(), now.timestamp_millis()))
+        })
+    }
+
+    /// Publish a Channel Status (`<status to="...@newsletter">` with
+    /// `StatusAttribution::NEWSLETTER_STATUS`) to an owned WhatsApp Channel.
+    pub fn send_channel_status(
+        &self,
+        channel_jid: String,
+        text: String,
+    ) -> Task<Result<(String, i64), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let channel: Jid = channel_jid
+                .parse()
+                .map_err(|_| "invalid channel JID".to_string())?;
+            if !channel.is_newsletter() {
+                return Err("channel status requires a @newsletter JID".to_string());
+            }
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("status text must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let mut ext = wa::message::ExtendedTextMessage::default();
+            ext.text = Some(text.to_owned());
+            ext.background_argb = Some(0xFF1F_7A5C);
+            ext.text_argb = Some(0xFFFF_FFFF);
+            ext.font = Some(wa::message::extended_text_message::FontType::System);
+
+            let mut message = wa::Message::default();
+            message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(ext);
+
+            // Inject ContextInfo (field 17 of ExtendedTextMessage) carrying
+            // StatusAttribution_NEWSLETTER_STATUS (field 65 = 0x8A 0x04, len 2, 0x08 0x09).
+            let raw_msg = whatsapp_rust::waproto::codec::message_to_vec(&message);
+            let payload = if raw_msg.first() == Some(&0x32) {
+                let mut pos = 1usize;
+                let mut shift = 0u32;
+                let mut inner_len = 0usize;
+                while pos < raw_msg.len() {
+                    let b = raw_msg[pos];
+                    pos += 1;
+                    inner_len |= ((b & 0x7F) as usize) << shift;
+                    if b & 0x80 == 0 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                let mut ext_bytes = raw_msg[pos..pos + inner_len].to_vec();
+                // field 17 (contextInfo), len 5: field 65 (statusAttributions), len 2: type=9
+                ext_bytes.extend_from_slice(&[0x8A, 0x01, 0x05, 0x8A, 0x04, 0x02, 0x08, 0x09]);
+                let mut out = Vec::with_capacity(1 + 5 + ext_bytes.len());
+                out.push(0x32);
+                let mut n = ext_bytes.len();
+                loop {
+                    let mut byte = (n & 0x7F) as u8;
+                    n >>= 7;
+                    if n != 0 {
+                        byte |= 0x80;
+                    }
+                    out.push(byte);
+                    if n == 0 {
+                        break;
+                    }
+                }
+                out.extend_from_slice(&ext_bytes);
+                out
+            } else {
+                raw_msg
+            };
+
+            let request_id = live.client.generate_message_id();
+            let plaintext = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
+                .bytes(payload)
+                .build();
+            let stanza = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("status")
+                .attr("to", channel.clone())
+                .attr("type", "text")
+                .attr("id", request_id.as_str())
+                .children(vec![plaintext])
+                .build();
+            live.client
+                .send_node(stanza)
+                .await
+                .map_err(|e| e.to_string())?;
+            let now = oxidezap_core::time::now_utc();
+            if let Err(error) =
+                live.chat_store
+                    .record_outgoing(&channel, request_id.as_str(), &message, now)
+            {
+                log::warn!("published channel status could not be cached: {error}");
+            }
+            Ok((request_id.into_string(), now.timestamp_millis()))
+        })
+    }
+
+    /// Per-user receipts (delivered/read/played) and reactions for a message or status.
+    pub fn message_receipts(
+        &self,
+        chat_jid: String,
+        message_id: String,
+    ) -> Task<Result<MessageReceiptsView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let receipts = live
+                .chat_store
+                .receipts(&chat, &message_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut receipt_views = Vec::with_capacity(receipts.len());
+            for r in receipts {
+                let status = format!("{:?}", r.status).to_lowercase();
+                let name = live
+                    .chat_store
+                    .contact(&r.user_jid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|c| {
+                        c.full_name
+                            .or(c.first_name)
+                            .or(c.push_name)
+                            .or(c.business_name)
+                    });
+                receipt_views.push(MessageReceiptView {
+                    user_jid: r.user_jid.to_string(),
+                    name,
+                    status,
+                    timestamp_ms: r.timestamp.timestamp_millis(),
+                });
+            }
+            let reactions_list = live
+                .chat_store
+                .reactions(&chat, &message_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut reactions = Vec::with_capacity(reactions_list.len());
+            for r in reactions_list {
+                let contact = live.chat_store.contact(&r.sender_jid).await.ok().flatten();
+                let is_contact = contact.as_ref().is_some_and(|c| {
+                    c.full_name.is_some() || c.first_name.is_some() || c.business_name.is_some()
+                });
+                let sender_name = contact.and_then(|c| {
+                    c.full_name
+                        .or(c.first_name)
+                        .or(c.push_name)
+                        .or(c.business_name)
+                });
+                reactions.push((
+                    r.sender_jid.to_string(),
+                    sender_name,
+                    is_contact,
+                    r.emoji,
+                    r.timestamp.timestamp_millis(),
+                ));
+            }
+            Ok(MessageReceiptsView {
+                receipts: receipt_views,
+                reactions,
+            })
+        })
+    }
+
+    /// List active 24h status updates (personal, group, and channel statuses),
+    /// including reshare flags, embedded music metadata, mentions, reactions, and viewer counts.
+    pub fn list_statuses(
+        &self,
+        origin_jid: Option<String>,
+        reshared_only: bool,
+    ) -> Task<Result<Vec<StatusItemView>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000);
+            let rows = live
+                .chat_store
+                .active_statuses(since_ms, origin_jid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut items = Vec::with_capacity(rows.len());
+            for (origin, stored) in rows {
+                let (is_reshared, music, mentioned_jids) = stored
+                    .message
+                    .as_deref()
+                    .map(extract_status_metadata)
+                    .unwrap_or((false, None, Vec::new()));
+                if reshared_only && !is_reshared {
+                    continue;
+                }
+                let sender_name = if stored.from_me {
+                    Some("You".to_string())
+                } else {
+                    live.chat_store
+                        .contact(&stored.sender_jid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|c| {
+                            c.full_name
+                                .or(c.first_name)
+                                .or(c.push_name)
+                                .or(c.business_name)
+                        })
+                };
+                let origin_parsed = origin.parse::<Jid>().ok();
+                let reaction_count = match &origin_parsed {
+                    Some(j) => live
+                        .chat_store
+                        .reactions(j, &stored.id)
+                        .await
+                        .map(|v| v.len() as u32)
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                let viewer_count = match &origin_parsed {
+                    Some(j) => live
+                        .chat_store
+                        .receipts(j, &stored.id)
+                        .await
+                        .map(|v| {
+                            v.into_iter()
+                                .filter(|r| {
+                                    matches!(
+                                        r.status,
+                                        oxidezap_chat_store::MessageStatus::Read
+                                            | oxidezap_chat_store::MessageStatus::Played
+                                    )
+                                })
+                                .count() as u32
+                        })
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                items.push(StatusItemView {
+                    id: stored.id,
+                    origin_jid: origin,
+                    sender_jid: stored.sender_jid.to_string(),
+                    sender_name,
+                    from_me: stored.from_me,
+                    timestamp_ms: stored.timestamp.timestamp_millis(),
+                    kind: stored.kind.as_str().to_string(),
+                    text: stored.text,
+                    is_reshared,
+                    music,
+                    mentioned_jids,
+                    reaction_count,
+                    viewer_count,
+                    viewed: stored.from_me
+                        || matches!(
+                            stored.status,
+                            oxidezap_chat_store::MessageStatus::Read
+                                | oxidezap_chat_store::MessageStatus::Played
+                        ),
+                });
+            }
+            Ok(items)
+        })
+    }
+
+    /// Publish a text status broadcast that mentions one or more groups (`@g.us`)
+    /// or contacts, sending the corresponding `GroupStatusMentionMessage` /
+    /// `StatusMentionMessage` notifications.
+    pub fn send_status_with_mentions(
+        &self,
+        text: String,
+        mentions: Vec<String>,
+    ) -> Task<Result<(String, i64), String>> {
+        use whatsapp_rust::features::StatusSendOptions;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err("status text must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let (mut recipients, privacy) =
+                status_audience(&live.client, &live.chat_store, Vec::new()).await?;
+
+            let mut parsed_mentions = Vec::new();
+            for raw in &mentions {
+                let jid: Jid = raw
+                    .parse()
+                    .map_err(|_| format!("invalid mention JID: {raw}"))?;
+                if jid.is_group()
+                    && let Ok(meta) = live.client.groups().fetch_metadata(&jid).await
+                {
+                    for p in meta.participants {
+                        let pj = p.jid.to_non_ad();
+                        if !recipients.contains(&pj) {
+                            recipients.push(pj);
+                        }
+                    }
+                } else if (jid.is_pn() || jid.is_lid()) && !recipients.contains(&jid) {
+                    recipients.push(jid.clone());
+                }
+                parsed_mentions.push(jid);
+            }
+
+            let mut ctx = wa::ContextInfo::default();
+            ctx.mentioned_jid = mentions.clone();
+            let mut body = wa::message::ExtendedTextMessage::default();
+            body.text = Some(text.to_owned());
+            body.background_argb = Some(0xFF1E_6E4F);
+            body.text_argb = Some(0xFFFF_FFFF);
+            body.font = Some(wa::message::extended_text_message::FontType::System);
+            body.context_info = whatsapp_rust::protobuf::MessageField::some(ctx);
+            let mut message = wa::Message::default();
+            message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(body);
+
+            let result = live
+                .client
+                .status()
+                .send_raw(
+                    message.clone(),
+                    &recipients,
+                    StatusSendOptions::default().with_privacy(privacy),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let status_id = result.message_id.to_string();
+            let now = oxidezap_core::time::now_utc();
+            let jid = Jid::status_broadcast();
+            if let Err(error) = live
+                .chat_store
+                .record_outgoing(&jid, &status_id, &message, now)
+            {
+                log::warn!("published status could not be cached: {error}");
+            }
+
+            // Notify each mentioned group / contact via GroupStatusMentionMessage / StatusMentionMessage.
+            let own_participant = live
+                .client
+                .lid()
+                .or_else(|| live.client.pn())
+                .map(|j| j.to_non_ad_string());
+            for target in parsed_mentions {
+                let mut key = wa::MessageKey::default();
+                key.remote_jid = Some("status@broadcast".to_string());
+                key.from_me = Some(true);
+                key.id = Some(status_id.clone());
+                key.participant = own_participant.clone();
+
+                let mut proto_msg = wa::message::ProtocolMessage::default();
+                proto_msg.key = whatsapp_rust::protobuf::MessageField::some(key);
+                proto_msg.r#type = Some(wa::message::protocol_message::Type::StatusMentionMessage);
+
+                let mut inner = wa::Message::default();
+                inner.protocol_message = whatsapp_rust::protobuf::MessageField::some(proto_msg);
+
+                let mut wrapper = wa::message::FutureProofMessage::default();
+                wrapper.message = whatsapp_rust::protobuf::MessageField::some(inner);
+
+                let mut mention_msg = wa::Message::default();
+                if target.is_group() {
+                    mention_msg.group_status_mention_message =
+                        whatsapp_rust::protobuf::MessageField::some(wrapper);
+                } else {
+                    mention_msg.status_mention_message =
+                        whatsapp_rust::protobuf::MessageField::some(wrapper);
+                }
+                if let Err(e) = live.client.send_message(target.clone(), mention_msg).await {
+                    log::warn!("failed to send status mention notification to {target}: {e}");
+                }
+            }
+
+            Ok((status_id, now.timestamp_millis()))
+        })
+    }
+
+    /// Publish a photo or video status from a local file path to personal
+    /// `status@broadcast`, a group (`@g.us`), or an owned channel (`@newsletter`).
+    pub fn send_media_status_from_path(
+        &self,
+        file_path: String,
+        caption: Option<String>,
+        target_jid: Option<String>,
+    ) -> Task<Result<(String, i64), String>> {
+        use whatsapp_rust::features::StatusSendOptions;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let path = std::path::PathBuf::from(&file_path);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let (kind, mime_type) = match ext.as_str() {
+                "jpg" | "jpeg" => (
+                    oxidezap_core::OutgoingMedia::Image,
+                    "image/jpeg".to_string(),
+                ),
+                "png" => (oxidezap_core::OutgoingMedia::Image, "image/png".to_string()),
+                "webp" => (
+                    oxidezap_core::OutgoingMedia::Image,
+                    "image/webp".to_string(),
+                ),
+                "mp4" | "m4v" | "mov" => {
+                    (oxidezap_core::OutgoingMedia::Video, "video/mp4".to_string())
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported status media extension .{other}; use jpg, png, webp, or mp4"
+                    ));
+                }
+            };
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("status")
+                .to_string();
+            let data = crate::exec::unblock(move || std::fs::read(&path))
+                .await
+                .map_err(|e| format!("failed to read status media: {e}"))?
+                .map_err(|e| format!("failed to read status media: {e}"))?;
+            if data.is_empty() {
+                return Err("status media file is empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let file = super::OutgoingFile {
+                data,
+                kind,
+                mime_type,
+                file_name,
+                caption,
+            };
+            let (shape, mut file) =
+                match crate::exec::unblock(move || super::outgoing::prepare_for_send(file)).await {
+                    Ok(Ok(prepared)) => prepared,
+                    Ok(Err(reason)) => return Err(reason),
+                    Err(e) => return Err(format!("could not prepare media: {e}")),
+                };
+            let raw_bytes = std::mem::take(&mut file.data);
+            let (media_type, options) = file.upload_options();
+            let uploaded = live
+                .client
+                .upload(raw_bytes, media_type, options)
+                .await
+                .map(super::outgoing::Uploaded::from)
+                .map_err(|e| e.to_string())?;
+            let mut message = super::outgoing::message(&file, shape, uploaded, None);
+            let now = oxidezap_core::time::now_utc();
+
+            match target_jid {
+                Some(ref raw) if raw.ends_with("@g.us") => {
+                    let group: Jid = raw.parse().map_err(|_| "invalid group JID".to_string())?;
+                    if message.image_message.is_set() {
+                        message
+                            .image_message
+                            .get_or_insert_default()
+                            .context_info
+                            .get_or_insert_default()
+                            .is_group_status = Some(true);
+                    } else if message.video_message.is_set() {
+                        message
+                            .video_message
+                            .get_or_insert_default()
+                            .context_info
+                            .get_or_insert_default()
+                            .is_group_status = Some(true);
+                    }
+                    let mut wrapper = wa::message::FutureProofMessage::default();
+                    wrapper.message = whatsapp_rust::protobuf::MessageField::some(message);
+                    let mut wrapped = wa::Message::default();
+                    wrapped.group_status_message_v2 =
+                        whatsapp_rust::protobuf::MessageField::some(wrapper);
+                    let result = live
+                        .client
+                        .send_message(group.clone(), wrapped.clone())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = live.chat_store.record_outgoing(
+                        &group,
+                        result.message_id.as_str(),
+                        &wrapped,
+                        now,
+                    );
+                    Ok((result.message_id.to_string(), now.timestamp_millis()))
+                }
+                Some(ref raw) if raw.ends_with("@newsletter") => {
+                    let channel: Jid =
+                        raw.parse().map_err(|_| "invalid channel JID".to_string())?;
+                    let request_id = live.client.generate_message_id();
+                    let mediatype = if matches!(kind, oxidezap_core::OutgoingMedia::Video) {
+                        "video"
+                    } else {
+                        "image"
+                    };
+                    let payload = whatsapp_rust::waproto::codec::message_to_vec(&message);
+                    let plaintext =
+                        whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
+                            .attr("mediatype", mediatype)
+                            .bytes(payload)
+                            .build();
+                    let stanza = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("status")
+                        .attr("to", channel.clone())
+                        .attr("type", "media")
+                        .attr("id", request_id.as_str())
+                        .children(vec![plaintext])
+                        .build();
+                    live.client
+                        .send_node(stanza)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = live.chat_store.record_outgoing(
+                        &channel,
+                        request_id.as_str(),
+                        &message,
+                        now,
+                    );
+                    Ok((request_id.into_string(), now.timestamp_millis()))
+                }
+                _ => {
+                    let (recipients, privacy) =
+                        status_audience(&live.client, &live.chat_store, Vec::new()).await?;
+                    let result = live
+                        .client
+                        .status()
+                        .send_raw(
+                            message.clone(),
+                            &recipients,
+                            StatusSendOptions::default().with_privacy(privacy),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let jid = Jid::status_broadcast();
+                    let _ = live.chat_store.record_outgoing(
+                        &jid,
+                        result.message_id.as_str(),
+                        &message,
+                        now,
+                    );
+                    Ok((result.message_id.to_string(), now.timestamp_millis()))
+                }
+            }
+        })
+    }
+
+    /// Reshare an existing status (channel status, group status, or personal status)
+    /// onto your own WhatsApp Status (`status@broadcast`) with `RESHARED_FROM_POST`.
+    pub fn reshare_status(
+        &self,
+        origin_jid: String,
+        status_id: String,
+    ) -> Task<Result<(String, i64), String>> {
+        use whatsapp_rust::features::StatusSendOptions;
+
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000 * 7);
+            let rows = live
+                .chat_store
+                .active_statuses(since_ms, Some(origin_jid.clone()))
+                .await
+                .map_err(|e| e.to_string())?;
+            let (_, stored) = rows
+                .into_iter()
+                .find(|(_, s)| s.id == status_id)
+                .ok_or_else(|| format!("status {status_id} not found in {origin_jid}"))?;
+
+            let (recipients, privacy) =
+                status_audience(&live.client, &live.chat_store, Vec::new()).await?;
+            let now = oxidezap_core::time::now_utc();
+            let status_jid = Jid::status_broadcast();
+
+            let mut reshare_ctx = wa::ContextInfo::default();
+            reshare_ctx.status_attribution_type =
+                Some(wa::context_info::StatusAttributionType::ResharedFromPost);
+            if origin_jid.ends_with("@newsletter") {
+                let mut nl = wa::context_info::ForwardedNewsletterMessageInfo::default();
+                nl.newsletter_jid = Some(origin_jid.clone());
+                reshare_ctx.forwarded_newsletter_message_info =
+                    whatsapp_rust::protobuf::MessageField::some(nl);
+            }
+
+            let media_opt = stored_to_chat_message(stored.clone())
+                .media
+                .and_then(|m| m.downloadable.map(|d| (m.mime_type, d)));
+
+            let message = if let Some((mime_type, downloadable)) = media_opt {
+                let bytes = live
+                    .client
+                    .download(
+                        &downloadable,
+                        whatsapp_rust::download::DownloadLimits::default(),
+                    )
+                    .await
+                    .map_err(|e| format!("failed to download status media for reshare: {e}"))?;
+                let is_video = mime_type.starts_with("video/");
+                let outgoing_kind = if is_video {
+                    oxidezap_core::OutgoingMedia::Video
+                } else {
+                    oxidezap_core::OutgoingMedia::Image
+                };
+                let file = super::OutgoingFile {
+                    data: bytes,
+                    kind: outgoing_kind,
+                    mime_type: if mime_type.is_empty() {
+                        "image/jpeg".to_string()
+                    } else {
+                        mime_type
+                    },
+                    file_name: "reshare".to_string(),
+                    caption: stored.text.clone(),
+                };
+                let (shape, mut file) =
+                    match crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
+                        .await
+                    {
+                        Ok(Ok(p)) => p,
+                        Ok(Err(r)) => return Err(r),
+                        Err(e) => return Err(format!("could not prepare reshare media: {e}")),
+                    };
+                let raw = std::mem::take(&mut file.data);
+                let (media_type, options) = file.upload_options();
+                let uploaded = live
+                    .client
+                    .upload(raw, media_type, options)
+                    .await
+                    .map(super::outgoing::Uploaded::from)
+                    .map_err(|e| e.to_string())?;
+                let mut msg = super::outgoing::message(&file, shape, uploaded, None);
+                if msg.image_message.is_set() {
+                    msg.image_message.get_or_insert_default().context_info =
+                        whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                } else if msg.video_message.is_set() {
+                    msg.video_message.get_or_insert_default().context_info =
+                        whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                }
+                msg
+            } else {
+                let text = stored
+                    .text
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| "status has neither text nor downloadable media".to_string())?;
+                let mut body = wa::message::ExtendedTextMessage::default();
+                body.text = Some(text);
+                body.background_argb = Some(0xFF1F_7A5C);
+                body.text_argb = Some(0xFFFF_FFFF);
+                body.font = Some(wa::message::extended_text_message::FontType::System);
+                body.context_info = whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                let mut msg = wa::Message::default();
+                msg.extended_text_message = whatsapp_rust::protobuf::MessageField::some(body);
+                msg
+            };
+
+            let result = live
+                .client
+                .status()
+                .send_raw(
+                    message.clone(),
+                    &recipients,
+                    StatusSendOptions::default().with_privacy(privacy),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = live.chat_store.record_outgoing(
+                &status_jid,
+                result.message_id.as_str(),
+                &message,
+                now,
+            );
             Ok((result.message_id.to_string(), now.timestamp_millis()))
         })
     }
@@ -1204,6 +2443,455 @@ impl WhatsAppClient {
     }
 
     /// Mute or unmute updates (`MUTE_ADMIN_ACTIVITY`) for a channel.
+    /// Clear all messages in a chat while keeping the chat row in the list.
+    pub fn clear_chat(&self, chat_jid: String, delete_starred: bool) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let target = super::mutations::app_state_chat_jid(&live.client, &chat).await;
+            let range = latest_message_range(&live.chat_store, &chat, &target).await;
+            let options = whatsapp_rust::ClearChatOptions::default()
+                .with_starred_messages(if delete_starred {
+                    whatsapp_rust::StarredMessages::Delete
+                } else {
+                    whatsapp_rust::StarredMessages::Keep
+                })
+                .with_media(whatsapp_rust::MediaDeletion::Delete);
+            live.client
+                .chat_actions()
+                .clear_chat_with_options(&target, options, Some(range))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Delete a chat from WhatsApp App State across linked devices.
+    pub fn delete_chat(&self, chat_jid: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let target = super::mutations::app_state_chat_jid(&live.client, &chat).await;
+            let range = latest_message_range(&live.chat_store, &chat, &target).await;
+            live.client
+                .chat_actions()
+                .delete_chat(&target, true, Some(range))
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Pin or unpin a message inside a chat (wire CLI variant supporting optional duration).
+    pub fn set_message_pinned(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        pin: bool,
+        duration_seconds: Option<u32>,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let stored = live
+                .chat_store
+                .message(&chat, &message_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "message not found in local store".to_string())?;
+            let participant = if chat.is_group() && !stored.from_me {
+                Some(stored.sender_jid.clone())
+            } else {
+                None
+            };
+            let msg_id = whatsapp_rust::MessageId::new(message_id)
+                .map_err(|e| format!("invalid message id: {e}"))?;
+            let target =
+                whatsapp_rust::MessageRef::new(&chat, msg_id, participant.as_ref(), stored.from_me)
+                    .map_err(|e| format!("invalid message ref: {e}"))?;
+            if pin {
+                let duration = match duration_seconds {
+                    Some(86_400) => whatsapp_rust::PinDuration::Hours24,
+                    Some(2_592_000) => whatsapp_rust::PinDuration::Days30,
+                    Some(0) => whatsapp_rust::PinDuration::Always,
+                    _ => whatsapp_rust::PinDuration::Days7,
+                };
+                live.client
+                    .pin_message(&target, duration)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                live.client
+                    .unpin_message(&target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Set a chat's disappearing messages timer (seconds; 0 disables).
+    pub fn set_chat_disappearing(
+        &self,
+        chat_jid: String,
+        duration_seconds: u32,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            if chat.is_group() {
+                live.client
+                    .groups()
+                    .set_ephemeral(&chat, duration_seconds)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                live.client
+                    .set_chat_disappearing_timer(chat, duration_seconds)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fetch WhatsApp's AI bot directory (including Meta AI).
+    pub fn list_bots(&self) -> Task<Result<Vec<BotEntryView>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let list = live.client.bots().list().await.map_err(|e| e.to_string())?;
+            let default_jid = list.default_bot.as_ref().map(|d| d.jid.clone());
+            Ok(list
+                .flatten()
+                .into_iter()
+                .map(|b| {
+                    let is_default = default_jid.as_ref() == Some(&b.jid);
+                    BotEntryView {
+                        jid: b.jid.to_string(),
+                        persona_id: b.persona_id,
+                        card_title: b.card_title,
+                        is_default,
+                    }
+                })
+                .collect())
+        })
+    }
+
+    /// List all WhatsApp App State chat lists (predefined + favorites + custom).
+    pub fn list_chat_lists(&self) -> Task<Result<Vec<ChatListLabelView>, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let guard = live.client.labels().guard().map_err(|e| e.to_string())?;
+            let mut view = guard.view_all().await.map_err(|e| e.to_string())?;
+            if !view.is_synced() {
+                let _ = guard.rebuild_if_uninitialized().await;
+                view = guard.view_all().await.map_err(|e| e.to_string())?;
+            }
+            let mut by_label: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for m in view.memberships {
+                by_label
+                    .entry(m.label_id)
+                    .or_default()
+                    .push(m.chat_jid.to_string());
+            }
+            let mut lists: Vec<ChatListLabelView> = view
+                .labels
+                .into_iter()
+                .map(|label| {
+                    let chat_jids = by_label.remove(&label.id).unwrap_or_default();
+                    let list_type = label_list_type_name(&label);
+                    let is_custom = label.is_custom();
+                    ChatListLabelView {
+                        id: label.id,
+                        name: label.name,
+                        list_type,
+                        is_custom,
+                        color: label.color,
+                        order_index: label.order_index,
+                        chat_jids,
+                    }
+                })
+                .collect();
+            lists.sort_by(|a, b| {
+                a.order_index
+                    .unwrap_or(i32::MAX)
+                    .cmp(&b.order_index.unwrap_or(i32::MAX))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            Ok(lists)
+        })
+    }
+
+    /// Create a new custom chat list in WhatsApp App State.
+    pub fn create_chat_list(
+        &self,
+        name: String,
+        color: Option<i32>,
+    ) -> Task<Result<ChatListLabelView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err("list name must not be empty".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let guard = live.client.labels().guard().map_err(|e| e.to_string())?;
+            let view = guard.view_all().await.map_err(|e| e.to_string())?;
+            let max_id = view
+                .labels
+                .iter()
+                .filter_map(|l| l.id.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0);
+            let new_id = (max_id + 1).to_string();
+            let mut label = whatsapp_rust::wacore::types::labels::ChatLabel::custom(&new_id, &name);
+            label.color = color.or(Some(1));
+            label.order_index = Some(view.labels.len() as i32);
+            guard.write_label(&label).await.map_err(|e| e.to_string())?;
+            Ok(ChatListLabelView {
+                id: new_id,
+                name,
+                list_type: "custom".into(),
+                is_custom: true,
+                color: label.color,
+                order_index: label.order_index,
+                chat_jids: Vec::new(),
+            })
+        })
+    }
+
+    /// Delete a custom chat list from WhatsApp App State.
+    pub fn delete_chat_list(&self, label_id: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let guard = live.client.labels().guard().map_err(|e| e.to_string())?;
+            guard
+                .delete_label(&label_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
+    /// Add or remove a chat from a WhatsApp App State list (including Favorites).
+    pub fn set_chat_list_member(
+        &self,
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "invalid chat JID".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let target = super::mutations::app_state_chat_jid(&live.client, &chat).await;
+            let guard = live.client.labels().guard().map_err(|e| e.to_string())?;
+            let view = guard.view_all().await.map_err(|e| e.to_string())?;
+
+            let favorites_label_id = view
+                .labels
+                .iter()
+                .find(|l| {
+                    l.list_type_enum()
+                        == Some(wa::sync_action_value::label_edit_action::ListType::FAVORITES)
+                })
+                .map(|l| l.id.clone());
+
+            let resolved_id = if label_id.eq_ignore_ascii_case("favorites")
+                || label_id.eq_ignore_ascii_case("favourites")
+            {
+                favorites_label_id
+                    .clone()
+                    .ok_or_else(|| "Favorites list not found in App State".to_string())?
+            } else {
+                label_id
+            };
+
+            if member {
+                guard
+                    .add_chat_label(&resolved_id, &target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                guard
+                    .remove_chat_label(&resolved_id, &target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+
+            // When mutating Favorites, also sync the account-wide `favorites`
+            // action in `regular_high` so WhatsApp mobile/desktop stays aligned.
+            if favorites_label_id.as_deref() == Some(resolved_id.as_str()) {
+                let target_str = target.to_string();
+                let mut fav_jids: Vec<String> = view
+                    .memberships
+                    .iter()
+                    .filter(|m| m.label_id == resolved_id)
+                    .map(|m| m.chat_jid.to_string())
+                    .filter(|j| j != &target_str)
+                    .collect();
+                if member {
+                    fav_jids.push(target_str);
+                }
+                let mut value = wa::SyncActionValue::default();
+                let mut fav_action = wa::sync_action_value::FavoritesAction::default();
+                fav_action.favorites = fav_jids
+                    .into_iter()
+                    .map(|id| {
+                        let mut fav = wa::sync_action_value::favorites_action::Favorite::default();
+                        fav.id = Some(id);
+                        fav
+                    })
+                    .collect();
+                value.favorites_action = whatsapp_rust::protobuf::MessageField::some(fav_action);
+                value.timestamp = Some(whatsapp_rust::wacore::time::now_millis());
+                live.client
+                    .send_app_state_action(
+                        &whatsapp_rust::wacore::appstate::schemas::FAVORITES,
+                        &[],
+                        &value,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Fetch account privacy settings (WhatsApp privacy IQ + App State advanced privacy).
+    pub fn get_privacy_settings(&self) -> Task<Result<PrivacySettingsView, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            use whatsapp_rust::wacore::iq::privacy::PrivacyCategory;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let resp = live
+                .client
+                .fetch_privacy_settings()
+                .await
+                .map_err(|e| e.to_string())?;
+            let get = |cat: PrivacyCategory| resp.get_value(&cat).map(|v| v.as_str().to_string());
+            Ok(PrivacySettingsView {
+                last_seen: get(PrivacyCategory::Last),
+                online: get(PrivacyCategory::Online),
+                profile_photo: get(PrivacyCategory::Profile),
+                about: get(PrivacyCategory::Status),
+                groups: get(PrivacyCategory::GroupAdd),
+                read_receipts: get(PrivacyCategory::ReadReceipts),
+                call_add: get(PrivacyCategory::CallAdd),
+                messages: get(PrivacyCategory::Messages),
+                defense: get(PrivacyCategory::DefenseMode),
+                disable_link_previews: live.client.app_state_settings().link_previews_disabled(),
+            })
+        })
+    }
+
+    /// Update a standard or advanced privacy setting.
+    pub fn set_privacy_setting(&self, category: String, value: String) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            use whatsapp_rust::wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let cat_norm = category.trim().to_ascii_lowercase();
+            match cat_norm.as_str() {
+                "disable_link_previews" | "disable-link-previews" => {
+                    let disabled = parse_bool_setting(&value)?;
+                    return live
+                        .client
+                        .app_state_settings()
+                        .set_link_previews_disabled(disabled)
+                        .await
+                        .map_err(|e| e.to_string());
+                }
+                "keep_chats_archived" | "keep-chats-archived" => {
+                    let keep = parse_bool_setting(&value)?;
+                    return live
+                        .client
+                        .app_state_settings()
+                        .set_keep_chats_archived(keep)
+                        .await
+                        .map_err(|e| e.to_string());
+                }
+                "default_disappearing" | "default-disappearing" => {
+                    let secs: u32 = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| format!("invalid duration seconds: {value}"))?;
+                    return live
+                        .client
+                        .set_default_disappearing_mode(secs)
+                        .await
+                        .map_err(|e| e.to_string());
+                }
+                _ => {}
+            }
+            let cat = match cat_norm.as_str() {
+                "last" | "last_seen" => PrivacyCategory::Last,
+                "online" => PrivacyCategory::Online,
+                "profile" | "profile_photo" => PrivacyCategory::Profile,
+                "status" | "about" => PrivacyCategory::Status,
+                "groupadd" | "groups" => PrivacyCategory::GroupAdd,
+                "readreceipts" | "read_receipts" => PrivacyCategory::ReadReceipts,
+                "calladd" | "call_add" => PrivacyCategory::CallAdd,
+                "messages" => PrivacyCategory::Messages,
+                "defense" | "defense_mode" => PrivacyCategory::DefenseMode,
+                other => PrivacyCategory::Other(other.to_string()),
+            };
+            let val = PrivacyValue::from(value.trim());
+            if !cat.is_valid_value(&val) {
+                return Err(format!(
+                    "invalid value {:?} for privacy category {:?}",
+                    val.as_str(),
+                    cat.as_str()
+                ));
+            }
+            live.client
+                .set_privacy_setting(cat, val)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }
+
     pub fn set_channel_mute(&self, channel_jid: String, muted: bool) -> Task<Result<(), String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
@@ -1689,11 +3377,13 @@ impl WhatsAppClient {
     }
 
     /// Starred messages globally (`chat_jid: None`) or scoped to one chat, newest first.
+    /// Returns `(chat_jid, message)` pairs so callers can open or unstar
+    /// messages from global all-chat results.
     pub fn get_starred_messages(
         &self,
         chat_jid: Option<String>,
         limit: u32,
-    ) -> Task<Result<Vec<oxidezap_core::ChatMessage>, String>> {
+    ) -> Task<Result<Vec<(String, oxidezap_core::ChatMessage)>, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
@@ -1717,6 +3407,7 @@ impl WhatsAppClient {
                 None => live.chat_store.starred_messages(limit).await,
             }
             .map_err(|e| format!("database query failed: {e}"))?;
+            let chat_jids: Vec<String> = rows.iter().map(|r| r.chat_jid.to_string()).collect();
             let mut messages: Vec<oxidezap_core::ChatMessage> =
                 rows.into_iter().map(stored_to_chat_message).collect();
             Self::hydrate_sender_names(
@@ -1727,7 +3418,7 @@ impl WhatsAppClient {
                 false,
             )
             .await;
-            Ok(messages)
+            Ok(chat_jids.into_iter().zip(messages).collect())
         })
     }
 
@@ -1737,6 +3428,7 @@ impl WhatsAppClient {
         chat_jid: String,
         tab: oxidezap_core::SharedMediaTab,
         before_ms: Option<i64>,
+        before_id: Option<String>,
         limit: u32,
     ) -> Task<Result<(Vec<oxidezap_core::SharedMediaItem>, bool), String>> {
         let session = self.session.clone();
@@ -1755,7 +3447,13 @@ impl WhatsAppClient {
             let limit = limit.clamp(1, 200);
             let mut rows = live
                 .chat_store
-                .shared_media(&canonical, tab.into(), before_ms, i64::from(limit) + 1)
+                .shared_media(
+                    &canonical,
+                    tab.into(),
+                    before_ms,
+                    before_id.as_deref(),
+                    i64::from(limit) + 1,
+                )
                 .await
                 .map_err(|e| format!("database query failed: {e}"))?;
             let has_more = rows.len() > limit as usize;
@@ -1910,41 +3608,89 @@ impl WhatsAppClient {
                 }
             }
 
-            let common_entries = live
-                .chat_store
-                .common_groups(&canonical)
-                .await
-                .unwrap_or_default();
-            let mut common_groups = Vec::with_capacity(common_entries.len());
-            for entry in common_entries {
-                let g_identity = live.names.identity(&live.client, &entry.jid).await;
-                let (name, _) = live
-                    .names
-                    .resolve(
-                        &live.chat_store,
-                        &entry.jid,
-                        entry.name.as_deref(),
-                        &g_identity,
-                    )
-                    .await;
-                let participant_count = live
-                    .client
-                    .persistence_manager()
-                    .backend()
-                    .get_group_metadata(&g_identity.canonical_jid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| {
+            // Match against current group membership (live participating groups
+            // when connected, or cached `GroupRoutingInfo` rosters when offline)
+            // rather than historical message authorship so former groups are
+            // excluded and quiet shared groups are included.
+            let mut contact_keys: std::collections::HashSet<String> = identity
+                .contact_jids
+                .iter()
+                .map(|j| j.to_non_ad_string())
+                .collect();
+            contact_keys.insert(chat.to_non_ad_string());
+            contact_keys.insert(canonical.clone());
+
+            let mut common_groups = Vec::new();
+            if live.client.is_socket_connected()
+                && let Ok(participating) = live.client.groups().list_participating().await
+            {
+                for meta in participating {
+                    let Ok(routing) = live.client.groups().routing_info(&meta.id).await else {
+                        continue;
+                    };
+                    let is_member = routing
+                        .participants
+                        .iter()
+                        .any(|p| contact_keys.contains(&p.to_non_ad_string()));
+                    if is_member {
+                        let name = meta
+                            .subject
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| meta.id.to_string());
+                        common_groups.push(oxidezap_core::ChatInfoGroup {
+                            jid: meta.id.to_string(),
+                            name,
+                            participant_count: Some(
+                                meta.participant_count
+                                    .map(|c| c as usize)
+                                    .unwrap_or(routing.participants.len()),
+                            ),
+                        });
+                    }
+                }
+                common_groups.sort_by(|a, b| a.name.cmp(&b.name));
+            } else if let Ok(chats) = live.chat_store.chats(true, 500).await {
+                for entry in chats.into_iter().filter(|c| c.jid.is_group()) {
+                    let g_jid = entry.jid.to_string();
+                    let Some(bytes) = live
+                        .client
+                        .persistence_manager()
+                        .backend()
+                        .get_group_metadata(&g_jid)
+                        .await
+                        .ok()
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    let Ok(routing) =
                         serde_json::from_slice::<wacore::client::context::GroupRoutingInfo>(&bytes)
-                            .ok()
-                    })
-                    .map(|routing| routing.participants.len());
-                common_groups.push(oxidezap_core::ChatInfoGroup {
-                    jid: g_identity.canonical_jid.clone(),
-                    name,
-                    participant_count,
-                });
+                    else {
+                        continue;
+                    };
+                    let is_member = routing
+                        .participants
+                        .iter()
+                        .any(|p| contact_keys.contains(&p.to_non_ad_string()));
+                    if is_member {
+                        let g_identity = live.names.identity(&live.client, &entry.jid).await;
+                        let (name, _) = live
+                            .names
+                            .resolve(
+                                &live.chat_store,
+                                &entry.jid,
+                                entry.name.as_deref(),
+                                &g_identity,
+                            )
+                            .await;
+                        common_groups.push(oxidezap_core::ChatInfoGroup {
+                            jid: g_identity.canonical_jid.clone(),
+                            name,
+                            participant_count: Some(routing.participants.len()),
+                        });
+                    }
+                }
+                common_groups.sort_by(|a, b| a.name.cmp(&b.name));
             }
 
             Ok(oxidezap_core::ChatInfo {

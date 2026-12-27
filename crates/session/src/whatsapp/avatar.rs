@@ -252,6 +252,37 @@ async fn lookup(
     need_bytes: bool,
 ) -> Lookup {
     let existing_id = if need_bytes { None } else { known_id };
+    if jid.is_newsletter() {
+        return match client.newsletter().get_metadata(jid).await {
+            Ok(meta) => match meta.picture_url.filter(|url| !url.is_empty()) {
+                Some(raw_url) => {
+                    let source = if raw_url.starts_with('/') {
+                        format!("https://pps.whatsapp.net{raw_url}")
+                    } else {
+                        raw_url
+                    };
+                    // `/m1/v/t24/...` tokens are 160+ chars and exceed cache filename limits;
+                    // hash the path before `?` into a short, stable 19-char picture_id.
+                    let base_path = source.split('?').next().unwrap_or(&source);
+                    let mut hash: u64 = 14_695_981_039_346_656_037;
+                    for b in base_path.as_bytes() {
+                        hash ^= u64::from(*b);
+                        hash = hash.wrapping_mul(1_099_511_628_211);
+                    }
+                    let picture_id = format!("nl-{hash:016x}");
+                    Lookup::Found { picture_id, source }
+                }
+                None => Lookup::NotFound,
+            },
+            Err(error) => {
+                debug!(
+                    "newsletter avatar metadata lookup failed for {}: {error}",
+                    jid.observe()
+                );
+                Lookup::Failed
+            }
+        };
+    }
     if jid.is_group() {
         let asked = match client
             .pictures()

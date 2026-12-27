@@ -14,6 +14,22 @@ use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
 use super::WhatsAppClient;
 use crate::exec::Task;
 
+/// Resolve a 1:1 LID chat to its PN JID for WhatsApp App State mutations.
+///
+/// WhatsApp mobile and desktop index App State actions (`pin_v1`, `clearChat`,
+/// `deleteChat`, `archive`, `mute`, `label_jid`, `favorites`) under the PN JID
+/// whenever a LID↔PN mapping exists, while `chat-store` routes the echoed
+/// updates back to whichever key holds the local thread.
+pub(super) async fn app_state_chat_jid(client: &whatsapp_rust::Client, chat: &Jid) -> Jid {
+    let chat = chat.to_non_ad();
+    if chat.is_lid()
+        && let Ok(Some(entry)) = client.get_lid_pn_entry(&chat).await
+    {
+        return Jid::pn(entry.phone_number.as_ref());
+    }
+    chat
+}
+
 /// What a send-like mutation produced: the server-assigned message id.
 pub type SendId = String;
 
@@ -549,11 +565,15 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
             let actions = live.client.chat_actions();
             if pin {
-                actions.pin_chat(&chat).await.map_err(|e| e.to_string())?;
+                actions.pin_chat(&target).await.map_err(|e| e.to_string())?;
             } else {
-                actions.unpin_chat(&chat).await.map_err(|e| e.to_string())?;
+                actions
+                    .unpin_chat(&target)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             let now = oxidezap_core::time::now_utc();
             if let Err(e) = live.chat_store.record_pin_chat(&chat, pin, now) {
@@ -602,11 +622,12 @@ impl WhatsAppClient {
                 emit_hydrated_chat(&live, &ui_tx, &chat).await;
                 return Ok(());
             }
+            let target = app_state_chat_jid(&live.client, &chat).await;
             let actions = live.client.chat_actions();
             let mute_end_ms = match duration_secs {
                 Some(0) => {
                     actions
-                        .unmute_chat(&chat)
+                        .unmute_chat(&target)
                         .await
                         .map_err(|e| e.to_string())?;
                     None
@@ -615,13 +636,16 @@ impl WhatsAppClient {
                     let until = mute_deadline_ms(whatsapp_rust::wacore::time::now_millis(), secs)
                         .ok_or_else(|| "mute duration is out of range".to_string())?;
                     actions
-                        .mute_chat_until(&chat, until)
+                        .mute_chat_until(&target, until)
                         .await
                         .map_err(|e| e.to_string())?;
                     Some(until)
                 }
                 None => {
-                    actions.mute_chat(&chat).await.map_err(|e| e.to_string())?;
+                    actions
+                        .mute_chat(&target)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     Some(i64::MAX)
                 }
             };
@@ -648,15 +672,17 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
+            let range = super::ops::latest_message_range(&live.chat_store, &chat, &target).await;
             let actions = live.client.chat_actions();
             if archive {
                 actions
-                    .archive_chat(&chat, None)
+                    .archive_chat(&target, Some(range))
                     .await
                     .map_err(|e| e.to_string())?;
             } else {
                 actions
-                    .unarchive_chat(&chat, None)
+                    .unarchive_chat(&target, Some(range))
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -683,9 +709,11 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
+            let range = super::ops::latest_message_range(&live.chat_store, &chat, &target).await;
             live.client
                 .chat_actions()
-                .mark_chat_as_read(&chat, false, None)
+                .mark_chat_as_read(&target, false, Some(range))
                 .await
                 .map_err(|e| e.to_string())?;
             let now = oxidezap_core::time::now_utc();
@@ -731,8 +759,9 @@ impl WhatsAppClient {
                 .ok_or_else(|| "message not found".to_string())?;
             let participant = (!stored.from_me && super::participant_keyed_chat(&chat))
                 .then_some(stored.sender_jid.clone());
+            let app_chat = app_state_chat_jid(&live.client, &chat).await;
             let target = whatsapp_rust::MessageRef::new(
-                &chat,
+                &app_chat,
                 whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
                 participant.as_ref(),
                 stored.from_me,
@@ -813,8 +842,9 @@ impl WhatsAppClient {
                 .ok_or_else(|| "message not found".to_string())?;
             let participant = (!stored.from_me && super::participant_keyed_chat(&chat))
                 .then_some(stored.sender_jid.clone());
+            let app_chat = app_state_chat_jid(&live.client, &chat).await;
             let target = whatsapp_rust::MessageRef::new(
-                &chat,
+                &app_chat,
                 whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
                 participant.as_ref(),
                 stored.from_me,
@@ -900,8 +930,9 @@ impl WhatsAppClient {
                 .ok_or_else(|| "message not found".to_string())?;
             let participant = (!stored.from_me && super::participant_keyed_chat(&chat))
                 .then_some(stored.sender_jid.clone());
+            let app_chat = app_state_chat_jid(&live.client, &chat).await;
             let target = whatsapp_rust::MessageRef::new(
-                &chat,
+                &app_chat,
                 whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
                 participant.as_ref(),
                 stored.from_me,

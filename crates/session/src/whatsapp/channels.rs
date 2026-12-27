@@ -147,10 +147,42 @@ pub(super) async fn sync_subscribed_channels(
             mute_snapshot,
         )
         .map_err(|e| e.to_string())?;
-    let views: Vec<ChannelView> = subscribed
+    let subscribed_jids: Vec<String> = subscribed.iter().map(|m| m.jid.to_string()).collect();
+    chat_store
+        .reconcile_subscribed_channels(subscribed_jids)
+        .map_err(|e| e.to_string())?;
+    let mut views: Vec<ChannelView> = subscribed
         .into_iter()
         .map(|meta| channel_view_of(meta, true))
         .collect();
+    // `list_subscribed()` omits `subscriber_count` and `picture_url` for many
+    // channels; enrich any incomplete entries via `get_metadata(&jid)`.
+    for view in &mut views {
+        if (view.subscriber_count == 0 || view.picture_url.is_none())
+            && let Ok(jid) = view.jid.parse::<Jid>()
+            && let Ok(meta) = client.newsletter().get_metadata(&jid).await
+        {
+            if meta.subscriber_count > 0 {
+                view.subscriber_count = meta.subscriber_count;
+            }
+            if let Some(url) = meta.picture_url.filter(|u| !u.is_empty()) {
+                view.picture_url = Some(if url.starts_with('/') {
+                    format!("https://pps.whatsapp.net{url}")
+                } else {
+                    url
+                });
+            }
+            if view.description.is_none() {
+                view.description = meta.description;
+            }
+            if view.invite_code.is_none() {
+                view.invite_code = meta.invite_code;
+            }
+            if is_verified(&meta.verification) {
+                view.verified = true;
+            }
+        }
+    }
     let metadata_writes: Vec<_> = views.iter().map(store_tuple).collect();
     chat_store
         .upsert_channel_metadata(metadata_writes)
@@ -320,11 +352,15 @@ pub(super) async fn fetch_and_store_channel_messages(
             .to_owned()
         };
 
-        let reactions = msg
+        let stored_reactions: Vec<(String, u64)> = msg
             .reactions
             .iter()
             .filter(|r| r.count > 0 && !r.code.is_empty())
-            .map(|r| (r.code.clone(), vec![format!("count:{}", r.count)]))
+            .map(|r| (r.code.clone(), r.count))
+            .collect();
+        let reactions = stored_reactions
+            .iter()
+            .map(|(code, count)| (code.clone(), vec![format!("count:{count}")]))
             .collect();
 
         stored_posts.push(StoredChannelPost {
@@ -338,6 +374,7 @@ pub(super) async fn fetch_and_store_channel_messages(
             views_count: msg.views_count,
             revoked,
             edited_at_ms,
+            reactions: stored_reactions,
         });
 
         out_messages.push(ChatMessage {
@@ -413,6 +450,9 @@ pub(super) async fn discover_channels(
         out.push(v);
     };
 
+    let mut any_succeeded = false;
+    let mut last_error: Option<String> = None;
+
     // 1. Recommended newsletters query.
     let rec_req = MexRequest::new_raw(
         QUERY_RECOMMENDED_NEWSLETTERS,
@@ -424,16 +464,23 @@ pub(super) async fn discover_channels(
             }
         }),
     );
-    if let Ok(resp) = client.mex().execute(rec_req).await
-        && let Some(data) = resp.data
-        && let Some(items) = data
-            .get("xwa2_newsletters_recommended")
-            .and_then(|v| v.as_array())
-    {
-        for item in items {
-            if let Some(view) = parse_mex_channel(item, &followed, "Recommended") {
-                push_view(view, "Recommended", &mut out, &mut seen);
+    match client.mex().execute(rec_req).await {
+        Ok(resp) => {
+            any_succeeded = true;
+            if let Some(data) = resp.data
+                && let Some(items) = data
+                    .get("xwa2_newsletters_recommended")
+                    .and_then(|v| v.as_array())
+            {
+                for item in items {
+                    if let Some(view) = parse_mex_channel(item, &followed, "Recommended") {
+                        push_view(view, "Recommended", &mut out, &mut seen);
+                    }
+                }
             }
+        }
+        Err(err) => {
+            last_error = Some(err.to_string());
         }
     }
 
@@ -465,17 +512,24 @@ pub(super) async fn discover_channels(
                 }
             }),
         );
-        if let Ok(resp) = client.mex().execute(dir_req).await
-            && let Some(data) = resp.data
-            && let Some(items) = data
-                .get("xwa2_newsletters_directory_list")
-                .and_then(|v| v.get("result"))
-                .and_then(|v| v.as_array())
-        {
-            for item in items {
-                if let Some(view) = parse_mex_channel(item, &followed, &label) {
-                    push_view(view, &label, &mut out, &mut seen);
+        match client.mex().execute(dir_req).await {
+            Ok(resp) => {
+                any_succeeded = true;
+                if let Some(data) = resp.data
+                    && let Some(items) = data
+                        .get("xwa2_newsletters_directory_list")
+                        .and_then(|v| v.get("result"))
+                        .and_then(|v| v.as_array())
+                {
+                    for item in items {
+                        if let Some(view) = parse_mex_channel(item, &followed, &label) {
+                            push_view(view, &label, &mut out, &mut seen);
+                        }
+                    }
                 }
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
             }
         }
     }
@@ -484,22 +538,33 @@ pub(super) async fn discover_channels(
     if let Some(q) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let looks_like_invite =
             q.contains("whatsapp.com/channel/") || (q.len() >= 16 && !q.contains(' '));
-        if looks_like_invite {
-            let code = extract_invite_code(q);
-            if let Ok(meta) = client.newsletter().get_metadata_by_invite(&code).await {
-                let is_following = followed.contains(&meta.jid.to_string());
-                push_view(
-                    channel_view_of(meta, is_following),
-                    "Explore channels",
-                    &mut out,
-                    &mut seen,
-                );
+        let mut matched_invite_jid: Option<String> = None;
+        let extracted_code = looks_like_invite.then(|| extract_invite_code(q));
+        if let Some(code) = extracted_code.as_deref() {
+            match client.newsletter().get_metadata_by_invite(code).await {
+                Ok(meta) => {
+                    any_succeeded = true;
+                    let jid_str = meta.jid.to_string();
+                    matched_invite_jid = Some(jid_str.clone());
+                    let is_following = followed.contains(&jid_str);
+                    push_view(
+                        channel_view_of(meta, is_following),
+                        "Explore channels",
+                        &mut out,
+                        &mut seen,
+                    );
+                }
+                Err(err) => {
+                    last_error = Some(err.to_string());
+                }
             }
         }
 
         let needle = q.to_lowercase();
+        let code_needle = extracted_code.as_deref().map(str::to_lowercase);
         out.retain(|ch| {
-            ch.name.to_lowercase().contains(&needle)
+            matched_invite_jid.as_deref() == Some(ch.jid.as_str())
+                || ch.name.to_lowercase().contains(&needle)
                 || ch
                     .description
                     .as_deref()
@@ -508,11 +573,18 @@ pub(super) async fn discover_channels(
                     .category
                     .as_deref()
                     .is_some_and(|c| c.to_lowercase().contains(&needle))
-                || ch
-                    .invite_code
-                    .as_deref()
-                    .is_some_and(|i| i.to_lowercase().contains(&needle))
+                || ch.invite_code.as_deref().is_some_and(|i| {
+                    let lower = i.to_lowercase();
+                    lower.contains(&needle)
+                        || code_needle
+                            .as_deref()
+                            .is_some_and(|cn| lower == cn || lower.contains(cn))
+                })
         });
+    }
+
+    if !any_succeeded {
+        return Err(last_error.unwrap_or_else(|| "channel discovery failed".to_string()));
     }
 
     Ok(out)

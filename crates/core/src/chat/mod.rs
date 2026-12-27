@@ -273,6 +273,9 @@ pub struct Chat {
     /// Active pinned messages in this conversation, newest pin first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pinned_messages: Vec<PinnedMessage>,
+    /// Number of active (unexpired, 24h) status posts from this participant or group.
+    #[serde(default)]
+    pub status_count: u32,
     /// Whether this is a group chat
     pub is_group: bool,
     /// The server-reported community relationship, if it is known.
@@ -385,6 +388,7 @@ impl Chat {
             label_ids: Vec::new(),
             ephemeral_expiration: None,
             pinned_messages: Vec::new(),
+            status_count: 0,
             is_group,
             group_hierarchy: None,
             channel_info: None,

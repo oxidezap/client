@@ -28,6 +28,10 @@ pub struct ChatDto {
     pub is_archived: bool,
     pub last_message_ts: Option<i64>,
     pub last_message_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    #[serde(default)]
+    pub status_count: u32,
 }
 
 /// One message in a conversation.
@@ -52,6 +56,9 @@ pub struct MessageDto {
     /// arrive as separate updates and this task counts none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<MessagePollDto>,
+    /// Server-assigned monotonic sequence ID for `@newsletter` channel posts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_server_id: Option<u64>,
 }
 
 /// Media attachment metadata.
@@ -69,7 +76,21 @@ pub struct MediaDto {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionDto {
     pub sender_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub is_contact: bool,
     pub emoji: String,
+    pub timestamp_ms: i64,
+}
+
+/// Per-user delivery/read/played receipt for a message or group status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageReceiptDto {
+    pub user_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub status: String,
     pub timestamp_ms: i64,
 }
 
@@ -93,9 +114,69 @@ pub struct GroupDto {
     pub description: Option<String>,
     pub owner_jid: Option<String>,
     pub participant_count: usize,
+    /// Restricted chat: only admins may send messages.
     pub announce_only: bool,
+    /// Only admins may edit group info.
     pub locked: bool,
     pub participants: Vec<GroupParticipantDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creation_time_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+    /// `superadmin`, `admin` or `member` for this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_role: Option<String>,
+    #[serde(default)]
+    pub admin_count: usize,
+    #[serde(default)]
+    pub non_admin_count: usize,
+    #[serde(default)]
+    pub membership_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_add_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_link_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_seconds: Option<u32>,
+    #[serde(default)]
+    pub no_frequently_forwarded: bool,
+    #[serde(default)]
+    pub is_community: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_community_jid: Option<String>,
+    #[serde(default)]
+    pub is_announcement_group: bool,
+    #[serde(default)]
+    pub is_general_chat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<GroupStatsDto>,
+    /// Names of App State lists (Favorites, custom lists) holding this group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lists: Vec<String>,
+    /// Recent membership changes, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_changes: Vec<String>,
+}
+
+/// Media, document, link and starred counts for a chat.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupStatsDto {
+    pub media: u32,
+    pub docs: u32,
+    pub links: u32,
+    pub audio: u32,
+    pub starred: u32,
+}
+
+/// One subgroup of a community.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunitySubgroupDto {
+    pub jid: String,
+    pub subject: String,
+    pub participant_count: u32,
+    pub is_announcement: bool,
+    pub is_general_chat: bool,
+    pub is_hidden: bool,
 }
 
 /// One participant in a group.
@@ -104,6 +185,16 @@ pub struct GroupParticipantDto {
     pub jid: String,
     pub is_admin: bool,
     pub is_superadmin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub is_self: bool,
+    /// Whether this person is in our address book.
+    #[serde(default)]
+    pub is_contact: bool,
+    /// Their active 24h status posts.
+    #[serde(default)]
+    pub status_count: u32,
 }
 
 /// Action to perform on a group participant.
@@ -124,6 +215,8 @@ pub struct PollDto {
     pub question: String,
     pub options: Vec<PollOptionDto>,
     pub selectable_count: u32,
+    #[serde(default)]
+    pub is_quiz: bool,
 }
 
 /// One option within a poll.
@@ -145,6 +238,8 @@ pub struct MessagePollDto {
     pub question: String,
     pub options: Vec<String>,
     pub selectable_count: u32,
+    #[serde(default)]
+    pub is_quiz: bool,
 }
 
 /// User presence status.
@@ -250,6 +345,97 @@ pub struct StorageDto {
     pub database_bytes: u64,
     pub media_bytes: u64,
     pub media_files: u64,
+}
+
+/// One WhatsApp chat list / label from App State (`regular` collection).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatListLabelDto {
+    pub id: String,
+    pub name: String,
+    pub list_type: String,
+    pub is_custom: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_index: Option<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chat_jids: Vec<String>,
+}
+
+/// Account privacy and advanced privacy settings (WhatsApp privacy IQ + App State).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacySettingsDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_photo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_receipts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_add: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defense: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_link_previews: Option<bool>,
+}
+
+/// Embedded music metadata attached to a status update.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusMusicDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artist_attribution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_id: Option<String>,
+}
+
+/// One active status update (personal `status@broadcast`, group status, or channel status).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusItemDto {
+    pub id: String,
+    pub origin_jid: String,
+    pub sender_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub from_me: bool,
+    pub timestamp_ms: i64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub is_reshared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub music: Option<StatusMusicDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_jids: Vec<String>,
+    #[serde(default)]
+    pub reaction_count: u32,
+    #[serde(default)]
+    pub viewer_count: u32,
+    #[serde(default)]
+    pub viewed: bool,
+}
+
+/// One AI bot entry from WhatsApp's bot directory (`client.bots().list()`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotEntryDto {
+    pub jid: String,
+    pub persona_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_title: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 /// Doctor / health-check diagnostics.

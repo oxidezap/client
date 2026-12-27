@@ -54,6 +54,16 @@ pub enum Commands {
     Poll(PollArgs),
     /// Manage profile picture, name, and about text
     Profile(ProfileArgs),
+    /// Manage WhatsApp App State chat lists (Favorites, custom lists)
+    Lists(ListsArgs),
+    /// Inspect and update privacy and advanced privacy settings
+    Privacy(PrivacyArgs),
+    /// List active statuses (personal, group, channel) and reshare statuses
+    Statuses(StatusesArgs),
+    /// List WhatsApp AI bots (including Meta AI)
+    Bots(BotsArgs),
+    /// Create and manage WhatsApp Communities
+    Communities(CommunitiesArgs),
     /// Send presence indicators (composing, recording, paused)
     Presence(PresenceArgs),
     /// List call events history
@@ -122,6 +132,20 @@ pub enum ChatsSubcommand {
     Unarchive(ChatJidArg),
     /// Delete empty chat rows left behind
     Cleanup(ChatsCleanupArgs),
+    /// Clear all messages in a conversation
+    Clear(ChatJidArg),
+    /// Delete a conversation
+    Delete(ChatJidArg),
+    /// Set disappearing messages timer for a conversation (0 to disable)
+    Disappearing(ChatDisappearingArgs),
+}
+
+#[derive(Args)]
+pub struct ChatDisappearingArgs {
+    /// Chat JID
+    pub jid: String,
+    /// Expiration duration in seconds (0, 86400, 604800, 7776000)
+    pub seconds: u32,
 }
 
 #[derive(Args)]
@@ -170,6 +194,16 @@ pub enum MessagesSubcommand {
     Search(MessagesSearchArgs),
     /// List starred messages
     Starred(MessagesStarredArgs),
+    /// Star a message
+    Star(MessageStarArgs),
+    /// Unstar a message
+    Unstar(MessageStarArgs),
+    /// Pin a message inside a chat
+    Pin(MessagePinArgs),
+    /// Unpin a message inside a chat
+    Unpin(MessageStarArgs),
+    /// List per-user delivery/read receipts (viewers) and reactions for a message or status
+    Receipts(MessageStarArgs),
     /// Edit a sent text message
     Edit(MessageEditArgs),
     /// Revoke/delete a sent message
@@ -260,6 +294,14 @@ pub struct MessagesStarredArgs {
 }
 
 #[derive(Args)]
+pub struct MessageStarArgs {
+    /// Chat JID
+    pub chat: String,
+    /// Message ID
+    pub id: String,
+}
+
+#[derive(Args)]
 pub struct MessageEditArgs {
     /// Chat JID
     #[usage(long)]
@@ -312,8 +354,10 @@ pub enum SendSubcommand {
     Voice(SendVoiceArgs),
     /// React to a message with an emoji
     React(SendReactArgs),
-    /// Send a poll
+    /// Send a poll (or quiz with --correct)
     Poll(SendPollArgs),
+    /// Send a WebP sticker reaction attached to a message
+    StickerReact(SendStickerReactArgs),
     /// Send a location pin
     Location(SendLocationArgs),
     /// Send a status update (broadcast)
@@ -416,6 +460,19 @@ pub struct SendPollArgs {
     /// Number of selectable choices (default: 1)
     #[usage(long, default = "1")]
     pub selectable: u32,
+    /// Optional 0-based index of the correct answer to make this a Quiz
+    #[usage(long)]
+    pub correct: Option<usize>,
+}
+
+#[derive(Args)]
+pub struct SendStickerReactArgs {
+    /// Chat JID
+    pub chat: String,
+    /// Target message ID
+    pub id: String,
+    /// Path to .webp sticker file
+    pub file: String,
 }
 
 #[derive(Args)]
@@ -436,8 +493,21 @@ pub struct SendLocationArgs {
 
 #[derive(Args)]
 pub struct SendStatusArgs {
-    /// Status update text content
+    /// Status update text content or media caption
+    #[usage(default = "")]
     pub text: String,
+    /// Optional group JID (@g.us) or owned channel JID (@newsletter) to post a Group/Channel Status to
+    #[usage(long)]
+    pub group: Option<String>,
+    /// Optional owned channel JID (@newsletter) to post a Channel Status to
+    #[usage(long)]
+    pub channel: Option<String>,
+    /// Optional local photo/video file path to post as a media status
+    #[usage(long)]
+    pub media: Option<String>,
+    /// Mention a group (@g.us) or contact JID in this status (repeatable)
+    #[usage(long)]
+    pub mention: Vec<String>,
 }
 
 #[derive(Args)]
@@ -544,6 +614,8 @@ pub enum GroupsSubcommand {
     Join(GroupJoinArgs),
     /// Set announce-only and locked modes
     Permissions(GroupPermissionsArgs),
+    /// Edit one group setting (announce, locked, approval, add_mode, link_mode, ephemeral, no_forwarded)
+    Setting(GroupSettingArgs),
     /// List pending membership requests
     Requests(GroupJidArg),
     /// Approve a membership request
@@ -808,12 +880,41 @@ pub struct ChannelsArgs {
 pub enum ChannelsSubcommand {
     /// List subscribed channels
     List(ChannelsListArgs),
+    /// Discover recommended/trending channels you do not follow
+    Discover(ChannelsDiscoverArgs),
     /// Show one channel
     Show(ChannelShowArgs),
     /// Follow a channel
     Join(ChannelShowArgs),
     /// Unfollow a channel
     Leave(ChannelShowArgs),
+    /// Pin a channel (App State pin_v1)
+    Pin(ChannelShowArgs),
+    /// Unpin a channel (App State pin_v1)
+    Unpin(ChannelShowArgs),
+    /// Post a native QuestionMessage to an owned channel
+    Question(ChannelQuestionArgs),
+}
+
+#[derive(Args)]
+pub struct ChannelQuestionArgs {
+    /// Owned channel JID (@newsletter)
+    pub jid: String,
+    /// Question prompt text
+    pub question: String,
+}
+
+#[derive(Args)]
+pub struct ChannelsDiscoverArgs {
+    /// Optional search query
+    #[usage(long)]
+    pub query: Option<String>,
+    /// Directory view (recommended, trending, popular, new)
+    #[usage(long)]
+    pub view: Option<String>,
+    /// Maximum channels to return
+    #[usage(long, default = "20")]
+    pub limit: usize,
 }
 
 #[derive(Args)]
@@ -946,6 +1047,207 @@ pub struct CompletionArgs {
     /// Target shell to generate completion script for
     #[usage(long, choices("bash", "zsh", "fish"))]
     pub shell: String,
+}
+
+#[derive(Args)]
+pub struct MessagePinArgs {
+    /// Chat JID
+    pub chat: String,
+    /// Message ID to pin
+    pub id: String,
+    /// Pin duration (24h, 7d, 30d, always; default: 7d)
+    #[usage(long)]
+    pub duration: Option<String>,
+}
+
+#[derive(Args)]
+pub struct ListsArgs {
+    #[usage(subcommand)]
+    pub command: Option<ListsSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum ListsSubcommand {
+    /// List all WhatsApp App State chat lists (Unread, Favorites, Groups, Communities, Custom)
+    List(ListsListArgs),
+    /// Create a new custom chat list in WhatsApp App State
+    Create(ListsCreateArgs),
+    /// Delete a custom chat list from WhatsApp App State
+    Delete(ListsDeleteArgs),
+    /// Add a chat to a list (use label ID or "favorites")
+    Add(ListsMemberArgs),
+    /// Remove a chat from a list (use label ID or "favorites")
+    Remove(ListsMemberArgs),
+}
+
+#[derive(Args)]
+pub struct ListsListArgs {}
+
+#[derive(Args)]
+pub struct ListsCreateArgs {
+    /// Name of the custom list
+    pub name: String,
+    /// Optional color palette index (0..21)
+    #[usage(long)]
+    pub color: Option<i32>,
+}
+
+#[derive(Args)]
+pub struct ListsDeleteArgs {
+    /// Label ID of the custom list to delete
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct ListsMemberArgs {
+    /// Label ID (or "favorites")
+    pub label: String,
+    /// Chat JID
+    pub chat: String,
+}
+
+#[derive(Args)]
+pub struct PrivacyArgs {
+    #[usage(subcommand)]
+    pub command: Option<PrivacySubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum PrivacySubcommand {
+    /// Fetch standard and advanced privacy settings
+    Get(PrivacyGetArgs),
+    /// Update a privacy or advanced privacy setting
+    Set(PrivacySetArgs),
+}
+
+#[derive(Args)]
+pub struct PrivacyGetArgs {}
+
+#[derive(Args)]
+pub struct PrivacySetArgs {
+    /// Category: last, online, profile, status, groupadd, readreceipts, calladd, messages, defense, disable_link_previews, keep_chats_archived, default_disappearing
+    pub category: String,
+    /// Value (e.g. all, contacts, none, match_last_seen, known, off, on_standard, true, false, 86400)
+    pub value: String,
+}
+
+#[derive(Args)]
+pub struct StatusesArgs {
+    #[usage(subcommand)]
+    pub command: Option<StatusesSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum StatusesSubcommand {
+    /// List active 24h status updates (personal, group, and channel)
+    List(StatusesListArgs),
+    /// Reshare a status (personal, group, or channel) to your own status
+    Reshare(StatusReshareArgs),
+    /// Delete (revoke) one of your own status updates
+    Delete(StatusDeleteArgs),
+    /// Mark a status update as viewed and send a read receipt
+    View(StatusReshareArgs),
+}
+
+#[derive(Args)]
+pub struct StatusDeleteArgs {
+    /// Status message ID to delete
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct StatusesListArgs {
+    /// Filter by origin JID (status@broadcast, <group>@g.us, or <channel>@newsletter)
+    #[usage(long)]
+    pub origin: Option<String>,
+    /// Show only reshared statuses
+    #[usage(long)]
+    pub reshared: bool,
+}
+
+#[derive(Args)]
+pub struct StatusReshareArgs {
+    /// Origin JID (status@broadcast, <group>@g.us, or <channel>@newsletter)
+    pub origin: String,
+    /// Status message ID to reshare
+    pub id: String,
+}
+
+#[derive(Args)]
+pub struct BotsArgs {
+    #[usage(subcommand)]
+    pub command: Option<BotsSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum BotsSubcommand {
+    /// List available WhatsApp AI bots from the server directory
+    List(BotsListArgs),
+}
+
+#[derive(Args)]
+pub struct BotsListArgs {}
+
+#[derive(Args)]
+pub struct GroupSettingArgs {
+    /// Group JID
+    pub jid: String,
+    /// Setting name: announce, locked, approval, add_mode, link_mode, ephemeral, no_forwarded
+    pub setting: String,
+    /// Setting value (on/off, admins/all, or seconds for ephemeral)
+    pub value: String,
+}
+
+#[derive(Args)]
+pub struct CommunitiesArgs {
+    #[usage(subcommand)]
+    pub command: Option<CommunitiesSubcommand>,
+}
+
+#[derive(Subcommands)]
+pub enum CommunitiesSubcommand {
+    /// Create a new WhatsApp Community
+    Create(CommunityCreateArgs),
+    /// List subgroups of a community
+    Subgroups(CommunityJidArgs),
+    /// Link an existing group to a community (or --unlink to remove)
+    Link(CommunityLinkArgs),
+    /// Send a text message to a community's announcement group
+    Announce(CommunityAnnounceArgs),
+}
+
+#[derive(Args)]
+pub struct CommunityCreateArgs {
+    /// Community name
+    pub name: String,
+    /// Optional community description
+    #[usage(long)]
+    pub description: Option<String>,
+}
+
+#[derive(Args)]
+pub struct CommunityJidArgs {
+    /// Community JID (@g.us)
+    pub jid: String,
+}
+
+#[derive(Args)]
+pub struct CommunityLinkArgs {
+    /// Community JID (@g.us)
+    pub community: String,
+    /// Group JID (@g.us) to link or unlink
+    pub group: String,
+    /// Unlink the group instead of linking it
+    #[usage(long)]
+    pub unlink: bool,
+}
+
+#[derive(Args)]
+pub struct CommunityAnnounceArgs {
+    /// Community JID (@g.us)
+    pub community: String,
+    /// Announcement text message
+    pub text: String,
 }
 
 #[derive(Args)]

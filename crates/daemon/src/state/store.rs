@@ -369,7 +369,10 @@ impl StateStore {
         only_for: Option<usize>,
         claim: impl FnOnce() -> C,
     ) -> Option<Published<C>> {
-        let Change { event, from_store } = change;
+        let Change {
+            mut event,
+            from_store,
+        } = change;
         let mut inner = self.lock();
         if only_for.is_some_and(|asked| asked != inner.account_generation) {
             return None;
@@ -377,7 +380,7 @@ impl StateStore {
         inner.advance_attention(wacore::time::now_millis());
         inner.version = inner.version.next();
 
-        match &event {
+        match &mut event {
             DaemonEvent::ConnectionChanged(state) => inner.connection = state.clone(),
             DaemonEvent::ChatUpdated(summary) => {
                 if from_store {
@@ -413,10 +416,31 @@ impl StateStore {
                             if updated.channel_info.is_none() {
                                 updated.channel_info = entry.summary.channel_info.clone();
                             }
+                            // A metadata-only live update (such as joining a
+                            // channel that already exists in the hub) carries
+                            // no message preview or user preferences; preserve
+                            // the existing preview, unread count, archive, pin,
+                            // and mute state.
+                            if updated.last_message.is_none()
+                                && entry.summary.last_message.is_some()
+                            {
+                                updated.last_message = entry.summary.last_message.clone();
+                                updated.unread = entry.summary.unread;
+                                updated.manually_unread = entry.summary.manually_unread;
+                                updated.archived = entry.summary.archived;
+                                updated.pinned_at_ms = entry.summary.pinned_at_ms;
+                                if updated.muted_until_ms.is_none() {
+                                    updated.muted_until_ms = entry.summary.muted_until_ms;
+                                }
+                            }
                         }
                         attention.remove(&entry.summary);
                         attention.add(&updated);
-                        entry.summary = updated;
+                        entry.summary = updated.clone();
+                        // Publish the merged summary so subscribers do not lose
+                        // preserved favorites, labels, channel metadata, or
+                        // preview fields when applying a partial update.
+                        *summary = updated;
                         // Sticky: a live update to a chat the store has already
                         // published must not make it live-only again, or a
                         // deletion elsewhere would stop being prunable the moment
@@ -433,7 +457,7 @@ impl StateStore {
                 }
             }
             DaemonEvent::ChatRemoved { jid } => {
-                if let Some(entry) = inner.chats.remove(jid) {
+                if let Some(entry) = inner.chats.remove(jid.as_str()) {
                     inner.attention.remove(&entry.summary);
                 }
                 inner.inactive_chats.insert(jid.clone());
@@ -460,7 +484,7 @@ impl StateStore {
                 chat_jid,
                 label_ids,
             } => {
-                if let Some(entry) = inner.chats.get_mut(chat_jid) {
+                if let Some(entry) = inner.chats.get_mut(chat_jid.as_str()) {
                     entry.summary.label_ids = label_ids.clone();
                 }
             }

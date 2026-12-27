@@ -74,12 +74,13 @@ pub use ui_queue::{Receiver as UiEventReceiver, TryRecvError as UiEventTryRecvEr
 /// and the ids it is bounded by. Written in `paging`, beside the cursors.
 pub use channels::channel_view_to_chat;
 pub use groups::{
-    GroupDetails, GroupListEntry, GroupParticipantView, JoinGroupView, JoinRequestView,
-    ParticipantChange,
+    CommunitySubgroupView, GroupDetails, GroupListEntry, GroupParticipantView, JoinGroupView,
+    JoinRequestView, ParticipantChange,
 };
 pub use ops::{
-    BackfillFile, BackfillReport, ChannelView, ContactCheckView, ContactView, HistoryCoverage,
-    PollView,
+    BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView, ContactCheckView,
+    ContactView, HistoryCoverage, MessageReceiptView, MessageReceiptsView, PollView,
+    PrivacySettingsView, StatusItemView, StatusMusicView,
 };
 pub use outgoing::OutgoingFile;
 pub use paging::ReadBoundary;
@@ -1400,15 +1401,16 @@ impl WhatsAppClient {
             reload.clone(),
             stopping.clone(),
         );
+        let channel_backfill = Arc::new(tokio::sync::Notify::new());
         {
             let client = bot.client();
             let chat_store = chat_store.clone();
-            let reload = reload.clone();
+            let channel_backfill = channel_backfill.clone();
             let mut stopping = stopping.clone();
             oxidezap_platform::spawn(async move {
                 loop {
                     let woke = tokio::select! {
-                        () = reload.notified() => true,
+                        () = channel_backfill.notified() => true,
                         _ = stopping.changed() => false,
                     };
                     if !woke {
@@ -1424,6 +1426,7 @@ impl WhatsAppClient {
             let calls = calls.clone();
             let names = names.clone();
             let reload = reload.clone();
+            let channel_backfill = channel_backfill.clone();
             let control_fault_ui = ui_tx.clone();
             let avatar_signal = resolve_avatars.clone();
             let names_signal = resolve_chat_names.clone();
@@ -1445,6 +1448,7 @@ impl WhatsAppClient {
                         let calls = calls.clone();
                         let names = names.clone();
                         let reload = reload.clone();
+                        let channel_backfill = channel_backfill.clone();
                         let resolve_avatars = avatar_signal.clone();
                         let resolve_chat_names = names_signal.clone();
                         let logout_store = logout_store.clone();
@@ -1454,6 +1458,8 @@ impl WhatsAppClient {
                                 if let Err(error) = logout_store.record_logout(message).await {
                                     error!("could not persist the logged-out state: {error}");
                                 }
+                            } else if matches!(&*event, Event::Connected(_)) {
+                                channel_backfill.notify_one();
                             }
                             Self::handle_event(
                                 event,
@@ -3372,13 +3378,17 @@ impl WhatsAppClient {
                 return;
             };
             let client = &live.client;
-            let range = last_displayed.map(|boundary| read_message_range(&chat_jid, boundary));
+            let target = mutations::app_state_chat_jid(client, &chat_jid).await;
+            let range = match last_displayed {
+                Some(boundary) => Some(read_message_range(&target, boundary)),
+                None => Some(ops::latest_message_range(&live.chat_store, &chat_jid, &target).await),
+            };
             if let Err(e) = client
                 .chat_actions()
-                .mark_chat_as_read(&chat_jid, true, range)
+                .mark_chat_as_read(&target, true, range)
                 .await
             {
-                warn!("Failed to mark chat {} as read: {}", chat_jid.observe(), e);
+                warn!("Failed to mark chat {} as read: {}", target.observe(), e);
             }
         })
     }

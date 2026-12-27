@@ -1222,14 +1222,33 @@ pub(super) async fn handle_wire_request(
         | WireRequest::RevokeMessage { .. }
         | WireRequest::ForwardMessage { .. }
         | WireRequest::SendPoll { .. }
+        | WireRequest::SendChannelQuestion { .. }
+        | WireRequest::SendStickerReaction { .. }
         | WireRequest::VotePoll { .. }
         | WireRequest::ListPolls { .. }
         | WireRequest::GetPoll { .. }
         | WireRequest::SendLocation { .. }
         | WireRequest::SendStatus { .. }
+        | WireRequest::ListStatuses { .. }
+        | WireRequest::ReshareStatus { .. }
+        | WireRequest::DeleteStatus { .. }
+        | WireRequest::ViewStatus { .. }
         | WireRequest::SendSticker { .. }
         | WireRequest::SendListResponse { .. }
         | WireRequest::ListStarredMessages { .. }
+        | WireRequest::StarMessage { .. }
+        | WireRequest::GetMessageReceipts { .. }
+        | WireRequest::PinMessage { .. }
+        | WireRequest::SetChatDisappearing { .. }
+        | WireRequest::ListChatLists
+        | WireRequest::ListBots
+        | WireRequest::CreateChatList { .. }
+        | WireRequest::DeleteChatList { .. }
+        | WireRequest::SetChatListMember { .. }
+        | WireRequest::GetPrivacySettings
+        | WireRequest::SetPrivacySetting { .. }
+        | WireRequest::ClearChat { .. }
+        | WireRequest::DeleteChat { .. }
         | WireRequest::ListGroups
         | WireRequest::GetGroupInfo { .. }
         | WireRequest::CreateGroup { .. }
@@ -1240,6 +1259,11 @@ pub(super) async fn handle_wire_request(
         | WireRequest::JoinGroup { .. }
         | WireRequest::LeaveGroup { .. }
         | WireRequest::SetGroupPermissions { .. }
+        | WireRequest::SetGroupSetting { .. }
+        | WireRequest::CreateCommunity { .. }
+        | WireRequest::ListCommunitySubgroups { .. }
+        | WireRequest::LinkCommunityGroup { .. }
+        | WireRequest::SendCommunityAnnouncement { .. }
         | WireRequest::ListGroupJoinRequests { .. }
         | WireRequest::ManageGroupJoinRequest { .. }
         | WireRequest::ListChannels

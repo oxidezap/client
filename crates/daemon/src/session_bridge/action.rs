@@ -418,6 +418,8 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::GetMessageContext { .. }
         | R::SearchMessages { .. }
         | R::ListStarredMessages { .. }
+        | R::GetMessageReceipts { .. }
+        | R::ListStatuses { .. }
         | R::ListChats { .. }
         | R::GetChat { .. }
         | R::ListContacts { .. }
@@ -455,6 +457,11 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::JoinGroup { .. }
         | R::LeaveGroup { .. }
         | R::SetGroupPermissions { .. }
+        | R::SetGroupSetting { .. }
+        | R::CreateCommunity { .. }
+        | R::ListCommunitySubgroups { .. }
+        | R::LinkCommunityGroup { .. }
+        | R::SendCommunityAnnouncement { .. }
         | R::ListGroupJoinRequests { .. }
         | R::ManageGroupJoinRequest { .. }
         | R::ListChannels
@@ -477,6 +484,18 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::MarkRead { .. }
         | R::MarkUnread { .. }
         | R::PinChat { .. }
+        | R::StarMessage { .. }
+        | R::ClearChat { .. }
+        | R::DeleteChat { .. }
+        | R::PinMessage { .. }
+        | R::SetChatDisappearing { .. }
+        | R::ListChatLists
+        | R::ListBots
+        | R::CreateChatList { .. }
+        | R::DeleteChatList { .. }
+        | R::SetChatListMember { .. }
+        | R::GetPrivacySettings
+        | R::SetPrivacySetting { .. }
         | R::MuteChat { .. }
         | R::ArchiveChat { .. }
         | R::EditMessage { .. }
@@ -487,9 +506,14 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::SendAudio { .. }
         | R::SendReaction { .. }
         | R::SendPoll { .. }
+        | R::SendChannelQuestion { .. }
+        | R::SendStickerReaction { .. }
         | R::VotePoll { .. }
         | R::SendLocation { .. }
         | R::SendStatus { .. }
+        | R::ReshareStatus { .. }
+        | R::DeleteStatus { .. }
+        | R::ViewStatus { .. }
         | R::SendSticker { .. }
         | R::SendListResponse { .. }
         | R::DownloadMedia { .. }

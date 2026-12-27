@@ -548,7 +548,7 @@ mod tests {
         store.flush().await.unwrap();
 
         let media = store
-            .shared_media(peer, SharedMediaFilter::Media, None, 10)
+            .shared_media(peer, SharedMediaFilter::Media, None, None, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -557,7 +557,7 @@ mod tests {
         );
 
         let docs = store
-            .shared_media(peer, SharedMediaFilter::Docs, None, 10)
+            .shared_media(peer, SharedMediaFilter::Docs, None, None, 10)
             .await
             .unwrap();
         assert_eq!(
@@ -566,7 +566,7 @@ mod tests {
         );
 
         let links = store
-            .shared_media(peer, SharedMediaFilter::Links, None, 10)
+            .shared_media(peer, SharedMediaFilter::Links, None, None, 10)
             .await
             .unwrap();
         assert_eq!(

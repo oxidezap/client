@@ -37,7 +37,7 @@ pub(super) fn upsert_channel_metadata(
 ) -> QueryResult<()> {
     use schema::{channel_metadata, chats};
     let now_ms = oxidezap_core::time::now_utc().timestamp_millis();
-    for (jid, name, muted, info) in channels {
+    for (jid, name, _muted, info) in channels {
         if !jid.ends_with("@newsletter") {
             continue;
         }
@@ -46,27 +46,14 @@ pub(super) fn upsert_channel_metadata(
         ensure_preference_chat(conn, device_id, jid)?;
         if !name.is_empty() {
             diesel::update(
-                chats::table.filter(
-                    chats::device_id
-                        .eq(device_id)
-                        .and(chats::jid.eq(jid))
-                        .and(chats::name.is_null().or(chats::name.eq(""))),
-                ),
+                chats::table.filter(chats::device_id.eq(device_id).and(chats::jid.eq(jid))),
             )
             .set(chats::name.eq(name.as_str()))
             .execute(conn)?;
         }
-        if let Some(is_muted) = muted {
-            let until = is_muted.then_some(i64::MAX);
-            diesel::update(
-                chats::table.filter(chats::device_id.eq(device_id).and(chats::jid.eq(jid))),
-            )
-            .set((
-                chats::muted_until.eq(until),
-                chats::mute_appstate_seen.eq(true),
-            ))
-            .execute(conn)?;
-        }
+        // Mute metadata is written exclusively by `apply_channel_mute_metadata`
+        // with a pre-request revision check so an in-flight sync never undoes a
+        // newer user mute/unmute decision.
         diesel::insert_into(channel_metadata::table)
             .values((
                 channel_metadata::device_id.eq(device_id),
@@ -107,12 +94,69 @@ pub(super) fn set_channel_following(
     following: bool,
     cs: &mut ChangeSet,
 ) -> QueryResult<()> {
+    if !jid.ends_with("@newsletter") {
+        return Ok(());
+    }
+    use schema::channel_metadata;
+    let now_ms = oxidezap_core::time::now_utc().timestamp_millis();
+    diesel::insert_into(channel_metadata::table)
+        .values((
+            channel_metadata::device_id.eq(device_id),
+            channel_metadata::jid.eq(jid),
+            channel_metadata::role.eq(role_to_db(ChannelRole::Subscriber)),
+            channel_metadata::verified.eq(0),
+            channel_metadata::subscriber_count.eq(0_i64),
+            channel_metadata::description.eq(Option::<&str>::None),
+            channel_metadata::invite_code.eq(Option::<&str>::None),
+            channel_metadata::picture_url.eq(Option::<&str>::None),
+            channel_metadata::following.eq(i32::from(following)),
+            channel_metadata::category.eq(Option::<&str>::None),
+            channel_metadata::updated_at.eq(now_ms),
+        ))
+        .on_conflict((channel_metadata::device_id, channel_metadata::jid))
+        .do_update()
+        .set((
+            channel_metadata::following.eq(i32::from(following)),
+            channel_metadata::updated_at.eq(now_ms),
+        ))
+        .execute(conn)?;
+    cs.chats = true;
+    Ok(())
+}
+
+pub(super) fn reconcile_subscribed_channels(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    subscribed_jids: &[String],
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
     use schema::channel_metadata::dsl;
-    let updated = diesel::update(
-        dsl::channel_metadata.filter(dsl::device_id.eq(device_id).and(dsl::jid.eq(jid))),
-    )
-    .set(dsl::following.eq(i32::from(following)))
-    .execute(conn)?;
+    let now_ms = oxidezap_core::time::now_utc().timestamp_millis();
+    let updated = if subscribed_jids.is_empty() {
+        diesel::update(
+            dsl::channel_metadata.filter(dsl::device_id.eq(device_id).and(dsl::following.eq(1))),
+        )
+        .set((dsl::following.eq(0), dsl::updated_at.eq(now_ms)))
+        .execute(conn)?
+    } else {
+        let mut q = dsl::channel_metadata
+            .filter(dsl::device_id.eq(device_id).and(dsl::following.eq(1)))
+            .into_boxed();
+        for chunk in subscribed_jids.chunks(500) {
+            q = q.filter(diesel::dsl::not(dsl::jid.eq_any(chunk.to_vec())));
+        }
+        let stale: Vec<String> = q.select(dsl::jid).load(conn)?;
+        let mut total = 0usize;
+        for chunk in stale.chunks(500) {
+            total += diesel::update(
+                dsl::channel_metadata
+                    .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq_any(chunk))),
+            )
+            .set((dsl::following.eq(0), dsl::updated_at.eq(now_ms)))
+            .execute(conn)?;
+        }
+        total
+    };
     if updated > 0 {
         cs.chats = true;
     }
@@ -129,10 +173,9 @@ pub(super) fn store_channel_messages(
     if posts.is_empty() || !chat_jid.ends_with("@newsletter") {
         return Ok(());
     }
-    use schema::{channel_post_meta, chats};
+    use schema::channel_post_meta;
     ensure_preference_chat(conn, device_id, chat_jid)?;
 
-    let mut newest: Option<(i64, Option<&str>, &str)> = None;
     let mut changed_any = false;
     for post in posts {
         let encoded = post.proto.as_deref().map(encode_storage_proto);
@@ -165,15 +208,37 @@ pub(super) fn store_channel_messages(
             changed_any = true;
         }
 
-        // Track channel-specific server id & view count independently of proto.
-        let views_db = post.views_count.map(|v| v as i64);
+        // Track channel-specific server id & view count monotonically so a
+        // response omitting `views_count` or finishing out of order never
+        // erases or lowers a saved count.
+        let prev_views: Option<Option<i64>> = channel_post_meta::table
+            .filter(
+                channel_post_meta::device_id
+                    .eq(device_id)
+                    .and(channel_post_meta::chat_jid.eq(chat_jid))
+                    .and(channel_post_meta::message_id.eq(&post.message_id)),
+            )
+            .select(channel_post_meta::views_count)
+            .first(conn)
+            .optional()?;
+        let merged_views = match (
+            prev_views.flatten(),
+            post.views_count.and_then(|v| i64::try_from(v).ok()),
+        ) {
+            (Some(old), Some(new)) => Some(old.max(new)),
+            (Some(old), None) => Some(old),
+            (None, new) => new,
+        };
+        if prev_views.flatten() != merged_views {
+            changed_any = true;
+        }
         diesel::insert_into(channel_post_meta::table)
             .values((
                 channel_post_meta::device_id.eq(device_id),
                 channel_post_meta::chat_jid.eq(chat_jid),
                 channel_post_meta::message_id.eq(&post.message_id),
                 channel_post_meta::server_id.eq(post.server_id as i64),
-                channel_post_meta::views_count.eq(views_db),
+                channel_post_meta::views_count.eq(merged_views),
             ))
             .on_conflict((
                 channel_post_meta::device_id,
@@ -183,64 +248,124 @@ pub(super) fn store_channel_messages(
             .do_update()
             .set((
                 channel_post_meta::server_id.eq(post.server_id as i64),
-                channel_post_meta::views_count.eq(views_db),
+                channel_post_meta::views_count.eq(merged_views),
             ))
             .execute(conn)?;
 
-        if newest.is_none_or(|(ts, _, _)| post.timestamp_ms >= ts) {
-            newest = Some((post.timestamp_ms, post.text.as_deref(), &post.kind));
+        // Apply revoked/edited flags if the channel post carried them,
+        // refreshing text/proto/kind on a newer edit and marking `changed_any`
+        // whenever an older post actually changes.
+        if post.revoked {
+            let updated = diesel::update(
+                schema::messages::table.filter(
+                    schema::messages::device_id
+                        .eq(device_id)
+                        .and(schema::messages::chat_jid.eq(chat_jid))
+                        .and(schema::messages::msg_id.eq(&post.message_id))
+                        .and(schema::messages::revoked.eq(false)),
+                ),
+            )
+            .set((
+                schema::messages::revoked.eq(true),
+                schema::messages::text_content.eq(Option::<&str>::None),
+                schema::messages::proto.eq(Option::<&[u8]>::None),
+                schema::messages::proto_codec.eq(0),
+            ))
+            .execute(conn)?;
+            if updated > 0 {
+                changed_any = true;
+            }
+        } else if let Some(edited_ms) = post.edited_at_ms {
+            let updated = diesel::update(
+                schema::messages::table.filter(
+                    schema::messages::device_id
+                        .eq(device_id)
+                        .and(schema::messages::chat_jid.eq(chat_jid))
+                        .and(schema::messages::msg_id.eq(&post.message_id))
+                        .and(schema::messages::revoked.eq(false))
+                        .and(
+                            schema::messages::edited_at_ms
+                                .is_null()
+                                .or(schema::messages::edited_at_ms.lt(edited_ms)),
+                        ),
+                ),
+            )
+            .set((
+                schema::messages::kind.eq(&post.kind),
+                schema::messages::text_content.eq(post.text.as_deref()),
+                schema::messages::proto.eq(proto_bytes),
+                schema::messages::proto_codec.eq(proto_codec),
+                schema::messages::edited_at_ms.eq(Some(edited_ms)),
+            ))
+            .execute(conn)?;
+            if updated > 0 {
+                changed_any = true;
+            }
         }
 
-        // Apply revoked/edited flags if the channel post carried them.
-        if post.revoked {
-            diesel::update(
-                schema::messages::table.filter(
-                    schema::messages::device_id
+        // Persist aggregate channel reaction totals (`sender_jid = "count:<N>"`)
+        // so reloaded/backfilled channel posts retain their reaction counts.
+        if !post.reactions.is_empty() {
+            use schema::reactions::dsl as r;
+            let existing: Vec<(String, String)> = r::reactions
+                .filter(
+                    r::device_id
                         .eq(device_id)
-                        .and(schema::messages::chat_jid.eq(chat_jid))
-                        .and(schema::messages::msg_id.eq(&post.message_id)),
-                ),
-            )
-            .set(schema::messages::revoked.eq(true))
-            .execute(conn)?;
-        } else if let Some(edited_ms) = post.edited_at_ms {
-            diesel::update(
-                schema::messages::table.filter(
-                    schema::messages::device_id
-                        .eq(device_id)
-                        .and(schema::messages::chat_jid.eq(chat_jid))
-                        .and(schema::messages::msg_id.eq(&post.message_id)),
-                ),
-            )
-            .set(schema::messages::edited_at_ms.eq(Some(edited_ms)))
-            .execute(conn)?;
+                        .and(r::chat_jid.eq(chat_jid))
+                        .and(r::msg_id.eq(&post.message_id))
+                        .and(r::sender_jid.like("count:%")),
+                )
+                .select((r::emoji, r::sender_jid))
+                .load(conn)?;
+            let mut desired: Vec<(String, String)> = post
+                .reactions
+                .iter()
+                .filter(|(code, count)| *count > 0 && !code.is_empty())
+                .map(|(code, count)| (code.clone(), format!("count:{count}")))
+                .collect();
+            desired.sort();
+            let mut existing_sorted = existing;
+            existing_sorted.sort();
+            if existing_sorted != desired {
+                diesel::delete(
+                    r::reactions.filter(
+                        r::device_id
+                            .eq(device_id)
+                            .and(r::chat_jid.eq(chat_jid))
+                            .and(r::msg_id.eq(&post.message_id))
+                            .and(r::sender_jid.like("count:%")),
+                    ),
+                )
+                .execute(conn)?;
+                for (code, count_key) in &desired {
+                    diesel::insert_into(r::reactions)
+                        .values((
+                            r::device_id.eq(device_id),
+                            r::chat_jid.eq(chat_jid),
+                            r::msg_id.eq(&post.message_id),
+                            r::sender_jid.eq(count_key.as_str()),
+                            r::emoji.eq(code.as_str()),
+                            r::ts_ms.eq(post.timestamp_ms),
+                        ))
+                        .on_conflict((r::device_id, r::chat_jid, r::msg_id, r::sender_jid))
+                        .do_update()
+                        .set((r::emoji.eq(code.as_str()), r::ts_ms.eq(post.timestamp_ms)))
+                        .execute(conn)?;
+                }
+                changed_any = true;
+            }
         }
 
         // Unused warning guard if wa::Message isn't imported directly elsewhere.
         let _: Option<&wa::Message> = post.proto.as_deref();
     }
 
-    if let Some((ts, preview, kind)) = newest {
-        let updated = diesel::update(
-            chats::table.filter(
-                chats::device_id
-                    .eq(device_id)
-                    .and(chats::jid.eq(chat_jid))
-                    .and(chats::last_message_ts.le(ts)),
-            ),
-        )
-        .set((
-            chats::last_message_ts.eq(ts),
-            chats::last_message_preview.eq(preview),
-            chats::last_message_kind.eq(Some(kind)),
-        ))
-        .execute(conn)?;
-        if updated > 0 {
-            cs.chats = true;
-        }
-    }
-
+    // Recompute the chat preview directly from the authoritative stored
+    // messages so a stale refresh payload never overwrites an edited or
+    // revoked head post.
+    super::chat_rows::recompute_chat_preview(conn, device_id, chat_jid)?;
     if changed_any {
+        cs.chats = true;
         cs.message_chats.insert(chat_jid.to_owned());
     }
     Ok(())
@@ -317,6 +442,7 @@ mod tests {
                 views_count: Some(i * 10),
                 revoked: false,
                 edited_at_ms: None,
+                reactions: vec![],
             })
             .collect();
         store.store_channel_messages(owned.into(), posts).unwrap();

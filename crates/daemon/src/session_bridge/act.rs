@@ -700,7 +700,7 @@ impl Bridge {
                             let change = {
                                 let mut reads =
                                     reads.lock().unwrap_or_else(|held| held.into_inner());
-                                chat_updated(&chat, &mut reads)
+                                Change::live(chat_updated(&chat, &mut reads).event)
                             };
                             hub.apply_for(asked_as, change);
                             Ok(DaemonMessage::Channel {
@@ -762,7 +762,7 @@ impl Bridge {
                             let change = {
                                 let mut reads =
                                     reads.lock().unwrap_or_else(|held| held.into_inner());
-                                chat_updated(&chat, &mut reads)
+                                Change::live(chat_updated(&chat, &mut reads).event)
                             };
                             hub.apply_for(asked_as, change);
                             CommandOutcome::Accepted
@@ -995,10 +995,22 @@ impl Bridge {
                 let epoch = account_media.epoch();
                 oxidezap_session::spawn(async move {
                     let answer = match task.await {
-                        Ok(Ok(mut messages)) => {
+                        Ok(Ok(pairs)) => {
+                            let (jids, mut messages): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
                             externalize_messages(&account_media, epoch, &mut messages);
+                            let starred = jids
+                                .into_iter()
+                                .zip(messages)
+                                .map(|(chat_jid, message)| oxidezap_ipc::StarredMessage {
+                                    chat_jid,
+                                    message,
+                                })
+                                .collect();
                             Ok(DaemonMessage::StarredMessages(Box::new(
-                                oxidezap_ipc::StarredMessagesResult { id, messages },
+                                oxidezap_ipc::StarredMessagesResult {
+                                    id,
+                                    messages: starred,
+                                },
                             )))
                         }
                         Ok(Err(detail)) => Err(ProtocolError::Failed {
@@ -1031,6 +1043,7 @@ impl Bridge {
                     request.chat_jid,
                     request.tab,
                     request.before_ms,
+                    request.before_id,
                     request.limit,
                 );
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
@@ -1604,8 +1617,47 @@ impl Bridge {
                 question,
                 options,
                 selectable_count,
+                correct_index,
             } => {
-                let task = client.create_poll(to, question, options, selectable_count);
+                let task =
+                    client.create_poll(to, question, options, selectable_count, correct_index);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendChannelQuestion {
+                channel_jid,
+                question,
+            } => {
+                let task = client.send_channel_question(channel_jid, question);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendStickerReaction {
+                chat_jid,
+                message_id,
+                file_path,
+            } => {
+                let task = client.send_sticker_reaction(chat_jid, message_id, file_path);
                 run_wire(
                     answer_to.clone(),
                     id,
@@ -1669,8 +1721,26 @@ impl Bridge {
                     },
                 );
             }
-            WireRequest::SendStatus { text } => {
-                let task = client.send_status(text, Vec::new());
+            WireRequest::SendStatus {
+                text,
+                group_jid,
+                media_path,
+                mentions,
+            } => {
+                let task = if let Some(path) = media_path {
+                    let caption = (!text.trim().is_empty()).then_some(text);
+                    client.send_media_status_from_path(path, caption, group_jid)
+                } else if !mentions.is_empty() {
+                    client.send_status_with_mentions(text, mentions)
+                } else {
+                    match group_jid {
+                        Some(target) if target.ends_with("@newsletter") => {
+                            client.send_channel_status(target, text)
+                        }
+                        Some(group) => client.send_group_status(group, text),
+                        None => client.send_status(text, Vec::new()),
+                    }
+                };
                 run_wire(
                     answer_to.clone(),
                     id,
@@ -1683,6 +1753,73 @@ impl Bridge {
                         enqueued: false,
                     },
                 );
+            }
+            WireRequest::ListStatuses {
+                origin_jid,
+                reshared_only,
+            } => {
+                let task = client.list_statuses(origin_jid, reshared_only);
+                run_wire(answer_to.clone(), id, reply, permit, task, |items| {
+                    DaemonResponse::Statuses {
+                        statuses: items
+                            .into_iter()
+                            .map(|s| oxidezap_wire::dto::StatusItemDto {
+                                id: s.id,
+                                origin_jid: s.origin_jid,
+                                sender_jid: s.sender_jid,
+                                sender_name: s.sender_name,
+                                from_me: s.from_me,
+                                timestamp_ms: s.timestamp_ms,
+                                kind: s.kind,
+                                text: s.text,
+                                is_reshared: s.is_reshared,
+                                music: s.music.map(|m| oxidezap_wire::dto::StatusMusicDto {
+                                    title: m.title,
+                                    artist: m.artist,
+                                    artist_attribution: m.artist_attribution,
+                                    song_id: m.song_id,
+                                }),
+                                mentioned_jids: s.mentioned_jids,
+                                reaction_count: s.reaction_count,
+                                viewer_count: s.viewer_count,
+                                viewed: s.viewed,
+                            })
+                            .collect(),
+                    }
+                });
+            }
+            WireRequest::ReshareStatus {
+                origin_jid,
+                status_id,
+            } => {
+                let task = client.reshare_status(origin_jid, status_id);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::DeleteStatus { status_id } => {
+                let task = client.delete_status(status_id);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::ViewStatus {
+                origin_jid,
+                status_id,
+            } => {
+                let task = client.view_status(origin_jid, status_id);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
             }
             WireRequest::SendSticker { to, file_path } => {
                 let task = client.send_sticker_from_path(to, file_path);
@@ -1724,6 +1861,174 @@ impl Bridge {
                             .collect(),
                         next_cursor: None,
                     }
+                });
+            }
+            WireRequest::StarMessage {
+                chat_jid,
+                message_id,
+                starred,
+            } => {
+                let task = client.star_message(chat_jid, message_id, starred);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::ClearChat {
+                chat_jid,
+                delete_starred,
+            } => {
+                let task = client.clear_chat(chat_jid, delete_starred);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::DeleteChat { chat_jid } => {
+                let task = client.delete_chat(chat_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::GetMessageReceipts {
+                chat_jid,
+                message_id,
+            } => {
+                let task = client.message_receipts(chat_jid, message_id);
+                run_wire(answer_to.clone(), id, reply, permit, task, |view| {
+                    DaemonResponse::MessageReceipts {
+                        receipts: view
+                            .receipts
+                            .into_iter()
+                            .map(|r| oxidezap_wire::dto::MessageReceiptDto {
+                                user_jid: r.user_jid,
+                                name: r.name,
+                                status: r.status,
+                                timestamp_ms: r.timestamp_ms,
+                            })
+                            .collect(),
+                        reactions: view
+                            .reactions
+                            .into_iter()
+                            .map(
+                                |(sender_jid, sender_name, is_contact, emoji, timestamp_ms)| {
+                                    oxidezap_wire::dto::ReactionDto {
+                                        sender_jid,
+                                        sender_name,
+                                        is_contact,
+                                        emoji,
+                                        timestamp_ms,
+                                    }
+                                },
+                            )
+                            .collect(),
+                    }
+                });
+            }
+            WireRequest::PinMessage {
+                chat_jid,
+                message_id,
+                pin,
+                duration_seconds,
+            } => {
+                let task = client.set_message_pinned(chat_jid, message_id, pin, duration_seconds);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::SetChatDisappearing {
+                chat_jid,
+                duration_seconds,
+            } => {
+                let task = client.set_chat_disappearing(chat_jid, duration_seconds);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::ListBots => {
+                let task = client.list_bots();
+                run_wire(answer_to.clone(), id, reply, permit, task, |bots| {
+                    DaemonResponse::Bots {
+                        bots: bots
+                            .into_iter()
+                            .map(|b| oxidezap_wire::dto::BotEntryDto {
+                                jid: b.jid,
+                                persona_id: b.persona_id,
+                                card_title: b.card_title,
+                                is_default: b.is_default,
+                            })
+                            .collect(),
+                    }
+                });
+            }
+            WireRequest::ListChatLists => {
+                let task = client.list_chat_lists();
+                run_wire(answer_to.clone(), id, reply, permit, task, |lists| {
+                    DaemonResponse::ChatLists {
+                        lists: lists
+                            .into_iter()
+                            .map(|l| oxidezap_wire::dto::ChatListLabelDto {
+                                id: l.id,
+                                name: l.name,
+                                list_type: l.list_type,
+                                is_custom: l.is_custom,
+                                color: l.color,
+                                order_index: l.order_index,
+                                chat_jids: l.chat_jids,
+                            })
+                            .collect(),
+                    }
+                });
+            }
+            WireRequest::CreateChatList { name, color } => {
+                let task = client.create_chat_list(name, color);
+                run_wire(answer_to.clone(), id, reply, permit, task, |l| {
+                    DaemonResponse::ChatList(oxidezap_wire::dto::ChatListLabelDto {
+                        id: l.id,
+                        name: l.name,
+                        list_type: l.list_type,
+                        is_custom: l.is_custom,
+                        color: l.color,
+                        order_index: l.order_index,
+                        chat_jids: l.chat_jids,
+                    })
+                });
+            }
+            WireRequest::DeleteChatList { label_id } => {
+                let task = client.delete_chat_list(label_id);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::SetChatListMember {
+                label_id,
+                chat_jid,
+                member,
+            } => {
+                let task = client.set_chat_list_member(label_id, chat_jid, member);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::GetPrivacySettings => {
+                let task = client.get_privacy_settings();
+                run_wire(answer_to.clone(), id, reply, permit, task, |p| {
+                    DaemonResponse::PrivacySettings(oxidezap_wire::dto::PrivacySettingsDto {
+                        last_seen: p.last_seen,
+                        online: p.online,
+                        profile_photo: p.profile_photo,
+                        about: p.about,
+                        groups: p.groups,
+                        read_receipts: p.read_receipts,
+                        call_add: p.call_add,
+                        messages: p.messages,
+                        defense: p.defense,
+                        disable_link_previews: p.disable_link_previews,
+                    })
+                });
+            }
+            WireRequest::SetPrivacySetting { category, value } => {
+                let task = client.set_privacy_setting(category, value);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
                 });
             }
             WireRequest::ListGroups => {
@@ -1810,6 +2115,68 @@ impl Bridge {
                 run_wire(answer_to.clone(), id, reply, permit, task, |()| {
                     DaemonResponse::Ack
                 });
+            }
+            WireRequest::SetGroupSetting {
+                group_jid,
+                setting,
+                value,
+            } => {
+                let task = client.set_group_setting(group_jid, setting, value);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::CreateCommunity { name, description } => {
+                let task = client.create_community(name, description);
+                run_wire(answer_to.clone(), id, reply, permit, task, |jid| {
+                    DaemonResponse::GroupCreated { jid }
+                });
+            }
+            WireRequest::ListCommunitySubgroups { community_jid } => {
+                let task = client.list_community_subgroups(community_jid);
+                run_wire(answer_to.clone(), id, reply, permit, task, |subgroups| {
+                    DaemonResponse::CommunitySubgroups {
+                        subgroups: subgroups
+                            .into_iter()
+                            .map(|s| oxidezap_wire::dto::CommunitySubgroupDto {
+                                jid: s.jid,
+                                subject: s.subject,
+                                participant_count: s.participant_count,
+                                is_announcement: s.is_announcement,
+                                is_general_chat: s.is_general_chat,
+                                is_hidden: s.is_hidden,
+                            })
+                            .collect(),
+                    }
+                });
+            }
+            WireRequest::LinkCommunityGroup {
+                community_jid,
+                group_jid,
+                unlink,
+            } => {
+                let task = client.link_community_group(community_jid, group_jid, unlink);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
+            WireRequest::SendCommunityAnnouncement {
+                community_jid,
+                text,
+            } => {
+                let task = client.send_community_announcement(community_jid, text);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
             }
             WireRequest::ListGroupJoinRequests { group_jid } => {
                 let task = client.list_group_join_requests(group_jid);
@@ -1899,6 +2266,7 @@ impl Bridge {
                 before_server_id,
             } => {
                 let jid = channel_jid.clone();
+                let clamped = count.clamp(1, 50) as usize;
                 let task = client.fetch_channel_messages(channel_jid, count, before_server_id);
                 run_wire(
                     answer_to.clone(),
@@ -1906,12 +2274,23 @@ impl Bridge {
                     reply,
                     permit,
                     task,
-                    move |messages| DaemonResponse::Messages {
-                        messages: messages
-                            .into_iter()
-                            .map(|m| chat_message_to_dto(&jid, m))
-                            .collect(),
-                        next_cursor: None,
+                    move |messages| {
+                        let next_cursor = (messages.len() >= clamped)
+                            .then(|| {
+                                messages
+                                    .iter()
+                                    .filter_map(|m| m.channel_server_id)
+                                    .min()
+                                    .map(|sid| oxidezap_wire::PageCursor(sid.to_string()))
+                            })
+                            .flatten();
+                        DaemonResponse::Messages {
+                            messages: messages
+                                .into_iter()
+                                .map(|m| chat_message_to_dto(&jid, m))
+                                .collect(),
+                            next_cursor,
+                        }
                     },
                 );
             }
@@ -3078,6 +3457,7 @@ fn group_entry_to_dto(group: oxidezap_session::GroupListEntry) -> GroupDto {
         announce_only: false,
         locked: false,
         participants: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -3098,8 +3478,35 @@ fn group_details_to_dto(group: oxidezap_session::GroupDetails) -> GroupDto {
                 jid: p.jid,
                 is_admin: p.is_admin,
                 is_superadmin: p.is_superadmin,
+                name: p.name,
+                is_self: p.is_self,
+                is_contact: p.is_contact,
+                status_count: p.status_count,
             })
             .collect(),
+        creation_time_secs: group.creation_time_secs,
+        picture_url: group.picture_url,
+        my_role: group.my_role,
+        admin_count: group.admin_count,
+        non_admin_count: group.non_admin_count,
+        membership_approval: group.membership_approval,
+        member_add_mode: group.member_add_mode,
+        member_link_mode: group.member_link_mode,
+        ephemeral_seconds: group.ephemeral_seconds,
+        no_frequently_forwarded: group.no_frequently_forwarded,
+        is_community: group.is_community,
+        parent_community_jid: group.parent_community_jid,
+        is_announcement_group: group.is_announcement_group,
+        is_general_chat: group.is_general_chat,
+        stats: group.stats.map(|s| oxidezap_wire::dto::GroupStatsDto {
+            media: s.media,
+            docs: s.docs,
+            links: s.links,
+            audio: s.audio,
+            starred: s.starred,
+        }),
+        lists: group.lists,
+        member_changes: group.member_changes,
     }
 }
 
@@ -3122,6 +3529,7 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
             })
             .collect(),
         selectable_count: poll.selectable_count,
+        is_quiz: false,
     }
 }
 

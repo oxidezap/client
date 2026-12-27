@@ -749,8 +749,17 @@ impl WhatsAppClient {
             // the message this is replying to" is usually the reply's own
             // neighbour, and it has only just been named.
             chat.name_quoted_authors();
-            chat.last_message =
-                history_preview(entry.last_message_preview.clone(), chat.messages.last());
+            chat.ephemeral_expiration = entry.ephemeral_expiration;
+            chat.last_message = if entry
+                .last_message_kind
+                .as_ref()
+                .is_some_and(|k| k.as_str() == "reaction")
+                && entry.last_message_preview.is_some()
+            {
+                entry.last_message_preview.clone()
+            } else {
+                history_preview(entry.last_message_preview.clone(), chat.messages.last())
+            };
             chats.push(chat);
         }
         // The views come off the rows that were just read, not from a second
@@ -759,6 +768,14 @@ impl WhatsAppClient {
         // above, because the alias merge re-marks rows unread from the chat
         // it merges into and would undo a fix applied before it.
         apply_status_views(&mut chats, &status_views);
+        let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000);
+        if let Ok(status_counts) = chat_store.active_status_counts(since_ms).await {
+            for chat in &mut chats {
+                if let Some(&count) = status_counts.get(&chat.jid) {
+                    chat.status_count = count;
+                }
+            }
+        }
         Ok(chats)
     }
 

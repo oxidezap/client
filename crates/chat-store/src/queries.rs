@@ -664,11 +664,16 @@ impl ChatStore {
                 let start_in_activity_run =
                     matches!(&after, Some(cursor) if cursor.pinned_at_ms.is_none());
 
+                let not_unfollowed = diesel::dsl::sql::<diesel::sql_types::Bool>(
+                    "NOT EXISTS (SELECT 1 FROM channel_metadata cm \
+                     WHERE cm.device_id = chats.device_id AND cm.jid = chats.jid AND cm.following = 0)",
+                );
                 let mut rows: Vec<ChatRow> = Vec::new();
                 if !start_in_activity_run {
                     let mut query = dsl::chats
                         .filter(dsl::device_id.eq(device_id))
                         .filter(dsl::pinned_at.is_not_null())
+                        .filter(not_unfollowed.clone())
                         .into_boxed();
                     if let Some(archived) = archive_filter.archived() {
                         query = query.filter(dsl::archived.eq(archived));
@@ -705,6 +710,7 @@ impl ChatStore {
                     let mut query = dsl::chats
                         .filter(dsl::device_id.eq(device_id))
                         .filter(dsl::pinned_at.is_null())
+                        .filter(not_unfollowed)
                         .into_boxed();
                     if let Some(archived) = archive_filter.archived() {
                         query = query.filter(dsl::archived.eq(archived));
@@ -730,6 +736,7 @@ impl ChatStore {
             .await?;
         let mut entries: Vec<ChatEntry> = rows.into_iter().map(Into::into).collect();
         self.hydrate_chat_entries(&mut entries).await?;
+        entries.retain(|e| !e.channel_info.as_ref().is_some_and(|info| !info.following));
         Ok(entries)
     }
 
@@ -1026,31 +1033,44 @@ impl ChatStore {
     }
 
     /// Stored post count and oldest server id for a `@newsletter` channel.
+    ///
+    /// Joins against `messages` so cleared or purged posts whose
+    /// `channel_post_meta` rows survived do not block startup backfill.
     pub async fn channel_post_count_and_oldest_server_id(
         &self,
         chat_jid: &str,
     ) -> Result<(usize, Option<u64>)> {
+        #[derive(QueryableByName)]
+        struct CountRow {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            cnt: i64,
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+            oldest: Option<i64>,
+        }
         let device_id = self.device_id();
         let chat_jid = chat_jid.to_owned();
-        let (count, oldest): (i64, Option<i64>) = self
+        let row: CountRow = self
             .db()
             .read(move |conn| {
-                use diesel::dsl::{count_star, min};
-                use schema::channel_post_meta::dsl;
-                dsl::channel_post_meta
-                    .filter(
-                        dsl::device_id
-                            .eq(device_id)
-                            .and(dsl::chat_jid.eq(&chat_jid)),
-                    )
-                    .select((count_star(), min(dsl::server_id)))
-                    .first(conn)
-                    .map_err(db_err)
+                diesel::sql_query(
+                    "SELECT COUNT(*) AS cnt, MIN(pm.server_id) AS oldest \
+                     FROM channel_post_meta pm \
+                     INNER JOIN messages m \
+                       ON m.device_id = pm.device_id \
+                      AND m.chat_jid = pm.chat_jid \
+                      AND m.msg_id = pm.message_id \
+                      AND m.rendition_parent_id IS NULL \
+                     WHERE pm.device_id = ? AND pm.chat_jid = ?",
+                )
+                .bind::<diesel::sql_types::Integer, _>(device_id)
+                .bind::<diesel::sql_types::Text, _>(&chat_jid)
+                .get_result(conn)
+                .map_err(db_err)
             })
             .await?;
         Ok((
-            count.max(0) as usize,
-            oldest.and_then(|v| u64::try_from(v).ok()),
+            row.cnt.max(0) as usize,
+            row.oldest.and_then(|v| u64::try_from(v).ok()),
         ))
     }
 
@@ -1232,6 +1252,7 @@ impl ChatStore {
             .await?;
         let mut entries: Vec<ChatEntry> = rows.into_iter().map(Into::into).collect();
         self.hydrate_chat_entries(&mut entries).await?;
+        entries.retain(|e| !e.channel_info.as_ref().is_some_and(|info| !info.following));
         Ok(entries)
     }
 
@@ -1338,6 +1359,319 @@ impl ChatStore {
             })
             .await?;
         Ok(messages)
+    }
+
+    /// Media, document, link, audio and starred counts for one chat.
+    pub async fn chat_media_stats(&self, chat: &Jid) -> Result<ChatMediaStats> {
+        let device_id = self.device_id();
+        let chat = chat.to_string();
+        self.db()
+            .read(move |conn| {
+                use schema::messages::dsl as m;
+                let keys =
+                    crate::lid::chat_key_candidates(conn, device_id, &chat).map_err(db_err)?;
+                let media = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq_any(&keys))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::rendition_parent_id.is_null())
+                    .filter(m::kind.eq_any(["image", "video"]))
+                    .count()
+                    .get_result::<i64>(conn)
+                    .map_err(db_err)?;
+                let docs = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq_any(&keys))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::kind.eq("document"))
+                    .count()
+                    .get_result::<i64>(conn)
+                    .map_err(db_err)?;
+                let audio = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq_any(&keys))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::kind.eq_any(["ptt", "audio"]))
+                    .count()
+                    .get_result::<i64>(conn)
+                    .map_err(db_err)?;
+                let links = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq_any(&keys))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::kind.eq("text"))
+                    .filter(
+                        m::text_content
+                            .like("%http://%")
+                            .or(m::text_content.like("%https://%")),
+                    )
+                    .count()
+                    .get_result::<i64>(conn)
+                    .map_err(db_err)?;
+                let starred = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq_any(&keys))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::starred.eq(true))
+                    .count()
+                    .get_result::<i64>(conn)
+                    .map_err(db_err)?;
+                Ok(ChatMediaStats {
+                    media: media as u32,
+                    docs: docs as u32,
+                    links: links as u32,
+                    audio: audio as u32,
+                    starred: starred as u32,
+                })
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Count active (non-revoked, since `since_ms`) status posts per participant
+    /// JID (mapped to both LID and PN counterparts) and per group JID for
+    /// group status updates.
+    pub async fn active_status_counts(
+        &self,
+        since_ms: i64,
+    ) -> Result<std::collections::HashMap<String, u32>> {
+        let device_id = self.device_id();
+        let counts = self
+            .db()
+            .read(move |conn| {
+                use schema::messages::dsl as m;
+                use std::collections::HashMap;
+
+                let mut counts: HashMap<String, u32> = HashMap::new();
+
+                // 1) 1:1 participant statuses in status@broadcast
+                let broadcast_senders: Vec<String> = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq("status@broadcast"))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::timestamp_ms.ge(since_ms))
+                    .select(m::sender_jid)
+                    .load::<String>(conn)
+                    .map_err(db_err)?;
+
+                let mut raw_counts: HashMap<String, u32> = HashMap::new();
+                for sender in broadcast_senders {
+                    if !sender.is_empty() {
+                        *raw_counts.entry(sender).or_insert(0) += 1;
+                    }
+                }
+                for (sender, count) in raw_counts {
+                    *counts.entry(sender.clone()).or_insert(0) += count;
+                    if let Ok(Some(alt)) =
+                        crate::lid::counterpart_chat_key(conn, device_id, &sender)
+                    {
+                        *counts.entry(alt).or_insert(0) += count;
+                    }
+                }
+
+                // 2) Group statuses (GroupStatusMessage / GroupStatusMessageV2)
+                let group_rows: Vec<(String, Option<Vec<u8>>, i32)> = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.like("%@g.us"))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::timestamp_ms.ge(since_ms))
+                    .filter(m::proto.is_not_null())
+                    .select((m::chat_jid, m::proto, m::proto_codec))
+                    .load::<(String, Option<Vec<u8>>, i32)>(conn)
+                    .map_err(db_err)?;
+
+                for (chat_jid, proto_bytes, proto_codec) in group_rows {
+                    let Some(bytes) = proto_bytes else { continue };
+                    let Ok(msg) = crate::storage_proto::decode_storage_proto(&bytes, proto_codec)
+                    else {
+                        continue;
+                    };
+                    if msg.group_status_message.is_set() || msg.group_status_message_v2.is_set() {
+                        *counts.entry(chat_jid).or_insert(0) += 1;
+                    }
+                }
+
+                // 3) Incoming group/channel statuses stored in #status-posts
+                let post_ids: Vec<String> = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq(POSTS))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::timestamp_ms.ge(since_ms))
+                    .select(m::msg_id)
+                    .load::<String>(conn)
+                    .map_err(db_err)?;
+
+                for raw_id in post_ids {
+                    if let Some(json_str) = raw_id.strip_prefix("~status/post/")
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+                        && let Some(origin) = val.get("origin").and_then(|v| v.as_str())
+                    {
+                        *counts.entry(origin.to_string()).or_insert(0) += 1;
+                    }
+                }
+
+                Ok(counts)
+            })
+            .await?;
+        Ok(counts)
+    }
+
+    /// Fetch active (non-revoked, since `since_ms`) statuses across personal
+    /// `status@broadcast`, `#status-posts` (incoming group/channel statuses),
+    /// outgoing group statuses, and channel statuses. Returns `(origin_jid, StoredMessage)`.
+    pub async fn active_statuses(
+        &self,
+        since_ms: i64,
+        origin_filter: Option<String>,
+    ) -> Result<Vec<(String, StoredMessage)>> {
+        let device_id = self.device_id();
+        let rows: Vec<(String, StoredMessage)> = self
+            .db()
+            .read(move |conn| {
+                use schema::messages::dsl as m;
+                let mut out: Vec<(String, StoredMessage)> = Vec::new();
+                let mut seen: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+
+                // 1) Personal status@broadcast
+                if origin_filter
+                    .as_deref()
+                    .is_none_or(|f| f == "status@broadcast")
+                {
+                    let broadcast_rows = m::messages
+                        .filter(m::device_id.eq(device_id))
+                        .filter(m::chat_jid.eq("status@broadcast"))
+                        .filter(m::revoked.eq(false))
+                        .filter(m::timestamp_ms.ge(since_ms))
+                        .order((m::timestamp_ms.desc(), m::id.desc()))
+                        .limit(200)
+                        .load::<MessageRow>(conn)
+                        .map_err(db_err)?;
+                    for row in broadcast_rows {
+                        let stored: StoredMessage = row.into();
+                        if seen.insert(("status@broadcast".into(), stored.id.clone())) {
+                            out.push(("status@broadcast".into(), stored));
+                        }
+                    }
+                }
+
+                // 2) #status-posts (incoming group/channel statuses)
+                let post_rows = m::messages
+                    .filter(m::device_id.eq(device_id))
+                    .filter(m::chat_jid.eq(POSTS))
+                    .filter(m::revoked.eq(false))
+                    .filter(m::timestamp_ms.ge(since_ms))
+                    .order((m::timestamp_ms.desc(), m::id.desc()))
+                    .limit(200)
+                    .load::<MessageRow>(conn)
+                    .map_err(db_err)?;
+                for row in post_rows {
+                    let raw_id = row.msg_id.clone();
+                    let (origin, real_id) = if let Some(json_str) =
+                        raw_id.strip_prefix("~status/post/")
+                        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+                    {
+                        let orig = val
+                            .get("origin")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("status@broadcast")
+                            .to_string();
+                        let rid = val
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&raw_id)
+                            .to_string();
+                        (orig, rid)
+                    } else {
+                        ("status@broadcast".into(), raw_id)
+                    };
+                    if origin_filter.as_deref().is_some_and(|f| f != origin) {
+                        continue;
+                    }
+                    let mut stored: StoredMessage = row.into();
+                    stored.id = real_id.clone();
+                    if seen.insert((origin.clone(), real_id)) {
+                        out.push((origin, stored));
+                    }
+                }
+
+                // 3) Outgoing group statuses in @g.us
+                if origin_filter
+                    .as_deref()
+                    .is_none_or(|f| f.ends_with("@g.us"))
+                {
+                    let group_rows = m::messages
+                        .filter(m::device_id.eq(device_id))
+                        .filter(m::chat_jid.like("%@g.us"))
+                        .filter(m::revoked.eq(false))
+                        .filter(m::timestamp_ms.ge(since_ms))
+                        .filter(m::proto.is_not_null())
+                        .order((m::timestamp_ms.desc(), m::id.desc()))
+                        .limit(200)
+                        .load::<MessageRow>(conn)
+                        .map_err(db_err)?;
+                    for row in group_rows {
+                        if origin_filter.as_deref().is_some_and(|f| f != row.chat_jid) {
+                            continue;
+                        }
+                        let is_gs = row
+                            .proto
+                            .as_deref()
+                            .and_then(|b| {
+                                crate::storage_proto::decode_storage_proto(b, row.proto_codec).ok()
+                            })
+                            .is_some_and(|msg| {
+                                msg.group_status_message.is_set()
+                                    || msg.group_status_message_v2.is_set()
+                            });
+                        if is_gs {
+                            let origin = row.chat_jid.clone();
+                            let stored: StoredMessage = row.into();
+                            if seen.insert((origin.clone(), stored.id.clone())) {
+                                out.push((origin, stored));
+                            }
+                        }
+                    }
+                }
+
+                // 4) Channel statuses in @newsletter
+                if origin_filter
+                    .as_deref()
+                    .is_none_or(|f| f.ends_with("@newsletter"))
+                {
+                    let nl_rows = m::messages
+                        .filter(m::device_id.eq(device_id))
+                        .filter(m::chat_jid.like("%@newsletter"))
+                        .filter(m::revoked.eq(false))
+                        .filter(m::timestamp_ms.ge(since_ms))
+                        .order((m::timestamp_ms.desc(), m::id.desc()))
+                        .limit(100)
+                        .load::<MessageRow>(conn)
+                        .map_err(db_err)?;
+                    for row in nl_rows {
+                        if origin_filter.as_deref().is_some_and(|f| f != row.chat_jid) {
+                            continue;
+                        }
+                        // Include if from_me (our own channel status) or explicitly filtered
+                        // or carries NEWSLETTER_STATUS attribution bytes.
+                        let has_nl_attr = row.proto.as_deref().is_some_and(|b| {
+                            b.windows(5).any(|w| w == [0x8A, 0x04, 0x02, 0x08, 0x09])
+                        });
+                        if row.from_me || has_nl_attr {
+                            let origin = row.chat_jid.clone();
+                            let stored: StoredMessage = row.into();
+                            if seen.insert((origin.clone(), stored.id.clone())) {
+                                out.push((origin, stored));
+                            }
+                        }
+                    }
+                }
+
+                out.sort_by_key(|a| std::cmp::Reverse(a.1.timestamp));
+                Ok(out)
+            })
+            .await?;
+        Ok(rows)
     }
 
     /// Recent outgoing stickers across the linked account's stored chats.
@@ -3242,11 +3576,13 @@ impl ChatStore {
         chat_jid: &str,
         tab: SharedMediaFilter,
         before_ms: Option<i64>,
+        before_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<StoredMessage>> {
         use schema::messages::dsl;
         let device_id = self.device_id();
         let chat_jid = chat_jid.to_owned();
+        let before_id = before_id.map(ToOwned::to_owned);
         let limit = limit.max(0);
         if limit == 0 {
             return Ok(Vec::new());
@@ -3258,6 +3594,23 @@ impl ChatStore {
                     crate::lid::chat_key_candidates(conn, device_id, &chat_jid).map_err(db_err)?;
                 let feed_keys = super::store::status_posts::page_keys(&keys);
                 let keys = feed_keys.as_deref().unwrap_or(&keys);
+                let before_row_id: Option<i64> = match (before_ms, before_id.as_deref()) {
+                    (Some(ts), Some(mid)) => dsl::messages
+                        .filter(dsl::rendition_parent_id.is_null())
+                        .filter(
+                            dsl::device_id
+                                .eq(device_id)
+                                .and(dsl::chat_jid.eq_any(keys.to_vec()))
+                                .and(dsl::timestamp_ms.eq(ts))
+                                .and(dsl::msg_id.eq(mid)),
+                        )
+                        .select(dsl::id)
+                        .order(dsl::id.asc())
+                        .first(conn)
+                        .optional()
+                        .map_err(db_err)?,
+                    _ => None,
+                };
                 let selected: Vec<MessageRow> = match tab {
                     SharedMediaFilter::Media => {
                         let mut q = dsl::messages
@@ -3271,7 +3624,15 @@ impl ChatStore {
                             )
                             .into_boxed();
                         if let Some(ts) = before_ms {
-                            q = q.filter(dsl::timestamp_ms.lt(ts));
+                            if let Some(rid) = before_row_id {
+                                q = q.filter(
+                                    dsl::timestamp_ms
+                                        .lt(ts)
+                                        .or(dsl::timestamp_ms.eq(ts).and(dsl::id.lt(rid))),
+                                );
+                            } else {
+                                q = q.filter(dsl::timestamp_ms.lt(ts));
+                            }
                         }
                         q.order((dsl::timestamp_ms.desc(), dsl::id.desc()))
                             .limit(limit)
@@ -3290,7 +3651,15 @@ impl ChatStore {
                             )
                             .into_boxed();
                         if let Some(ts) = before_ms {
-                            q = q.filter(dsl::timestamp_ms.lt(ts));
+                            if let Some(rid) = before_row_id {
+                                q = q.filter(
+                                    dsl::timestamp_ms
+                                        .lt(ts)
+                                        .or(dsl::timestamp_ms.eq(ts).and(dsl::id.lt(rid))),
+                                );
+                            } else {
+                                q = q.filter(dsl::timestamp_ms.lt(ts));
+                            }
                         }
                         q.order((dsl::timestamp_ms.desc(), dsl::id.desc()))
                             .limit(limit)
@@ -3299,7 +3668,7 @@ impl ChatStore {
                     }
                     SharedMediaFilter::Links => {
                         let mut kept: Vec<MessageRow> = Vec::new();
-                        let mut cursor: Option<(i64, i64)> = None;
+                        let mut cursor: Option<(i64, i64)> = before_ms.zip(before_row_id);
                         while (kept.len() as i64) < limit {
                             let batch_size = (limit - kept.len() as i64).max(16);
                             let mut q = dsl::messages
@@ -3318,15 +3687,14 @@ impl ChatStore {
                                         ),
                                 )
                                 .into_boxed();
-                            if let Some(ts) = before_ms {
-                                q = q.filter(dsl::timestamp_ms.lt(ts));
-                            }
                             if let Some((cts, cid)) = cursor {
                                 q = q.filter(
                                     dsl::timestamp_ms
                                         .lt(cts)
                                         .or(dsl::timestamp_ms.eq(cts).and(dsl::id.lt(cid))),
                                 );
+                            } else if let Some(ts) = before_ms {
+                                q = q.filter(dsl::timestamp_ms.lt(ts));
                             }
                             let batch: Vec<MessageRow> = q
                                 .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
@@ -3395,6 +3763,7 @@ impl ChatStore {
             .await?;
         let mut entries: Vec<ChatEntry> = rows.into_iter().map(Into::into).collect();
         self.hydrate_chat_entries(&mut entries).await?;
+        entries.retain(|e| !e.channel_info.as_ref().is_some_and(|info| !info.following));
         Ok(entries)
     }
 
@@ -4138,4 +4507,14 @@ mod tests {
             );
         }
     }
+}
+
+/// Media, document, link, audio and starred counts for one chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatMediaStats {
+    pub media: u32,
+    pub docs: u32,
+    pub links: u32,
+    pub audio: u32,
+    pub starred: u32,
 }

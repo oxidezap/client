@@ -438,6 +438,8 @@ pub struct StoredChannelPost {
     pub views_count: Option<u64>,
     pub revoked: bool,
     pub edited_at_ms: Option<i64>,
+    /// Channel post reaction totals `(emoji_code, count)` when returned by the server.
+    pub reactions: Vec<(String, u64)>,
 }
 
 /// Whole seconds as whole milliseconds, inside the range a `DateTime` can

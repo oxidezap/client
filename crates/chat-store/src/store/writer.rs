@@ -687,6 +687,14 @@ fn apply_writer_msg(
         WriterMsg::ChannelFollowing { jid, following } => {
             crate::store::channels::set_channel_following(conn, device_id, jid, *following, cs)
         }
+        WriterMsg::ReconcileSubscribedChannels(subscribed_jids) => {
+            crate::store::channels::reconcile_subscribed_channels(
+                conn,
+                device_id,
+                subscribed_jids,
+                cs,
+            )
+        }
         WriterMsg::ChannelMessages { chat_jid, posts } => {
             crate::store::channels::store_channel_messages(conn, device_id, chat_jid, posts, cs)
         }

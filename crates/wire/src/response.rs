@@ -3,8 +3,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    AccountDto, CallEventDto, ChannelDto, ChatDto, ConnectionStatusDto, ContactDto, DoctorDto,
-    GroupDto, GroupJoinRequestDto, MessageDto, PollDto, ProfileDto, StorageDto,
+    AccountDto, BotEntryDto, CallEventDto, ChannelDto, ChatDto, ChatListLabelDto,
+    CommunitySubgroupDto, ConnectionStatusDto, ContactDto, DoctorDto, GroupDto,
+    GroupJoinRequestDto, MessageDto, MessageReceiptDto, PollDto, PrivacySettingsDto, ProfileDto,
+    ReactionDto, StatusItemDto, StorageDto,
 };
 use crate::envelope::PageCursor;
 
@@ -27,6 +29,10 @@ pub enum DaemonResponse {
         next_cursor: Option<PageCursor>,
     },
     Message(MessageDto),
+    MessageReceipts {
+        receipts: Vec<MessageReceiptDto>,
+        reactions: Vec<ReactionDto>,
+    },
     MessageSent {
         id: String,
         timestamp_ms: i64,
@@ -128,6 +134,22 @@ pub enum DaemonResponse {
         oldest_ts: Option<i64>,
         newest_ts: Option<i64>,
         stored_count: u64,
+    },
+
+    // --- Lists & Privacy ---
+    ChatLists {
+        lists: Vec<ChatListLabelDto>,
+    },
+    ChatList(ChatListLabelDto),
+    PrivacySettings(PrivacySettingsDto),
+    Statuses {
+        statuses: Vec<StatusItemDto>,
+    },
+    Bots {
+        bots: Vec<BotEntryDto>,
+    },
+    CommunitySubgroups {
+        subgroups: Vec<CommunitySubgroupDto>,
     },
 
     // --- Diagnostics & Storage ---

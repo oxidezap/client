@@ -88,6 +88,8 @@ pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
         is_archived: summary.archived,
         last_message_ts: summary.last_message.as_ref().map(|p| p.timestamp_ms),
         last_message_preview: summary.last_message.map(|p| p.text),
+        ephemeral_expiration: None,
+        status_count: 0,
     }
 }
 
@@ -105,6 +107,8 @@ pub(crate) fn chat_to_dto(chat: oxidezap_core::Chat) -> ChatDto {
         is_archived: chat.archived,
         last_message_ts: chat.last_message_time.map(|t| t.timestamp_millis()),
         last_message_preview: chat.last_message,
+        ephemeral_expiration: chat.ephemeral_expiration,
+        status_count: chat.status_count,
     }
 }
 
@@ -187,6 +191,8 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         for sender in senders {
             reactions.push(oxidezap_wire::dto::ReactionDto {
                 sender_jid: sender,
+                sender_name: None,
+                is_contact: false,
                 emoji: emoji.clone(),
                 timestamp_ms: msg.timestamp.timestamp_millis(),
             });
@@ -216,7 +222,9 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             question: poll.question,
             options: poll.options,
             selectable_count: poll.selectable_count,
+            is_quiz: false,
         }),
+        channel_server_id: msg.channel_server_id,
     }
 }
 
