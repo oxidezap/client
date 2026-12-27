@@ -266,7 +266,25 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    /// Optimistic chat actions must not apply locally when no request
+    /// can be sent; the user is told instead of seeing a phantom change.
+    fn require_client(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.client.is_some() {
+            return true;
+        }
+        self.notify_user(
+            "Not connected to the daemon.",
+            super::notices::Tone::Problem,
+            cx,
+        );
+        cx.notify();
+        false
+    }
+
     pub fn toggle_chat_pin(&mut self, jid: String, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -303,7 +321,20 @@ impl WhatsAppApp {
                         );
                         cx.notify();
                     }
-                    Err(_) => {}
+                    Err(_) => {
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).pinned_at = previous;
+                            app.chats
+                                .sort_by(|a, b| super::chats::chat_list_order(a, b));
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            "Could not update pin: the daemon did not respond.",
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
                 });
             })
             .detach();
@@ -311,6 +342,12 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_chat_favorite(&mut self, jid: String, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
+        // A sender's drawer can be open with no direct chat loaded; the
+        // favourite acts on the JID, so materialise the row it reflects in.
+        let jid = self.ensure_chat_row(&jid);
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -326,18 +363,21 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| {
-                    if let Ok(Err(err)) = res {
-                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
-                            std::sync::Arc::make_mut(chat).is_favorite = previous;
-                            app.invalidate_chat_cache();
+                    let failure = match res {
+                        Ok(Ok(())) => return,
+                        Ok(Err(err)) => {
+                            super::notices::what_went_wrong("Could not update Favourites", &err)
                         }
-                        app.notify_user(
-                            super::notices::what_went_wrong("Could not update Favourites", &err),
-                            super::notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
+                        Err(_) => {
+                            "Could not update Favourites: the daemon did not respond.".to_string()
+                        }
+                    };
+                    if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                        std::sync::Arc::make_mut(chat).is_favorite = previous;
+                        app.invalidate_chat_cache();
                     }
+                    app.notify_user(failure, super::notices::Tone::Problem, cx);
+                    cx.notify();
                 });
             })
             .detach();
@@ -345,6 +385,9 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_chat_label(&mut self, jid: String, label_id: String, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -364,23 +407,24 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| {
-                    if let Ok(Err(err)) = res {
-                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
-                            let chat = std::sync::Arc::make_mut(chat);
-                            if was_member && !chat.label_ids.iter().any(|l| l == &label_id) {
-                                chat.label_ids.push(label_id.clone());
-                            } else if !was_member {
-                                chat.label_ids.retain(|l| l != &label_id);
-                            }
-                            app.invalidate_chat_cache();
+                    let failure = match res {
+                        Ok(Ok(())) => return,
+                        Ok(Err(err)) => {
+                            super::notices::what_went_wrong("Could not update list", &err)
                         }
-                        app.notify_user(
-                            super::notices::what_went_wrong("Could not update list", &err),
-                            super::notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
+                        Err(_) => "Could not update list: the daemon did not respond.".to_string(),
+                    };
+                    if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                        let chat = std::sync::Arc::make_mut(chat);
+                        if was_member && !chat.label_ids.iter().any(|l| l == &label_id) {
+                            chat.label_ids.push(label_id.clone());
+                        } else if !was_member {
+                            chat.label_ids.retain(|l| l != &label_id);
+                        }
+                        app.invalidate_chat_cache();
                     }
+                    app.notify_user(failure, super::notices::Tone::Problem, cx);
+                    cx.notify();
                 });
             })
             .detach();
@@ -413,6 +457,9 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_star_message(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
         let (previous, new_starred) = {
             let Some(chat) = self.find_chat_mut(jid) else {
                 return;
@@ -460,6 +507,18 @@ impl WhatsAppApp {
                     }
                     Err(_) => {
                         log::warn!(target: "gpui_diag", "star_message cancelled: jid={jid_owned}");
+                        if let Some(chat) = app.find_chat_mut(&jid_owned)
+                            && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == id_owned)
+                        {
+                            msg.starred = previous;
+                            app.invalidate_message_cache(&jid_owned, cx);
+                        }
+                        app.notify_user(
+                            "Could not update star: the daemon did not respond.",
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
                     }
                 });
             })
@@ -487,6 +546,9 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_chat_archive(&mut self, jid: String, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -520,6 +582,16 @@ impl WhatsAppApp {
                     }
                     Err(_) => {
                         log::warn!(target: "gpui_diag", "archive_chat cancelled: jid={jid}");
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).archived = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            "Could not update archive: the daemon did not respond.",
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
                     }
                 });
             })
@@ -528,6 +600,9 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_chat_unread(&mut self, jid: String, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -573,6 +648,18 @@ impl WhatsAppApp {
                         }
                         Err(_) => {
                             log::warn!(target: "gpui_diag", "mark_unread cancelled: jid={jid}");
+                            if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                                let c = std::sync::Arc::make_mut(chat);
+                                c.unread_count = previous_unread;
+                                c.manually_unread = previous_manual;
+                                app.invalidate_chat_cache();
+                            }
+                            app.notify_user(
+                                "Could not mark chat unread: the daemon did not respond.",
+                                super::notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
                         }
                     });
                 })
@@ -585,6 +672,12 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_channel_mute(&mut self, jid: String, muted: bool, cx: &mut Context<Self>) {
+        if !self.require_client(cx) {
+            return;
+        }
+        // Same as favourites: a sender's drawer may have no direct chat
+        // loaded, and the mute acts on the JID either way.
+        let jid = self.ensure_chat_row(&jid);
         let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) else {
             return;
         };
@@ -600,7 +693,14 @@ impl WhatsAppApp {
 
         if let Some(client) = &self.client {
             let is_newsletter = jid.ends_with("@newsletter");
-            let reply = client.mute_chat(jid.clone(), if muted { None } else { Some(0) });
+            // Channels mute through their own request; chats and groups
+            // through App State. Sending a newsletter down `MuteChat`
+            // never muted the channel.
+            let reply = if is_newsletter {
+                client.set_channel_mute(jid.clone(), muted)
+            } else {
+                client.mute_chat(jid.clone(), if muted { None } else { Some(0) })
+            };
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| match res {
@@ -635,6 +735,20 @@ impl WhatsAppApp {
                     }
                     Err(_) => {
                         log::warn!(target: "gpui_diag", "mute cancelled: jid={jid}");
+                        if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
+                            std::sync::Arc::make_mut(chat).muted_until = previous;
+                            app.invalidate_chat_cache();
+                        }
+                        app.notify_user(
+                            if muted {
+                                "Could not mute: the daemon did not respond."
+                            } else {
+                                "Could not unmute: the daemon did not respond."
+                            },
+                            super::notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
                     }
                 });
             })
@@ -668,6 +782,8 @@ impl WhatsAppApp {
             .or_insert(None);
         self.destination = destination;
         self.channel_info_open = false;
+        self.contact_info = None;
+        self.group_info = None;
         self.new_community_open = false;
         self.sidebar_action_panel = None;
         if destination == Destination::Status {

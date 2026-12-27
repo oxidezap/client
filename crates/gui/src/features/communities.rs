@@ -6,7 +6,6 @@ use std::sync::Arc;
 use gpui::prelude::*;
 use gpui::{App, Entity, IntoElement, Pixels, SharedString, div};
 use gpui_component::ActiveTheme as _;
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Icon, IconName};
 use oxidezap_core::{Chat, GroupHierarchy};
 
@@ -475,15 +474,15 @@ fn render_new_community_view(
                                 ),
                         ),
                 )
+                // No primary action: the IPC protocol has no
+                // CreateCommunity request yet, so a "Get started" button
+                // could only close this screen and pretend. Say so.
                 .child(
-                    Button::new("new-community-get-started")
-                        .primary()
-                        .rounded_full()
-                        .label("Get started")
-                        .cursor_pointer()
-                        .on_click(move |_, _window, cx| {
-                            entity.update(cx, |app, cx| app.close_new_community(cx));
-                        }),
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(parts::subtle(cx))
+                        .text_center()
+                        .child("Creating a community is not available in this client yet."),
                 ),
         )
 }

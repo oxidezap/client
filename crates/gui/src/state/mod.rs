@@ -70,6 +70,7 @@ pub use search::{ConversationSearch, Search};
 pub use settings::{Settings, SettingsSection, SettingsState};
 #[allow(unused_imports)]
 pub use status::{Destination, StatusMediaDraft, StatusPane, StatusPost};
+pub use timeline_ctl::is_sticker_reaction;
 #[allow(unused_imports)]
 pub use viewer::{MediaViewer, Viewer};
 
@@ -750,6 +751,12 @@ pub struct WhatsAppApp {
     new_list_modal_open: bool,
     new_list_input: Option<Entity<InputState>>,
     new_list_busy: bool,
+    /// Bumped whenever the new-list dialog opens or closes, so a reply to a
+    /// dismissed attempt cannot close or un-busy a reopened dialog.
+    new_list_generation: u64,
+    starred_view: Option<StarredView>,
+    starred_generation: u64,
+    leave_group_confirmation: Option<LeaveGroupConfirmation>,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
     edit_draft: Option<editing::EditDraft>,
@@ -796,6 +803,9 @@ pub struct WhatsAppApp {
     sidebar_width_override: Option<f32>,
     sidebar_resize_drag: Option<(f32, f32)>,
     media_hub_open: bool,
+    /// `Some(jid)` scopes the hub to one conversation (contact/group info);
+    /// `None` is the global hub from the nav rail.
+    media_hub_chat: Option<String>,
     media_hub_tab: MediaHubTab,
     media_hub_sent_by: MediaSentBy,
     media_hub_sort_by: MediaSortBy,
@@ -1494,6 +1504,10 @@ impl WhatsAppApp {
             new_list_modal_open: false,
             new_list_input: None,
             new_list_busy: false,
+            new_list_generation: 0,
+            starred_view: None,
+            starred_generation: 0,
+            leave_group_confirmation: None,
             collapsed_communities: HashSet::new(),
             reply_to: None,
             edit_draft: None,
@@ -1540,6 +1554,7 @@ impl WhatsAppApp {
             sidebar_width_override: None,
             sidebar_resize_drag: None,
             media_hub_open: false,
+            media_hub_chat: None,
             media_hub_tab: MediaHubTab::Media,
             media_hub_sent_by: MediaSentBy::All,
             media_hub_sort_by: MediaSortBy::Newest,
@@ -2355,7 +2370,31 @@ impl WhatsAppApp {
         &self.media_hub_scroll
     }
 
+    pub fn media_hub_chat(&self) -> Option<&str> {
+        self.media_hub_chat.as_deref()
+    }
+
     pub fn open_media_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_media_hub_scoped(None, window, cx);
+    }
+
+    /// The hub limited to one conversation, as contact/group info promises.
+    pub fn open_media_hub_for_chat(
+        &mut self,
+        chat_jid: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_media_hub_scoped(Some(bare_jid(&chat_jid)), window, cx);
+    }
+
+    fn open_media_hub_scoped(
+        &mut self,
+        scope: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.media_hub_chat = scope;
         self.media_hub_open = true;
         self.media_hub_filter_open = false;
         if self.media_hub_search_input.is_none() {
@@ -2377,6 +2416,11 @@ impl WhatsAppApp {
             .chats
             .iter()
             .filter(|c| !c.is_status && !c.jid.ends_with("@newsletter"))
+            .filter(|c| {
+                self.media_hub_chat
+                    .as_deref()
+                    .is_none_or(|jid| c.jid == jid)
+            })
             .take(25)
             .map(|c| c.as_ref().clone())
             .collect();
@@ -2396,6 +2440,7 @@ impl WhatsAppApp {
     pub fn close_media_hub(&mut self, cx: &mut Context<Self>) {
         if self.media_hub_open {
             self.media_hub_open = false;
+            self.media_hub_chat = None;
             self.media_hub_filter_open = false;
             self.media_hub_selecting = false;
             self.media_hub_selected.clear();
@@ -2637,11 +2682,13 @@ impl WhatsAppApp {
             .conversations()
             .filter(|chat| {
                 self.destination.matches(chat)
-                    && (if self.destination == Destination::Chats {
-                        self.chat_filter.matches(chat)
-                    } else {
-                        !chat.archived
-                    })
+                    && match self.destination {
+                        // `matches` already requires `archived` here; the
+                        // non-Chats `!archived` rule would empty the view.
+                        Destination::Archived => true,
+                        Destination::Chats => self.chat_filter.matches(chat),
+                        _ => !chat.archived,
+                    }
             })
             .collect();
 
@@ -2738,7 +2785,14 @@ impl WhatsAppApp {
 
     pub fn unread_destination_count(&self, destination: Destination) -> usize {
         self.conversations()
-            .filter(|chat| destination.matches(chat) && ChatFilter::Unread.matches(chat))
+            .filter(|chat| {
+                destination.matches(chat)
+                    && (chat.unread_count > 0 || chat.manually_unread)
+                    // `ChatFilter::Unread` excludes archived rows outright,
+                    // which zeroed the Archived badge; archived unread
+                    // belongs to Archived and to no other destination.
+                    && (destination == Destination::Archived) == chat.archived
+            })
             .count()
     }
 
@@ -2898,6 +2952,180 @@ impl WhatsAppApp {
         }
     }
 
+    /// The local row for `jid`, created as a placeholder when the chat is
+    /// not loaded yet (a group sender with no direct chat). Mute/favourite
+    /// act on the JID either way; the row is what lets the drawer show the
+    /// result instead of the action silently doing nothing.
+    fn ensure_chat_row(&mut self, jid: &str) -> String {
+        let bare = bare_jid(jid);
+        if self.find_chat(&bare).is_none() {
+            let mut chat = Chat::new(bare.clone());
+            if let Some(info) = &self.contact_info
+                && info.jid == bare
+            {
+                chat.name = info.name.clone();
+            }
+            self.chats.push(Arc::new(chat));
+            self.chats.sort_by(|a, b| chats::chat_list_order(a, b));
+            self.invalidate_chat_cache();
+        }
+        bare
+    }
+
+    pub fn starred_view(&self) -> Option<&StarredView> {
+        self.starred_view.as_ref()
+    }
+
+    /// Open the starred-messages list for one chat, answered by the
+    /// daemon's `LoadStarredMessages`.
+    pub fn open_starred_messages(
+        &mut self,
+        chat_jid: String,
+        chat_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let bare = bare_jid(&chat_jid);
+        self.starred_generation = self.starred_generation.wrapping_add(1);
+        let generation = self.starred_generation;
+        let Some(client) = &self.client else {
+            self.starred_view = Some(StarredView {
+                chat_jid: bare,
+                chat_name,
+                messages: None,
+                error: Some("Not connected to the daemon.".to_string()),
+            });
+            cx.notify();
+            return;
+        };
+        let reply = client.load_starred_messages(bare.clone());
+        self.starred_view = Some(StarredView {
+            chat_jid: bare,
+            chat_name,
+            messages: None,
+            error: None,
+        });
+        cx.notify();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                if app.starred_generation != generation {
+                    return;
+                }
+                let Some(view) = app.starred_view.as_mut() else {
+                    return;
+                };
+                match res {
+                    Ok(Ok(messages)) => view.messages = Some(messages),
+                    Ok(Err(err)) => view.error = Some(err.detail),
+                    Err(_) => {
+                        view.error = Some("The daemon did not respond.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_starred_messages(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.starred_view.take().is_some() {
+            self.starred_generation = self.starred_generation.wrapping_add(1);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn leave_group_confirmation(&self) -> Option<&LeaveGroupConfirmation> {
+        self.leave_group_confirmation.as_ref()
+    }
+
+    pub fn request_leave_group(
+        &mut self,
+        chat_jid: String,
+        chat_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.leave_group_confirmation = Some(LeaveGroupConfirmation {
+            chat_jid: bare_jid(&chat_jid),
+            chat_name,
+            busy: false,
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_leave_group(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.leave_group_confirmation.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn confirm_leave_group(&mut self, cx: &mut Context<Self>) {
+        let Some(confirmation) = self.leave_group_confirmation.as_mut() else {
+            return;
+        };
+        if confirmation.busy {
+            return;
+        }
+        let jid = confirmation.chat_jid.clone();
+        let name = confirmation.chat_name.clone();
+        let Some(client) = &self.client else {
+            self.leave_group_confirmation = None;
+            self.notify_user(
+                "Could not leave group: not connected to the daemon.",
+                notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        confirmation.busy = true;
+        cx.notify();
+        let reply = client.leave_group(jid.clone());
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                // A confirmation reopened for another group is not this
+                // request's to close.
+                if app
+                    .leave_group_confirmation
+                    .as_ref()
+                    .is_some_and(|c| c.chat_jid == jid)
+                {
+                    app.leave_group_confirmation = None;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
+                            app.group_info = None;
+                        }
+                        app.notify_user(format!("You left \"{name}\""), notices::Tone::Info, cx);
+                    }
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not leave group", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        app.notify_user(
+                            "Could not leave group: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn copy_phone_number(&mut self, phone: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(phone.to_string()));
         self.notify_user("Phone number copied", notices::Tone::Info, cx);
@@ -2978,6 +3206,7 @@ impl WhatsAppApp {
         input.update(cx, |state, cx| state.focus(window, cx));
         self.new_list_input = Some(input);
         self.new_list_busy = false;
+        self.new_list_generation = self.new_list_generation.wrapping_add(1);
         self.new_list_modal_open = true;
         cx.notify();
     }
@@ -2986,6 +3215,9 @@ impl WhatsAppApp {
         self.new_list_modal_open = false;
         self.new_list_busy = false;
         self.new_list_input = None;
+        // Invalidate any in-flight creation: its reply must not touch a
+        // dialog reopened after this dismissal.
+        self.new_list_generation = self.new_list_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -3006,10 +3238,25 @@ impl WhatsAppApp {
         };
         self.new_list_busy = true;
         cx.notify();
+        let generation = self.new_list_generation;
         let reply = client.create_chat_list(name.clone(), None);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
+                if app.new_list_generation != generation {
+                    // The dialog was dismissed (and maybe reopened) while
+                    // this request was in flight; only the outcome is
+                    // still worth reporting, never the dialog state.
+                    if let Ok(Err(err)) = res {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not create list", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
                 app.new_list_busy = false;
                 match res {
                     Ok(Ok(())) => {
@@ -3417,6 +3664,19 @@ impl WhatsAppApp {
         self.settings.update(cx, |settings, cx| settings.forget(cx));
         self.plugins.update(cx, |plugins, cx| plugins.forget(cx));
         self.chats.clear();
+        self.contact_info = None;
+        self.group_info = None;
+        self.channel_info_open = false;
+        self.new_community_open = false;
+        self.new_list_modal_open = false;
+        self.new_list_input = None;
+        self.new_list_busy = false;
+        self.new_list_generation = self.new_list_generation.wrapping_add(1);
+        self.starred_view = None;
+        self.starred_generation = self.starred_generation.wrapping_add(1);
+        self.leave_group_confirmation = None;
+        self.media_hub_open = false;
+        self.media_hub_chat = None;
         self.collapsed_communities.clear();
         self.selected_chat = None;
         self.visible_chat = None;
@@ -3832,6 +4092,12 @@ impl WhatsAppApp {
         }
         if open != ChatOpen::Restore {
             crate::platform::request_gesture_authorization();
+            // Opening a conversation leaves any contact/group/channel
+            // drawer behind; otherwise the old drawer's stage keeps
+            // covering the newly selected chat.
+            self.contact_info = None;
+            self.group_info = None;
+            self.channel_info_open = false;
         }
         if self.selected_chat.as_deref() != Some(jid.as_str()) {
             self.cancel_message_delete(cx);
@@ -5103,6 +5369,22 @@ pub struct GroupInfoState {
     pub members_search: Option<Entity<InputState>>,
     pub info: Option<oxidezap_core::ChatInfo>,
     pub loading: bool,
+}
+
+/// The starred-messages modal for one chat: `messages` is `None` while
+/// the daemon's answer is in flight, `error` when it refused.
+pub struct StarredView {
+    pub chat_jid: String,
+    pub chat_name: String,
+    pub messages: Option<Vec<oxidezap_ipc::StarredMessage>>,
+    pub error: Option<String>,
+}
+
+/// A pending "exit group?" confirmation.
+pub struct LeaveGroupConfirmation {
+    pub chat_jid: String,
+    pub chat_name: String,
+    pub busy: bool,
 }
 
 #[derive(Clone)]

@@ -122,12 +122,12 @@ impl WhatsAppApp {
 
     /// Open — or close — the search over the conversation on screen.
     pub fn toggle_conversation_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(selected_chat) = self.selected_chat.as_deref() else {
-            return;
-        };
-        if self.visible_chat.as_deref() != Some(selected_chat) {
+        if self.selected_chat.is_none() {
             return;
         }
+        // No `visible_chat` check: opening a chat from contact info sets
+        // `selected_chat` before the direct chat has rendered, and the
+        // search must still open over the conversation being opened.
         if self.search.read(cx).conversation().is_some() {
             self.close_conversation_search(cx);
             return;
@@ -340,6 +340,24 @@ impl WhatsAppApp {
             self.close_sticker_pack_info(cx);
             return;
         }
+        if self.cancel_leave_group(cx) {
+            return;
+        }
+        if self.close_starred_messages(cx) {
+            return;
+        }
+        if self
+            .group_info
+            .as_ref()
+            .is_some_and(|info| info.members_modal_open)
+        {
+            self.close_group_members_modal(cx);
+            return;
+        }
+        if self.is_new_list_modal_open() {
+            self.close_new_list_modal(cx);
+            return;
+        }
         if self.is_media_hub_open() {
             self.close_media_hub(cx);
             return;
@@ -367,6 +385,20 @@ impl WhatsAppApp {
             self.keyboard_owner = Some(KeyboardOwner::Root);
             window.focus(&self.root_focus, cx);
             cx.notify();
+            return;
+        }
+        // Info drawers are a layer of their own: Escape closes the drawer
+        // before it navigates the mobile panel back to the list.
+        if self.contact_info.is_some() {
+            self.close_contact_info(cx);
+            return;
+        }
+        if self.group_info.is_some() {
+            self.close_group_info(cx);
+            return;
+        }
+        if self.channel_info_open {
+            self.close_channel_info(cx);
             return;
         }
         if self.mobile_panel.is_chat() {

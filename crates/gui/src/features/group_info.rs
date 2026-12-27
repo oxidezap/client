@@ -122,34 +122,35 @@ pub fn render_group_info(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let ephemeral = state
-        .info
-        .as_ref()
-        .and_then(|i| i.ephemeral_expiration)
-        .or(chat.ephemeral_expiration);
+    // The chat row tracks later expiration changes; the LoadChatInfo
+    // snapshot only fills in before a row exists (here it always does).
+    let ephemeral = chat.ephemeral_expiration;
     let avatar_source = chat
         .avatar_cache_key
         .as_deref()
         .and_then(crate::session::get_avatar_image);
 
-    let media_items: Vec<(String, Option<gpui::Image>)> = chat
-        .messages
-        .iter()
-        .rev()
-        .filter_map(|m| {
-            let media = m.media.as_ref()?;
-            if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
-                return None;
+    // Build only the four thumbnails shown, and only from image
+    // bytes: full-video `media.data` cannot
+    // render as a JPEG and copying it every render is pure waste.
+    let mut media_items: Vec<(String, Option<gpui::Image>)> = Vec::new();
+    for message in chat.messages.iter().rev() {
+        let Some(media) = message.media.as_ref() else {
+            continue;
+        };
+        if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
+            continue;
+        }
+        if media_items.len() < 4 {
+            let img = crate::utils::mime_to_image_format(&media.mime_type)
+                .filter(|_| !media.data.is_empty())
+                .map(|format| gpui::Image::from_bytes(format, media.data.as_ref().clone()));
+            media_items.push((message.id.clone(), img));
+            if media_items.len() == 4 {
+                break;
             }
-            let img = (!media.data.is_empty()).then(|| {
-                let format = crate::utils::mime_to_image_format(&media.mime_type)
-                    .unwrap_or(gpui::ImageFormat::Jpeg);
-                gpui::Image::from_bytes(format, media.data.as_ref().clone())
-            });
-            Some((m.id.clone(), img))
-        })
-        .collect();
-    let media_count = media_items.len();
+        }
+    }
 
     let close_entity = entity.clone();
     let header = PageHeader::new("Group info", metrics)
@@ -300,6 +301,7 @@ pub fn render_group_info(
     });
 
     let media_entity = entity.clone();
+    let media_jid = jid.clone();
     let media_section = div()
         .w_full()
         .border_b_1()
@@ -309,15 +311,19 @@ pub fn render_group_info(
             Icon::new(ProductIcon::NavMedia),
             "Media, links and docs",
             None,
-            Some(SharedString::from(media_count.to_string())),
+            // No count: only the loaded page is known here, and it
+            // covers images/videos only, not docs and links.
+            None,
             false,
             metrics,
             cx,
             Some(Box::new(move |window, cx| {
-                media_entity.update(cx, |app, cx| app.open_media_hub(window, cx));
+                media_entity.update(cx, |app, cx| {
+                    app.open_media_hub_for_chat(media_jid.clone(), window, cx)
+                });
             })),
         ))
-        .when(media_count > 0, |el| {
+        .when(!media_items.is_empty(), |el| {
             let open_entity = entity.clone();
             el.child(
                 div()
@@ -327,8 +333,10 @@ pub fn render_group_info(
                     .flex()
                     .items_center()
                     .gap(metrics.space_sm())
-                    .children(media_items.into_iter().take(4).map(|(msg_id, thumb)| {
+                    .children(media_items.into_iter().map(|(msg_id, thumb)| {
                         let e = open_entity.clone();
+                        let thumb_jid = jid.clone();
+                        let thumb_msg = msg_id.clone();
                         div()
                             .id(SharedString::from(format!("gi-thumb-{msg_id}")))
                             .size(metrics.thumb_lg())
@@ -340,7 +348,14 @@ pub fn render_group_info(
                             .items_center()
                             .justify_center()
                             .on_click(move |_, window, cx| {
-                                e.update(cx, |app, cx| app.open_media_hub(window, cx));
+                                e.update(cx, |app, cx| {
+                                    app.open_media_viewer_in_chat(
+                                        thumb_jid.clone(),
+                                        &thumb_msg,
+                                        window,
+                                        cx,
+                                    )
+                                });
                             })
                             .child(match thumb {
                                 Some(image) => img(std::sync::Arc::new(image))
@@ -358,6 +373,9 @@ pub fn render_group_info(
 
     let mute_entity = entity.clone();
     let mute_jid = jid.clone();
+    let starred_entity = entity.clone();
+    let starred_jid = jid.clone();
+    let starred_name = chat.name.clone();
     let settings_section = div()
         .w_full()
         .py(metrics.space_xs())
@@ -372,7 +390,11 @@ pub fn render_group_info(
             false,
             metrics,
             cx,
-            None,
+            Some(Box::new(move |_, cx| {
+                starred_entity.update(cx, |app, cx| {
+                    app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
+                });
+            })),
         ))
         .child(info_row(
             "gi-notifications",
@@ -397,7 +419,7 @@ pub fn render_group_info(
             "gi-encryption",
             Icon::new(ProductIcon::Lock),
             "Encryption",
-            Some("Messages are end-to-end encrypted. Click to learn more.".into()),
+            Some("Messages are end-to-end encrypted.".into()),
             None,
             false,
             metrics,
@@ -540,6 +562,9 @@ pub fn render_group_info(
 
     let fav_entity = entity.clone();
     let fav_jid = jid.clone();
+    let exit_entity = entity.clone();
+    let exit_jid = jid.clone();
+    let exit_name = chat.name.clone();
     let actions_section = div()
         .w_full()
         .py(metrics.space_xs())
@@ -571,7 +596,11 @@ pub fn render_group_info(
             true,
             metrics,
             cx,
-            None,
+            Some(Box::new(move |_, cx| {
+                exit_entity.update(cx, |app, cx| {
+                    app.request_leave_group(exit_jid.clone(), exit_name.clone(), cx)
+                });
+            })),
         ));
 
     DrawerLayer::new(metrics)

@@ -462,6 +462,15 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("chat info arrived for a cancelled request"),
             },
+            DaemonMessage::StarredMessages(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::Starred(tx)) => {
+                    let _ = tx.send(Ok(result.messages));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected starred answer"))
+                }
+                None => debug!("starred messages arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));

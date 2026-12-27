@@ -7,6 +7,15 @@ enum Retry {
     VoiceNote(Box<MediaContent>),
 }
 
+/// A reaction value that is a sticker payload, not a Unicode emoji.
+/// Sending one back through `SendReaction` is invalid; the IPC protocol
+/// has no sticker-reaction request, so these can only be removed.
+pub fn is_sticker_reaction(value: &str) -> bool {
+    value.starts_with("webp:")
+        || value.starts_with("data:image/webp;base64,")
+        || value == "[sticker]"
+}
+
 impl WhatsAppApp {
     /// Focus target for the call card, so its actions are reachable from the
     /// keyboard while it floats.
@@ -230,6 +239,12 @@ impl WhatsAppApp {
             .reactions
             .get(emoji)
             .is_some_and(|senders| senders.contains(&own));
+        if is_sticker_reaction(emoji) && !already_ours {
+            // Someone else's sticker reaction cannot be joined from here:
+            // forwarding the payload as an emoji sends an invalid
+            // reaction and draws it locally as if it worked.
+            return;
+        }
         let send = if already_ours {
             String::new()
         } else {
@@ -246,5 +261,19 @@ impl WhatsAppApp {
         self.reaction_picker_for = None;
         self.reaction_details_for = None;
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_sticker_reaction;
+
+    #[test]
+    fn sticker_reaction_payloads_are_not_unicode_emoji() {
+        assert!(is_sticker_reaction("webp:UklGRg=="));
+        assert!(is_sticker_reaction("data:image/webp;base64,UklGRg=="));
+        assert!(is_sticker_reaction("[sticker]"));
+        assert!(!is_sticker_reaction("\u{1f600}"));
+        assert!(!is_sticker_reaction(""));
     }
 }

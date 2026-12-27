@@ -884,9 +884,14 @@ impl Element for SelectableRichText {
                     continue;
                 };
                 let Some(image) = crate::emoji::image(cluster, window, cx) else {
+                    // `image` recorded the miss; repaint so the hidden
+                    // glyph comes back as Unicode text.
+                    window.refresh();
                     continue;
                 };
                 let Some(Ok(render_image)) = image.use_data(false, window, cx) else {
+                    crate::emoji::mark_artwork_missing(cluster, cx);
+                    window.refresh();
                     continue;
                 };
                 let quad = selection_quad_bounds(&self.text, range.clone(), &layout)

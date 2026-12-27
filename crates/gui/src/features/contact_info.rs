@@ -160,32 +160,37 @@ pub fn render_contact_info(
         .unwrap_or_default();
     let is_muted = chat.is_some_and(|c| c.muted_until.is_some());
     let is_favorite = chat.is_some_and(|c| c.is_favorite);
-    let ephemeral = state
-        .info
-        .as_ref()
-        .and_then(|i| i.ephemeral_expiration)
-        .or_else(|| chat.and_then(|c| c.ephemeral_expiration));
-    let media_items: Vec<(String, MediaType, Option<gpui::Image>)> = chat
-        .map(|c| {
-            c.messages
-                .iter()
-                .rev()
-                .filter_map(|m| {
-                    let media = m.media.as_ref()?;
-                    if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
-                        return None;
-                    }
-                    let img = (!media.data.is_empty()).then(|| {
-                        let format = crate::utils::mime_to_image_format(&media.mime_type)
-                            .unwrap_or(gpui::ImageFormat::Jpeg);
-                        gpui::Image::from_bytes(format, media.data.as_ref().clone())
-                    });
-                    Some((m.id.clone(), media.media_type.clone(), img))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let media_count = media_items.len();
+    // The loaded chat row tracks later updates (including turning
+    // expiration off); the LoadChatInfo snapshot does not, so it only
+    // speaks when there is no row.
+    let ephemeral = match chat {
+        Some(chat) => chat.ephemeral_expiration,
+        None => state.info.as_ref().and_then(|i| i.ephemeral_expiration),
+    };
+    // Build only the four thumbnails shown — and only from image
+    // bytes: a full video
+    // in `media.data` is not a preview and copying it per render is
+    // pure waste. Video previews arrive as image-mime data.
+    let mut media_items: Vec<(String, Option<gpui::Image>)> = Vec::new();
+    if let Some(chat) = chat {
+        for message in chat.messages.iter().rev() {
+            let Some(media) = message.media.as_ref() else {
+                continue;
+            };
+            if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
+                continue;
+            }
+            if media_items.len() < 4 {
+                let img = crate::utils::mime_to_image_format(&media.mime_type)
+                    .filter(|_| !media.data.is_empty())
+                    .map(|format| gpui::Image::from_bytes(format, media.data.as_ref().clone()));
+                media_items.push((message.id.clone(), img));
+                if media_items.len() == 4 {
+                    break;
+                }
+            }
+        }
+    }
 
     let avatar_source = avatar_key.and_then(crate::session::get_avatar_image);
     let hero_avatar = AvatarNode::new(jid.clone(), &name, metrics.icon_button() * 3.1)
@@ -324,6 +329,7 @@ pub fn render_contact_info(
         );
 
     let media_hub_entity = entity.clone();
+    let media_hub_jid = jid.clone();
     let media_section = div()
         .w_full()
         .border_b_1()
@@ -333,15 +339,19 @@ pub fn render_contact_info(
             Icon::new(ProductIcon::NavMedia),
             "Media, links and docs",
             None,
-            Some(SharedString::from(media_count.to_string())),
+            // No count: only the loaded page is known here, and it
+            // covers images/videos only, not docs and links.
+            None,
             false,
             metrics,
             cx,
             Some(Box::new(move |window, cx| {
-                media_hub_entity.update(cx, |app, cx| app.open_media_hub(window, cx));
+                media_hub_entity.update(cx, |app, cx| {
+                    app.open_media_hub_for_chat(media_hub_jid.clone(), window, cx)
+                });
             })),
         ))
-        .when(media_count > 0, |el| {
+        .when(!media_items.is_empty(), |el| {
             let open_entity = entity.clone();
             el.child(
                 div()
@@ -351,8 +361,10 @@ pub fn render_contact_info(
                     .flex()
                     .items_center()
                     .gap(metrics.space_sm())
-                    .children(media_items.into_iter().take(4).map(|(msg_id, _, thumb)| {
+                    .children(media_items.into_iter().map(|(msg_id, thumb)| {
                         let e = open_entity.clone();
+                        let thumb_jid = jid.clone();
+                        let thumb_msg = msg_id.clone();
                         div()
                             .id(SharedString::from(format!("ci-thumb-{msg_id}")))
                             .size(metrics.thumb_lg())
@@ -364,7 +376,14 @@ pub fn render_contact_info(
                             .items_center()
                             .justify_center()
                             .on_click(move |_, window, cx| {
-                                e.update(cx, |app, cx| app.open_media_hub(window, cx));
+                                e.update(cx, |app, cx| {
+                                    app.open_media_viewer_in_chat(
+                                        thumb_jid.clone(),
+                                        &thumb_msg,
+                                        window,
+                                        cx,
+                                    )
+                                });
                             })
                             .child(match thumb {
                                 Some(image) => img(std::sync::Arc::new(image))
@@ -409,6 +428,9 @@ pub fn render_contact_info(
 
     let mute_entity = entity.clone();
     let mute_jid = jid.clone();
+    let starred_entity = entity.clone();
+    let starred_jid = jid.clone();
+    let starred_name = name.clone();
     let settings_section = div()
         .w_full()
         .py(metrics.space_xs())
@@ -423,7 +445,11 @@ pub fn render_contact_info(
             false,
             metrics,
             cx,
-            None,
+            Some(Box::new(move |_, cx| {
+                starred_entity.update(cx, |app, cx| {
+                    app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
+                });
+            })),
         ))
         .child(info_row(
             "ci-notifications",
@@ -459,7 +485,7 @@ pub fn render_contact_info(
             "ci-encryption",
             Icon::new(ProductIcon::Lock),
             "Encryption",
-            Some("Messages are end-to-end encrypted. Click to verify.".into()),
+            Some("Messages are end-to-end encrypted.".into()),
             None,
             false,
             metrics,
@@ -568,28 +594,10 @@ pub fn render_contact_info(
                 });
             })),
         ))
-        .child(info_row(
-            "ci-clear-chat",
-            Icon::new(IconName::CircleX),
-            "Clear chat",
-            None,
-            None,
-            true,
-            metrics,
-            cx,
-            None,
-        ))
-        .child(info_row(
-            "ci-delete-chat",
-            Icon::new(IconName::Delete),
-            "Delete chat",
-            None,
-            None,
-            true,
-            metrics,
-            cx,
-            None,
-        ));
+        // No Clear chat / Delete chat rows: the IPC protocol has no such
+        // request yet, and a destructive row that does nothing is worse
+        // than no row.
+        ;
 
     DrawerLayer::new(metrics)
         .id("contact-info-drawer")

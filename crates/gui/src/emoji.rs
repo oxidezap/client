@@ -51,8 +51,30 @@ fn glyph_png(face: &[u8], glyph: usize) -> Option<&[u8]> {
 }
 
 #[derive(Default)]
-struct ArtworkCache(indexmap::IndexMap<String, crate::retained_image::RetainedImage>);
+struct ArtworkCache {
+    images: indexmap::IndexMap<String, crate::retained_image::RetainedImage>,
+    /// Clusters whose artwork could not be extracted or decoded. Rich
+    /// text hides the glyph only while artwork is expected; a known
+    /// miss must fall back to the Unicode text instead of a blank gap.
+    missing: std::collections::HashSet<String>,
+}
 impl gpui::Global for ArtworkCache {}
+
+/// Whether this cluster is already known to have no drawable artwork.
+pub(crate) fn artwork_missing(text: &str, cx: &gpui::App) -> bool {
+    cx.try_global::<ArtworkCache>()
+        .is_some_and(|cache| cache.missing.contains(text))
+}
+
+/// Record that a cluster's artwork could not be drawn, so the next
+/// render shows the Unicode glyph instead of hiding it.
+pub(crate) fn mark_artwork_missing(text: &str, cx: &mut gpui::App) {
+    let cache = cx.default_global::<ArtworkCache>();
+    if cache.missing.len() >= 256 {
+        cache.missing.clear();
+    }
+    cache.missing.insert(text.to_owned());
+}
 
 pub(crate) fn image(
     text: &str,
@@ -68,10 +90,20 @@ fn image_with_face(
     window: &mut gpui::Window,
     cx: &mut gpui::App,
 ) -> Option<crate::retained_image::RetainedImage> {
-    if let Some(cached) = cx.default_global::<ArtworkCache>().0.get(text).cloned() {
+    if let Some(cached) = cx
+        .default_global::<ArtworkCache>()
+        .images
+        .get(text)
+        .cloned()
+    {
         return Some(cached);
     }
-    let face = face?;
+    if artwork_missing(text, cx) {
+        return None;
+    }
+    let Some(face) = face else {
+        return None;
+    };
     let runs = [gpui::TextRun {
         len: text.len(),
         font: gpui::font(FAMILY),
@@ -83,17 +115,21 @@ fn image_with_face(
     let line = window
         .text_system()
         .layout_line(text, window.rem_size(), &runs, None);
-    let glyph = line
+    let extracted = line
         .runs
         .iter()
         .flat_map(|run| &run.glyphs)
-        .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)?;
-    let png = glyph_png(face, glyph.id.0 as usize)?;
+        .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)
+        .and_then(|glyph| glyph_png(face, glyph.id.0 as usize));
+    let Some(png) = extracted else {
+        mark_artwork_missing(text, cx);
+        return None;
+    };
     let image = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
         gpui::ImageFormat::Png,
         png.to_vec(),
     ));
-    let cache = &mut cx.default_global::<ArtworkCache>().0;
+    let cache = &mut cx.default_global::<ArtworkCache>().images;
     if cache.len() == 256 {
         cache.shift_remove_index(0);
     }
@@ -259,6 +295,16 @@ impl gpui::RenderOnce for Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn known_missing_artwork_is_reported_for_text_fallback(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(!artwork_missing("\u{1f600}", cx));
+            mark_artwork_missing("\u{1f600}", cx);
+            assert!(artwork_missing("\u{1f600}", cx));
+            assert!(!artwork_missing("\u{1f601}", cx));
+        });
+    }
 
     /// Exercise the actual missing-download render path with a real renderer.
     #[test]

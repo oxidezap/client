@@ -478,6 +478,14 @@ pub fn render_connected_view(
         render_new_list_modal(app, entity.clone(), layout.viewport(), metrics, cx)
             .into_any_element()
     });
+    let starred_modal = app.starred_view().map(|view| {
+        render_starred_modal(view, entity.clone(), layout.viewport(), metrics, cx)
+            .into_any_element()
+    });
+    let leave_group_modal = app.leave_group_confirmation().map(|confirmation| {
+        render_leave_group_modal(confirmation, entity.clone(), layout.viewport(), metrics, cx)
+            .into_any_element()
+    });
     let selected_chat = open_chat.as_deref().and_then(|jid| app.chat_named(jid));
     let members = open_chat.as_deref().and_then(|jid| app.group_members(jid));
     let manage_members_modal = app.group_info().filter(|g| g.members_modal_open).map(|gi| {
@@ -704,6 +712,8 @@ pub fn render_connected_view(
         .children(cc_emoji_modal)
         .children(new_list_modal)
         .children(manage_members_modal)
+        .children(starred_modal)
+        .children(leave_group_modal)
         .children(viewer)
         .children(forward_pick)
 }
@@ -788,6 +798,237 @@ fn render_new_list_modal(
                 ),
         )
         .into_any_element()
+}
+
+fn render_starred_modal(
+    view: &crate::state::StarredView,
+    entity: Entity<WhatsAppApp>,
+    viewport: gpui::Size<Pixels>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let close_entity = entity.clone();
+    let card_w = (viewport.width - metrics.space_xxxl() * 2.0)
+        .min(metrics.modal_max_width())
+        .max(metrics.modal_min_width());
+    let card_h = (viewport.height - metrics.space_xxxl() * 2.0)
+        .min(metrics.modal_max_height())
+        .max(metrics.modal_min_height());
+
+    let body: AnyElement = if let Some(error) = &view.error {
+        div()
+            .px(metrics.space_xl())
+            .py(metrics.space_lg())
+            .text_size(metrics.text_small())
+            .text_color(theme.danger)
+            .child(error.clone())
+            .into_any_element()
+    } else if let Some(messages) = &view.messages {
+        if messages.is_empty() {
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .text_size(metrics.text_small())
+                .text_color(parts::subtle(cx))
+                .child("No starred messages in this chat.")
+                .into_any_element()
+        } else {
+            let chat_jid = view.chat_jid.clone();
+            crate::ui::ScrollPane::new("starred-messages-scroll", metrics)
+                .surface(SurfaceRole::Elevated)
+                .padding(SpacingScale::Zero)
+                .gap(SpacingScale::Zero)
+                .children(messages.iter().map(|starred| {
+                    let message = &starred.message;
+                    let preview = if message.content.trim().is_empty() {
+                        "Media".to_string()
+                    } else {
+                        message.content.clone()
+                    };
+                    let sender = if message.is_from_me {
+                        "You".to_string()
+                    } else {
+                        message
+                            .sender_name
+                            .clone()
+                            .unwrap_or_else(|| view.chat_name.clone())
+                    };
+                    let row_entity = entity.clone();
+                    let row_jid = chat_jid.clone();
+                    let row_msg = message.id.clone();
+                    div()
+                        .id(SharedString::from(format!("starred-{}", message.id)))
+                        .w_full()
+                        .px(metrics.space_xl())
+                        .py(metrics.space_md())
+                        .border_b_1()
+                        .border_color(parts::border_subtle(cx))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.list_hover))
+                        .flex()
+                        .flex_col()
+                        .gap(metrics.space_xxs())
+                        .on_click(move |_, window, cx| {
+                            row_entity.update(cx, |app, cx| {
+                                app.close_starred_messages(cx);
+                                app.select_chat(
+                                    row_jid.clone(),
+                                    crate::state::ChatOpen::ToPreview,
+                                    window,
+                                    cx,
+                                );
+                                app.jump_to_message(&row_msg, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(metrics.space_md())
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_small())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.foreground)
+                                        .child(sender),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(metrics.text_micro())
+                                        .text_color(parts::subtle(cx))
+                                        .child(crate::utils::format_list_time(&message.timestamp)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(metrics.text_body())
+                                .text_color(parts::subtle(cx))
+                                .child(preview),
+                        )
+                }))
+                .into_any_element()
+        }
+    } else {
+        div()
+            .px(metrics.space_xl())
+            .py(metrics.space_lg())
+            .text_size(metrics.text_small())
+            .text_color(parts::subtle(cx))
+            .child("Loading starred messages…")
+            .into_any_element()
+    };
+
+    crate::ui::ModalDialog::new("starred-messages-modal", metrics)
+        .width(card_w)
+        .height(card_h)
+        .on_dismiss(move |_, _, cx| {
+            close_entity.update(cx, |app, cx| {
+                app.close_starred_messages(cx);
+            });
+        })
+        .header(
+            div()
+                .w_full()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .border_b_1()
+                .border_color(parts::border_subtle(cx))
+                .flex()
+                .flex_col()
+                .gap(metrics.space_xxs())
+                .child(
+                    div()
+                        .text_size(metrics.text_title())
+                        .font_weight(gpui::FontWeight::NORMAL)
+                        .text_color(theme.foreground)
+                        .child("Starred messages"),
+                )
+                .child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(parts::subtle(cx))
+                        .child(view.chat_name.clone()),
+                ),
+        )
+        .child(body)
+}
+
+fn render_leave_group_modal(
+    confirmation: &crate::state::LeaveGroupConfirmation,
+    entity: Entity<WhatsAppApp>,
+    viewport: gpui::Size<Pixels>,
+    metrics: Metrics,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let busy = confirmation.busy;
+    let name = confirmation.chat_name.clone();
+    let close_entity = entity.clone();
+    let cancel_entity = entity.clone();
+    let card_w = (viewport.width - metrics.space_xxxl() * 2.0)
+        .min(metrics.modal_min_width() * 1.1)
+        .max(metrics.modal_min_width() * 0.85);
+
+    crate::ui::ModalDialog::new("leave-group-modal", metrics)
+        .width(card_w)
+        .on_dismiss(move |_, _, cx| {
+            close_entity.update(cx, |app, cx| {
+                app.cancel_leave_group(cx);
+            });
+        })
+        .header(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .border_b_1()
+                .border_color(parts::border_subtle(cx))
+                .text_size(metrics.text_strong())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(format!("Exit \"{name}\"?")),
+        )
+        .child(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_lg())
+                .text_size(metrics.text_small())
+                .text_color(theme.muted_foreground)
+                .child("You will no longer receive messages from this group."),
+        )
+        .footer(
+            div()
+                .px(metrics.space_xl())
+                .py(metrics.space_md())
+                .border_t_1()
+                .border_color(parts::border_subtle(cx))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(metrics.space_sm())
+                .child(
+                    ActionButton::new("leave-group-cancel")
+                        .ghost()
+                        .label("Cancel")
+                        .disabled(busy)
+                        .on_click(move |_, _window, cx| {
+                            cancel_entity.update(cx, |app, cx| {
+                                app.cancel_leave_group(cx);
+                            });
+                        }),
+                )
+                .child(
+                    ActionButton::new("leave-group-confirm")
+                        .primary()
+                        .label(if busy { "Exiting…" } else { "Exit group" })
+                        .disabled(busy)
+                        .on_click(move |_, _window, cx| {
+                            entity.update(cx, |app, cx| app.confirm_leave_group(cx));
+                        }),
+                ),
+        )
 }
 
 fn render_status_post(

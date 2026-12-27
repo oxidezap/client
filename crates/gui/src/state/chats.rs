@@ -454,6 +454,19 @@ mod tests {
             app.set_chat_filter(ChatFilter::Archived, cx);
             assert_eq!(app.get_chat_list_cache(cx).rows.len(), 1);
 
+            // The Archived destination shows archived rows (it used to be
+            // emptied by the non-Chats `!archived` rule) and its badge
+            // counts archived unread, which no other destination claims.
+            app.destination = Destination::Archived;
+            app.invalidate_chat_cache();
+            let rows = app.get_chat_list_cache(cx).rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].jid, "559900000009@s.whatsapp.net");
+            assert_eq!(app.unread_destination_count(Destination::Archived), 1);
+            assert_eq!(app.unread_destination_count(Destination::Chats), 2);
+            app.destination = Destination::Chats;
+            app.invalidate_chat_cache();
+
             app.set_chat_filter(ChatFilter::All, cx);
             assert_eq!(app.unread_destination_count(Destination::Communities), 1);
 

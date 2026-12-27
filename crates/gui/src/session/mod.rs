@@ -345,6 +345,7 @@ enum Awaiting {
     Channels(oneshot::Sender<Result<Vec<Chat>, Failure>>),
     ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
     ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
+    Starred(oneshot::Sender<Result<Vec<oxidezap_ipc::StarredMessage>, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
@@ -437,6 +438,7 @@ impl Awaiting {
             Self::Channels(tx) => tx.is_closed(),
             Self::ChannelMessages(tx) => tx.is_closed(),
             Self::ChatInfo(tx) => tx.is_closed(),
+            Self::Starred(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
@@ -495,6 +497,9 @@ impl Awaiting {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::ChatInfo(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::Starred(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Mutation(tx) => {
@@ -1362,6 +1367,32 @@ impl SessionHandle {
         self.ask(
             ClientRequest::LoadChatInfo { chat_jid },
             Awaiting::ChatInfo(tx),
+        );
+        rx
+    }
+
+    /// Starred messages in one chat, newest first as the daemon orders them.
+    pub fn load_starred_messages(
+        &self,
+        chat_jid: String,
+    ) -> oneshot::Receiver<Result<Vec<oxidezap_ipc::StarredMessage>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+                chat_jid: Some(chat_jid),
+                limit: 200,
+            })),
+            Awaiting::Starred(tx),
+        );
+        rx
+    }
+
+    /// Exit a group chat.
+    pub fn leave_group(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LeaveGroup { chat_jid },
+            Awaiting::Mutation(tx),
         );
         rx
     }

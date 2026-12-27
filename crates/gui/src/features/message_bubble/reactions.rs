@@ -15,7 +15,7 @@ use gpui_component::scroll::Scrollbar;
 use gpui_component::{Icon, IconName, Sizable as _};
 
 use crate::retained_image::RetainedImage;
-use crate::state::{BubbleIds, WhatsAppApp};
+use crate::state::{BubbleIds, WhatsAppApp, is_sticker_reaction};
 use crate::theme::Metrics;
 use crate::ui::{ActionButton, ProductIcon, parts, sticker};
 
@@ -347,6 +347,10 @@ pub fn render_reaction_details_popover(
                             } else {
                                 parts::border_subtle(cx)
                             };
+                            // A sticker reaction can only be removed (when
+                            // it is ours); joining someone else's has no
+                            // IPC request, so the chip is not clickable.
+                            let clickable = !is_sticker_reaction(&emoji) || is_ours;
                             div()
                                 .id(SharedString::from(format!(
                                     "rxn-detail-chip-{message_id}-{ix}"
@@ -357,16 +361,23 @@ pub fn render_reaction_details_popover(
                                 .bg(bg)
                                 .border_1()
                                 .border_color(border)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.list_hover))
+                                .when(clickable, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(theme.list_hover))
+                                        .on_click(move |_, window, cx| {
+                                            react_entity.update(cx, |app, cx| {
+                                                app.toggle_reaction(
+                                                    &react_id,
+                                                    &react_emoji,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                })
                                 .flex()
                                 .items_center()
                                 .gap(metrics.space_xs())
-                                .on_click(move |_, window, cx| {
-                                    react_entity.update(cx, |app, cx| {
-                                        app.toggle_reaction(&react_id, &react_emoji, window, cx);
-                                    });
-                                })
                                 .child(render_reaction_glyph(
                                     &emoji,
                                     SharedString::from(format!(

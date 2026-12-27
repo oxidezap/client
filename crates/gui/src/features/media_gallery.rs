@@ -69,10 +69,14 @@ pub fn render_media_hub_modal(
     let modal_h = Pixels::from(modal_h_f32);
     let header_h = metrics.header_height() * 1.12;
 
-    let subtitle = match tab {
-        MediaHubTab::Media => "Media from all chats",
-        MediaHubTab::Docs => "Docs from all chats",
-        MediaHubTab::Links => "Links from all chats",
+    let scoped = app.media_hub_chat().is_some();
+    let subtitle = match (tab, scoped) {
+        (MediaHubTab::Media, true) => "Media in this chat",
+        (MediaHubTab::Docs, true) => "Docs in this chat",
+        (MediaHubTab::Links, true) => "Links in this chat",
+        (MediaHubTab::Media, false) => "Media from all chats",
+        (MediaHubTab::Docs, false) => "Docs from all chats",
+        (MediaHubTab::Links, false) => "Links from all chats",
     };
 
     let body: AnyElement = match tab {
@@ -603,6 +607,9 @@ fn render_media_tab(
         if chat.is_status || chat.jid.ends_with("@newsletter") {
             continue;
         }
+        if app.media_hub_chat().is_some_and(|jid| chat.jid != jid) {
+            continue;
+        }
         for msg in &chat.messages {
             let Some(media) = msg.media.as_ref() else {
                 continue;
@@ -870,6 +877,9 @@ fn render_docs_tab(
     let mut entries = Vec::new();
     for chat in app.all_chats() {
         if chat.is_status || chat.jid.ends_with("@newsletter") {
+            continue;
+        }
+        if app.media_hub_chat().is_some_and(|jid| chat.jid != jid) {
             continue;
         }
         for msg in &chat.messages {
@@ -1216,6 +1226,9 @@ fn render_links_tab(
     let mut entries = Vec::new();
     for chat in app.all_chats() {
         if chat.is_status || chat.jid.ends_with("@newsletter") {
+            continue;
+        }
+        if app.media_hub_chat().is_some_and(|jid| chat.jid != jid) {
             continue;
         }
         for msg in &chat.messages {

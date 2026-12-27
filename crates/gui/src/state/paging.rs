@@ -351,9 +351,7 @@ impl WhatsAppApp {
     /// Whether the active destination is waiting for another sidebar page.
     pub fn chat_list_loading(&self, cx: &App) -> bool {
         let pages = self.pages.read(cx);
-        let state = if self.destination == super::Destination::Chats
-            && self.chat_filter == super::ChatFilter::Archived
-        {
+        let state = if self.wants_archived_pages() {
             &pages.archived_chats
         } else {
             &pages.chats
@@ -361,13 +359,20 @@ impl WhatsAppApp {
         matches!(state, Paging::Loading { .. })
     }
 
+    /// Archived rows are paged separately: both the Archived destination
+    /// and the Archived filter inside Chats draw from that page stream.
+    fn wants_archived_pages(&self) -> bool {
+        self.destination == super::Destination::Archived
+            || (self.destination == super::Destination::Chats
+                && self.chat_filter == super::ChatFilter::Archived)
+    }
+
     /// Ask for more of the chat list.
     pub fn want_more_chats(&mut self, cx: &mut App) {
         let Some(client) = &self.client else {
             return;
         };
-        let archived = self.destination == super::Destination::Chats
-            && self.chat_filter == super::ChatFilter::Archived;
+        let archived = self.wants_archived_pages();
         if let Some(ask) = self.pages.update(cx, |pages, _| pages.more_chats(archived)) {
             if archived && ask.is_none() {
                 self.archived_scan.clear();

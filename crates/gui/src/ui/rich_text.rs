@@ -348,7 +348,14 @@ fn render_with_links(
             .emoji
             .get(emoji_ix)
             .is_some_and(|range| range.start <= start && start < range.end);
-        let has_emoji_artwork = crate::platform::fonts::emoji_bytes().is_some();
+        // Hide the glyph only while its artwork is expected to draw: a
+        // cluster already known to have no extractable artwork keeps
+        // its Unicode text instead of leaving a blank gap.
+        let has_emoji_artwork = crate::platform::fonts::emoji_bytes().is_some()
+            && parsed
+                .emoji
+                .get(emoji_ix)
+                .is_none_or(|range| !crate::emoji::artwork_missing(&text[range.clone()], cx));
         if emphasis.is_plain() && !linked && !is_emoji {
             continue;
         }
