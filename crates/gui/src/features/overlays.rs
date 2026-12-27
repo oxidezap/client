@@ -812,17 +812,21 @@ pub fn render_sticker_pack_info_modal(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(if ix == 0 && cover.is_some() {
-                                        img(cover.as_ref().unwrap().source(false))
-                                            .size_full()
-                                            .object_fit(ObjectFit::Cover)
-                                            .into_any_element()
-                                    } else {
-                                        Icon::new(ProductIcon::Sticker)
-                                            .size(metrics.icon() * 1.6)
-                                            .text_color(parts::subtle(cx))
-                                            .into_any_element()
-                                    })
+                                    .child(
+                                        if ix == 0
+                                            && let Some(cover) = cover.as_ref()
+                                        {
+                                            img(cover.source(false))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover)
+                                                .into_any_element()
+                                        } else {
+                                            Icon::new(ProductIcon::Sticker)
+                                                .size(metrics.icon() * 1.6)
+                                                .text_color(parts::subtle(cx))
+                                                .into_any_element()
+                                        },
+                                    )
                             }),
                         )),
                 ),

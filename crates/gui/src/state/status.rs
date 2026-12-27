@@ -239,7 +239,7 @@ impl WhatsAppApp {
             && jid.ends_with("@newsletter")
             && let Some(client) = &self.client
         {
-            let _ = client.load_channel_messages(jid, 1, None);
+            drop(client.load_channel_messages(jid, 1, None));
         }
         cx.notify();
     }
@@ -255,7 +255,7 @@ impl WhatsAppApp {
         if jid.ends_with("@newsletter")
             && let Some(client) = &self.client
         {
-            let _ = client.load_channel_messages(jid, 1, None);
+            drop(client.load_channel_messages(jid, 1, None));
         }
         cx.notify();
     }
@@ -534,7 +534,7 @@ impl WhatsAppApp {
 
     pub fn unfollow_channel(&mut self, jid: String, cx: &mut Context<Self>) {
         if let Some(client) = &self.client {
-            let _ = client.leave_channel(jid.clone());
+            drop(client.leave_channel(jid.clone()));
         }
         self.channel_info_open = false;
         self.chats.retain(|c| c.jid != jid);

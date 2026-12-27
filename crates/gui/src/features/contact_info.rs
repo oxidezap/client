@@ -26,84 +26,13 @@ fn format_disappearing(secs: Option<u32>) -> &'static str {
     }
 }
 
-fn info_row(
-    id: &'static str,
-    icon: Icon,
-    label: &'static str,
-    subtitle: Option<SharedString>,
-    trailing: Option<SharedString>,
-    danger: bool,
-    metrics: Metrics,
-    cx: &App,
-    on_click: Option<Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>>,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let fg = if danger {
-        theme.danger
-    } else {
-        theme.foreground
-    };
-    let icon_color = if danger {
-        theme.danger
-    } else {
-        parts::subtle(cx)
-    };
-    let el_id: SharedString = id.into();
-    div()
-        .id(el_id)
-        .w_full()
-        .px(metrics.space_xl())
-        .py(metrics.space_md())
-        .when(on_click.is_some(), |el| {
-            el.cursor_pointer().hover(|s| s.bg(theme.list_hover))
-        })
-        .flex()
-        .items_center()
-        .gap(metrics.space_lg())
-        .child(icon.size(metrics.icon()).text_color(icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w(Pixels::ZERO)
-                .flex()
-                .flex_col()
-                .gap(metrics.space_xxs())
-                .child(
-                    div()
-                        .text_size(metrics.text_body())
-                        .text_color(fg)
-                        .child(label),
-                )
-                .when_some(subtitle, |el, sub| {
-                    el.child(
-                        div()
-                            .text_size(metrics.text_small())
-                            .text_color(parts::subtle(cx))
-                            .child(sub),
-                    )
-                }),
-        )
-        .when_some(trailing, |el, t| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(metrics.text_small())
-                    .text_color(parts::subtle(cx))
-                    .child(t),
-            )
-        })
-        .when_some(on_click, |el, cb| {
-            el.on_click(move |_, window, cx| cb(window, cx))
-        })
-}
-
 fn circle_action_tile(
     id: &'static str,
     icon: Icon,
     label: &'static str,
     metrics: Metrics,
     cx: &App,
-    on_click: Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>,
+    on_click: crate::ui::ClickHandler,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let tile_size = metrics.icon_button() * 1.25;
@@ -334,22 +263,22 @@ pub fn render_contact_info(
         .w_full()
         .border_b_1()
         .border_color(parts::border_subtle(cx))
-        .child(info_row(
-            "ci-media-row",
-            Icon::new(ProductIcon::NavMedia),
-            "Media, links and docs",
-            None,
-            // No count: only the loaded page is known here, and it
-            // covers images/videos only, not docs and links.
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-media-row",
+                icon: Icon::new(ProductIcon::NavMedia),
+                label: "Media, links and docs",
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |window, cx| {
+                    media_hub_entity.update(cx, |app, cx| {
+                        app.open_media_hub_for_chat(media_hub_jid.clone(), window, cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |window, cx| {
-                media_hub_entity.update(cx, |app, cx| {
-                    app.open_media_hub_for_chat(media_hub_jid.clone(), window, cx)
-                });
-            })),
         ))
         .when(!media_items.is_empty(), |el| {
             let open_entity = entity.clone();
@@ -436,61 +365,69 @@ pub fn render_contact_info(
         .py(metrics.space_xs())
         .border_b_1()
         .border_color(parts::border_subtle(cx))
-        .child(info_row(
-            "ci-starred",
-            Icon::new(IconName::Star),
-            "Starred messages",
-            None,
-            None,
-            false,
-            metrics,
-            cx,
-            Some(Box::new(move |_, cx| {
-                starred_entity.update(cx, |app, cx| {
-                    app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
-                });
-            })),
-        ))
-        .child(info_row(
-            "ci-notifications",
-            if is_muted {
-                Icon::new(ProductIcon::BellOff)
-            } else {
-                Icon::new(IconName::Bell)
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-starred",
+                icon: Icon::new(IconName::Star),
+                label: "Starred messages",
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    starred_entity.update(cx, |app, cx| {
+                        app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
+                    });
+                })),
             },
-            "Notification settings",
-            None,
-            Some(SharedString::from(if is_muted { "Muted" } else { "On" })),
-            false,
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                mute_entity.update(cx, |app, cx| {
-                    app.toggle_channel_mute(mute_jid.clone(), !is_muted, cx);
-                });
-            })),
         ))
-        .child(info_row(
-            "ci-disappearing",
-            Icon::new(ProductIcon::Clock),
-            "Disappearing messages",
-            Some(SharedString::from(format_disappearing(ephemeral))),
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-notifications",
+                icon: if is_muted {
+                    Icon::new(ProductIcon::BellOff)
+                } else {
+                    Icon::new(IconName::Bell)
+                },
+                label: "Notification settings",
+                subtitle: None,
+                trailing: Some(SharedString::from(if is_muted { "Muted" } else { "On" })),
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    mute_entity.update(cx, |app, cx| {
+                        app.toggle_channel_mute(mute_jid.clone(), !is_muted, cx);
+                    });
+                })),
+            },
             metrics,
             cx,
-            None,
         ))
-        .child(info_row(
-            "ci-encryption",
-            Icon::new(ProductIcon::Lock),
-            "Encryption",
-            Some("Messages are end-to-end encrypted.".into()),
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-disappearing",
+                icon: Icon::new(ProductIcon::Clock),
+                label: "Disappearing messages",
+                subtitle: Some(SharedString::from(format_disappearing(ephemeral))),
+                trailing: None,
+                danger: false,
+                on_click: None,
+            },
             metrics,
             cx,
-            None,
+        ))
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-encryption",
+                icon: Icon::new(ProductIcon::Lock),
+                label: "Encryption",
+                subtitle: Some("Messages are end-to-end encrypted.".into()),
+                trailing: None,
+                danger: false,
+                on_click: None,
+            },
+            metrics,
+            cx,
         ));
 
     let groups_section = (!common_groups.is_empty()).then(|| {
@@ -581,54 +518,60 @@ pub fn render_contact_info(
     let actions_section = div()
         .w_full()
         .py(metrics.space_xs())
-        .child(info_row(
-            "ci-favorite",
-            Icon::new(IconName::Heart),
-            if is_favorite {
-                "Remove from favourites"
-            } else {
-                "Add to favourites"
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-favorite",
+                icon: Icon::new(IconName::Heart),
+                label: if is_favorite {
+                    "Remove from favourites"
+                } else {
+                    "Add to favourites"
+                },
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    fav_entity.update(cx, |app, cx| {
+                        app.toggle_chat_favorite(fav_jid.clone(), cx);
+                    });
+                })),
             },
-            None,
-            None,
-            false,
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                fav_entity.update(cx, |app, cx| {
-                    app.toggle_chat_favorite(fav_jid.clone(), cx);
-                });
-            })),
         ))
-        .child(info_row(
-            "ci-clear-chat",
-            Icon::new(ProductIcon::Trash),
-            "Clear chat",
-            None,
-            None,
-            true,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-clear-chat",
+                icon: Icon::new(ProductIcon::Trash),
+                label: "Clear chat",
+                subtitle: None,
+                trailing: None,
+                danger: true,
+                on_click: Some(Box::new(move |_, cx| {
+                    clear_entity.update(cx, |app, cx| {
+                        app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                clear_entity.update(cx, |app, cx| {
-                    app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
-                });
-            })),
         ))
-        .child(info_row(
-            "ci-delete-chat",
-            Icon::new(ProductIcon::Trash),
-            "Delete chat",
-            None,
-            None,
-            true,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "ci-delete-chat",
+                icon: Icon::new(ProductIcon::Trash),
+                label: "Delete chat",
+                subtitle: None,
+                trailing: None,
+                danger: true,
+                on_click: Some(Box::new(move |_, cx| {
+                    delete_entity.update(cx, |app, cx| {
+                        app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                delete_entity.update(cx, |app, cx| {
-                    app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
-                });
-            })),
         ));
 
     DrawerLayer::new(metrics)

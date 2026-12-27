@@ -60,3 +60,6 @@ pub use rich_text_selection::{
 #[allow(unused_imports)]
 pub use status_ticks::{bubble_status_ticks, status_ticks};
 pub use sticker::sticker;
+
+/// A click callback a render helper hands to an element.
+pub type ClickHandler = Box<dyn Fn(&mut gpui::Window, &mut gpui::App) + 'static>;

@@ -101,9 +101,7 @@ fn image_with_face(
     if artwork_missing(text, cx) {
         return None;
     }
-    let Some(face) = face else {
-        return None;
-    };
+    let face = face?;
     let runs = [gpui::TextRun {
         len: text.len(),
         font: gpui::font(FAMILY),

@@ -9,7 +9,6 @@ use gpui_component::{Icon, IconName};
 use oxidezap_core::{Chat, GroupRoster, MediaType};
 
 use crate::state::{GroupInfoState, WhatsAppApp, format_jid_phone};
-use crate::theme::Metrics;
 use crate::ui::{
     AvatarNode, DrawerLayer, IconButton, ModalDialog, PageHeader, ProductIcon, ResponsiveLayout,
     ScrollPane, SpacingScale, SurfaceRole, parts,
@@ -23,77 +22,6 @@ fn format_disappearing(secs: Option<u32>) -> &'static str {
         Some(s) if s > 0 => "On",
         _ => "Off",
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn info_row(
-    id: &'static str,
-    icon: Icon,
-    label: &'static str,
-    subtitle: Option<SharedString>,
-    trailing: Option<SharedString>,
-    danger: bool,
-    metrics: Metrics,
-    cx: &App,
-    on_click: Option<Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>>,
-) -> impl IntoElement + use<> {
-    let theme = cx.theme();
-    let fg = if danger {
-        theme.danger
-    } else {
-        theme.foreground
-    };
-    let icon_color = if danger {
-        theme.danger
-    } else {
-        parts::subtle(cx)
-    };
-    div()
-        .id(id)
-        .w_full()
-        .px(metrics.space_xl())
-        .py(metrics.space_md())
-        .when(on_click.is_some(), |el| {
-            el.cursor_pointer().hover(|s| s.bg(theme.list_hover))
-        })
-        .flex()
-        .items_center()
-        .gap(metrics.space_lg())
-        .child(icon.size(metrics.icon()).text_color(icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w(Pixels::ZERO)
-                .flex()
-                .flex_col()
-                .gap(metrics.space_xxs())
-                .child(
-                    div()
-                        .text_size(metrics.text_body())
-                        .text_color(fg)
-                        .child(label),
-                )
-                .when_some(subtitle, |el, sub| {
-                    el.child(
-                        div()
-                            .text_size(metrics.text_small())
-                            .text_color(parts::subtle(cx))
-                            .child(sub),
-                    )
-                }),
-        )
-        .when_some(trailing, |el, t| {
-            el.child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(metrics.text_small())
-                    .text_color(parts::subtle(cx))
-                    .child(t),
-            )
-        })
-        .when_some(on_click, |el, cb| {
-            el.on_click(move |_, window, cx| cb(window, cx))
-        })
 }
 
 pub fn render_group_info(
@@ -306,22 +234,22 @@ pub fn render_group_info(
         .w_full()
         .border_b_1()
         .border_color(parts::border_subtle(cx))
-        .child(info_row(
-            "gi-media-row",
-            Icon::new(ProductIcon::NavMedia),
-            "Media, links and docs",
-            None,
-            // No count: only the loaded page is known here, and it
-            // covers images/videos only, not docs and links.
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-media-row",
+                icon: Icon::new(ProductIcon::NavMedia),
+                label: "Media, links and docs",
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |window, cx| {
+                    media_entity.update(cx, |app, cx| {
+                        app.open_media_hub_for_chat(media_jid.clone(), window, cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |window, cx| {
-                media_entity.update(cx, |app, cx| {
-                    app.open_media_hub_for_chat(media_jid.clone(), window, cx)
-                });
-            })),
         ))
         .when(!media_items.is_empty(), |el| {
             let open_entity = entity.clone();
@@ -381,61 +309,69 @@ pub fn render_group_info(
         .py(metrics.space_xs())
         .border_b_1()
         .border_color(parts::border_subtle(cx))
-        .child(info_row(
-            "gi-starred",
-            Icon::new(IconName::Star),
-            "Starred messages",
-            None,
-            None,
-            false,
-            metrics,
-            cx,
-            Some(Box::new(move |_, cx| {
-                starred_entity.update(cx, |app, cx| {
-                    app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
-                });
-            })),
-        ))
-        .child(info_row(
-            "gi-notifications",
-            if is_muted {
-                Icon::new(ProductIcon::BellOff)
-            } else {
-                Icon::new(IconName::Bell)
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-starred",
+                icon: Icon::new(IconName::Star),
+                label: "Starred messages",
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    starred_entity.update(cx, |app, cx| {
+                        app.open_starred_messages(starred_jid.clone(), starred_name.clone(), cx)
+                    });
+                })),
             },
-            "Notification settings",
-            None,
-            Some(SharedString::from(if is_muted { "Muted" } else { "On" })),
-            false,
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                mute_entity.update(cx, |app, cx| {
-                    app.toggle_channel_mute(mute_jid.clone(), !is_muted, cx);
-                });
-            })),
         ))
-        .child(info_row(
-            "gi-encryption",
-            Icon::new(ProductIcon::Lock),
-            "Encryption",
-            Some("Messages are end-to-end encrypted.".into()),
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-notifications",
+                icon: if is_muted {
+                    Icon::new(ProductIcon::BellOff)
+                } else {
+                    Icon::new(IconName::Bell)
+                },
+                label: "Notification settings",
+                subtitle: None,
+                trailing: Some(SharedString::from(if is_muted { "Muted" } else { "On" })),
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    mute_entity.update(cx, |app, cx| {
+                        app.toggle_channel_mute(mute_jid.clone(), !is_muted, cx);
+                    });
+                })),
+            },
             metrics,
             cx,
-            None,
         ))
-        .child(info_row(
-            "gi-disappearing",
-            Icon::new(ProductIcon::Clock),
-            "Disappearing messages",
-            Some(SharedString::from(format_disappearing(ephemeral))),
-            None,
-            false,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-encryption",
+                icon: Icon::new(ProductIcon::Lock),
+                label: "Encryption",
+                subtitle: Some("Messages are end-to-end encrypted.".into()),
+                trailing: None,
+                danger: false,
+                on_click: None,
+            },
             metrics,
             cx,
-            None,
+        ))
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-disappearing",
+                icon: Icon::new(ProductIcon::Clock),
+                label: "Disappearing messages",
+                subtitle: Some(SharedString::from(format_disappearing(ephemeral))),
+                trailing: None,
+                danger: false,
+                on_click: None,
+            },
+            metrics,
+            cx,
         ));
 
     let preview_members: Vec<_> = roster
@@ -574,69 +510,77 @@ pub fn render_group_info(
     let actions_section = div()
         .w_full()
         .py(metrics.space_xs())
-        .child(info_row(
-            "gi-favorite",
-            Icon::new(IconName::Heart),
-            if is_favorite {
-                "Remove from favourites"
-            } else {
-                "Add to favourites"
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-favorite",
+                icon: Icon::new(IconName::Heart),
+                label: if is_favorite {
+                    "Remove from favourites"
+                } else {
+                    "Add to favourites"
+                },
+                subtitle: None,
+                trailing: None,
+                danger: false,
+                on_click: Some(Box::new(move |_, cx| {
+                    fav_entity.update(cx, |app, cx| {
+                        app.toggle_chat_favorite(fav_jid.clone(), cx);
+                    });
+                })),
             },
-            None,
-            None,
-            false,
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                fav_entity.update(cx, |app, cx| {
-                    app.toggle_chat_favorite(fav_jid.clone(), cx);
-                });
-            })),
         ))
-        .child(info_row(
-            "gi-clear-chat",
-            Icon::new(ProductIcon::Trash),
-            "Clear chat",
-            None,
-            None,
-            true,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-clear-chat",
+                icon: Icon::new(ProductIcon::Trash),
+                label: "Clear chat",
+                subtitle: None,
+                trailing: None,
+                danger: true,
+                on_click: Some(Box::new(move |_, cx| {
+                    clear_entity.update(cx, |app, cx| {
+                        app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                clear_entity.update(cx, |app, cx| {
-                    app.request_clear_chat(clear_jid.clone(), clear_name.clone(), cx)
-                });
-            })),
         ))
-        .child(info_row(
-            "gi-delete-chat",
-            Icon::new(ProductIcon::Trash),
-            "Delete chat",
-            None,
-            None,
-            true,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-delete-chat",
+                icon: Icon::new(ProductIcon::Trash),
+                label: "Delete chat",
+                subtitle: None,
+                trailing: None,
+                danger: true,
+                on_click: Some(Box::new(move |_, cx| {
+                    delete_entity.update(cx, |app, cx| {
+                        app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                delete_entity.update(cx, |app, cx| {
-                    app.request_delete_chat(delete_jid.clone(), delete_name.clone(), cx)
-                });
-            })),
         ))
-        .child(info_row(
-            "gi-exit-group",
-            Icon::new(ProductIcon::Unfollow),
-            "Exit group",
-            None,
-            None,
-            true,
+        .child(parts::info_row(
+            parts::InfoRow {
+                id: "gi-exit-group",
+                icon: Icon::new(ProductIcon::Unfollow),
+                label: "Exit group",
+                subtitle: None,
+                trailing: None,
+                danger: true,
+                on_click: Some(Box::new(move |_, cx| {
+                    exit_entity.update(cx, |app, cx| {
+                        app.request_leave_group(exit_jid.clone(), exit_name.clone(), cx)
+                    });
+                })),
+            },
             metrics,
             cx,
-            Some(Box::new(move |_, cx| {
-                exit_entity.update(cx, |app, cx| {
-                    app.request_leave_group(exit_jid.clone(), exit_name.clone(), cx)
-                });
-            })),
         ));
 
     DrawerLayer::new(metrics)
@@ -664,10 +608,11 @@ pub fn render_manage_members_modal(
     roster: Option<&GroupRoster>,
     app: &WhatsAppApp,
     entity: Entity<WhatsAppApp>,
-    viewport: gpui::Size<Pixels>,
-    metrics: Metrics,
+    layout: ResponsiveLayout,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let viewport = layout.viewport();
+    let metrics = *layout.metrics();
     let theme = cx.theme();
     let total = roster.map(GroupRoster::size).unwrap_or(0);
     let query = state

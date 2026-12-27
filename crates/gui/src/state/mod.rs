@@ -2194,7 +2194,7 @@ impl WhatsAppApp {
     pub fn follow_channel(&mut self, mut chat: Chat, cx: &mut Context<Self>) {
         let jid = chat.jid.clone();
         if let Some(client) = &self.client {
-            let _ = client.join_channel(jid.clone());
+            drop(client.join_channel(jid.clone()));
         }
         if let Some(info) = chat.channel_info.as_mut() {
             info.following = true;

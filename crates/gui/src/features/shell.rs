@@ -496,8 +496,7 @@ pub fn render_connected_view(
             app.group_members(&gi.jid),
             app,
             entity.clone(),
-            layout.viewport(),
-            metrics,
+            layout,
             cx,
         )
         .into_any_element()
@@ -1636,49 +1635,48 @@ fn render_calls_empty_stage(
     let action_circle = metrics.icon_button() * 1.4;
     let soft_circle = cx.product().input();
 
-    let call_action =
-        |id: &'static str,
-         icon: Icon,
-         label: &'static str,
-         primary: bool,
-         on_click: Box<dyn Fn(&mut gpui::Window, &mut App) + 'static>| {
-            let bg = if primary { theme.primary } else { soft_circle };
-            let fg = if primary {
-                theme.primary_foreground
-            } else {
-                theme.foreground
-            };
-            let hover_bg = if primary {
-                theme.primary_hover
-            } else {
-                theme.list_hover
-            };
-            div()
-                .id(SharedString::from(id))
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(metrics.space_sm())
-                .on_click(move |_, window, cx| on_click(window, cx))
-                .child(
-                    div()
-                        .size(action_circle)
-                        .rounded_full()
-                        .bg(bg)
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon.size(metrics.icon()).text_color(fg)),
-                )
-                .child(
-                    div()
-                        .text_size(metrics.text_small())
-                        .text_color(theme.foreground)
-                        .child(label),
-                )
+    let call_action = |id: &'static str,
+                       icon: Icon,
+                       label: &'static str,
+                       primary: bool,
+                       on_click: crate::ui::ClickHandler| {
+        let bg = if primary { theme.primary } else { soft_circle };
+        let fg = if primary {
+            theme.primary_foreground
+        } else {
+            theme.foreground
         };
+        let hover_bg = if primary {
+            theme.primary_hover
+        } else {
+            theme.list_hover
+        };
+        div()
+            .id(SharedString::from(id))
+            .cursor_pointer()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(metrics.space_sm())
+            .on_click(move |_, window, cx| on_click(window, cx))
+            .child(
+                div()
+                    .size(action_circle)
+                    .rounded_full()
+                    .bg(bg)
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon.size(metrics.icon()).text_color(fg)),
+            )
+            .child(
+                div()
+                    .text_size(metrics.text_small())
+                    .text_color(theme.foreground)
+                    .child(label),
+            )
+    };
 
     div()
         .id("calls-empty-stage")
