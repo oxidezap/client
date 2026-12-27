@@ -699,8 +699,6 @@ impl ClientRequest {
             | Self::GetBusinessProfile { .. }
             | Self::ListPolls { .. }
             | Self::GetPoll { .. }
-            | Self::ListChannels
-            | Self::GetChannelInfo { .. }
             | Self::GetChannelAdminInfo { .. }
             | Self::DiscoverChannels { .. }
             | Self::GetChannelByInvite { .. }
@@ -726,6 +724,12 @@ impl ClientRequest {
             Self::GetGroupInviteLink { reset: false, .. } => Access::Read,
 
             Self::GetGroupInviteLink { reset: true, .. }
+            // Listing subscribed channels and fetching one channel's info
+            // both reconcile the local store (follow state, mute, metadata)
+            // from the server answer, so a read-only connection must not
+            // be able to change which channels appear locally.
+            | Self::ListChannels
+            | Self::GetChannelInfo { .. }
             | Self::LoadChannelMessages { .. }
             | Self::RequestPairCode { .. }
             | Self::EditMessage { .. }
@@ -875,6 +879,37 @@ mod tests {
             },
         ] {
             assert_eq!(request.access(), Access::Write, "{request:?}");
+        }
+    }
+
+    /// Channel listing/info reconcile local follow state from the server
+    /// answer; they are writes despite their names.
+    #[test]
+    fn channel_listing_and_info_are_writes() {
+        for request in [
+            R::ListChannels,
+            R::GetChannelInfo {
+                channel_jid: "120363000000000001@newsletter".into(),
+            },
+        ] {
+            assert_eq!(request.access(), Access::Write, "{request:?}");
+            assert!(request.is_mutation(), "{request:?}");
+        }
+        // The genuinely read-only channel lookups stay reads.
+        for request in [
+            R::DiscoverChannels {
+                query: None,
+                view: None,
+                limit: None,
+            },
+            R::GetChannelByInvite {
+                invite_code: "abc".into(),
+            },
+            R::GetChannelAdminInfo {
+                channel_jid: "120363000000000001@newsletter".into(),
+            },
+        ] {
+            assert_eq!(request.access(), Access::Read, "{request:?}");
         }
     }
 
