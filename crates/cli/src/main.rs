@@ -603,40 +603,8 @@ fn execute_command(
         }
         Commands::Chats(chats) => match chats.command {
             Some(args::ChatsSubcommand::List(list)) => {
-                let resp = client.request(ClientRequest::ListChats {
-                    limit: list.limit,
-                    offset: None,
-                    query: list.query,
-                    archived: list.archived,
-                })?;
-                if let DaemonResponse::Chats { chats, .. } = resp {
-                    print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
-                        println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
-                        for c in items {
-                            let preview = match c.last_message_preview.as_deref() {
-                                Some(p)
-                                    if p.starts_with("Missed voice call")
-                                        || p.starts_with("Missed video call")
-                                        || p.starts_with("Voice call")
-                                        || p.starts_with("Video call")
-                                        || p.starts_with("Declined voice call")
-                                        || p.starts_with("Declined video call")
-                                        || p.starts_with("Group call started")
-                                        || p.starts_with("Scheduled call") =>
-                                {
-                                    format!("[call] {p}")
-                                }
-                                Some(p) => p.to_string(),
-                                None => String::new(),
-                            };
-                            println!(
-                                "{:<32} {:<6} {:<24} {}",
-                                c.jid, c.unread_count, c.name, preview
-                            );
-                        }
-                    });
-                }
+                let chats = fetch_chats(client, list.limit, list.query, list.archived)?;
+                print_result(output_mode, &chats, |items| print_chats(items));
                 Ok(())
             }
             Some(args::ChatsSubcommand::Show(show)) => {
@@ -765,40 +733,8 @@ fn execute_command(
                 Ok(())
             }
             None => {
-                let resp = client.request(ClientRequest::ListChats {
-                    limit: 50,
-                    offset: None,
-                    query: None,
-                    archived: false,
-                })?;
-                if let DaemonResponse::Chats { chats, .. } = resp {
-                    print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
-                        println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
-                        for c in items {
-                            let preview = match c.last_message_preview.as_deref() {
-                                Some(p)
-                                    if p.starts_with("Missed voice call")
-                                        || p.starts_with("Missed video call")
-                                        || p.starts_with("Voice call")
-                                        || p.starts_with("Video call")
-                                        || p.starts_with("Declined voice call")
-                                        || p.starts_with("Declined video call")
-                                        || p.starts_with("Group call started")
-                                        || p.starts_with("Scheduled call") =>
-                                {
-                                    format!("[call] {p}")
-                                }
-                                Some(p) => p.to_string(),
-                                None => String::new(),
-                            };
-                            println!(
-                                "{:<32} {:<6} {:<24} {}",
-                                c.jid, c.unread_count, c.name, preview
-                            );
-                        }
-                    });
-                }
+                let chats = fetch_chats(client, 50, None, false)?;
+                print_result(output_mode, &chats, |items| print_chats(items));
                 Ok(())
             }
         },
@@ -813,49 +749,7 @@ fn execute_command(
                 if let DaemonResponse::Messages { messages, .. } = resp {
                     print_result(output_mode, &messages, |items| {
                         for m in items {
-                            let prefix = if m.from_me { "You: " } else { "" };
-                            if !m.contacts.is_empty() {
-                                let names: Vec<String> = m
-                                    .contacts
-                                    .iter()
-                                    .map(|c| {
-                                        if c.phones.is_empty() {
-                                            c.display_name.clone()
-                                        } else {
-                                            format!("{} ({})", c.display_name, c.phones.join(", "))
-                                        }
-                                    })
-                                    .collect();
-                                println!("[{}] {prefix}[contact] {}", m.id, names.join("; "));
-                            } else if let Some(ev) = &m.event {
-                                let canceled = if ev.is_canceled { " [canceled]" } else { "" };
-                                println!("[{}] {prefix}[event{canceled}] {}", m.id, ev.name);
-                            } else if let Some(sched) = &m.scheduled {
-                                let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
-                                println!("[{}] {prefix}[scheduled key={key}]", m.id);
-                            } else if let Some(album) = &m.album {
-                                if let Some(parent) = &album.parent_album_id {
-                                    println!(
-                                        "[{}] {prefix}[album item parent={parent}] {}",
-                                        m.id, m.kind
-                                    );
-                                } else {
-                                    println!(
-                                        "[{}] {prefix}[album {} img / {} vid]",
-                                        m.id,
-                                        album.expected_image_count,
-                                        album.expected_video_count
-                                    );
-                                }
-                            } else if let Some(pack) = &m.sticker_pack {
-                                println!(
-                                    "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
-                                    m.id, pack.name, pack.publisher, pack.sticker_count
-                                );
-                            } else {
-                                let text = m.text.as_deref().unwrap_or(&m.kind);
-                                println!("[{}] {prefix}{text}", m.id);
-                            }
+                            println!("{}", message_line(m));
                         }
                     });
                 }
@@ -886,49 +780,7 @@ fn execute_command(
                 if let DaemonResponse::Messages { messages, .. } = resp {
                     print_result(output_mode, &messages, |items| {
                         for m in items {
-                            let prefix = if m.from_me { "You: " } else { "" };
-                            if !m.contacts.is_empty() {
-                                let names: Vec<String> = m
-                                    .contacts
-                                    .iter()
-                                    .map(|c| {
-                                        if c.phones.is_empty() {
-                                            c.display_name.clone()
-                                        } else {
-                                            format!("{} ({})", c.display_name, c.phones.join(", "))
-                                        }
-                                    })
-                                    .collect();
-                                println!("[{}] {prefix}[contact] {}", m.id, names.join("; "));
-                            } else if let Some(ev) = &m.event {
-                                let canceled = if ev.is_canceled { " [canceled]" } else { "" };
-                                println!("[{}] {prefix}[event{canceled}] {}", m.id, ev.name);
-                            } else if let Some(sched) = &m.scheduled {
-                                let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
-                                println!("[{}] {prefix}[scheduled key={key}]", m.id);
-                            } else if let Some(album) = &m.album {
-                                if let Some(parent) = &album.parent_album_id {
-                                    println!(
-                                        "[{}] {prefix}[album item parent={parent}] {}",
-                                        m.id, m.kind
-                                    );
-                                } else {
-                                    println!(
-                                        "[{}] {prefix}[album {} img / {} vid]",
-                                        m.id,
-                                        album.expected_image_count,
-                                        album.expected_video_count
-                                    );
-                                }
-                            } else if let Some(pack) = &m.sticker_pack {
-                                println!(
-                                    "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
-                                    m.id, pack.name, pack.publisher, pack.sticker_count
-                                );
-                            } else {
-                                let text = m.text.as_deref().unwrap_or(&m.kind);
-                                println!("[{}] {prefix}{text}", m.id);
-                            }
+                            println!("{}", message_line(m));
                         }
                     });
                 }
@@ -987,14 +839,7 @@ fn execute_command(
                 Ok(())
             }
             Some(args::MessagesSubcommand::Pin(p)) => {
-                let duration_seconds = match p.duration.as_deref() {
-                    Some("24h") | Some("86400") => Some(86_400),
-                    Some("7d") | Some("604800") => Some(604_800),
-                    Some("30d") | Some("2592000") => Some(2_592_000),
-                    Some("always") | Some("0") => Some(0),
-                    Some(raw) => raw.parse::<u32>().ok(),
-                    None => Some(604_800),
-                };
+                let duration_seconds = pin_duration(p.duration.as_deref())?;
                 client.request(ClientRequest::PinMessage {
                     chat_jid: p.chat,
                     message_id: p.id,
@@ -1074,7 +919,7 @@ fn execute_command(
                 let resp = client.request(ClientRequest::ForwardMessage {
                     source_chat_jid: f.from,
                     message_id: f.id,
-                    target_chat_jid: f.to,
+                    target_chat_jid: recipient_jid(f.to),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -1169,10 +1014,10 @@ fn execute_command(
         Commands::Send(send) => match send.command {
             Some(args::SendSubcommand::Text(t)) => {
                 let resp = client.request(ClientRequest::SendText {
-                    to: t.to,
+                    to: recipient_jid(t.to),
                     message: t.message,
                     reply_to: t.reply_to,
-                    mentions: t.mentions,
+                    mentions: t.mentions.into_iter().map(recipient_jid).collect(),
                     enqueue_only: t.enqueue,
                 })?;
                 if let DaemonResponse::MessageSent { id, enqueued, .. } = resp {
@@ -1192,8 +1037,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::File(f)) => {
                 let resp = client.request(ClientRequest::SendMedia {
-                    to: f.to,
-                    file_path: f.file,
+                    to: recipient_jid(f.to),
+                    file_path: absolutize_path(f.file),
                     caption: f.caption,
                     mime_type: None,
                     as_document: f.as_document,
@@ -1207,8 +1052,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Voice(v)) => {
                 let resp = client.request(ClientRequest::SendAudio {
-                    to: v.to,
-                    file_path: v.file,
+                    to: recipient_jid(v.to),
+                    file_path: absolutize_path(v.file),
                     ptt: true,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
@@ -1233,7 +1078,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Poll(p)) => {
                 let resp = client.request(ClientRequest::SendPoll {
-                    to: p.to,
+                    to: recipient_jid(p.to),
                     question: p.question,
                     options: p.options,
                     selectable_count: p.selectable,
@@ -1250,7 +1095,7 @@ fn execute_command(
                 let resp = client.request(ClientRequest::SendStickerReaction {
                     chat_jid: sr.chat,
                     message_id: sr.id,
-                    file_path: sr.file,
+                    file_path: absolutize_path(sr.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -1261,7 +1106,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Location(loc)) => {
                 let resp = client.request(ClientRequest::SendLocation {
-                    to: loc.to,
+                    to: recipient_jid(loc.to),
                     latitude: loc.lat,
                     longitude: loc.lng,
                     name: loc.name,
@@ -1275,7 +1120,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Contact(c)) => {
                 let resp = client.request(ClientRequest::SendContact {
-                    to: c.to,
+                    to: recipient_jid(c.to),
                     name: c.name,
                     phone: c.phone,
                     org: c.org,
@@ -1289,7 +1134,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Event(e)) => {
                 let resp = client.request(ClientRequest::SendEvent {
-                    to: e.to,
+                    to: recipient_jid(e.to),
                     name: e.name,
                     description: e.description,
                     start_time: e.start_time,
@@ -1306,7 +1151,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Scheduled(s)) => {
                 let resp = client.request(ClientRequest::ScheduleMessage {
-                    to: s.to,
+                    to: recipient_jid(s.to),
                     text: s.text,
                     send_at: s.at,
                 })?;
@@ -1341,8 +1186,8 @@ fn execute_command(
                 let resp = client.request(ClientRequest::SendStatus {
                     text: st.text,
                     group_jid: st.channel.or(st.group),
-                    media_path: st.media,
-                    mentions: st.mention,
+                    media_path: st.media.map(absolutize_path),
+                    mentions: st.mention.into_iter().map(recipient_jid).collect(),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -1353,8 +1198,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Sticker(s)) => {
                 let resp = client.request(ClientRequest::SendSticker {
-                    to: s.to,
-                    file_path: s.file,
+                    to: recipient_jid(s.to),
+                    file_path: absolutize_path(s.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -1365,8 +1210,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Album(a)) => {
                 let resp = client.request(ClientRequest::SendAlbum {
-                    to: a.to,
-                    file_paths: a.files,
+                    to: recipient_jid(a.to),
+                    file_paths: a.files.into_iter().map(absolutize_path).collect(),
                     caption: a.caption,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
@@ -1378,10 +1223,10 @@ fn execute_command(
             }
             Some(args::SendSubcommand::StickerPack(p)) => {
                 let resp = client.request(ClientRequest::SendStickerPack {
-                    to: p.to,
+                    to: recipient_jid(p.to),
                     name: p.name,
                     publisher: p.publisher,
-                    files: p.files,
+                    files: p.files.into_iter().map(absolutize_path).collect(),
                     description: p.description,
                     caption: p.caption,
                 })?;
@@ -1394,7 +1239,7 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Select(s)) => {
                 let resp = client.request(ClientRequest::SendListResponse {
-                    to: s.to,
+                    to: recipient_jid(s.to),
                     title: s.title,
                     row_id: s.row_id,
                     reply_to: s.reply_to,
@@ -1685,7 +1530,7 @@ fn execute_command(
             Some(args::GroupsSubcommand::SetPicture(p)) => {
                 client.request(ClientRequest::SetGroupPicture {
                     group_jid: p.jid,
-                    file_path: p.file,
+                    file_path: absolutize_path(p.file),
                 })?;
                 print_action(output_mode, "group_picture_set", || {
                     println!("Group picture updated.");
@@ -2229,7 +2074,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::ProfileSubcommand::SetPicture(p)) => {
-                client.request(ClientRequest::SetProfilePicture { file_path: p.file })?;
+                client.request(ClientRequest::SetProfilePicture {
+                    file_path: absolutize_path(p.file),
+                })?;
                 print_action(output_mode, "profile_picture_updated", || {
                     println!("Profile picture updated.");
                 });
@@ -2750,7 +2597,7 @@ fn execute_command(
                 let resp = client.request(ClientRequest::DownloadMedia {
                     chat_jid: d.chat,
                     message_id: d.id,
-                    destination: d.output,
+                    destination: d.output.map(absolutize_path),
                 })?;
                 if let DaemonResponse::MediaDownloaded {
                     local_path,
@@ -2902,6 +2749,210 @@ fn execute_command(
     }
 }
 
+/// A recipient as the daemon's protocol spells it. The send commands
+/// promise a phone number or a JID; a bare number (with the punctuation
+/// people type) becomes the user JID here, and anything already carrying
+/// a domain — or not phone-shaped at all — crosses unchanged for the
+/// daemon to judge.
+fn recipient_jid(raw: String) -> String {
+    if raw.contains('@') {
+        return raw;
+    }
+    let phone_shaped = raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if phone_shaped && digits.len() >= 8 {
+        format!("{digits}@s.whatsapp.net")
+    } else {
+        raw
+    }
+}
+
+/// A path as the daemon must receive it: absolute, resolved against this
+/// process's working directory. The daemon opens what it is sent from its
+/// own directory, so a relative path crossing IPC names a different file
+/// — or none — whenever the two were started apart. Lexical only: the
+/// file need not exist yet (a download destination), and a missing input
+/// stays the daemon's error to report.
+fn absolutize_path(path: String) -> String {
+    absolutize_in(&std::env::current_dir().unwrap_or_default(), &path)
+}
+
+fn absolutize_in(base: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    base.join(path).to_string_lossy().into_owned()
+}
+
+/// The pin durations WhatsApp offers, by the spellings the CLI accepts.
+/// Anything else is refused here: an unrecognised duration used to cross
+/// as `None` (or an unsupported number) and land as seven days.
+fn pin_duration(raw: Option<&str>) -> Result<Option<u32>, oxidezap_wire::ApiError> {
+    match raw {
+        None | Some("7d" | "604800") => Ok(Some(604_800)),
+        Some("24h" | "86400") => Ok(Some(86_400)),
+        Some("30d" | "2592000") => Ok(Some(2_592_000)),
+        Some("always" | "0") => Ok(Some(0)),
+        Some(other) => Err(oxidezap_wire::ApiError::invalid_argument(format!(
+            "unsupported pin duration {other:?}; use 24h, 7d, 30d or always"
+        ))),
+    }
+}
+
+/// One table cell: a single line, no wider than its column. Whitespace
+/// runs (newlines included) collapse to one space, and an overlong cell
+/// ends in an ellipsis instead of pushing every later column off screen.
+fn table_cell(text: &str, width: usize) -> String {
+    let mut cell = String::new();
+    for word in text.split_whitespace() {
+        if !cell.is_empty() {
+            cell.push(' ');
+        }
+        cell.push_str(word);
+    }
+    if cell.chars().count() > width {
+        cell = cell.chars().take(width.saturating_sub(1)).collect();
+        cell.push('…');
+    }
+    cell
+}
+
+/// The chat table. The preview is the daemon's text as it stands: the
+/// wire carries no preview kind, so guessing "[call]" from the opening
+/// words tagged ordinary messages and missed real ones.
+fn print_chats(items: &[oxidezap_wire::dto::ChatDto]) {
+    println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
+    println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
+    for c in items {
+        println!(
+            "{:<32} {:<6} {:<24} {}",
+            table_cell(&c.jid, 32),
+            c.unread_count,
+            table_cell(&c.name, 24),
+            table_cell(c.last_message_preview.as_deref().unwrap_or(""), 60)
+        );
+    }
+}
+
+/// Merge one daemon page into the chats collected so far: duplicates by
+/// JID dropped (alias rows can repeat a chat across pages), never past
+/// the limit the user asked for.
+fn merge_chat_page(
+    collected: &mut Vec<oxidezap_wire::dto::ChatDto>,
+    page: Vec<oxidezap_wire::dto::ChatDto>,
+    limit: usize,
+) {
+    for chat in page {
+        if collected.len() >= limit {
+            break;
+        }
+        if !collected.iter().any(|held| held.jid == chat.jid) {
+            collected.push(chat);
+        }
+    }
+}
+
+/// Chats up to `limit`, following the daemon's cursor. A page is read
+/// before channels and the status broadcast are filtered out of it, so
+/// one page can come back short — or empty — while regular chats sit
+/// behind it; the cursor is the only honest end of the list. A cursor
+/// that repeats ends the walk rather than looping on it.
+fn fetch_chats(
+    client: &mut IpcClient,
+    limit: usize,
+    query: Option<String>,
+    archived: bool,
+) -> Result<Vec<oxidezap_wire::dto::ChatDto>, oxidezap_wire::ApiError> {
+    let mut collected = Vec::new();
+    let mut offset: Option<String> = None;
+    let mut seen_cursors: Vec<String> = Vec::new();
+    while collected.len() < limit {
+        let page_limit = (limit - collected.len()).clamp(50, 100);
+        let resp = client.request(ClientRequest::ListChats {
+            limit: page_limit,
+            offset: offset.take(),
+            query: query.clone(),
+            archived,
+        })?;
+        let DaemonResponse::Chats { chats, next_cursor } = resp else {
+            break;
+        };
+        merge_chat_page(&mut collected, chats, limit);
+        match next_cursor {
+            Some(cursor) if !seen_cursors.contains(&cursor.0) => {
+                seen_cursors.push(cursor.0.clone());
+                offset = Some(cursor.0);
+            }
+            _ => break,
+        }
+    }
+    Ok(collected)
+}
+
+/// One message as a human line, captions included: an album item's text
+/// is its caption, and a sticker pack's caption and description ride its
+/// structured metadata — printing only the kind dropped all three.
+fn message_line(m: &oxidezap_wire::dto::MessageDto) -> String {
+    let prefix = if m.from_me { "You: " } else { "" };
+    let caption = m
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| format!(" {text}"))
+        .unwrap_or_default();
+    if !m.contacts.is_empty() {
+        let names: Vec<String> = m
+            .contacts
+            .iter()
+            .map(|c| {
+                if c.phones.is_empty() {
+                    c.display_name.clone()
+                } else {
+                    format!("{} ({})", c.display_name, c.phones.join(", "))
+                }
+            })
+            .collect();
+        format!("[{}] {prefix}[contact] {}", m.id, names.join("; "))
+    } else if let Some(ev) = &m.event {
+        let canceled = if ev.is_canceled { " [canceled]" } else { "" };
+        format!("[{}] {prefix}[event{canceled}] {}", m.id, ev.name)
+    } else if let Some(sched) = &m.scheduled {
+        let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
+        format!("[{}] {prefix}[scheduled key={key}]", m.id)
+    } else if let Some(album) = &m.album {
+        if let Some(parent) = &album.parent_album_id {
+            format!(
+                "[{}] {prefix}[album item parent={parent}] {}{caption}",
+                m.id, m.kind
+            )
+        } else {
+            format!(
+                "[{}] {prefix}[album {} img / {} vid]{caption}",
+                m.id, album.expected_image_count, album.expected_video_count
+            )
+        }
+    } else if let Some(pack) = &m.sticker_pack {
+        let mut line = format!(
+            "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
+            m.id, pack.name, pack.publisher, pack.sticker_count
+        );
+        if let Some(description) = pack.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            line.push_str(&format!(" — {description}"));
+        }
+        if let Some(pack_caption) = pack.caption.as_deref().filter(|c| !c.trim().is_empty()) {
+            line.push_str(&format!(": {pack_caption}"));
+        }
+        line
+    } else {
+        let text = m.text.as_deref().unwrap_or(&m.kind);
+        format!("[{}] {prefix}{text}", m.id)
+    }
+}
+
 /// One contact as a human line: name, address, and local labels.
 fn print_contact(contact: &oxidezap_wire::dto::ContactDto) {
     let name = contact
@@ -2916,4 +2967,125 @@ fn print_contact(contact: &oxidezap_wire::dto::ContactDto) {
         format!(" [{}]", contact.tags.join(", "))
     };
     println!("{:<32} {name}{tags}", contact.jid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_phone_numbers_become_user_jids() {
+        assert_eq!(
+            recipient_jid("559900000001".into()),
+            "559900000001@s.whatsapp.net"
+        );
+        assert_eq!(
+            recipient_jid("+55 (99) 90000-0001".into()),
+            "5599900000001@s.whatsapp.net"
+        );
+        // Already a JID, or not phone-shaped: unchanged for the daemon.
+        assert_eq!(
+            recipient_jid("120363000000000099@g.us".into()),
+            "120363000000000099@g.us"
+        );
+        assert_eq!(recipient_jid("not-a-chat".into()), "not-a-chat");
+        assert_eq!(recipient_jid("123".into()), "123");
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_cli_directory() {
+        let base = Path::new("/home/someone/pictures");
+        assert_eq!(
+            absolutize_in(base, "cat.jpg"),
+            "/home/someone/pictures/cat.jpg"
+        );
+        assert_eq!(
+            absolutize_in(base, "../cat.jpg"),
+            "/home/someone/pictures/../cat.jpg"
+        );
+        assert_eq!(
+            absolutize_in(base, "/elsewhere/cat.jpg"),
+            "/elsewhere/cat.jpg"
+        );
+    }
+
+    #[test]
+    fn invalid_pin_durations_are_refused() {
+        assert_eq!(pin_duration(None).unwrap(), Some(604_800));
+        assert_eq!(pin_duration(Some("24h")).unwrap(), Some(86_400));
+        assert_eq!(pin_duration(Some("always")).unwrap(), Some(0));
+        for bad in ["1d", "3600", "7", "forever", ""] {
+            assert!(pin_duration(Some(bad)).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn table_cells_stay_on_one_line_within_their_column() {
+        assert_eq!(table_cell("Voice call\nme back", 60), "Voice call me back");
+        assert_eq!(table_cell("a  b\t c", 60), "a b c");
+        let long = table_cell(&"word ".repeat(30), 60);
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
+        assert!(!long.contains('\n'));
+    }
+
+    #[test]
+    fn chat_pages_merge_past_a_page_of_filtered_rows() {
+        let chat = |jid: &str| oxidezap_wire::dto::ChatDto {
+            jid: jid.into(),
+            ..Default::default()
+        };
+        let mut collected = Vec::new();
+        // A page the daemon filtered down to nothing, then the real rows,
+        // one of them repeated by an alias row.
+        merge_chat_page(&mut collected, Vec::new(), 2);
+        merge_chat_page(
+            &mut collected,
+            vec![
+                chat("1@s.whatsapp.net"),
+                chat("1@s.whatsapp.net"),
+                chat("2@s.whatsapp.net"),
+                chat("3@s.whatsapp.net"),
+            ],
+            2,
+        );
+        let jids: Vec<&str> = collected.iter().map(|c| c.jid.as_str()).collect();
+        assert_eq!(jids, ["1@s.whatsapp.net", "2@s.whatsapp.net"]);
+    }
+
+    #[test]
+    fn album_and_sticker_pack_lines_keep_their_captions() {
+        let mut item = oxidezap_wire::dto::MessageDto {
+            id: "m1".into(),
+            kind: "image".into(),
+            text: Some("beach day".into()),
+            ..Default::default()
+        };
+        item.album = Some(Box::new(oxidezap_wire::dto::MessageAlbumDto {
+            parent_album_id: Some("album1".into()),
+            ..Default::default()
+        }));
+        assert!(
+            message_line(&item).contains("beach day"),
+            "{}",
+            message_line(&item)
+        );
+
+        let mut pack_msg = oxidezap_wire::dto::MessageDto {
+            id: "m2".into(),
+            kind: "sticker_pack".into(),
+            ..Default::default()
+        };
+        pack_msg.sticker_pack = Some(Box::new(oxidezap_wire::dto::MessageStickerPackDto {
+            name: "Cats".into(),
+            publisher: "Ana".into(),
+            description: Some("every cat".into()),
+            caption: Some("new pack".into()),
+            sticker_count: 3,
+            ..Default::default()
+        }));
+        let line = message_line(&pack_msg);
+        assert!(line.contains("every cat"), "{line}");
+        assert!(line.contains("new pack"), "{line}");
+    }
 }

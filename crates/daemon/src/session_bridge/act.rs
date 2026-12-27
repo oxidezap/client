@@ -1682,17 +1682,22 @@ impl Bridge {
                         "active".to_string(),
                         Some(c.call_id.clone()),
                         Some(c.peer_jid.clone()),
-                        c.is_video,
+                        // Live, not the offer: a camera turned on after an
+                        // audio offer is video now.
+                        c.shows_video(),
                         c.muted,
                     ),
                     None => ("idle".to_string(), None, None, false, false),
                 };
+                let is_group = peer_jid
+                    .as_deref()
+                    .is_some_and(|jid| jid.ends_with("@g.us"));
                 let dto = oxidezap_wire::dto::ActiveCallDto {
                     stage,
                     call_id,
                     peer_jid,
                     is_video,
-                    is_group: false,
+                    is_group,
                     muted,
                     on_hold: false,
                     waiting_call_id: call_state.waiting().map(|w| w.call_id().to_string()),
@@ -1925,20 +1930,30 @@ impl Bridge {
             WireRequest::ScheduleMessage { to, text, send_at } => {
                 let chat_jid = to.clone();
                 let task = client.schedule_message(to, text, send_at);
-                run_wire(
+                run_wire_checked(
                     answer_to.clone(),
                     id,
                     reply,
                     permit,
                     task,
                     move |(msg_id, reveal_key_id, scheduled_at, acknowledgement)| {
-                        DaemonResponse::ScheduledMessage {
+                        // Only an accepted schedule is a success. The ids
+                        // ride in the refusal: an indeterminate publish may
+                        // still deliver, and its reveal key is the only
+                        // handle a caller has to cancel it.
+                        if let Some(error) = scheduled_ack_error(
+                            &acknowledgement,
+                            &format!("scheduled message {msg_id} (reveal key {reveal_key_id})"),
+                        ) {
+                            return Err(error);
+                        }
+                        Ok(DaemonResponse::ScheduledMessage {
                             id: msg_id,
                             chat_jid,
                             scheduled_at,
                             reveal_key_id,
                             acknowledgement,
-                        }
+                        })
                     },
                 );
             }
@@ -1948,16 +1963,23 @@ impl Bridge {
                 reveal_key_id,
             } => {
                 let task = client.unschedule_message(chat_jid, message_id, reveal_key_id);
-                run_wire(
+                run_wire_checked(
                     answer_to.clone(),
                     id,
                     reply,
                     permit,
                     task,
-                    |(sent_id, _ack)| DaemonResponse::MessageSent {
-                        id: sent_id,
-                        timestamp_ms: wacore::time::now_millis(),
-                        enqueued: false,
+                    |(sent_id, acknowledgement)| {
+                        if let Some(error) =
+                            scheduled_ack_error(&acknowledgement, &format!("unschedule {sent_id}"))
+                        {
+                            return Err(error);
+                        }
+                        Ok(DaemonResponse::MessageSent {
+                            id: sent_id,
+                            timestamp_ms: wacore::time::now_millis(),
+                            enqueued: false,
+                        })
                     },
                 );
             }
@@ -1967,6 +1989,15 @@ impl Bridge {
                 media_path,
                 mentions,
             } => {
+                if let Some(error) = status_request_error(
+                    &text,
+                    group_jid.as_deref(),
+                    media_path.as_deref(),
+                    &mentions,
+                ) {
+                    refuse_wire(&answer_to, id, reply, permit, error);
+                    return;
+                }
                 let task = if let Some(path) = media_path {
                     let caption = (!text.trim().is_empty()).then_some(text);
                     client.send_media_status_from_path(path, caption, group_jid)
@@ -2211,6 +2242,10 @@ impl Bridge {
                 pin,
                 duration_seconds,
             } => {
+                if let Some(error) = pin_duration_error(pin, duration_seconds) {
+                    refuse_wire(&answer_to, id, reply, permit, error);
+                    return;
+                }
                 let task = client.set_message_pinned(chat_jid, message_id, pin, duration_seconds);
                 run_wire(answer_to.clone(), id, reply, permit, task, |()| {
                     DaemonResponse::Ack
@@ -3848,6 +3883,129 @@ fn run_wire<T>(
     });
 }
 
+/// [`run_wire`], for answers the value itself can refuse: a session call
+/// that returns `Ok` carrying a rejection is not a success to report.
+fn run_wire_checked<T>(
+    answer_to: Outbox,
+    id: u64,
+    reply: tokio::sync::oneshot::Sender<CommandOutcome>,
+    permit: OwnedSemaphorePermit,
+    task: impl std::future::Future<Output = Result<Result<T, String>, impl std::fmt::Display>>
+    + Send
+    + 'static,
+    ok: impl FnOnce(T) -> Result<DaemonResponse, ApiError> + Send + 'static,
+) {
+    oxidezap_session::spawn(async move {
+        let result = match task.await {
+            Ok(Ok(value)) => ok(value),
+            Ok(Err(e)) => Err(ApiError::internal(e)),
+            Err(e) => Err(ApiError::not_connected(e.to_string())),
+        };
+        send_wire_result(&answer_to, id, result);
+        let _ = reply.send(CommandOutcome::Accepted);
+        drop(permit);
+    });
+}
+
+/// Answer a wire request with a refusal decided here, before any session
+/// work starts.
+fn refuse_wire(
+    answer_to: &Outbox,
+    id: u64,
+    reply: tokio::sync::oneshot::Sender<CommandOutcome>,
+    permit: OwnedSemaphorePermit,
+    error: ApiError,
+) {
+    send_wire_result(answer_to, id, Err(error));
+    let _ = reply.send(CommandOutcome::Accepted);
+    drop(permit);
+}
+
+/// A scheduled publish/cancel acknowledgement as a refusal, or `None` when
+/// WhatsApp accepted it. The session hands the SDK enum over as its `Debug`
+/// spelling; anything that is not plainly `Accepted` — a rejection, an
+/// indeterminate publish, or a spelling this side does not know — must not
+/// be reported as success.
+fn scheduled_ack_error(acknowledgement: &str, what: &str) -> Option<ApiError> {
+    match acknowledgement {
+        "Accepted" => None,
+        "Indeterminate" => Some(ApiError::timeout(format!(
+            "{what}: WhatsApp gave no conclusive acknowledgement; it may still take effect"
+        ))),
+        rejected if rejected.starts_with("Rejected") => Some(ApiError::invalid_argument(format!(
+            "{what}: WhatsApp rejected it ({rejected})"
+        ))),
+        other => Some(ApiError::internal(format!(
+            "{what}: unrecognised acknowledgement {other:?}"
+        ))),
+    }
+}
+
+/// Combinations of a status request the session has no way to honour.
+/// Refused here rather than silently rerouted: mentions only exist on the
+/// personal feed, a media post carries no mentions, an audio post ignores
+/// both its destination and its caption in the session, and a destination
+/// that is neither a group nor a channel would fall through to the
+/// personal feed.
+fn status_request_error(
+    text: &str,
+    group_jid: Option<&str>,
+    media_path: Option<&str>,
+    mentions: &[String],
+) -> Option<ApiError> {
+    if let Some(target) = group_jid
+        && !target.ends_with("@g.us")
+        && !target.ends_with("@newsletter")
+    {
+        return Some(ApiError::invalid_argument(format!(
+            "status destination {target} is neither a group (@g.us) nor a channel (@newsletter)"
+        )));
+    }
+    if !mentions.is_empty() && group_jid.is_some() {
+        return Some(ApiError::unsupported(
+            "status mentions cannot be combined with a group or channel destination",
+        ));
+    }
+    if !mentions.is_empty() && media_path.is_some() {
+        return Some(ApiError::unsupported(
+            "status mentions cannot be combined with a media post",
+        ));
+    }
+    if let Some(path) = media_path {
+        let extension = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(extension.as_str(), "ogg" | "opus" | "m4a" | "mp3") {
+            if group_jid.is_some() {
+                return Some(ApiError::unsupported(
+                    "an audio status cannot be posted to a group or channel",
+                ));
+            }
+            if !text.trim().is_empty() {
+                return Some(ApiError::unsupported(
+                    "an audio status cannot carry a caption",
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// A pin duration WhatsApp does not offer, as a refusal. The session maps
+/// anything unrecognised to seven days, so the check belongs before it:
+/// `None` keeps that documented default, a named duration must be one of
+/// the offered ones.
+fn pin_duration_error(pin: bool, duration_seconds: Option<u32>) -> Option<ApiError> {
+    match (pin, duration_seconds) {
+        (true, Some(0 | 86_400 | 604_800 | 2_592_000)) | (true, None) | (false, _) => None,
+        (true, Some(other)) => Some(ApiError::invalid_argument(format!(
+            "unsupported pin duration {other}s; use 86400 (24h), 604800 (7d), 2592000 (30d) or 0 (always)"
+        ))),
+    }
+}
+
 /// [`run_wire`], for lookups that can miss: `None` is a not-found error,
 // not an empty answer.
 #[allow(clippy::too_many_arguments)]
@@ -4108,6 +4266,61 @@ mod tests {
                 detail: "network error".into(),
             })
         );
+    }
+
+    #[test]
+    fn only_an_accepted_schedule_acknowledgement_is_a_success() {
+        assert!(scheduled_ack_error("Accepted", "scheduled message m1").is_none());
+        for ack in [
+            "Rejected { code: \"479\" }",
+            "Indeterminate",
+            "SomethingNew",
+        ] {
+            let error = scheduled_ack_error(ack, "scheduled message m1 (reveal key k1)")
+                .unwrap_or_else(|| panic!("{ack} reported as success"));
+            assert!(
+                error.message.contains("m1") && error.message.contains("k1"),
+                "{ack}: ids lost in {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_combinations_the_session_cannot_honour_are_refused() {
+        let group = Some("120363000000000099@g.us");
+        let channel = Some("120363000000000099@newsletter");
+        let mention = vec!["559900000001@s.whatsapp.net".to_string()];
+        // Honoured combinations stay allowed.
+        assert!(status_request_error("oi", None, None, &mention).is_none());
+        assert!(status_request_error("oi", group, None, &[]).is_none());
+        assert!(status_request_error("oi", channel, Some("a.jpg"), &[]).is_none());
+        assert!(status_request_error("", None, Some("a.ogg"), &[]).is_none());
+        // Each silent reroute/drop is refused instead.
+        assert!(status_request_error("oi", group, None, &mention).is_some());
+        assert!(status_request_error("oi", channel, None, &mention).is_some());
+        assert!(status_request_error("oi", None, Some("a.jpg"), &mention).is_some());
+        assert!(status_request_error("", group, Some("a.MP3"), &[]).is_some());
+        assert!(status_request_error("caption", None, Some("a.ogg"), &[]).is_some());
+        assert!(
+            status_request_error(
+                "oi",
+                Some("559900000001@s.whatsapp.net"),
+                Some("a.jpg"),
+                &[]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn unsupported_pin_durations_are_refused_not_rounded_to_seven_days() {
+        for ok in [None, Some(0), Some(86_400), Some(604_800), Some(2_592_000)] {
+            assert!(pin_duration_error(true, ok).is_none(), "{ok:?}");
+        }
+        for bad in [Some(1), Some(86_401), Some(1_209_600)] {
+            assert!(pin_duration_error(true, bad).is_some(), "{bad:?}");
+        }
+        assert!(pin_duration_error(false, Some(1)).is_none());
     }
 
     #[test]

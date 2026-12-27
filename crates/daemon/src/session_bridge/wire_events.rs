@@ -88,7 +88,7 @@ pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
         is_archived: summary.archived,
         last_message_ts: summary.last_message.as_ref().map(|p| p.timestamp_ms),
         last_message_preview: summary.last_message.map(|p| p.text),
-        ephemeral_expiration: None,
+        ephemeral_expiration: summary.ephemeral_expiration,
         status_count: 0,
     }
 }
@@ -422,7 +422,7 @@ mod tests {
                 is_saved_contact: false,
                 is_favorite: false,
                 label_ids: Vec::new(),
-                ephemeral_expiration: None,
+                ephemeral_expiration: Some(604_800),
                 channel_info: None,
             })),
         })
@@ -433,6 +433,9 @@ mod tests {
             DaemonEvent::ChatUpdated(chat) => {
                 assert_eq!(chat.name, "Maria");
                 assert_eq!(chat.unread_count, 2);
+                // An unrelated update must not read as disappearing
+                // messages having been turned off.
+                assert_eq!(chat.ephemeral_expiration, Some(604_800));
             }
             other => panic!("expected a chat update, got {other:?}"),
         }
