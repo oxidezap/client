@@ -342,11 +342,14 @@ impl Language {
     }
 }
 
-/// "y" becomes "e" before an /i/ sound, but not before "hia", "hie" or "hio".
+/// "y" becomes "e" before an /i/ sound. "ia", "ie" and "io" (with or without
+/// "h") start with a /y/ sound instead, as in "y Iago" or "y hielo".
 fn spanish_and(next: &str) -> &'static str {
     let next = next.to_lowercase();
     let rest = next.strip_prefix('h').unwrap_or(&next);
-    let diphthong = next.starts_with("hia") || next.starts_with("hie") || next.starts_with("hio");
+    let diphthong = ["ia", "ie", "io"]
+        .iter()
+        .any(|start| rest.starts_with(start));
     if rest.starts_with(['i', 'í']) && !diphthong {
         "e"
     } else {
@@ -478,7 +481,12 @@ mod tests {
             line(Add, ana.clone(), vec![unknown]),
             "Ana añadió a Contacto desconocido"
         );
-        for (name, joiner) in [("Isabel", "e"), ("Hilda", "e"), ("Hielo", "y")] {
+        for (name, joiner) in [
+            ("Isabel", "e"),
+            ("Hilda", "e"),
+            ("Hielo", "y"),
+            ("Iago", "y"),
+        ] {
             let other = person(name, 5, false);
             assert_eq!(
                 line(Add, ana.clone(), vec![person("Beto", 3, false), other]),
