@@ -1217,10 +1217,10 @@ mod tests {
                 complete: true,
                 next: None,
             };
-            assert!(
-                estimated_bytes(&event) < 2048,
-                "small body fits before adding {field}"
-            );
+            // The limit derives from the small event's own estimate:
+            // struct growth must not silently turn this into a test of
+            // a magic threshold instead of the field accounting.
+            let limit = estimated_bytes(&event) + 2048;
             let mut business = BusinessContent {
                 kind: BusinessKind::Template,
                 header: String::new(),
@@ -1251,7 +1251,7 @@ mod tests {
             let recovery = Arc::new(Notify::new());
             let budget = Arc::new(HistoryBudget::new());
             let (sender, mut receiver) =
-                channel_with_limits(recovery, budget.clone(), 4, 4, 2048, MAX_DATA_AGE);
+                channel_with_limits(recovery, budget.clone(), 4, 4, limit, MAX_DATA_AGE);
             assert!(
                 sender.send(event).is_err(),
                 "{field} must count towards the queue budget"
