@@ -1143,7 +1143,7 @@ pub fn render_message_bubble(
                             .hover(move |s| s.bg(hover))
                             .child(crate::emoji::render_inline_text(
                                 emoji.to_string(),
-                                gpui::px(20.0),
+                                cx.product().metrics.text_title(),
                             ))
                             .on_click(move |_, window, cx| {
                                 cx.stop_propagation();
