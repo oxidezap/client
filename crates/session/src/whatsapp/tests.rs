@@ -3765,6 +3765,16 @@ async fn starred_pages_reach_past_the_first_page() {
     );
     assert_eq!(rest.next, None, "the end of the list hands back no cursor");
 
+    // A zero maximum is honoured on a nonempty account, globally and
+    // per chat: the empty page, not one row and not a cursor.
+    for chat_jid in [None, Some(TEST_PEER.into())] {
+        let empty = WhatsAppClient::starred_page(&chat_store, &client, &names, chat_jid, None, 0)
+            .await
+            .expect("zero-limit starred page");
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.next, None);
+    }
+
     // A cursor this side did not write is refused, not read as the top.
     let refused = WhatsAppClient::starred_page(
         &chat_store,

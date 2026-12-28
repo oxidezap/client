@@ -4834,7 +4834,16 @@ impl WhatsAppClient {
                     .ok_or_else(|| "unreadable cursor".to_string())
             })
             .transpose()?;
-        let limit = limit.clamp(1, 200);
+        // Zero is a maximum like any other, not a request for one:
+        // `--limit 0` answers the empty page it asked for, with no
+        // cursor, instead of the single row a lower clamp invented.
+        if limit <= 0 {
+            return Ok(super::paging::Page {
+                items: Vec::new(),
+                next: None,
+            });
+        }
+        let limit = limit.min(200);
         let mut rows = match chat_jid {
             Some(jid_str) => {
                 let chat: Jid = jid_str
