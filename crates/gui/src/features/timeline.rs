@@ -584,7 +584,7 @@ fn render_row(
                     .then(|| app.get_decoded_image(message_id, m, cx))
                     .flatten()
             });
-            let video_frame = app.video_current_frame(message_id);
+            let video_frame = app.video_current_frame(chat_jid, message_id);
             let media_settled = if decoded_image.is_some() || video_frame.is_some() {
                 let key = format!(
                     "msg-media-{message_id}-{}",
@@ -632,7 +632,7 @@ fn render_row(
                 quoted_media,
                 sender_avatar_key,
                 starts_run: *starts_run,
-                video_player_state: app.video_player_state(message_id),
+                video_player_state: app.video_player_state(chat_jid, message_id),
                 video_frame,
                 decoded_image,
                 media_settled,

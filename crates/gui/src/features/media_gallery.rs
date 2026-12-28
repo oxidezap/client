@@ -764,7 +764,7 @@ fn render_media_tab(
                 .then(|| app.get_decoded_image(&msg.id, media, cx))
                 .flatten();
             let frame = if is_video && image.is_none() {
-                app.video_current_frame(&msg.id)
+                app.video_current_frame(&chat.jid, &msg.id)
             } else {
                 None
             };
@@ -814,7 +814,7 @@ fn render_media_tab(
                 .then(|| app.get_decoded_image(&item.message_id, media, cx))
                 .flatten(),
             frame: if is_video {
-                app.video_current_frame(&item.message_id)
+                app.video_current_frame(scoped_jid, &item.message_id)
             } else {
                 None
             },

@@ -146,7 +146,9 @@ impl WhatsAppApp {
         let retained = self.retained_chat.clone();
         let open: Vec<String> = [
             self.active_media.message_id().map(str::to_string),
-            self.pending_media_request.clone(),
+            self.pending_media_request
+                .as_ref()
+                .map(|pending| pending.message_id().to_string()),
             self.status_pane.shown().map(str::to_string),
             also.map(str::to_string),
         ]
@@ -286,23 +288,23 @@ impl WhatsAppApp {
             }
             drop(validation);
             let blurred_cleared = crate::retained_image::clear_blurred_preview_cache();
-            let playing = self.active_media.message_id().map(str::to_string);
-            let stale_videos: Vec<String> = self
+            let playing = self.active_media.video_key().cloned();
+            let stale_videos: Vec<MediaKey> = self
                 .video_players
                 .iter()
-                .filter(|(id, player)| {
-                    Some(id.as_str()) != playing.as_deref()
-                        && !open.contains(*id)
+                .filter(|(key, player)| {
+                    Some(*key) != playing.as_ref()
+                        && !open.contains(&key.message_id)
                         && !matches!(
                             player.state(),
                             VideoPlayerState::Downloading | VideoPlayerState::Decoding
                         )
                 })
-                .map(|(id, _)| id.clone())
+                .map(|(key, _)| key.clone())
                 .collect();
             let videos_evicted = stale_videos.len();
-            for id in stale_videos {
-                self.video_players.remove(&id);
+            for key in stale_videos {
+                self.video_players.remove(&key);
             }
             info!(
                 target: "gpui_diag",
@@ -416,8 +418,8 @@ impl WhatsAppApp {
         self.audio = AudioHolder::None;
         self.pending_media_request = None;
 
-        if let ActiveMedia::Video { message_id } = &self.active_media {
-            if let Some(player) = self.video_players.get_mut(message_id) {
+        if let ActiveMedia::Video { key } = &self.active_media {
+            if let Some(player) = self.video_players.get_mut(key) {
                 if poster {
                     player.stop();
                 } else {
@@ -435,12 +437,16 @@ impl WhatsAppApp {
     /// leaving anything else playing alone. Leaving a video —
     /// closing the viewer, stepping to a photo — must not leave it
     /// playing, or let a download that finishes later start it.
-    pub(super) fn stop_playback_of(&mut self, message_id: &str) {
-        if self.pending_media_request.as_deref() == Some(message_id) {
+    pub(super) fn stop_playback_of(&mut self, chat: &str, message_id: &str) {
+        let key = MediaKey::new(chat, message_id);
+        if self
+            .pending_media_request
+            .as_ref()
+            .is_some_and(|pending| pending.is_video(&key))
+        {
             self.pending_media_request = None;
         }
-        if matches!(&self.active_media, ActiveMedia::Video { message_id: active } if active == message_id)
-        {
+        if self.active_media.is_playing_video(&key) {
             self.stop_current_media();
         }
     }
@@ -607,11 +613,18 @@ impl WhatsAppApp {
         }));
     }
 
-    pub fn playing_video_id(&self) -> Option<&str> {
-        match &self.active_media {
-            ActiveMedia::Video { message_id } => Some(message_id),
-            _ => None,
-        }
+    pub(super) fn playing_video_key(&self) -> Option<&MediaKey> {
+        self.active_media.video_key()
+    }
+
+    /// The player for one chat's message, if one exists. At
+    /// most a handful of players are held, so this scans
+    /// rather than allocating a key for every render lookup.
+    fn video_player(&self, chat: &str, message_id: &str) -> Option<&VideoPlayer> {
+        self.video_players
+            .iter()
+            .find(|(key, _)| key.is(chat, message_id))
+            .map(|(_, player)| player)
     }
 
     fn begin_audio_preparation(
@@ -623,7 +636,7 @@ impl WhatsAppApp {
         cx: &mut Context<Self>,
     ) {
         self.stop_user_media();
-        self.pending_media_request = Some(message_id.clone());
+        self.pending_media_request = Some(PendingMedia::Audio(message_id.clone()));
         self.audio_player.set_speed(self.playback_speed);
         self.audio_player.unlock();
         self.audio = AudioHolder::Note {
@@ -806,7 +819,7 @@ impl WhatsAppApp {
         let download_rx = client.download_downloadable_media(downloadable);
 
         self.stop_user_media();
-        self.pending_media_request = Some(message_id.clone());
+        self.pending_media_request = Some(PendingMedia::Audio(message_id.clone()));
 
         let msg_id = message_id.clone();
 
@@ -819,7 +832,11 @@ impl WhatsAppApp {
                     let _ = entity.update(cx, |app, cx| {
                         app.finish_download(&msg_id);
                         app.update_message_media_data(&msg_id, data.clone(), cx);
-                        if app.pending_media_request.as_deref() == Some(msg_id.as_str()) {
+                        if app
+                            .pending_media_request
+                            .as_ref()
+                            .is_some_and(|pending| pending.is_audio(&msg_id))
+                        {
                             app.play_audio(msg_id, (*data).clone(), cx);
                         } else {
                             cx.notify();
@@ -1259,19 +1276,21 @@ impl WhatsAppApp {
         .detach();
     }
 
-    pub fn video_player_state(&self, message_id: &str) -> Option<VideoPlayerState> {
-        self.video_players.get(message_id).map(|p| p.state())
+    pub fn video_player_state(&self, chat: &str, message_id: &str) -> Option<VideoPlayerState> {
+        self.video_player(chat, message_id).map(|p| p.state())
     }
 
-    pub fn video_progress(&self, message_id: &str) -> f32 {
-        self.video_players
-            .get(message_id)
+    pub fn video_progress(&self, chat: &str, message_id: &str) -> f32 {
+        self.video_player(chat, message_id)
             .map_or(0.0, |player| player.progress())
     }
 
-    pub fn video_current_frame(&self, message_id: &str) -> Option<Arc<gpui::RenderImage>> {
-        self.video_players
-            .get(message_id)
+    pub fn video_current_frame(
+        &self,
+        chat: &str,
+        message_id: &str,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        self.video_player(chat, message_id)
             .and_then(|p| p.current_frame())
     }
 
@@ -1385,17 +1404,19 @@ impl WhatsAppApp {
 
     pub fn toggle_video(
         &mut self,
+        chat: String,
         message_id: String,
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
-        let player_state = self.video_players.get(&message_id).map(|p| p.state());
+        let key = MediaKey::new(chat, message_id);
+        let player_state = self.video_players.get(&key).map(|p| p.state());
 
         self.audio_player.unlock();
 
         match player_state {
             Some(VideoPlayerState::Playing) => {
-                if let Some(player) = self.video_players.get_mut(&message_id) {
+                if let Some(player) = self.video_players.get_mut(&key) {
                     player.pause();
                 }
                 self.audio_player.pause();
@@ -1404,14 +1425,14 @@ impl WhatsAppApp {
                 self.video_update_task = None;
             }
             Some(VideoPlayerState::Paused) => {
-                let owns_audio = self.audio.message_id() == Some(message_id.as_str());
-                if !self.active_media.is_playing(&message_id) && !owns_audio {
+                let owns_audio = self.audio.video_key() == Some(&key);
+                if !self.active_media.is_playing_video(&key) && !owns_audio {
                     self.stop_user_media();
                 }
-                self.pending_media_request = Some(message_id.clone());
+                self.pending_media_request = Some(PendingMedia::Video(key.clone()));
 
                 let (needs_audio, audio_data) =
-                    if let Some(player) = self.video_players.get_mut(&message_id) {
+                    if let Some(player) = self.video_players.get_mut(&key) {
                         let resume_pos = player.current_time();
                         let needs = player.play();
                         let data = if needs {
@@ -1433,9 +1454,7 @@ impl WhatsAppApp {
                         return;
                     };
 
-                self.active_media = ActiveMedia::Video {
-                    message_id: message_id.clone(),
-                };
+                self.active_media = ActiveMedia::Video { key: key.clone() };
                 self.start_video_update_task(cx);
 
                 if let Some((samples, from, sample_rate)) = audio_data {
@@ -1450,22 +1469,20 @@ impl WhatsAppApp {
                     {
                         warn!("Failed to play video audio: {}", e);
                     } else {
-                        self.audio = AudioHolder::VideoTrack {
-                            message_id: message_id.clone(),
-                        };
+                        self.audio = AudioHolder::VideoTrack { key: key.clone() };
                     }
-                } else if !needs_audio && self.audio.message_id() == Some(message_id.as_str()) {
+                } else if !needs_audio && self.audio.video_key() == Some(&key) {
                     self.audio_player.resume();
                 }
             }
             Some(VideoPlayerState::Idle) | Some(VideoPlayerState::Error) => {
-                self.start_video_download(message_id, downloadable, cx);
+                self.start_video_download(key, downloadable, cx);
             }
             Some(VideoPlayerState::Downloading) | Some(VideoPlayerState::Decoding) => {
-                self.pending_media_request = Some(message_id);
+                self.pending_media_request = Some(PendingMedia::Video(key));
             }
             None => {
-                self.start_video_download(message_id, downloadable, cx);
+                self.start_video_download(key, downloadable, cx);
             }
         }
         cx.notify();
@@ -1473,7 +1490,7 @@ impl WhatsAppApp {
 
     fn start_video_download(
         &mut self,
-        message_id: String,
+        key: MediaKey,
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
@@ -1487,24 +1504,24 @@ impl WhatsAppApp {
             return;
         };
         let download_rx = client.download_downloadable_media(downloadable);
-        let playing = self.playing_video_id().map(str::to_string);
+        let playing = self.playing_video_key().cloned();
 
         self.stop_user_media();
-        self.pending_media_request = Some(message_id.clone());
+        self.pending_media_request = Some(PendingMedia::Video(key.clone()));
 
         if self.video_players.len() >= MAX_VIDEO_PLAYERS {
             let to_remove: Vec<_> = self
                 .video_players
                 .iter()
-                .filter(|(id, player)| {
-                    Some(id.as_str()) != playing.as_deref()
-                        && **id != message_id
+                .filter(|(held, player)| {
+                    Some(*held) != playing.as_ref()
+                        && **held != key
                         && !matches!(
                             player.state(),
                             VideoPlayerState::Downloading | VideoPlayerState::Decoding
                         )
                 })
-                .map(|(id, _)| id.clone())
+                .map(|(held, _)| held.clone())
                 .take(MAX_VIDEO_PLAYERS / 2)
                 .collect();
             for key in to_remove {
@@ -1512,10 +1529,10 @@ impl WhatsAppApp {
             }
         }
 
-        let player = self.video_players.entry(message_id.clone()).or_default();
+        let player = self.video_players.entry(key.clone()).or_default();
         let preparation = player.set_downloading();
 
-        let msg_id = message_id.clone();
+        let key = key.clone();
 
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             match download_with_timeout(download_rx).await {
@@ -1526,7 +1543,7 @@ impl WhatsAppApp {
                         .update(cx, |app, cx| {
                             let Some(player) = app
                                 .video_players
-                                .get_mut(&msg_id)
+                                .get_mut(&key)
                                 .filter(|player| player.owns_preparation(&preparation))
                             else {
                                 return false;
@@ -1545,7 +1562,7 @@ impl WhatsAppApp {
                     let _ = entity.update(cx, |app, cx| {
                         if !app
                             .video_players
-                            .get(&msg_id)
+                            .get(&key)
                             .is_some_and(|player| player.owns_preparation(&preparation))
                         {
                             return;
@@ -1560,7 +1577,7 @@ impl WhatsAppApp {
 
                                 let audio = decoder.take_audio();
 
-                                if let Some(player) = app.video_players.get_mut(&msg_id) {
+                                if let Some(player) = app.video_players.get_mut(&key) {
                                     player.load(decoder);
                                     if let Some(ref audio_data) = audio {
                                         player.set_audio(audio_data.clone());
@@ -1571,52 +1588,53 @@ impl WhatsAppApp {
                                     app.invalidate_message_cache(&jid, cx);
                                 }
 
-                                let msg_id_for_play = msg_id.clone();
+                                let key_for_play = key.clone();
                                 let audio_for_play = audio;
                                 cx.spawn(async move |entity: WeakEntity<Self>, cx| {
                                     crate::platform::sleep(std::time::Duration::from_millis(16))
                                         .await;
 
-                                    let _ = entity.update(cx, |app, cx| {
-                                        if app.pending_media_request.as_deref()
-                                            == Some(msg_id_for_play.as_str())
-                                            && let Some(player) =
-                                                app.video_players.get_mut(&msg_id_for_play)
-                                            && player.owns_preparation(&preparation)
-                                            && player.state() == VideoPlayerState::Paused
-                                        {
-                                            let needs_audio = player.play();
-                                            app.active_media = ActiveMedia::Video {
-                                                message_id: msg_id_for_play.clone(),
-                                            };
-                                            app.start_video_update_task(cx);
+                                    let _ =
+                                        entity.update(cx, |app, cx| {
+                                            if app.pending_media_request.as_ref().is_some_and(
+                                                |pending| pending.is_video(&key_for_play),
+                                            ) && let Some(player) =
+                                                app.video_players.get_mut(&key_for_play)
+                                                && player.owns_preparation(&preparation)
+                                                && player.state() == VideoPlayerState::Paused
+                                            {
+                                                let needs_audio = player.play();
+                                                app.active_media = ActiveMedia::Video {
+                                                    key: key_for_play.clone(),
+                                                };
+                                                app.start_video_update_task(cx);
 
-                                            if needs_audio && let Some(audio) = audio_for_play {
-                                                info!(
-                                                    "Playing video audio: {} samples at {} Hz",
-                                                    audio.samples.len(),
-                                                    audio.sample_rate
-                                                );
-                                                if let Err(e) = app
-                                                    .audio_player
-                                                    .play_samples(&audio.samples, audio.sample_rate)
-                                                {
-                                                    warn!("Failed to play video audio: {}", e);
-                                                } else {
-                                                    app.audio = AudioHolder::VideoTrack {
-                                                        message_id: msg_id_for_play.clone(),
-                                                    };
+                                                if needs_audio && let Some(audio) = audio_for_play {
+                                                    info!(
+                                                        "Playing video audio: {} samples at {} Hz",
+                                                        audio.samples.len(),
+                                                        audio.sample_rate
+                                                    );
+                                                    if let Err(e) = app.audio_player.play_samples(
+                                                        &audio.samples,
+                                                        audio.sample_rate,
+                                                    ) {
+                                                        warn!("Failed to play video audio: {}", e);
+                                                    } else {
+                                                        app.audio = AudioHolder::VideoTrack {
+                                                            key: key_for_play.clone(),
+                                                        };
+                                                    }
                                                 }
                                             }
-                                        }
-                                        cx.notify();
-                                    });
+                                            cx.notify();
+                                        });
                                 })
                                 .detach();
                             }
                             Err(e) => {
                                 error!("Failed to decode video: {}", e);
-                                if let Some(player) = app.video_players.get_mut(&msg_id) {
+                                if let Some(player) = app.video_players.get_mut(&key) {
                                     player.set_error(e.to_string());
                                 }
                             }
@@ -1629,7 +1647,7 @@ impl WhatsAppApp {
                     let _ = entity.update(cx, |app, cx| {
                         if let Some(player) = app
                             .video_players
-                            .get_mut(&msg_id)
+                            .get_mut(&key)
                             .filter(|player| player.owns_preparation(&preparation))
                         {
                             player.set_error(what_went_wrong(

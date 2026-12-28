@@ -7,7 +7,7 @@ use oxidezap_core::{
 };
 
 use super::notices::Tone;
-use super::{ReadBound, WhatsAppApp, read_bound};
+use super::{MediaKey, ReadBound, WhatsAppApp, read_bound};
 use crate::ui::MobilePanel;
 
 pub(super) struct StatusReply {
@@ -1340,12 +1340,19 @@ impl WhatsAppApp {
         let Some(id) = message_id else {
             return;
         };
-        if self.active_media.message_id() == Some(id.as_str()) {
+        let key = MediaKey::new(STATUS_BROADCAST_JID, &id);
+        if self.active_media.is_playing_video(&key)
+            || (self.active_media.is_audio() && self.active_media.message_id() == Some(id.as_str()))
+        {
             self.stop_hidden_media();
-        } else if let Some(player) = self.video_players.get_mut(&id) {
+        } else if let Some(player) = self.video_players.get_mut(&key) {
             player.stop_hidden();
         }
-        if self.pending_media_request.as_deref() == Some(id.as_str()) {
+        if self
+            .pending_media_request
+            .as_ref()
+            .is_some_and(|pending| pending.is_video(&key) || pending.is_audio(&id))
+        {
             self.pending_media_request = None;
         }
     }
@@ -1465,7 +1472,9 @@ impl WhatsAppApp {
                 self.download_image(STATUS_BROADCAST_JID.into(), message_id, downloadable, cx)
             }
             MediaType::Image => {}
-            MediaType::Video => self.toggle_video(message_id, downloadable, cx),
+            MediaType::Video => {
+                self.toggle_video(STATUS_BROADCAST_JID.into(), message_id, downloadable, cx)
+            }
             other => log::debug!("a status update of type {other:?} has nothing to show"),
         }
     }

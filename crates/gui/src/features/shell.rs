@@ -133,7 +133,7 @@ pub fn render_connected_view(
         let image = (!media.data.is_empty())
             .then(|| app.get_decoded_image(&message.id, media, cx))
             .flatten();
-        let frame = app.video_current_frame(&message.id);
+        let frame = app.video_current_frame(&viewer.jid, &message.id);
         let author = if message.is_from_me {
             SharedString::from(crate::tr!(You))
         } else {
@@ -142,7 +142,7 @@ pub fn render_connected_view(
         let is_loading = app.awaiting_cached_media(&viewer.jid, &message)
             || app.is_downloading(&message.id)
             || app
-                .video_player_state(&message.id)
+                .video_player_state(&viewer.jid, &message.id)
                 .is_some_and(|state| state.is_loading());
         Some(
             render_media_viewer(
@@ -183,20 +183,20 @@ pub fn render_connected_view(
             .as_ref()
             .filter(|media| !media.data.is_empty())
             .and_then(|media| app.get_decoded_image(&message.id, media, cx));
-        let frame = app.video_current_frame(&message.id);
+        let frame = app.video_current_frame(oxidezap_core::STATUS_BROADCAST_JID, &message.id);
         let is_loading_update = image.is_none()
             && frame.is_none()
             && (app.is_downloading(&message.id)
                 || app.shown_status_awaits_cache()
                 || app
-                    .video_player_state(&message.id)
+                    .video_player_state(oxidezap_core::STATUS_BROADCAST_JID, &message.id)
                     .is_some_and(|state| state.is_loading()));
         let reply_input = app.status_reply_input(&author.jid, &author.name, &message, window, cx);
         let video_progress = message
             .media
             .as_ref()
             .filter(|media| media.media_type == oxidezap_core::MediaType::Video)
-            .map(|_| app.video_progress(&message.id));
+            .map(|_| app.video_progress(oxidezap_core::STATUS_BROADCAST_JID, &message.id));
         let author_avatar_key = if author.jid.is_empty() {
             app.self_avatar_key().map(str::to_owned)
         } else {

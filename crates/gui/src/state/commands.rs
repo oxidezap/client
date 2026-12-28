@@ -151,8 +151,8 @@ impl WhatsAppApp {
                 // player and re-registers the pending start of a
                 // loading one, whose completion otherwise finds
                 // nobody waiting and stays paused.
-                if viewer_video_needs_toggle(self.video_player_state(message_id)) {
-                    self.toggle_video(message_id.to_string(), downloadable, cx);
+                if viewer_video_needs_toggle(self.video_player_state(jid, message_id)) {
+                    self.toggle_video(jid.to_string(), message_id.to_string(), downloadable, cx);
                 }
             }
             _ => {}
@@ -171,8 +171,12 @@ impl WhatsAppApp {
     /// The viewer's video stops when the viewer leaves it, however
     /// it leaves: close, step, clear, or the chat going away.
     pub(super) fn stop_viewer_playback(&mut self, cx: &App) {
-        if let Some(id) = self.viewer.read(cx).current_id().map(str::to_string) {
-            self.stop_playback_of(&id);
+        let viewer = self.viewer.read(cx);
+        if let (Some(jid), Some(id)) = (
+            viewer.jid().map(str::to_string),
+            viewer.current_id().map(str::to_string),
+        ) {
+            self.stop_playback_of(&jid, &id);
         }
     }
 
@@ -189,7 +193,7 @@ impl WhatsAppApp {
             if leaving.as_deref() != Some(id.as_str())
                 && let Some(leaving) = &leaving
             {
-                self.stop_playback_of(leaving);
+                self.stop_playback_of(&jid, leaving);
             }
             self.fetch_viewer_media(&jid, &id, cx);
         }

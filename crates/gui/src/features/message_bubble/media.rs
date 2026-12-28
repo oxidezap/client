@@ -429,6 +429,7 @@ pub(super) fn render_media_content(
         }
         MediaType::Video => el.child(render_video_player(
             media_content,
+            chat_jid,
             message_id,
             entity,
             VideoProps {
@@ -913,6 +914,7 @@ struct VideoProps {
 #[allow(clippy::too_many_arguments)]
 fn render_video_player(
     media_content: oxidezap_core::MediaContent,
+    chat_jid: SharedString,
     message_id: String,
     entity: Entity<WhatsAppApp>,
     video: VideoProps,
@@ -1031,6 +1033,7 @@ fn render_video_player(
             // Water-movement blur reveal: no download/hourglass icon.
             let dl_click = downloadable.clone();
             let vid_id = message_id.clone();
+            let vid_chat = chat_jid.clone();
             let veil_id = SharedString::from(format!("vid-{message_id}"));
             let click_entity = entity;
             div()
@@ -1042,8 +1045,9 @@ fn render_video_player(
                     d.on_click(move |_, _window, cx| {
                         if let Some(dl) = dl_click.clone() {
                             let msg_id = vid_id.clone();
+                            let chat_id = vid_chat.to_string();
                             click_entity.update(cx, |app, cx| {
-                                app.toggle_video(msg_id, dl, cx);
+                                app.toggle_video(chat_id, msg_id, dl, cx);
                             });
                         }
                     })
@@ -1079,11 +1083,13 @@ fn render_video_player(
                                 .when(downloadable.is_some(), |button| button.cursor_pointer())
                                 .on_click({
                                     let downloadable = downloadable.clone();
+                                    let chat_jid = chat_jid.clone();
                                     move |_, _window, cx| {
                                         if let Some(dl) = downloadable.clone() {
                                             let msg_id = message_id.clone();
+                                            let chat_id = chat_jid.to_string();
                                             entity.update(cx, |app, cx| {
-                                                app.toggle_video(msg_id, dl, cx);
+                                                app.toggle_video(chat_id, msg_id, dl, cx);
                                             });
                                         }
                                     }
@@ -1103,11 +1109,13 @@ fn render_video_player(
                         .when(can_download, |button| button.cursor_pointer())
                         .on_click({
                             let downloadable = downloadable.clone();
+                            let chat_jid = chat_jid.clone();
                             move |_, _window, cx| {
                                 if let Some(dl) = downloadable.clone() {
                                     let msg_id = message_id.clone();
+                                    let chat_id = chat_jid.to_string();
                                     entity.update(cx, |app, cx| {
-                                        app.toggle_video(msg_id, dl, cx);
+                                        app.toggle_video(chat_id, msg_id, dl, cx);
                                     });
                                 }
                             }
@@ -1125,11 +1133,13 @@ fn render_video_player(
                         .cursor_pointer()
                         .on_click({
                             let downloadable = downloadable.clone();
+                            let chat_jid = chat_jid.clone();
                             move |_, _window, cx| {
                                 if let Some(dl) = downloadable.clone() {
                                     let msg_id = message_id.clone();
+                                    let chat_id = chat_jid.to_string();
                                     entity.update(cx, |app, cx| {
-                                        app.toggle_video(msg_id, dl, cx);
+                                        app.toggle_video(chat_id, msg_id, dl, cx);
                                     });
                                 }
                             }

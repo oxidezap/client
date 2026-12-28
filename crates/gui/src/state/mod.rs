@@ -399,6 +399,58 @@ fn default_media_name(message_id: &str, mime_type: &str) -> String {
     format!("oxidezap-{suffix}.{extension}")
 }
 
+/// One message in one chat. Message ids repeat across chats —
+/// every channel's posts are `ch-1`, `ch-2`, … — so anything
+/// that remembers a message across a chat switch, above all a
+/// video player and the start pending on its download, is
+/// keyed by both halves or it can play one chat's video in
+/// another chat's viewer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct MediaKey {
+    chat: String,
+    message_id: String,
+}
+
+impl MediaKey {
+    pub(super) fn new(chat: impl Into<String>, message_id: impl Into<String>) -> Self {
+        Self {
+            chat: chat.into(),
+            message_id: message_id.into(),
+        }
+    }
+
+    fn is(&self, chat: &str, message_id: &str) -> bool {
+        self.chat == chat && self.message_id == message_id
+    }
+}
+
+/// What a finished download is allowed to start playing. A
+/// video's pending start names its chat as well as its
+/// message, so a download that lands after switching to a
+/// chat holding the same message id cannot start there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingMedia {
+    Audio(String),
+    Video(MediaKey),
+}
+
+impl PendingMedia {
+    fn message_id(&self) -> &str {
+        match self {
+            Self::Audio(message_id) => message_id,
+            Self::Video(key) => &key.message_id,
+        }
+    }
+
+    fn is_audio(&self, message_id: &str) -> bool {
+        matches!(self, Self::Audio(id) if id == message_id)
+    }
+
+    fn is_video(&self, key: &MediaKey) -> bool {
+        matches!(self, Self::Video(pending) if pending == key)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 enum ActiveMedia {
     #[default]
@@ -407,7 +459,7 @@ enum ActiveMedia {
         message_id: String,
     },
     Video {
-        message_id: String,
+        key: MediaKey,
     },
 }
 
@@ -419,12 +471,24 @@ impl ActiveMedia {
     fn message_id(&self) -> Option<&str> {
         match self {
             Self::None => None,
-            Self::Audio { message_id } | Self::Video { message_id } => Some(message_id),
+            Self::Audio { message_id } => Some(message_id),
+            Self::Video { key } => Some(&key.message_id),
+        }
+    }
+
+    fn video_key(&self) -> Option<&MediaKey> {
+        match self {
+            Self::Video { key } => Some(key),
+            _ => None,
         }
     }
 
     fn is_playing(&self, id: &str) -> bool {
         self.message_id() == Some(id)
+    }
+
+    fn is_playing_video(&self, key: &MediaKey) -> bool {
+        self.video_key() == Some(key)
     }
 }
 
@@ -502,7 +566,7 @@ enum AudioHolder {
         source: Arc<Vec<u8>>,
     },
     VideoTrack {
-        message_id: String,
+        key: MediaKey,
     },
 }
 
@@ -510,7 +574,15 @@ impl AudioHolder {
     fn message_id(&self) -> Option<&str> {
         match self {
             Self::None => None,
-            Self::Note { message_id, .. } | Self::VideoTrack { message_id } => Some(message_id),
+            Self::Note { message_id, .. } => Some(message_id),
+            Self::VideoTrack { key } => Some(&key.message_id),
+        }
+    }
+
+    fn video_key(&self) -> Option<&MediaKey> {
+        match self {
+            Self::VideoTrack { key } => Some(key),
+            _ => None,
         }
     }
 
@@ -719,7 +791,7 @@ pub struct WhatsAppApp {
     playback_tick: Option<Task<()>>,
     audio: AudioHolder,
     active_media: ActiveMedia,
-    pending_media_request: Option<String>,
+    pending_media_request: Option<PendingMedia>,
     recovery: Entity<recovery::Recovering>,
     notices: Entity<notices::Notices>,
     downloads_in_flight: HashSet<String>,
@@ -734,7 +806,7 @@ pub struct WhatsAppApp {
     group_rosters: HashMap<String, oxidezap_core::GroupRoster>,
     rosters_in_flight: HashSet<String>,
     pending_notices: HashMap<String, Vec<(String, chrono::DateTime<chrono::Utc>, SystemNotice)>>,
-    video_players: HashMap<String, VideoPlayer>,
+    video_players: HashMap<MediaKey, VideoPlayer>,
     #[allow(dead_code)]
     video_update_task: Option<Task<()>>,
     decoded_images: RefCell<IndexMap<String, (Cached, RetainedImage)>>,
@@ -5709,9 +5781,9 @@ impl WhatsAppApp {
     }
 
     fn release_idle_decoders(&mut self) {
-        let playing = self.playing_video_id().map(|s| s.to_string());
-        for (id, player) in &mut self.video_players {
-            if Some(id) != playing.as_ref() {
+        let playing = self.playing_video_key().cloned();
+        for (key, player) in &mut self.video_players {
+            if Some(key) != playing.as_ref() {
                 player.release_decoder();
             }
         }
@@ -5721,10 +5793,10 @@ impl WhatsAppApp {
         self.video_update_task = None;
         self.release_idle_decoders();
 
-        let msg_id = self.playing_video_id().map(|s| s.to_string());
-        let completion_rx = msg_id
+        let key = self.playing_video_key().cloned();
+        let completion_rx = key
             .as_ref()
-            .and_then(|id| self.video_players.get_mut(id))
+            .and_then(|key| self.video_players.get_mut(key))
             .map(|player| player.on_complete());
 
         self.video_update_task = Some(cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -5757,9 +5829,9 @@ impl WhatsAppApp {
 
                 let should_stop = entity
                     .update(cx, |app, cx| {
-                        let msg_id = app.playing_video_id().map(|s| s.to_string());
-                        if let Some(ref id) = msg_id
-                            && let Some(player) = app.video_players.get_mut(id)
+                        let key = app.playing_video_key().cloned();
+                        if let Some(ref key) = key
+                            && let Some(player) = app.video_players.get_mut(key)
                         {
                             if player.update() {
                                 cx.notify();
@@ -7434,6 +7506,26 @@ mod tests {
         ));
         assert!(channel_reply_is_current(Some(&reopened), &reopened));
         assert!(!channel_reply_is_current(None, &previous_account));
+    }
+
+    /// Every channel's posts are `ch-1`, `ch-2`, …: a player,
+    /// its pending start, and the active-video record keyed by
+    /// message id alone would play channel A's loading video
+    /// in channel B's viewer. The chat is half the identity.
+    #[test]
+    fn a_video_is_its_chat_and_its_message() {
+        let a = MediaKey::new("a@newsletter", "ch-1");
+        let b = MediaKey::new("b@newsletter", "ch-1");
+        assert_ne!(a, b);
+        assert!(a.is("a@newsletter", "ch-1"));
+        assert!(!a.is("b@newsletter", "ch-1"));
+        let pending = PendingMedia::Video(a.clone());
+        assert!(pending.is_video(&a));
+        assert!(!pending.is_video(&b));
+        assert!(!pending.is_audio("ch-1"));
+        let active = ActiveMedia::Video { key: a };
+        assert!(active.is_playing_video(&MediaKey::new("a@newsletter", "ch-1")));
+        assert!(!active.is_playing_video(&b));
     }
 
     #[test]
