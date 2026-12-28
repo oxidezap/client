@@ -547,6 +547,7 @@ pub fn render_connected_view(
         crate::features::channel_info::render_channel_info(
             chat,
             app.is_channel_info_desc_expanded(),
+            app.is_following_channel(&chat.jid),
             entity.clone(),
             layout,
             cx,
@@ -597,6 +598,8 @@ pub fn render_connected_view(
                 }),
                 is_loading_messages: selected_chat
                     .is_some_and(|chat| app.is_loading_channel_messages(&chat.jid)),
+                follow_pending: selected_chat
+                    .is_some_and(|chat| app.is_following_channel(&chat.jid)),
                 search_bar,
                 input_area,
                 can_send,
@@ -1344,6 +1347,7 @@ struct ChatAreaProps<'a> {
     members: Option<&'a oxidezap_core::GroupRoster>,
     status_ring: (usize, usize),
     is_loading_messages: bool,
+    follow_pending: bool,
     search_bar: Option<AnyElement>,
     input_area: Option<gpui::AnyView>,
     can_send: bool,
@@ -1371,6 +1375,7 @@ fn render_chat_area(
         members,
         status_ring,
         is_loading_messages,
+        follow_pending,
         search_bar,
         input_area,
         can_send,
@@ -1426,6 +1431,7 @@ fn render_chat_area(
                     status_ring,
                     is_own_number,
                     can_send,
+                    follow_pending,
                     entity.clone(),
                     plugin_actions,
                     layout,

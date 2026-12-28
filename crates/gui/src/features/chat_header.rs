@@ -126,6 +126,7 @@ pub fn render_chat_header(
     status_ring: (usize, usize),
     is_own_number: bool,
     can_send: bool,
+    follow_pending: bool,
     entity: Entity<WhatsAppApp>,
     plugin_actions: Vec<gpui::AnyElement>,
     layout: ResponsiveLayout,
@@ -302,7 +303,10 @@ pub fn render_chat_header(
         )
         .child(render_actions(
             chat,
-            can_send,
+            ActionState {
+                can_send,
+                follow_pending,
+            },
             plugin_actions,
             entity,
             layout,
@@ -311,15 +315,25 @@ pub fn render_chat_header(
         ))
 }
 
+/// What the header actions may offer this frame.
+struct ActionState {
+    can_send: bool,
+    follow_pending: bool,
+}
+
 fn render_actions(
     chat: &Chat,
-    can_send: bool,
+    state: ActionState,
     plugin_actions: Vec<gpui::AnyElement>,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    let ActionState {
+        can_send,
+        follow_pending,
+    } = state;
     let callable = is_callable_user(&chat.jid) && can_send;
     let is_channel = chat.jid.ends_with("@newsletter");
     let is_channel_admin = is_channel
@@ -376,7 +390,11 @@ fn render_actions(
                             app.follow_channel(ch.clone(), cx);
                         });
                     })
-                    .child("Follow"),
+                    .child(if follow_pending {
+                        "Following…"
+                    } else {
+                        "Follow"
+                    }),
             )
         })
         .when(

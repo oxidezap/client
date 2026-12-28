@@ -895,6 +895,11 @@ pub struct WhatsAppApp {
     discover_results: Vec<Chat>,
     discover_searching: bool,
     loading_channel_messages: HashSet<String>,
+    /// Channels whose follow request is still unanswered.
+    /// The local list only calls a channel followed once the
+    /// daemon confirms, and this set keeps a second click
+    /// from sending a second join meanwhile.
+    following_channels: HashSet<String>,
     /// Where each channel's server-side paging stands: the
     /// initial fetch is one page, and scrolling to the top
     /// asks for the page before the oldest post held.
@@ -1694,6 +1699,7 @@ impl WhatsAppApp {
             discover_results: Vec::new(),
             discover_searching: false,
             loading_channel_messages: HashSet::new(),
+            following_channels: HashSet::new(),
             channel_pages: HashMap::new(),
             channel_fetch_generation: 0,
             account_epoch: 0,
@@ -2383,27 +2389,85 @@ impl WhatsAppApp {
         .detach();
     }
 
+    /// Whether a follow of this channel is still unanswered,
+    /// so its button can say so instead of offering Follow
+    /// again.
+    pub fn is_following_channel(&self, jid: &str) -> bool {
+        self.following_channels.contains(jid)
+    }
+
+    /// Follow a channel, applying it locally only once the
+    /// daemon confirms: a refused or undelivered join used
+    /// to mark the channel followed, drop it from discovery
+    /// and list it anyway, with nothing rolling that back or
+    /// reporting the failure — the session's stored follow
+    /// state never moved. Mirrors unfollow, whose row goes
+    /// only on the daemon's ack.
     pub fn follow_channel(&mut self, mut chat: Chat, cx: &mut Context<Self>) {
         let jid = chat.jid.clone();
-        if let Some(client) = &self.client {
-            drop(client.join_channel(jid.clone()));
+        if self.following_channels.contains(&jid) {
+            return;
         }
-        if let Some(info) = chat.channel_info.as_mut() {
-            info.following = true;
-        } else {
-            chat.channel_info = Some(oxidezap_core::ChannelInfo {
-                following: true,
-                ..Default::default()
-            });
-        }
-        if self.preview_channel.as_ref().is_some_and(|p| p.jid == jid) {
-            self.preview_channel = None;
-        }
-        self.recommended_channels.retain(|c| c.jid != jid);
-        self.discover_results.retain(|c| c.jid != jid);
-        self.merge_chats(vec![chat], cx);
-        self.invalidate_chat_cache();
+        let Some(client) = &self.client else {
+            self.notify_user(
+                "Could not follow channel: not connected to the daemon.",
+                notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        self.following_channels.insert(jid.clone());
+        let epoch = self.account_epoch;
+        let reply = client.join_channel(jid.clone());
         cx.notify();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                if app.account_epoch != epoch {
+                    // Joined under the previous account: its
+                    // channel, pending mark and toast are not
+                    // this account's to touch.
+                    return;
+                }
+                app.following_channels.remove(&jid);
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(info) = chat.channel_info.as_mut() {
+                            info.following = true;
+                        } else {
+                            chat.channel_info = Some(oxidezap_core::ChannelInfo {
+                                following: true,
+                                ..Default::default()
+                            });
+                        }
+                        if app.preview_channel.as_ref().is_some_and(|p| p.jid == jid) {
+                            app.preview_channel = None;
+                        }
+                        app.recommended_channels.retain(|c| c.jid != jid);
+                        app.discover_results.retain(|c| c.jid != jid);
+                        app.merge_chats(vec![chat], cx);
+                        app.invalidate_chat_cache();
+                    }
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not follow channel", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        app.notify_user(
+                            "Could not follow channel: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn is_loading_channel_messages(&self, jid: &str) -> bool {
@@ -5106,6 +5170,7 @@ impl WhatsAppApp {
         self.pending_clears.clear();
         self.channel_pages.clear();
         self.loading_channel_messages.clear();
+        self.following_channels.clear();
         self.starred_view = None;
         self.pending_jump = None;
         self.starred_generation = self.starred_generation.wrapping_add(1);
@@ -7791,6 +7856,40 @@ mod tests {
             assert!(star.target);
             assert!(app.resolve_star_toggle(pn, "m2", star, true, cx));
             assert!(app.shared_starred(pn, "m2") && app.shared_starred(pn, "m3"));
+        });
+    }
+
+    /// Following applies locally only on the daemon's
+    /// confirmation: with no daemon to confirm, the channel
+    /// stays in discovery and out of the channel list instead
+    /// of being marked followed anyway.
+    #[gpui::test]
+    fn an_unconfirmed_follow_changes_nothing_locally(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let mut channel = Chat::new("111@newsletter".to_string());
+            channel.channel_info = Some(oxidezap_core::ChannelInfo {
+                following: false,
+                ..Default::default()
+            });
+            app.discover_results = vec![channel.clone()];
+            app.recommended_channels = vec![channel.clone()];
+            app.preview_channel = Some(Arc::new(channel.clone()));
+            app.follow_channel(channel, cx);
+            assert_eq!(app.discover_results.len(), 1);
+            assert_eq!(app.recommended_channels.len(), 1);
+            assert!(app.preview_channel.as_ref().is_some_and(|preview| {
+                !preview
+                    .channel_info
+                    .as_ref()
+                    .is_some_and(|info| info.following)
+            }));
+            assert!(app.chats.is_empty());
+            assert!(!app.is_following_channel("111@newsletter"));
         });
     }
 

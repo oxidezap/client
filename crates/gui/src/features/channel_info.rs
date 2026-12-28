@@ -57,6 +57,7 @@ fn format_followers_exact(count: u64) -> String {
 pub fn render_channel_info(
     chat: &Chat,
     desc_expanded: bool,
+    follow_pending: bool,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     cx: &App,
@@ -241,10 +242,16 @@ pub fn render_channel_info(
                                                 } else {
                                                     Icon::new(IconName::Plus)
                                                 },
-                                                if is_following { "Following" } else { "Follow" },
+                                                if is_following {
+                                                    "Following"
+                                                } else if follow_pending {
+                                                    "Following…"
+                                                } else {
+                                                    "Follow"
+                                                },
                                                 metrics,
                                                 cx,
-                                                (!is_following).then(|| {
+                                                (!is_following && !follow_pending).then(|| {
                                                     Box::new(
                                                         move |_window: &mut gpui::Window,
                                                               cx: &mut App| {

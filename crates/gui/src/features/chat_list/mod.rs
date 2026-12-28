@@ -1195,7 +1195,15 @@ fn render_channels_scroll_list(
                     )
                 })
                 .children(recommended.into_iter().map(|channel| {
-                    render_discover_channel_row(channel, entity.clone(), layout, metrics, cx)
+                    let follow_pending = app.is_following_channel(&channel.jid);
+                    render_discover_channel_row(
+                        channel,
+                        follow_pending,
+                        entity.clone(),
+                        layout,
+                        metrics,
+                        cx,
+                    )
                 }))
                 .child(
                     div()
@@ -1354,8 +1362,10 @@ fn render_find_channels_panel(
                             )
                         })
                         .children(results.into_iter().map(|channel| {
+                            let follow_pending = app.is_following_channel(&channel.jid);
                             render_discover_channel_row(
                                 channel,
+                                follow_pending,
                                 entity.clone(),
                                 layout,
                                 metrics,
@@ -1368,6 +1378,7 @@ fn render_find_channels_panel(
 
 fn render_discover_channel_row(
     channel: oxidezap_core::Chat,
+    follow_pending: bool,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     metrics: Metrics,
@@ -1469,7 +1480,11 @@ fn render_discover_channel_row(
                         app.follow_channel(follow_channel.clone(), cx);
                     });
                 })
-                .child("Follow"),
+                .child(if follow_pending {
+                    "Following…"
+                } else {
+                    "Follow"
+                }),
         )
 }
 
