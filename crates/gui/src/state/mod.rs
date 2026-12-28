@@ -766,7 +766,7 @@ pub struct WhatsAppApp {
     /// it runs. Arrival, not timestamp, decides those — a
     /// delayed message can carry an old sender timestamp and
     /// still be one WhatsApp kept.
-    pending_clears: HashMap<String, PendingClear>,
+    pending_clears: ClearLedger,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
     /// A jump target outside the loaded window: (chat, message).
@@ -827,6 +827,12 @@ pub struct WhatsAppApp {
     /// initial fetch is one page, and scrolling to the top
     /// asks for the page before the oldest post held.
     channel_pages: HashMap<String, ChannelPage>,
+    /// Identity source for channel fetches: each fetch gets
+    /// its own generation, so a reply can tell itself from a
+    /// later fetch of the same channel with the same cursor
+    /// state — the shape an account switch, or an unfollow
+    /// and reopen, recreates exactly.
+    channel_fetch_generation: u64,
     /// Bumped only when the account view is cleared. Sidebar
     /// form generations also bump when a form is merely left,
     /// which is not the same event: a channel created for the
@@ -1565,7 +1571,7 @@ impl WhatsAppApp {
             starred_generation: 0,
             leave_group_confirmation: None,
             confirmation_generation: 0,
-            pending_clears: HashMap::new(),
+            pending_clears: ClearLedger::default(),
             collapsed_communities: HashSet::new(),
             reply_to: None,
             pending_jump: None,
@@ -1615,6 +1621,7 @@ impl WhatsAppApp {
             discover_searching: false,
             loading_channel_messages: HashSet::new(),
             channel_pages: HashMap::new(),
+            channel_fetch_generation: 0,
             account_epoch: 0,
             recommended_generation: 0,
             discover_generation: 0,
@@ -2360,9 +2367,11 @@ impl WhatsAppApp {
     /// the newest page when `before` is `None`, otherwise the
     /// page before that server id. One fetch per channel at a
     /// time, and a reply lands only if it is still the fetch
-    /// the channel is waiting for — an account switch clears
-    /// the page state, so a previous account's posts have
-    /// nowhere to land.
+    /// the channel is waiting for, generation included: an
+    /// account switch clears the page state, but reopening
+    /// the same channel recreates the identical cursor state,
+    /// so the cursor alone cannot fence a previous account's
+    /// reply out of the new account's view.
     fn fetch_channel_messages(
         &mut self,
         jid: String,
@@ -2385,14 +2394,20 @@ impl WhatsAppApp {
             }
             _ => None,
         };
-        self.channel_pages
-            .insert(jid.clone(), ChannelPage::Loading { before, resume });
+        self.channel_fetch_generation = self.channel_fetch_generation.wrapping_add(1);
+        let generation = self.channel_fetch_generation;
+        let loading = ChannelPage::Loading {
+            before,
+            resume,
+            generation,
+        };
+        self.channel_pages.insert(jid.clone(), loading);
         self.loading_channel_messages.insert(jid.clone());
         let reply = client.load_channel_messages(jid.clone(), CHANNEL_PAGE_SIZE, before);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = reply.await;
             let _ = entity.update(cx, |this, cx| {
-                if this.channel_pages.get(&jid) != Some(&ChannelPage::Loading { before, resume }) {
+                if !channel_reply_is_current(this.channel_pages.get(&jid), &loading) {
                     return;
                 }
                 this.loading_channel_messages.remove(&jid);
@@ -4032,6 +4047,16 @@ impl WhatsAppApp {
         chat_name: String,
         cx: &mut Context<Self>,
     ) {
+        // A prompt whose request is already in flight owns
+        // the modal until its reply lands: replacing it would
+        // start a second destructive request over the first.
+        if self
+            .leave_group_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.busy)
+        {
+            return;
+        }
         self.confirmation_generation = self.confirmation_generation.wrapping_add(1);
         self.leave_group_confirmation = Some(LeaveGroupConfirmation {
             id: self.confirmation_generation,
@@ -4044,6 +4069,17 @@ impl WhatsAppApp {
     }
 
     pub fn cancel_leave_group(&mut self, cx: &mut Context<Self>) -> bool {
+        // The cancel button is disabled while the request
+        // runs; dismissing the modal around it must not
+        // either, or a second confirmation can overlap the
+        // first one's reply.
+        if self
+            .leave_group_confirmation
+            .as_ref()
+            .is_some_and(|confirmation| confirmation.busy)
+        {
+            return false;
+        }
         if self.leave_group_confirmation.take().is_some() {
             cx.notify();
             true
@@ -4056,26 +4092,16 @@ impl WhatsAppApp {
     /// in flight is one the clear never covered. Redelivery
     /// of a message the clear did cover protects nothing.
     fn note_clear_arrival(&mut self, jid: &str, message_id: &str) {
-        if let Some(pending) = self.pending_clears.get_mut(jid)
-            && !pending.cutoff.ids.contains(message_id)
-        {
-            pending.arrived.insert(message_id.to_string());
-        }
+        self.pending_clears.note_arrival(jid, message_id);
     }
 
+    /// Settle one clear prompt and take the arrivals every
+    /// overlapping clear of this chat must keep. The set is
+    /// handed to each prompt as it settles and only dropped
+    /// when the last one does, so neither reply order can
+    /// remove a message that arrived during the other clear.
     fn take_clear_arrivals(&mut self, jid: &str, prompt_id: u64) -> HashSet<String> {
-        if self
-            .pending_clears
-            .get(jid)
-            .is_some_and(|pending| pending.prompt_id == prompt_id)
-        {
-            self.pending_clears
-                .remove(jid)
-                .map(|pending| pending.arrived)
-                .unwrap_or_default()
-        } else {
-            HashSet::new()
-        }
+        self.pending_clears.settle(jid, prompt_id)
     }
 
     pub fn confirm_leave_group(&mut self, cx: &mut Context<Self>) {
@@ -4114,22 +4140,7 @@ impl WhatsAppApp {
         let clear_cutoff = (kind == ChatConfirmationKind::ClearChat)
             .then(|| ClearCutoff::capture(self.chat_named(&jid)));
         if let Some(cutoff) = &clear_cutoff {
-            // A second clear confirmed while the first is
-            // still in flight inherits its arrivals: they were
-            // kept by the first clear either way.
-            let arrived = self
-                .pending_clears
-                .remove(&jid)
-                .map(|pending| pending.arrived)
-                .unwrap_or_default();
-            self.pending_clears.insert(
-                jid.clone(),
-                PendingClear {
-                    prompt_id,
-                    cutoff: cutoff.clone(),
-                    arrived,
-                },
-            );
+            self.pending_clears.begin(&jid, prompt_id, cutoff.clone());
         }
         let epoch = self.account_epoch;
         cx.notify();
@@ -6659,8 +6670,15 @@ impl StarRecord {
     }
 
     fn displayed(&self) -> bool {
+        // Only a toggle newer than the settled value may
+        // override it: when the newer of two quick toggles
+        // lands first, the older one still in flight is
+        // already superseded and must not resurrect its
+        // target until it happens to resolve.
         self.pending
-            .last()
+            .iter()
+            .rev()
+            .find(|&&(seq, _)| seq > self.settled_seq)
             .map_or(self.settled, |&(_, target)| target)
     }
 
@@ -6675,6 +6693,11 @@ impl StarRecord {
             if succeeded && seq > self.settled_seq {
                 self.settled = target;
                 self.settled_seq = seq;
+                // Older toggles still in flight are superseded
+                // by this landing; dropping them here keeps
+                // `pending` meaning "can still change the
+                // display", which the settled check relies on.
+                self.pending.retain(|&(pending, _)| pending > seq);
             }
         }
         self.revision = revision;
@@ -6733,6 +6756,11 @@ enum ChannelPage {
         /// refetch, so reopening a channel does not rewind
         /// paging to the first page.
         resume: Option<u64>,
+        /// Which fetch this is. Two fetches of one channel can
+        /// carry identical `before`/`resume` — across an
+        /// account switch, or an unfollow and reopen — and
+        /// only the generation tells their replies apart.
+        generation: u64,
     },
     /// A full page landed; older posts continue before this
     /// server id, the oldest of that page.
@@ -6766,6 +6794,15 @@ fn channel_page_after(
     }
 }
 
+/// Whether a channel fetch's reply is still the one the
+/// channel is waiting for. The whole loading state must
+/// match, generation included: a cleared-then-recreated
+/// `Loading { before: None, resume: None }` under a new
+/// account is a different fetch asking the same question.
+fn channel_reply_is_current(current: Option<&ChannelPage>, loading: &ChannelPage) -> bool {
+    current == Some(loading)
+}
+
 /// The loaded messages a clear request covers, captured when it
 /// is sent. Messages outside it — arriving while the ack was in
 /// flight, past the newest loaded timestamp — are ones WhatsApp
@@ -6796,12 +6833,74 @@ impl ClearCutoff {
     }
 }
 
-/// One clear in flight: its prompt, what it may remove, and
-/// the messages that arrived live while it ran.
+/// One clear in flight: its prompt and what it may remove.
 struct PendingClear {
     prompt_id: u64,
     cutoff: ClearCutoff,
+}
+
+/// Every clear in flight for one chat, plus the messages
+/// that arrived live while any of them ran. Arrivals belong
+/// to the chat, not to one prompt: a second clear confirmed
+/// over the first inherits them, and whichever reply lands
+/// first must keep them — the other clear is still going to
+/// settle over the same rows. They are dropped only when
+/// the last overlapping clear settles.
+#[derive(Default)]
+struct PendingClears {
+    clears: Vec<PendingClear>,
     arrived: HashSet<String>,
+}
+
+/// Clears in flight, by chat.
+#[derive(Default)]
+struct ClearLedger {
+    by_chat: HashMap<String, PendingClears>,
+}
+
+impl ClearLedger {
+    fn begin(&mut self, jid: &str, prompt_id: u64, cutoff: ClearCutoff) {
+        self.by_chat
+            .entry(jid.to_string())
+            .or_default()
+            .clears
+            .push(PendingClear { prompt_id, cutoff });
+    }
+
+    /// A live arrival is protected unless every clear in
+    /// flight already covered it: redelivery of a covered
+    /// message protects nothing, but a message only the
+    /// newer clear covered was kept by the older one and
+    /// must survive its reply.
+    fn note_arrival(&mut self, jid: &str, message_id: &str) {
+        if let Some(pending) = self.by_chat.get_mut(jid)
+            && pending
+                .clears
+                .iter()
+                .any(|clear| !clear.cutoff.ids.contains(message_id))
+        {
+            pending.arrived.insert(message_id.to_string());
+        }
+    }
+
+    /// Settle one prompt: the arrivals it must keep, shared
+    /// with any clear still in flight and forgotten only
+    /// when none is.
+    fn settle(&mut self, jid: &str, prompt_id: u64) -> HashSet<String> {
+        let Some(pending) = self.by_chat.get_mut(jid) else {
+            return HashSet::new();
+        };
+        pending.clears.retain(|clear| clear.prompt_id != prompt_id);
+        let arrived = pending.arrived.clone();
+        if pending.clears.is_empty() {
+            self.by_chat.remove(jid);
+        }
+        arrived
+    }
+
+    fn clear(&mut self) {
+        self.by_chat.clear();
+    }
 }
 
 /// Drop a cleared chat's loaded messages, keeping the starred ones
@@ -7173,11 +7272,17 @@ mod tests {
         assert!(record.displayed());
         record.resolve(1, true, 13);
         assert!(record.displayed());
-        // Both land, replies reversed: the newer write wins.
+        // Both land, replies reversed: the newer write wins,
+        // and the moment it lands the older toggle still in
+        // flight stops deciding the display — an unstar that
+        // succeeds first must not look starred again until
+        // the stale star reply arrives.
         let mut record = StarRecord::settled(false);
         record.begin(1, true);
         record.begin(2, false);
         record.resolve(2, true, 12);
+        assert!(!record.displayed());
+        assert!(record.pending.is_empty());
         record.resolve(1, true, 13);
         assert!(!record.displayed());
         // A heard change moves the settled value under a toggle
@@ -7319,6 +7424,62 @@ mod tests {
             channel_page_after(30, 30, Some(100), Some(100)),
             ChannelPage::Done
         );
+    }
+
+    #[test]
+    fn a_channel_reply_from_before_an_account_switch_cannot_land() {
+        // Switching accounts clears the page state and
+        // reopening the same channel recreates the identical
+        // cursor state; only the generation tells the two
+        // fetches apart, so the old account's reply is
+        // refused and the new fetch's own reply still lands.
+        let previous_account = ChannelPage::Loading {
+            before: None,
+            resume: None,
+            generation: 1,
+        };
+        let reopened = ChannelPage::Loading {
+            before: None,
+            resume: None,
+            generation: 2,
+        };
+        assert!(!channel_reply_is_current(
+            Some(&reopened),
+            &previous_account
+        ));
+        assert!(channel_reply_is_current(Some(&reopened), &reopened));
+        assert!(!channel_reply_is_current(None, &previous_account));
+    }
+
+    #[test]
+    fn overlapping_clears_keep_arrivals_whichever_reply_lands_first() {
+        let cutoff = |ids: &[&str]| ClearCutoff {
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            cutoff_ms: 0,
+        };
+        for order in [[1, 2], [2, 1]] {
+            let mut ledger = ClearLedger::default();
+            ledger.begin(fixtures::PEER, 1, cutoff(&["m1"]));
+            // A delayed arrival the first clear never covered,
+            // then a second clear confirmed over it, then
+            // another arrival during both.
+            ledger.note_arrival(fixtures::PEER, "m2");
+            ledger.begin(fixtures::PEER, 2, cutoff(&["m1", "m2"]));
+            ledger.note_arrival(fixtures::PEER, "m3");
+            // Redelivery of a message both clears covered
+            // protects nothing.
+            ledger.note_arrival(fixtures::PEER, "m1");
+            for prompt_id in order {
+                assert_eq!(
+                    ledger.settle(fixtures::PEER, prompt_id),
+                    HashSet::from(["m2".to_string(), "m3".to_string()]),
+                    "order {order:?}"
+                );
+            }
+            // Once the last clear settles the arrivals are
+            // forgotten: a later clear covers them itself.
+            assert!(ledger.settle(fixtures::PEER, 1).is_empty());
+        }
     }
 
     #[test]
