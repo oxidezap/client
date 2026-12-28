@@ -18,13 +18,17 @@ pub fn is_sticker_reaction(value: &str) -> bool {
 
 /// The base64 WebP a sticker reaction can be joined with, when the
 /// reaction value actually carries one. The bare `[sticker]`
-/// placeholder has no bytes to send, so it stays unjoinable. The
-/// click guard and the send path share this one decision.
+/// placeholder has no bytes to send, so it stays unjoinable, and so
+/// does a thumbnail-only reaction: the store spells its PNG
+/// thumbnail `webp:<base64>` for the renderers, which sniff the
+/// format, but the daemon takes WebP bytes and refuses the PNG.
+/// The click guard and the send path share this one decision.
 pub fn sticker_reaction_payload(value: &str) -> Option<&str> {
-    value
+    let payload = value
         .strip_prefix("webp:")
-        .or_else(|| value.strip_prefix("data:image/webp;base64,"))
-        .filter(|payload| !payload.is_empty())
+        .or_else(|| value.strip_prefix("data:image/webp;base64,"))?;
+    let bytes = oxidezap_core::base64::decode(payload)?;
+    (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP").then_some(payload)
 }
 
 impl WhatsAppApp {
@@ -345,7 +349,7 @@ mod tests {
 
     #[test]
     fn sticker_reaction_payloads_are_not_unicode_emoji() {
-        assert!(is_sticker_reaction("webp:UklGRg=="));
+        assert!(is_sticker_reaction("webp:UklGRhAAAABXRUJQ"));
         assert!(is_sticker_reaction("data:image/webp;base64,UklGRg=="));
         assert!(is_sticker_reaction("[sticker]"));
         assert!(!is_sticker_reaction("\u{1f600}"));
@@ -354,13 +358,24 @@ mod tests {
 
     #[test]
     fn only_a_carried_payload_can_be_joined() {
-        assert_eq!(sticker_reaction_payload("webp:UklGRg=="), Some("UklGRg=="));
         assert_eq!(
-            sticker_reaction_payload("data:image/webp;base64,UklGRg=="),
-            Some("UklGRg==")
+            sticker_reaction_payload("webp:UklGRhAAAABXRUJQ"),
+            Some("UklGRhAAAABXRUJQ")
+        );
+        assert_eq!(
+            sticker_reaction_payload("data:image/webp;base64,UklGRhAAAABXRUJQ"),
+            Some("UklGRhAAAABXRUJQ")
         );
         assert_eq!(sticker_reaction_payload("[sticker]"), None);
         assert_eq!(sticker_reaction_payload("webp:"), None);
         assert_eq!(sticker_reaction_payload("\u{1f600}"), None);
+        // A PNG thumbnail in the `webp:` spelling renders, but is not
+        // a payload the daemon accepts.
+        let png = format!(
+            "webp:{}",
+            oxidezap_core::base64::encode(b"\x89PNG\r\n\x1a\nrest")
+        );
+        assert_eq!(sticker_reaction_payload(&png), None);
+        assert_eq!(sticker_reaction_payload("webp:not base64!"), None);
     }
 }
