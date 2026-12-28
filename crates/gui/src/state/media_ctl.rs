@@ -1103,7 +1103,11 @@ impl WhatsAppApp {
         {
             candidates.push(media);
         }
-        for chat in &self.chats {
+        // The selected chat before any other: message ids are
+        // only unique within a chat.
+        let mut chats: Vec<&Arc<Chat>> = self.chats.iter().collect();
+        chats.sort_by_key(|chat| self.selected_chat.as_deref() != Some(chat.jid.as_str()));
+        for chat in chats {
             if let Some(media) = chat
                 .messages
                 .iter()

@@ -308,21 +308,29 @@ impl WhatsAppApp {
     /// bounded and re-asked as tiles land, so older items hydrate
     /// as the surface is scrolled and re-rendered.
     fn gallery_targets(&self, jid: &str, owner: Owner) -> Vec<Target> {
-        let mut candidates: Vec<(i64, ChatMessage)> = Vec::new();
+        // Only tiles actually missing bytes are candidates, and
+        // loaded rows are borrowed: this runs on every render
+        // while the surface is up.
+        let mut candidates: Vec<(i64, std::borrow::Cow<'_, ChatMessage>)> = Vec::new();
         if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
-            candidates.extend(
-                page.items
-                    .iter()
-                    .map(|item| (item.timestamp_ms, shared_item_message(item))),
-            );
+            candidates.extend(page.items.iter().filter_map(|item| {
+                let message = shared_item_message(item);
+                if Target::gallery_reference(&message).is_some() {
+                    Some((item.timestamp_ms, std::borrow::Cow::Owned(message)))
+                } else {
+                    None
+                }
+            }));
         }
         if let Some(chat) = self.chat_named(jid) {
-            candidates.extend(
-                chat.messages
-                    .iter()
-                    .filter(|message| message.media.is_some())
-                    .map(|message| (message.timestamp.timestamp_millis(), message.clone())),
-            );
+            candidates.extend(chat.messages.iter().filter_map(|message| {
+                Target::gallery_reference(message).map(|_| {
+                    (
+                        message.timestamp.timestamp_millis(),
+                        std::borrow::Cow::Borrowed(message),
+                    )
+                })
+            }));
         }
         candidates.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
         let mut seen = std::collections::HashSet::new();

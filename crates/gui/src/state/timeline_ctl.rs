@@ -27,8 +27,11 @@ pub fn sticker_reaction_payload(value: &str) -> Option<&str> {
     let payload = value
         .strip_prefix("webp:")
         .or_else(|| value.strip_prefix("data:image/webp;base64,"))?;
-    let bytes = oxidezap_core::base64::decode(payload)?;
-    (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP").then_some(payload)
+    // The RIFF/WEBP header in base64, checked without decoding:
+    // this runs per render for the chip's click guard, and a PNG
+    // thumbnail (`iVBOR...`) never spells it.
+    (payload.len() >= 16 && payload.starts_with("UklGR") && payload.get(12..16) == Some("RUJQ"))
+        .then_some(payload)
 }
 
 impl WhatsAppApp {
@@ -385,5 +388,6 @@ mod tests {
         );
         assert_eq!(sticker_reaction_payload(&png), None);
         assert_eq!(sticker_reaction_payload("webp:not base64!"), None);
+        assert_eq!(sticker_reaction_payload("webp:UklGRhAAAABX"), None);
     }
 }

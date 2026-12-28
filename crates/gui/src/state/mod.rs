@@ -2584,16 +2584,32 @@ impl WhatsAppApp {
         })
     }
 
+    /// The key a chat's page for `tab` is held under, either alias
+    /// spelling, so a second spelling never fetches a second page.
+    fn shared_page_key(&self, jid: &str, tab: MediaHubTab) -> Option<String> {
+        if self.shared_media.contains_key(&(jid.to_string(), tab)) {
+            return Some(jid.to_string());
+        }
+        self.shared_media
+            .iter()
+            .find(|((_, page_tab), page)| {
+                *page_tab == tab && page.items.iter().any(|item| item.chat_jid == jid)
+            })
+            .map(|((chat, _), _)| chat.clone())
+    }
+
     /// Fetch a chat's first shared-media page for `tab` unless one
     /// is already held or in flight. A failed page retries on the
     /// next explicit open, never from render.
     pub fn ensure_shared_media(&mut self, jid: &str, tab: MediaHubTab, cx: &mut Context<Self>) {
-        let Some(retry_cursor) =
-            shared_retry_cursor(self.shared_media.get(&(jid.to_string(), tab)))
+        let key = self
+            .shared_page_key(jid, tab)
+            .unwrap_or_else(|| jid.to_string());
+        let Some(retry_cursor) = shared_retry_cursor(self.shared_media.get(&(key.clone(), tab)))
         else {
             return;
         };
-        self.fetch_shared_media(jid.to_string(), tab, retry_cursor, cx);
+        self.fetch_shared_media(key, tab, retry_cursor, cx);
     }
 
     /// The scoped hub's next older page, when the daemon said there
@@ -2603,6 +2619,9 @@ impl WhatsAppApp {
             return;
         };
         let tab = self.media_hub_tab;
+        let Some(jid) = self.shared_page_key(&jid, tab) else {
+            return;
+        };
         let cursor = match self.shared_media.get(&(jid.clone(), tab)) {
             Some(page) if page.has_more && !page.loading => page
                 .items
@@ -2690,18 +2709,30 @@ impl WhatsAppApp {
 
     /// The recorded star state of a shared item, for its menu.
     pub fn shared_starred(&self, jid: &str, message_id: &str) -> bool {
-        self.shared_starred
+        if let Some(starred) = self
+            .shared_starred
             .get(&(jid.to_string(), message_id.to_string()))
-            .or_else(|| {
-                // The daemon may report the canonical spelling of
-                // the alias this window recorded under.
-                self.shared_starred
-                    .iter()
-                    .find(|((_, id), _)| id == message_id)
-                    .map(|(_, starred)| starred)
-            })
-            .copied()
-            .unwrap_or(false)
+        {
+            return *starred;
+        }
+        // The other alias spelling: the page that holds this item
+        // names both — its key is one spelling, the item's
+        // `chat_jid` the canonical other.
+        for ((chat, _), page) in &self.shared_media {
+            if let Some(item) = page.items.iter().find(|item| item.message_id == message_id)
+                && (chat == jid || item.chat_jid == jid)
+            {
+                for spelling in [chat.as_str(), item.chat_jid.as_str()] {
+                    if let Some(starred) = self
+                        .shared_starred
+                        .get(&(spelling.to_string(), message_id.to_string()))
+                    {
+                        return *starred;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Drop a chat's shared pages and star records together, so a
@@ -5957,12 +5988,12 @@ pub struct GroupInfoState {
 
 /// The starred-messages modal for one chat: `messages` is `None` while
 /// the daemon's answer is in flight, `error` when it refused.
-/// One chat's shared-media page for one hub tab, as fetched from
-/// the daemon's `LoadSharedMedia`, newest first.
 /// Where a shared-media page continues: `(timestamp_ms, seq, id)`
 /// of its oldest held item.
 pub type SharedMediaCursor = (i64, Option<i64>, String);
 
+/// One chat's shared-media page for one hub tab, as fetched from
+/// the daemon's `LoadSharedMedia`, newest first.
 #[derive(Default)]
 pub struct SharedMediaPage {
     pub items: Vec<oxidezap_core::SharedMediaItem>,
@@ -6319,6 +6350,11 @@ mod tests {
             app.shared_starred
                 .insert(("123@lid".into(), "m1".into()), true);
             assert!(app.shared_starred("5511999@s.whatsapp.net", "m1"));
+            assert_eq!(
+                app.shared_page_key("123@lid", MediaHubTab::Media)
+                    .as_deref(),
+                Some("5511999@s.whatsapp.net")
+            );
             // Save resolves a shared item's bytes even with no
             // chat selected to look in.
             let mut photo = fixtures::media(oxidezap_core::MediaType::Image);
