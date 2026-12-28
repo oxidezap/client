@@ -278,5 +278,16 @@ async fn reaction_and_notice_arrival_order_never_changes_the_activity_cutoff() {
             chat.last_message_preview.as_deref(),
             Some("Someone reacted 🔥 to: \"original\"")
         );
+        feed(
+            &store,
+            [message_event(
+                wa::Message::text("backfill"),
+                incoming_info(GROUP, PEER, "NEXT", 1_699_999_975),
+            )],
+        )
+        .await;
+        let row = store.chat(&jid(GROUP)).await.unwrap().unwrap();
+        assert_eq!(row.last_message_at, Some(ts(1_699_999_975)));
+        assert_eq!(row.last_message_kind.unwrap().as_str(), "group_membership");
     }
 }

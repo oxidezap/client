@@ -6855,27 +6855,19 @@ impl WhatsAppApp {
         &mut self,
         chat_jid: String,
         message_id: String,
+        target_author: Option<&str>,
         sender: String,
         emoji: String,
         cx: &mut App,
     ) {
-        if let Some(chat) = self.find_chat_mut(&chat_jid) {
-            if chat.add_reaction(&message_id, emoji.clone(), sender.clone()) {
-                self.invalidate_message_cache(&chat_jid, cx);
-                info!(
-                    "Added reaction '{}' from {} to message {} in {}",
-                    emoji,
-                    observe_str(&sender),
-                    message_id,
-                    observe_str(&chat_jid)
-                );
-            } else {
-                info!(
-                    "Message {} not found for reaction in chat {}",
-                    message_id,
-                    observe_str(&chat_jid)
-                );
-            }
+        if let Some(chat) = self.find_chat_mut(&chat_jid)
+            && let Some(row) = chat
+                .messages
+                .iter_mut()
+                .find(|row| row.id == message_id && row.accepts_reaction(target_author))
+        {
+            row.add_reaction(emoji, sender);
+            self.invalidate_message_cache(&chat_jid, cx);
         }
     }
 

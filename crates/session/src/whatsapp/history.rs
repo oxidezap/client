@@ -1043,7 +1043,7 @@ impl WhatsAppClient {
             }
         };
         for msg in msgs.iter_mut() {
-            let Some(entries) = by_message.remove(&msg.id) else {
+            let Some(entries) = by_message.get_mut(&msg.id) else {
                 continue;
             };
             // The store keeps one row per sender, and the live path publishes
@@ -1059,7 +1059,9 @@ impl WhatsAppClient {
             // reactors, and keeping the order they were stored in is what
             // makes a reloaded row draw them the way the live one did.
             let mut latest: Vec<(String, String)> = Vec::new();
-            for entry in entries {
+            for entry in entries.extract_if(.., |entry| {
+                msg.accepts_reaction(entry.target_author.as_deref())
+            }) {
                 let canonical = if let Some(n) = entry.count {
                     format!("count:{n}:{}", entry.emoji)
                 } else {

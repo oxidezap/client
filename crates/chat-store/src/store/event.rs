@@ -505,6 +505,17 @@ pub(super) fn apply_event(
                 .set(schema::chats::unread_count.eq(schema::chats::unread_count - 1))
                 .execute(conn)?;
             }
+            if message_count > 1 {
+                use schema::reactions::dsl as r;
+                diesel::delete(
+                    r::reactions
+                        .filter(r::device_id.eq(device_id))
+                        .filter(r::chat_jid.eq(&chat))
+                        .filter(r::msg_id.eq(&update.message_id))
+                        .filter(r::target_author.eq(&target.sender_jid)),
+                )
+                .execute(conn)?;
+            }
             if message_count == 1 {
                 diesel::delete(
                     schema::reactions::table.filter(

@@ -540,6 +540,8 @@ impl From<&ChatEntry> for ChatCursor {
 
 #[derive(Debug, Clone)]
 pub struct ReactionEntry {
+    /// Original group author. An empty sender identifies this account.
+    pub target_author: Option<String>,
     pub sender_jid: Jid,
     pub emoji: String,
     pub timestamp: DateTime<Utc>,

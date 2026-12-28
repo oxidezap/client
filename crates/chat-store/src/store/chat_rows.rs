@@ -318,16 +318,16 @@ fn bump_chat_target(
     // (`group_membership`, `history_notice`) must not lift a chat above other
     // conversations in the chat list.
     let bumps_order = !bump.kind.is_some_and(|kind| NOTICES.contains(&kind));
-    if bumps_order {
-        diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.le(bump.ts_ms)))
+    let advanced = bumps_order
+        && diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.lt(bump.ts_ms)))
             .set(dsl::last_message_ts.eq(bump.ts_ms))
-            .execute(conn)?;
+            .execute(conn)?
+            > 0;
+    // A later notice may own the timeline head even when this message
+    // advances activity past the reaction shown in the sidebar.
+    if !refresh_preview(conn, device_id, chat, target, bump.preview, bump.kind)? && advanced {
+        recompute_chat_preview(conn, device_id, chat)?;
     }
-    // ...but the preview belongs to the newest row by the store's own order,
-    // (timestamp_ms, id): a same-millisecond sibling applied later must
-    // not win. Not msg_id, which is what the `message_arrival_order`
-    // migration removed for biasing the tie towards a `3EB0` prefix.
-    refresh_preview(conn, device_id, chat, target, bump.preview, bump.kind)?;
     if bump.unread_delta != 0 {
         // An old row materialized late (offline drain) that a read already
         // covered must not badge.

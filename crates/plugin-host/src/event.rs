@@ -232,6 +232,7 @@ pub fn from_session(event: &UiEvent) -> Option<Event> {
             message_id,
             sender,
             emoji,
+            ..
         } => Event::new(abi::kinds::REACTION)
             .str(fields::CHAT_JID, chat_jid.clone())
             .flag(fields::IS_GROUP, is_group(chat_jid))

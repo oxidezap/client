@@ -56,7 +56,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    reactions (device_id, chat_jid, msg_id, sender_jid) {
+    reactions (device_id, chat_jid, msg_id, sender_jid,target_author) {
+        target_author -> Text,
         device_id -> Integer,
         chat_jid -> Text,
         msg_id -> Text,

@@ -24,7 +24,7 @@ pub(crate) mod message_identity;
 mod message_rows;
 mod offline_receipts;
 mod pins;
-mod reaction;
+pub(crate) mod reaction;
 pub(crate) mod read_state;
 mod receipt;
 mod recovery;

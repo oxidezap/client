@@ -13,7 +13,7 @@ use crate::store::contacts::{upsert_contact_business_name, upsert_contact_push_n
 use crate::store::edit::apply_edit;
 use crate::store::message_identity::{own_participant_jids, stored_sender};
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message};
-use crate::store::reaction::apply_reaction;
+use crate::store::reaction::{ReactionWrite, apply_reaction};
 use crate::store::revoke::apply_revoke;
 use crate::store::writer::{ChangeSet, route_chat};
 
@@ -184,10 +184,14 @@ pub(super) fn apply_inbound(
                 conn,
                 device_id,
                 &chat,
-                &target_id,
-                if info.source.is_from_me { "" } else { &sender },
-                &emoji,
-                ts_ms,
+                ReactionWrite::incoming(
+                    message,
+                    &target_id,
+                    &sender,
+                    info.source.is_from_me,
+                    &emoji,
+                    ts_ms,
+                ),
             )? {
                 cs.message_chats.insert(chat);
             }

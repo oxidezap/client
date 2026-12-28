@@ -524,10 +524,22 @@ async fn record_reaction_from_upgrades_only_that_senders_row() {
 }
 
 fn react_to(sender: &str, target: &str, emoji: &str, time: i64, mine: bool) -> Event {
+    react_to_author(sender, target, None, emoji, time, mine)
+}
+
+fn react_to_author(
+    sender: &str,
+    target: &str,
+    author: Option<&str>,
+    emoji: &str,
+    time: i64,
+    mine: bool,
+) -> Event {
     let mut msg = wa::Message::default();
     let mut reaction = wa::message::ReactionMessage::default();
     let mut key = wa::MessageKey::default();
     key.id = Some(target.into());
+    key.participant = author.map(str::to_owned);
     reaction.key = MessageField::some(key);
     reaction.text = Some(emoji.into());
     msg.reaction_message = MessageField::some(reaction);
@@ -650,7 +662,7 @@ async fn revoking_a_colliding_author_preserves_the_live_reaction_target() {
                 wa::Message::text("survivor"),
                 incoming_info(GROUP, PEER, "SHARED", 101),
             ),
-            react_to(PEER, "SHARED", "🔥", 102, false),
+            react_to_author(PEER, "SHARED", Some(PEER), "🔥", 102, false),
         ],
     )
     .await;
@@ -689,5 +701,168 @@ async fn revoking_a_colliding_author_preserves_the_live_reaction_target() {
             .unwrap()
             .last_message_preview
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn revocation_never_retargets_a_reaction_to_a_different_author() {
+    let (_db, store) = test_store().await;
+    let chat = jid(GROUP);
+    let other = "20002@lid";
+    let mut key = wa::MessageKey::default();
+    key.id = Some("collision".into());
+    key.participant = Some(PEER.into());
+    key.from_me = Some(false);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("retired"),
+                incoming_info(GROUP, PEER, "collision", 100),
+            ),
+            message_event(
+                wa::Message::text("survivor"),
+                incoming_info(GROUP, other, "collision", 101),
+            ),
+        ],
+    )
+    .await;
+    store.record_reaction(&chat, &key, "🔥", ts(102)).unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("You reacted 🔥 to: \"retired\"")
+    );
+    store.record_revoke_target(&chat, &key, ts(103)).unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("survivor")
+    );
+    let history = store.reactions(&chat, "collision").await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].target_author.as_deref(), Some(PEER));
+}
+
+#[tokio::test]
+async fn replayed_sticker_fallbacks_never_downgrade_full_bytes_or_undo_removal() {
+    let (_db, store) = test_store().await;
+    let chat = jid(PEER);
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("target"),
+            incoming_info(PEER, PEER, "target", 100),
+        )],
+    )
+    .await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("target".into());
+    key.from_me = Some(false);
+    let replay = |thumb: Option<Vec<u8>>, at: i64| {
+        let mut msg = wa::Message::default();
+        msg.sticker_message.get_or_insert_default().png_thumbnail = thumb;
+        let assoc = msg
+            .message_context_info
+            .get_or_insert_default()
+            .message_association
+            .get_or_insert_default();
+        assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+        assoc.parent_message_key = MessageField::some(key.clone());
+        let mut info = incoming_info(PEER, "10001:4@lid", "sticker", at);
+        info.source.is_from_me = true;
+        info.is_offline = true;
+        message_event(msg, info)
+    };
+    feed(&store, [replay(Some(vec![1]), 101)]).await;
+    store
+        .record_reaction(&chat, &key, "webp:UklGRg==", ts(101))
+        .unwrap();
+    feed(&store, [replay(None, 101), replay(Some(vec![1]), 101)]).await;
+    assert_eq!(
+        store.reactions(&chat, "target").await.unwrap()[0].emoji,
+        "webp:UklGRg=="
+    );
+    store.record_reaction(&chat, &key, "", ts(102)).unwrap();
+    feed(&store, [replay(None, 102)]).await;
+    assert!(store.reactions(&chat, "target").await.unwrap().is_empty());
+    feed(&store, [replay(None, 103)]).await;
+    assert_eq!(
+        store.reactions(&chat, "target").await.unwrap()[0].emoji,
+        "[sticker]"
+    );
+}
+
+#[tokio::test]
+async fn one_reactor_can_address_two_group_authors_with_the_same_id() {
+    let (db, store) = test_store().await;
+    let chat = jid(GROUP);
+    let second = "20002@lid";
+    let reactor = "30003@lid";
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("first"),
+                incoming_info(GROUP, PEER, "DUP", 100),
+            ),
+            message_event(
+                wa::Message::text("second"),
+                incoming_info(GROUP, second, "DUP", 101),
+            ),
+            react_to_author(reactor, "DUP", Some(PEER), "👍", 102, false),
+            react_to_author(reactor, "DUP", Some(second), "🔥", 103, false),
+        ],
+    )
+    .await;
+    store.close().await.unwrap();
+    let store = ChatStore::new(&db).await.unwrap();
+    let rows = store.reactions(&chat, "DUP").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].target_author.as_deref(), Some(PEER));
+    assert_eq!(rows[1].target_author.as_deref(), Some(second));
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("Someone reacted 🔥 to: \"second\"")
+    );
+    feed(
+        &store,
+        [react_to_author(
+            reactor,
+            "DUP",
+            Some(second),
+            "",
+            104,
+            false,
+        )],
+    )
+    .await;
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("Someone reacted 👍 to: \"first\"")
     );
 }

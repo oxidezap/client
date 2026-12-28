@@ -366,12 +366,20 @@ impl WhatsAppApp {
                 cx.notify();
             }
             UiEvent::ReactionReceived {
+                target_author,
                 chat_jid,
                 message_id,
                 sender,
                 emoji,
             } => {
-                self.handle_reaction_received(chat_jid, message_id, sender, emoji, cx);
+                self.handle_reaction_received(
+                    chat_jid,
+                    message_id,
+                    target_author.as_deref(),
+                    sender,
+                    emoji,
+                    cx,
+                );
                 cx.notify();
             }
             UiEvent::IncomingCall(call) => {

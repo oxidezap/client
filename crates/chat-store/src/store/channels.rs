@@ -438,7 +438,13 @@ pub(super) fn store_channel_messages(
                             r::emoji.eq(code.as_str()),
                             r::ts_ms.eq(post.timestamp_ms),
                         ))
-                        .on_conflict((r::device_id, r::chat_jid, r::msg_id, r::sender_jid))
+                        .on_conflict((
+                            r::device_id,
+                            r::chat_jid,
+                            r::msg_id,
+                            r::sender_jid,
+                            r::target_author,
+                        ))
                         .do_update()
                         .set((r::emoji.eq(code.as_str()), r::ts_ms.eq(post.timestamp_ms)))
                         .execute(conn)?;

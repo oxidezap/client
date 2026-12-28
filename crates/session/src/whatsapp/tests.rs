@@ -5085,8 +5085,7 @@ async fn pin_and_unpin_commit_and_publish_the_same_list() {
             operation.into(),
             duration,
         )
-        .await
-        .unwrap();
+        .await;
         let stored = live
             .chat_store
             .pinned_messages(TEST_PEER, whatsapp_rust::wacore::time::now_millis())
@@ -5102,6 +5101,17 @@ async fn pin_and_unpin_commit_and_publish_the_same_list() {
         }
         assert_eq!(published.unwrap().len(), stored.len());
     }
+    live.chat_store.close().await.unwrap();
+    super::mutations::commit_message_pin(
+        &live,
+        &tx,
+        &chat,
+        "target".into(),
+        "accepted".into(),
+        Some(oxidezap_core::PinDuration::Days7),
+    )
+    .await;
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -5160,4 +5170,38 @@ async fn linked_device_sticker_enrichment_and_removal_share_the_self_key() {
     store.record_reaction(&chat, &key, "", now).unwrap();
     store.flush().await.unwrap();
     assert!(store.reactions(&chat, "target").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hydrated_reaction_uses_the_original_author_even_when_ids_collide() {
+    let (store, client) = test_session("reaction-group-target").await;
+    let chat: Jid = TEST_GROUP.parse().unwrap();
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            TEST_PEER,
+            None,
+            wa::Message::text("original"),
+            "shared",
+            100,
+        ),
+    )
+    .await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("shared".into());
+    key.participant = Some(TEST_PEER.to_owned());
+    key.from_me = Some(false);
+    store
+        .record_reaction(&chat, &key, "👍", oxidezap_core::time::now_utc())
+        .unwrap();
+    store.flush().await.unwrap();
+    let mut messages = [
+        ChatMessage::new_incoming("shared".into(), "900@lid".into(), "sibling".into()),
+        ChatMessage::new_incoming("shared".into(), TEST_PEER.into(), "original".into()),
+    ];
+    WhatsAppClient::hydrate_reactions(&store, &client, &book_with(&store), &chat, &mut messages)
+        .await;
+    assert!(messages[0].reactions.is_empty());
+    assert!(messages[1].reactions.contains_key("👍"));
 }

@@ -621,13 +621,18 @@ fn apply_writer_msg(
                 conn,
                 device_id,
                 &chat_str,
-                target_id,
-                // Own reactors are stored as the empty JID, the same sentinel
-                // used by history sync for key.from_me reactions; another
-                // sender's upgrade lands under their own key only.
-                sender,
-                emoji,
-                *timestamp_ms,
+                super::reaction::ReactionWrite {
+                    target_id,
+                    target_author: if *target_from_me {
+                        Some("")
+                    } else {
+                        target_participant.as_deref()
+                    },
+                    sender,
+                    emoji,
+                    ts_ms: *timestamp_ms,
+                    sticker_fallback: false,
+                },
             )? {
                 cs.message_chats.insert(chat_str);
             }

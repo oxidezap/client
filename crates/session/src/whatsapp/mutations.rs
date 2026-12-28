@@ -836,10 +836,8 @@ impl WhatsAppClient {
                 result.message_id.to_string(),
                 duration,
             )
-            .await
-            .map_err(|e| {
-                format!("WhatsApp accepted the pin change but the local update failed. {e}")
-            })
+            .await;
+            Ok(())
         })
     }
 
@@ -1095,7 +1093,7 @@ pub(super) async fn commit_message_pin(
     target_msg_id: String,
     pin_msg_id: String,
     duration: Option<oxidezap_core::PinDuration>,
-) -> oxidezap_chat_store::Result<()> {
+) {
     if let Err(error) = live.chat_store.record_operation(chat, &pin_msg_id) {
         log::warn!("pin operation acknowledgement could not be tracked: {error}");
     }
@@ -1106,29 +1104,42 @@ pub(super) async fn commit_message_pin(
         .or_else(|| live.client.lid())
         .map(|j| j.to_non_ad_string())
         .unwrap_or_default();
-    live.chat_store
-        .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
-            chat: chat.clone(),
-            target_msg_id,
-            pin_msg_id,
-            sender,
-            pinned: duration.is_some(),
-            duration_secs: duration.map(oxidezap_core::PinDuration::as_secs),
-            timestamp: now,
-        })?;
-    live.chat_store.flush().await?;
-    let chat_jid = live
-        .names
-        .chat_key(&live.client, chat)
-        .await
-        .unwrap_or_else(|| chat.to_non_ad_string());
-    let mut pins = live
-        .chat_store
-        .pinned_messages(&chat_jid, now.timestamp_millis())
-        .await?;
-    super::ops::hydrate_pin_senders(live, &mut pins).await;
-    let _ = ui_tx.send(oxidezap_core::UiEvent::ChatPinnedMessages { chat_jid, pins });
-    Ok(())
+    let local = async {
+        live.chat_store
+            .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+                chat: chat.clone(),
+                target_msg_id,
+                pin_msg_id,
+                sender,
+                pinned: duration.is_some(),
+                duration_secs: duration.map(oxidezap_core::PinDuration::as_secs),
+                timestamp: now,
+            })?;
+        live.chat_store.flush().await?;
+        let chat_jid = live
+            .names
+            .chat_key(&live.client, chat)
+            .await
+            .unwrap_or_else(|| chat.to_non_ad_string());
+        let mut pins = live
+            .chat_store
+            .pinned_messages(&chat_jid, now.timestamp_millis())
+            .await?;
+        super::ops::hydrate_pin_senders(live, &mut pins).await;
+        Ok::<_, oxidezap_chat_store::ChatStoreError>(oxidezap_core::UiEvent::ChatPinnedMessages {
+            chat_jid,
+            pins,
+        })
+    }
+    .await;
+    match local {
+        Ok(event) => {
+            let _ = ui_tx.send(event);
+        }
+        Err(error) => {
+            log::warn!("WhatsApp accepted the pin change but local synchronization failed: {error}")
+        }
+    }
 }
 
 fn to_wa_pin_duration(duration: oxidezap_core::PinDuration) -> whatsapp_rust::PinDuration {

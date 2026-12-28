@@ -739,12 +739,14 @@ fn event_strings(event: &UiEvent) -> usize {
                 + message_ids.iter().map(|id| id.capacity()).sum::<usize>()
         }
         UiEvent::ReactionReceived {
+            target_author,
             chat_jid,
             message_id,
             sender,
             emoji,
         } => {
             string_bytes(chat_jid)
+                + target_author.as_deref().map_or(0, string_bytes)
                 + string_bytes(message_id)
                 + string_bytes(sender)
                 + string_bytes(emoji)
@@ -918,6 +920,7 @@ mod tests {
                 receipt_type: oxidezap_core::ReceiptType::Read,
             },
             UiEvent::ReactionReceived {
+                target_author: None,
                 chat_jid: "test@s.whatsapp.net".into(),
                 message_id: "id".into(),
                 sender: "test@s.whatsapp.net".into(),

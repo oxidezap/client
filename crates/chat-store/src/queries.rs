@@ -3260,7 +3260,8 @@ impl ChatStore {
         }
         let device_id = self.device_id();
         let chat = chat.to_string();
-        let rows: Vec<(String, String, String, i64)> = self
+        type ReactionRow = (String, String, String, i64, String);
+        let rows: Vec<ReactionRow> = self
             .db()
             .read(move |conn| {
                 let keys =
@@ -3276,9 +3277,15 @@ impl ChatStore {
                                     .and(dsl::msg_id.eq_any(page))
                                     .and(dsl::emoji.ne("")),
                             )
-                            .select((dsl::msg_id, dsl::sender_jid, dsl::emoji, dsl::ts_ms))
+                            .select((
+                                dsl::msg_id,
+                                dsl::sender_jid,
+                                dsl::emoji,
+                                dsl::ts_ms,
+                                dsl::target_author,
+                            ))
                             .order(dsl::ts_ms.asc())
-                            .load::<(String, String, String, i64)>(conn)
+                            .load::<ReactionRow>(conn)
                             .map_err(db_err)?,
                     );
                 }
@@ -3294,8 +3301,9 @@ impl ChatStore {
         // person's reaction can exist under either key, and one reactor would
         // otherwise be drawn twice. The rule is the writer's own — the newest
         // per sender wins.
-        let mut by_message: HashMap<String, HashMap<String, (i64, ReactionEntry)>> = HashMap::new();
-        for (msg_id, sender, emoji, ts) in rows {
+        type ByReactor = HashMap<(String, String), (i64, ReactionEntry)>;
+        let mut by_message: HashMap<String, ByReactor> = HashMap::new();
+        for (msg_id, sender, emoji, ts, author) in rows {
             let (sender_jid, count) = if let Some(rest) = sender.strip_prefix("count:") {
                 let n_str = rest.split(':').next().unwrap_or("");
                 let parsed = n_str.parse::<u64>().ok();
@@ -3304,12 +3312,17 @@ impl ChatStore {
                 (parse_jid(&sender), None)
             };
             let entry = ReactionEntry {
+                target_author: (author != crate::store::reaction::UNSCOPED).then(|| author.clone()),
                 sender_jid,
                 emoji,
                 timestamp: ms_to_utc(ts).unwrap_or_default(),
                 count,
             };
-            match by_message.entry(msg_id).or_default().entry(sender) {
+            match by_message
+                .entry(msg_id)
+                .or_default()
+                .entry((sender, author))
+            {
                 std::collections::hash_map::Entry::Occupied(mut held) => {
                     if held.get().0 <= ts {
                         held.insert((ts, entry));
@@ -4544,7 +4557,7 @@ mod tests {
         diesel::sql_query("CREATE TABLE device (id INTEGER PRIMARY KEY)")
             .execute(&mut conn)
             .unwrap();
-        diesel::sql_query("CREATE TABLE lid_pn_mapping (device_id INTEGER NOT NULL)")
+        diesel::sql_query("CREATE TABLE lid_pn_mapping (device_id INTEGER NOT NULL, lid TEXT NOT NULL, phone_number TEXT NOT NULL)")
             .execute(&mut conn)
             .unwrap();
         conn.run_pending_migrations(MIGRATIONS).unwrap();
@@ -4672,7 +4685,7 @@ mod tests {
         diesel::sql_query("CREATE TABLE device (id INTEGER PRIMARY KEY)")
             .execute(&mut conn)
             .expect("device parent");
-        diesel::sql_query("CREATE TABLE lid_pn_mapping (device_id INTEGER NOT NULL)")
+        diesel::sql_query("CREATE TABLE lid_pn_mapping (device_id INTEGER NOT NULL, lid TEXT NOT NULL, phone_number TEXT NOT NULL)")
             .execute(&mut conn)
             .expect("mapping parent for the repair-generation triggers");
         conn.run_pending_migrations(MIGRATIONS).expect("migrate");

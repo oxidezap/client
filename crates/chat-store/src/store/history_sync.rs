@@ -13,7 +13,7 @@ use crate::store::chat_rows::{chat_row, recompute_chat_preview};
 use crate::store::contacts::{apply_removal_tombstone_to_history, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message};
-use crate::store::reaction::apply_reaction;
+use crate::store::reaction::{ReactionWrite, apply_reaction};
 use crate::store::read_state::UNREAD_MARKER;
 use crate::store::revoke::apply_revoke;
 use crate::store::writer::ChangeSet;
@@ -446,10 +446,7 @@ pub(super) fn apply_history_message(
                     conn,
                     device_id,
                     chat,
-                    &target_id,
-                    if from_me { "" } else { sender },
-                    &emoji,
-                    ts_ms,
+                    ReactionWrite::incoming(message, &target_id, sender, from_me, &emoji, ts_ms),
                 )?;
             }
             MessageOp::PinInChat(pin_op) => {
@@ -605,7 +602,19 @@ pub(super) fn apply_history_message(
             })
             .unwrap_or("");
         let reaction_ts = reaction.sender_timestamp_ms.unwrap_or(ts_ms);
-        apply_reaction(conn, device_id, chat, msg_id, reactor, text, reaction_ts)?;
+        apply_reaction(
+            conn,
+            device_id,
+            chat,
+            ReactionWrite {
+                target_id: msg_id,
+                target_author: Some(if from_me { "" } else { sender }),
+                sender: reactor,
+                emoji: text,
+                ts_ms: reaction_ts,
+                sticker_fallback: false,
+            },
+        )?;
     }
     Ok(())
 }

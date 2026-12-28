@@ -2395,6 +2395,7 @@ impl WhatsAppClient {
                 .await;
 
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
+                    target_author: reaction_target_author(client, &info.source, key),
                     chat_jid,
                     message_id: target_id.clone(),
                     sender: reactor,
@@ -2434,20 +2435,17 @@ impl WhatsAppClient {
                 // not serialize a download per sticker reaction ahead of
                 // the messages behind it. The store already holds the
                 // placeholder; the bytes are a live enrichment only.
-                let bytes = if eager {
-                    match client.download(sticker, Default::default()).await {
-                        Ok(data) if !data.is_empty() => Some(data),
-                        _ => None,
-                    }
-                } else {
-                    None
+                if !eager {
+                    return;
+                }
+                let Ok(bytes) = client.download(sticker, Default::default()).await else {
+                    return;
                 };
-                let emoji = match &bytes {
-                    Some(data) => format!("webp:{}", oxidezap_core::base64::encode(data)),
-                    None => "[sticker]".to_string(),
-                };
-                if bytes.is_some()
-                    && let Some(store) = names.chat_store()
+                if bytes.is_empty() {
+                    return;
+                }
+                let emoji = format!("webp:{}", oxidezap_core::base64::encode(&bytes));
+                if let Some(store) = names.chat_store()
                     && let Err(error) = record_sticker_upgrade(
                         store,
                         &chat,
@@ -2467,6 +2465,7 @@ impl WhatsAppClient {
                 )
                 .await;
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
+                    target_author: reaction_target_author(client, &info.source, parent_key),
                     chat_jid,
                     message_id: target_id.clone(),
                     sender: reactor,
@@ -3556,6 +3555,39 @@ impl WhatsAppClient {
                 warn!("Failed to mark chat {} as read: {}", target.observe(), e);
             }
         })
+    }
+}
+
+fn reaction_target_author(
+    client: &Client,
+    source: &whatsapp_rust::wacore::types::message::MessageSource,
+    key: &wa::MessageKey,
+) -> Option<String> {
+    if !source.chat.is_group() {
+        return None;
+    }
+    if key.from_me == Some(true) {
+        return Some(if source.is_from_me {
+            String::new()
+        } else {
+            source.sender.to_non_ad_string()
+        });
+    }
+    let author = key
+        .participant
+        .as_deref()?
+        .parse::<Jid>()
+        .ok()?
+        .into_non_ad();
+    let device = client.persistence_manager().get_device_snapshot();
+    if [device.pn.as_ref(), device.lid.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|me| me.to_non_ad() == author)
+    {
+        Some(String::new())
+    } else {
+        Some(author.to_string())
     }
 }
 
