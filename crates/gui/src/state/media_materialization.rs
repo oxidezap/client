@@ -277,16 +277,16 @@ fn gallery_candidate_order(
 }
 
 impl WhatsAppApp {
-    pub fn has_deferred_media_reference(&self, message: &ChatMessage) -> bool {
-        Target::reference(message).is_some()
-            && self
-                .media_cache()
-                .is_some_and(|cache| cache.defers_message_media())
+    /// Whether this message's bytes can be read back by key:
+    /// a cache reference is held and a cache is attached to
+    /// answer it, on every transport.
+    pub fn has_media_reference(&self, message: &ChatMessage) -> bool {
+        Target::reference(message).is_some() && self.media_cache().is_some()
     }
 
     /// Let cache-only hydration finish before automatic network improvements.
     pub fn awaiting_cached_media(&self, jid: &str, message: &ChatMessage) -> bool {
-        self.has_deferred_media_reference(message)
+        self.has_media_reference(message)
             && !self.media_materialization.failed.iter().any(|target| {
                 target.generation == self.document_state_generation
                     && target.account.0 == self.account_jid
@@ -333,10 +333,12 @@ impl WhatsAppApp {
     }
 
     pub(super) fn reconcile_media_owner(&mut self, cx: &mut App) {
-        let owner = self
-            .media_cache()
-            .filter(|cache| cache.defers_message_media())
-            .and_then(|_| self.materialization_owner(cx));
+        // The owner is tracked on every transport, not only
+        // where frames defer their media: on the web the
+        // gallery owner was never recorded, so closing the
+        // gallery never ran the cleanup below and its pages
+        // held their media for the life of the tab.
+        let owner = self.materialization_owner(cx);
         let previous = self.media_materialization.owner.clone();
         self.media_materialization.surface(owner.clone());
         // Leaving a gallery or the viewer releases what that
@@ -552,10 +554,7 @@ impl WhatsAppApp {
 
     fn pump_materialization(&mut self, cx: &mut Context<Self>) {
         self.reconcile_media_owner(cx);
-        let Some(cache) = self
-            .media_cache()
-            .filter(|cache| cache.defers_message_media())
-        else {
+        let Some(cache) = self.media_cache() else {
             return;
         };
         let desired = self
@@ -574,7 +573,10 @@ impl WhatsAppApp {
             if cancelled.load(Ordering::Acquire) {
                 return Err("materialization lost its owner".to_string());
             }
-            cache.read_deferred(&key, MAX_READ_BYTES)
+            cache
+                .read_deferred(&key, MAX_READ_BYTES)
+                .await
+                .map_err(|_| "the media cache stopped answering".to_string())?
         });
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let result = read.await;

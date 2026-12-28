@@ -208,11 +208,7 @@ pub fn render_message_list(
         .relative()
         .overflow_hidden()
         .on_children_prepainted(move |_, _, cx| {
-            if !media_entity
-                .read(cx)
-                .media_cache()
-                .is_some_and(|cache| cache.defers_message_media())
-            {
+            if media_entity.read(cx).media_cache().is_none() {
                 return;
             }
             let viewport = media_state.viewport_bounds();
@@ -255,7 +251,7 @@ pub fn render_message_list(
                                 })
                                 .unwrap_or_default();
                             row_media_ids(message, &children, |candidate| {
-                                entity.read(cx).has_deferred_media_reference(candidate)
+                                entity.read(cx).has_media_reference(candidate)
                             })
                         })
                         .unwrap_or_default(),

@@ -1092,11 +1092,16 @@ fn fill_with(
     read: impl FnOnce(&str) -> Result<Arc<Vec<u8>>, String>,
 ) {
     let Some(media) = media else { return };
+    // The key stays with the bytes: it is what makes releasing
+    // them under memory pressure reversible, by reading the
+    // key again when a surface returns. Taking it left web
+    // gallery pages holding media nothing could release,
+    // because nothing could bring it back.
     let reference = media
         .cache_key
-        .take()
+        .clone()
         .map(|key| (key, false))
-        .or_else(|| media.preview_cache_key.take().map(|key| (key, true)));
+        .or_else(|| media.preview_cache_key.clone().map(|key| (key, true)));
     let Some((key, preview)) = reference else {
         return;
     };
@@ -1206,7 +1211,9 @@ mod tests {
             assert!(Arc::ptr_eq(bytes, &media.data));
             assert!(media.data_is_preview);
             assert_eq!(media.mime_type, "image/jpeg");
-            assert!(media.preview_cache_key.is_none());
+            // The key stays: releasing these bytes under memory
+            // pressure reads it back instead of losing them.
+            assert_eq!(media.preview_cache_key.as_deref(), Some("same-preview"));
         }
         let mut next = rows();
         fill_many(&mut next, &cache);
@@ -1371,6 +1378,18 @@ mod tests {
         assert_eq!(
             result.items[0].media.as_ref().unwrap().data.as_slice(),
             [1, 2, 3]
+        );
+        // The key survives the fill, so the bytes can be
+        // released and read back instead of held for the life
+        // of the page.
+        assert_eq!(
+            result.items[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .preview_cache_key
+                .as_deref(),
+            Some("photo")
         );
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
