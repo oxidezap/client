@@ -285,10 +285,15 @@ fn bump_chat_target(
     diesel::update(chat_row(device_id, chat).filter(dsl::unread_initialized.eq(false)))
         .set(dsl::unread_initialized.eq(true))
         .execute(conn)?;
-    // Ordering timestamp is monotonic on its own...
-    diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.le(bump.ts_ms)))
-        .set(dsl::last_message_ts.eq(bump.ts_ms))
-        .execute(conn)?;
+    // Ordering timestamp is monotonic on its own, except stub/system notices
+    // (`group_membership`, `history_notice`) must not lift a chat above other
+    // conversations in the chat list.
+    let bumps_order = !matches!(bump.kind, Some("group_membership" | "history_notice"));
+    if bumps_order {
+        diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.le(bump.ts_ms)))
+            .set(dsl::last_message_ts.eq(bump.ts_ms))
+            .execute(conn)?;
+    }
     // ...but the preview belongs to the newest row by the store's own order,
     // (timestamp_ms, id): a same-millisecond sibling applied later must
     // not win. Not msg_id, which is what the `message_arrival_order`
@@ -658,6 +663,89 @@ fn delete_message_satellites(
                 }
             }
         }
+    }
+    delete_msg_secrets(conn, device_id, chat, victim_ids, bound)?;
+    Ok(())
+}
+
+/// Remove orphaned `msg_secrets` rows for messages deleted from `chat`.
+/// Separate from `SATELLITES` because `msg_secrets` names its chat column
+/// `chat` (not `chat_jid`) and stores `message_ts` in Unix seconds.
+fn delete_msg_secrets(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    victim_ids: &[String],
+    bound: Option<&RangeBound>,
+) -> QueryResult<()> {
+    use diesel::sql_types::{BigInt, Integer, Text};
+    for chunk in victim_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut query = diesel::sql_query(format!(
+            "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? \
+             AND msg_id IN ({placeholders}) AND msg_id NOT IN \
+             (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+        ))
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(chat)
+        .into_boxed();
+        for id in chunk {
+            query = query.bind::<Text, _>(id);
+        }
+        query
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(chat)
+            .execute(conn)?;
+    }
+    let orphan = "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? AND msg_id NOT IN \
+                  (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)";
+    match bound {
+        None => {
+            diesel::sql_query(orphan)
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .execute(conn)?;
+        }
+        Some(bound) => match &bound.keys {
+            None => {
+                diesel::sql_query(format!("{orphan} AND message_ts <= ?"))
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<BigInt, _>(bound.second_end_ms / 1000)
+                    .execute(conn)?;
+            }
+            Some(keys) => {
+                diesel::sql_query(format!("{orphan} AND message_ts < ?"))
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<BigInt, _>(bound.second_start_ms / 1000)
+                    .execute(conn)?;
+                for chunk in keys.chunks(500) {
+                    let placeholders = vec!["?"; chunk.len()].join(",");
+                    let mut query = diesel::sql_query(format!(
+                        "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? \
+                         AND msg_id IN ({placeholders}) AND msg_id NOT IN \
+                         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+                    ))
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .into_boxed();
+                    for id in chunk {
+                        query = query.bind::<Text, _>(id);
+                    }
+                    query
+                        .bind::<Integer, _>(device_id)
+                        .bind::<Text, _>(chat)
+                        .execute(conn)?;
+                }
+            }
+        },
     }
     Ok(())
 }

@@ -591,6 +591,14 @@ impl WhatsAppClient {
                 return Err("no session yet".to_string());
             };
             let target = app_state_chat_jid(&live.client, &chat).await;
+            log::info!(
+                "pin_chat: chat={} target={} pin={} (is_lid={} -> target_is_pn={})",
+                chat,
+                target,
+                pin,
+                chat.is_lid(),
+                target.is_pn()
+            );
             let actions = live.client.chat_actions();
             if pin {
                 actions.pin_chat(&target).await.map_err(|e| e.to_string())?;
@@ -606,6 +614,12 @@ impl WhatsAppClient {
             } else if let Err(e) = live.chat_store.flush().await {
                 log::warn!("pin_chat succeeded remotely but could not be flushed locally: {e}");
             } else {
+                log::info!(
+                    "pin_chat persisted locally: chat={} pin={} ts_ms={}",
+                    chat,
+                    pin,
+                    now.timestamp_millis()
+                );
                 emit_hydrated_chat(&live, &ui_tx, &chat).await;
             }
             Ok(())

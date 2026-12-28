@@ -22,8 +22,7 @@ use oxidezap_core::ChatMessage;
 use crate::retained_image::RetainedImage;
 use crate::state::{
     BubbleIds, CopyMessage, DeleteSentMessage, EditMessage, ForwardMessage, OpenMessageLink,
-    ReactToMessage, ReplyToMessage, RetryMessage, SelectMessage, WhatsAppApp, can_delete_sent,
-    can_edit_text,
+    ReplyToMessage, RetryMessage, SelectMessage, WhatsAppApp, can_delete_sent, can_edit_text,
 };
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{
@@ -418,6 +417,33 @@ pub fn render_message_bubble(
                                 .child(
                                     v_flex()
                                         .gap(metrics.space_xs())
+                                        .when(message.is_forwarded && !is_bare_sticker, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(metrics.space_xs())
+                                                    .text_size(metrics.text_meta())
+                                                    .italic()
+                                                    .text_color(if is_from_me {
+                                                        product.message_sent_meta()
+                                                    } else {
+                                                        parts::subtle(cx)
+                                                    })
+                                                    .child(
+                                                        gpui_component::Icon::new(
+                                                            IconName::ArrowRight,
+                                                        )
+                                                        .size(metrics.text_meta())
+                                                        .text_color(if is_from_me {
+                                                            product.message_sent_meta()
+                                                        } else {
+                                                            parts::subtle(cx)
+                                                        }),
+                                                    )
+                                                    .child("Forwarded"),
+                                            )
+                                        })
                                         .when(is_bare_sticker && is_from_me, |el| el.items_end())
                                         .when(is_bare_sticker && !is_from_me, |el| el.items_start())
                                         .when(is_bare_sticker, |el| {
@@ -1087,91 +1113,126 @@ pub fn render_message_bubble(
                 return menu;
             }
             let mut menu = menu;
-            if can_edit_text(&menu_message, wacore::time::now_millis()) {
-                menu = menu.menu(
-                    crate::tr!(Edit),
-                    Box::new(EditMessage {
+            let react_entity = menu_entity.clone();
+            let react_msg_id = menu_id.clone();
+            menu = menu.item(PopupMenuItem::element(move |_window, cx| {
+                let mut bar = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_1()
+                    .py_0p5();
+                for emoji in WhatsAppApp::QUICK_REACTIONS {
+                    let entity = react_entity.clone();
+                    let msg_id = react_msg_id.clone();
+                    let hover = cx.theme().accent;
+                    bar = bar.child(
+                        div()
+                            .id(SharedString::from(format!("ctx-react-{msg_id}-{emoji}")))
+                            .cursor_pointer()
+                            .rounded_full()
+                            .px_1p5()
+                            .py_1()
+                            .hover(move |s| s.bg(hover))
+                            .child(crate::emoji::render_inline_text(
+                                emoji.to_string(),
+                                gpui::px(20.0),
+                            ))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                entity.update(cx, |app, cx| {
+                                    app.toggle_reaction(&msg_id, emoji, window, cx);
+                                });
+                            }),
+                    );
+                }
+                bar
+            }));
+            menu = menu.separator();
+            menu = menu.item(
+                PopupMenuItem::new(crate::tr!(Reply))
+                    .icon(gpui_component::Icon::from(ProductIcon::Reply))
+                    .action(Box::new(ReplyToMessage {
                         id: menu_id.clone().into(),
-                    }),
-                );
-            }
-            for emoji in WhatsAppApp::QUICK_REACTIONS {
-                let react_id = menu_id.clone();
-                menu = menu.menu(
-                    crate::tr!(react_emoji, emoji),
-                    Box::new(ReactToMessage {
-                        id: react_id.into(),
-                        emoji: SharedString::from(emoji),
-                    }),
-                );
-            }
-            let menu = menu.menu(
-                crate::tr!(Reply),
-                Box::new(ReplyToMessage {
-                    id: menu_id.clone().into(),
-                }),
+                    })),
             );
-            let menu = if WhatsAppApp::can_forward(&menu_message) {
-                menu.menu(
-                    crate::tr!(Forward),
-                    Box::new(ForwardMessage {
-                        id: menu_id.clone().into(),
-                    }),
-                )
-                .menu(
-                    crate::tr!(SelectMessages),
-                    Box::new(SelectMessage {
-                        id: menu_id.clone().into(),
-                    }),
-                )
-            } else {
-                menu
-            };
-            let menu = if menu_text.is_empty() {
-                menu
-            } else {
-                menu.menu(
-                    crate::tr!(CopyText),
-                    Box::new(CopyMessage {
-                        text: menu_text.clone().into(),
-                    }),
-                )
-            };
-            let mut menu = menu;
-            for target in menu_links.iter() {
-                menu = menu.menu(
-                    crate::tr!(open_target, target),
-                    Box::new(OpenMessageLink {
-                        url: target.clone(),
-                    }),
+            if !menu_text.is_empty() {
+                menu = menu.item(
+                    PopupMenuItem::new(crate::tr!(CopyText))
+                        .icon(IconName::Copy)
+                        .action(Box::new(CopyMessage {
+                            text: menu_text.clone().into(),
+                        })),
                 );
+            }
+            if WhatsAppApp::can_forward(&menu_message) {
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(crate::tr!(Forward))
+                            .icon(IconName::ArrowRight)
+                            .action(Box::new(ForwardMessage {
+                                id: menu_id.clone().into(),
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new(crate::tr!(SelectMessages))
+                            .icon(IconName::Check)
+                            .action(Box::new(SelectMessage {
+                                id: menu_id.clone().into(),
+                            })),
+                    );
+            }
+            if can_edit_text(&menu_message, wacore::time::now_millis()) {
+                menu = menu.item(
+                    PopupMenuItem::new(crate::tr!(Edit))
+                        .icon(gpui_component::Icon::from(ProductIcon::MessageSquare))
+                        .action(Box::new(EditMessage {
+                            id: menu_id.clone().into(),
+                        })),
+                );
+            }
+            for target in menu_links.iter() {
+                menu = menu.item(
+                    PopupMenuItem::new(crate::tr!(open_target, target))
+                        .icon(IconName::ExternalLink)
+                        .action(Box::new(OpenMessageLink {
+                            url: target.clone(),
+                        })),
+                );
+            }
+            if menu_delete_for_everyone || menu_delete_for_me {
+                menu = menu.separator();
             }
             if menu_delete_for_everyone {
-                menu = menu.separator().menu(
-                    crate::tr!(DeleteForEveryone),
-                    Box::new(DeleteSentMessage {
-                        jid: menu_jid.clone(),
-                        id: menu_id.clone().into(),
-                        for_everyone: true,
-                    }),
+                menu = menu.item(
+                    PopupMenuItem::new(crate::tr!(DeleteForEveryone))
+                        .icon(IconName::Delete)
+                        .action(Box::new(DeleteSentMessage {
+                            jid: menu_jid.clone(),
+                            id: menu_id.clone().into(),
+                            for_everyone: true,
+                        })),
                 );
             }
             if menu_delete_for_me {
-                menu = menu.menu(
-                    crate::tr!(DeleteForMe),
-                    Box::new(DeleteSentMessage {
-                        jid: menu_jid.clone(),
-                        id: menu_id.clone().into(),
-                        for_everyone: false,
-                    }),
+                menu = menu.item(
+                    PopupMenuItem::new(crate::tr!(DeleteForMe))
+                        .icon(IconName::Delete)
+                        .action(Box::new(DeleteSentMessage {
+                            jid: menu_jid.clone(),
+                            id: menu_id.clone().into(),
+                            for_everyone: false,
+                        })),
                 );
             }
             if menu_failed {
-                menu.separator().menu(
-                    crate::tr!(SendAgain),
-                    Box::new(RetryMessage {
-                        id: menu_id.clone().into(),
-                    }),
+                menu.separator().item(
+                    PopupMenuItem::new(crate::tr!(SendAgain))
+                        .icon(IconName::ArrowRight)
+                        .action(Box::new(RetryMessage {
+                            id: menu_id.clone().into(),
+                        })),
                 )
             } else {
                 menu

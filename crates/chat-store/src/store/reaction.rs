@@ -135,9 +135,10 @@ fn update_chat_preview_for_reaction(
     }
 
     let preview = reaction_preview_text(conn, device_id, chat, target_id, sender, from_me, emoji)?;
+    // Update preview/kind without advancing `last_message_ts`, so a reaction
+    // does not lift a chat above another in the chat list.
     diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))
         .set((
-            chats::last_message_ts.eq(ts_ms),
             chats::last_message_preview.eq(Some(preview)),
             chats::last_message_kind.eq(Some("reaction")),
         ))

@@ -166,9 +166,17 @@ impl ChatRow {
         draft: Option<&str>,
         is_own_number: bool,
     ) -> Self {
+        let is_meta_ai = matches!(
+            chat.jid.as_str(),
+            "13135550002@s.whatsapp.net" | "13135550002@bot" | "867051314767696@bot"
+        );
         Self {
             jid: chat.jid.clone(),
-            name: display_name(&chat.name, is_own_number),
+            name: if is_meta_ai {
+                "Meta AI".to_string()
+            } else {
+                display_name(&chat.name, is_own_number)
+            },
             kind: ChatKind::of(chat),
             disambiguator: None,
             is_group: chat.is_group,
@@ -190,7 +198,7 @@ impl ChatRow {
             preview: preview_for(chat, typing, draft, is_own_number),
             pinned: chat.pinned_at.is_some(),
             muted_until: chat.muted_until,
-            verified: chat.channel_info.as_ref().is_some_and(|i| i.verified),
+            verified: chat.channel_info.as_ref().is_some_and(|i| i.verified) || is_meta_ai,
             status_count: chat.status_count as usize,
             status_unseen: chat.status_count as usize,
         }
@@ -333,21 +341,20 @@ fn preview_for(
     }
 
     let is_newsletter = chat.jid.ends_with("@newsletter");
-    if let Some((emoji, senders)) = last.reactions.iter().find(|(emoji, senders)| {
-        !emoji.is_empty()
-            && !senders.is_empty()
-            && (!is_newsletter || senders.iter().any(|s| s == "me"))
-    }) {
-        let who = if is_own_number || senders.iter().any(|s| s == "me" || s == &chat.jid) {
-            "You"
-        } else {
-            "Someone"
-        };
+    // Only replace a channel's preview with the user's own reaction; for
+    // groups and 1:1 chats keep the actual last message (and sender prefix)
+    // so a reaction never hides the message preview.
+    if is_newsletter
+        && let Some((emoji, _)) = last
+            .reactions
+            .iter()
+            .find(|(emoji, senders)| !emoji.is_empty() && senders.iter().any(|s| s == "me"))
+    {
         let snippet = body_for(last);
         let text = if snippet.is_empty() {
-            format!("{who} reacted {emoji}")
+            format!("You reacted {emoji}")
         } else {
-            format!("{who} reacted {emoji} to: \"{snippet}\"")
+            format!("You reacted {emoji} to: \"{snippet}\"")
         };
         return Preview::Message {
             prefix: None,

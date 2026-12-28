@@ -269,6 +269,21 @@ pub(crate) fn route_chat_key(
     wire_chat: &str,
     cs: &mut ChangeSet,
 ) -> QueryResult<String> {
+    // Route Meta AI `@bot` replies and receipts into the canonical
+    // `13135550002@s.whatsapp.net` thread when it exists so outgoing messages
+    // and bot responses stay in one conversation.
+    if matches!(wire_chat, "867051314767696@bot" | "13135550002@bot") {
+        use schema::chats::dsl;
+        let canonical = "13135550002@s.whatsapp.net";
+        let exists: Option<String> = dsl::chats
+            .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq(canonical)))
+            .select(dsl::jid)
+            .first(conn)
+            .optional()?;
+        if exists.is_some() {
+            return Ok(canonical.to_string());
+        }
+    }
     let Some(jid) = user_chat(wire_chat) else {
         return Ok(wire_chat.to_string());
     };

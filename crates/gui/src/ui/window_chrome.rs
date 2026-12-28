@@ -67,6 +67,7 @@ pub struct TitleBarNetwork {
     pub logged_in: bool,
     pub reconnecting: bool,
     pub error: bool,
+    pub rtt_ms: Option<u32>,
 }
 
 impl TitleBarNetwork {
@@ -80,7 +81,13 @@ impl TitleBarNetwork {
         if self.reconnecting {
             return 1;
         }
-        4
+        match self.rtt_ms {
+            Some(ms) if ms < 150 => 4,
+            Some(ms) if ms < 350 => 3,
+            Some(ms) if ms < 700 => 2,
+            Some(_) => 1,
+            None => 4,
+        }
     }
 
     fn quality_color(&self, cx: &App) -> Hsla {
@@ -94,26 +101,33 @@ impl TitleBarNetwork {
         if !self.connected || self.error {
             return theme.danger;
         }
-        parts::online(cx)
+        match self.rtt_ms {
+            Some(ms) if ms >= 700 => theme.danger,
+            Some(ms) if ms >= 350 => theme.warning,
+            _ => parts::online(cx),
+        }
     }
 
-    fn label(&self) -> &'static str {
+    fn label(&self) -> String {
         if !self.logged_in {
             if self.error {
-                return "Error";
+                return "Error".to_string();
             }
             if !self.connected && !self.reconnecting {
-                return "Offline";
+                return "Offline".to_string();
             }
-            return "Link device";
+            return "Link device".to_string();
         }
         if self.reconnecting {
-            return "Reconnecting";
+            return "Reconnecting".to_string();
         }
         if !self.connected {
-            return "Offline";
+            return "Offline".to_string();
         }
-        "Live"
+        match self.rtt_ms {
+            Some(ms) => format!("Live {ms}ms"),
+            None => "Live".to_string(),
+        }
     }
 }
 

@@ -148,6 +148,7 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         channel_server_id: stored.channel_server_id,
         views_count: stored.views_count,
         starred: stored.starred,
+        is_forwarded: stored.message.as_deref().is_some_and(is_forwarded_of),
         pinned_until_ms: stored.pinned_until_ms,
         contacts: parsed_contacts,
         event,
@@ -156,6 +157,61 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         sticker_pack,
         link_preview,
     }
+}
+
+/// Whether the wire message carries a forwarded flag or positive forwarding score.
+pub(super) fn is_forwarded_of(proto: &wa::Message) -> bool {
+    let base = oxidezap_chat_store::normalized_message(proto);
+    let ctx = base
+        .extended_text_message
+        .as_option()
+        .and_then(|m| m.context_info.as_option())
+        .or_else(|| {
+            base.image_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.video_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.ptv_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.audio_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.document_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.sticker_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.location_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.contact_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        })
+        .or_else(|| {
+            base.contacts_array_message
+                .as_option()
+                .and_then(|m| m.context_info.as_option())
+        });
+    ctx.is_some_and(|c| c.is_forwarded == Some(true) || c.forwarding_score.unwrap_or(0) > 0)
 }
 
 /// Extract link preview metadata from an `ExtendedTextMessage`, requiring at

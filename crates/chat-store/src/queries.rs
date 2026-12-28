@@ -2910,6 +2910,54 @@ impl ChatStore {
         Ok(messages.into_iter().next())
     }
 
+    /// Fallback anchor from `msg_secrets` when a chat has no rows in `messages`
+    /// (for example after a `deleteChat` app-state replay left only orphaned
+    /// secrets). Returns `(msg_id, sender_jid, timestamp_ms)`.
+    pub async fn newest_msg_secret_anchor(
+        &self,
+        chat: &Jid,
+    ) -> Result<Option<(String, String, i64)>> {
+        let device_id = self.device_id();
+        let chat = chat.to_string();
+        self.db()
+            .read(move |conn| {
+                #[derive(diesel::QueryableByName)]
+                struct SecretAnchor {
+                    #[diesel(sql_type = diesel::sql_types::Text)]
+                    msg_id: String,
+                    #[diesel(sql_type = diesel::sql_types::Text)]
+                    sender: String,
+                    #[diesel(sql_type = diesel::sql_types::BigInt)]
+                    message_ts: i64,
+                }
+                let keys =
+                    crate::lid::chat_key_candidates(conn, device_id, &chat).map_err(db_err)?;
+                let mut best: Option<SecretAnchor> = None;
+                for key in keys {
+                    let row = diesel::sql_query(
+                        "SELECT msg_id, sender, message_ts FROM msg_secrets \
+                         WHERE device_id = ? AND chat = ? AND message_ts IS NOT NULL AND message_ts > 0 \
+                         ORDER BY message_ts DESC LIMIT 1",
+                    )
+                    .bind::<diesel::sql_types::Integer, _>(device_id)
+                    .bind::<diesel::sql_types::Text, _>(&key)
+                    .get_result::<SecretAnchor>(conn)
+                    .optional()
+                    .map_err(db_err)?;
+                    if let Some(candidate) = row
+                        && best
+                            .as_ref()
+                            .is_none_or(|cur| candidate.message_ts > cur.message_ts)
+                    {
+                        best = Some(candidate);
+                    }
+                }
+                Ok(best.map(|a| (a.msg_id, a.sender, a.message_ts.saturating_mul(1000))))
+            })
+            .await
+            .map_err(Into::into)
+    }
+
     /// Whether this account already submitted the played receipt or learned it
     /// from a linked device. Local-only playback does not set this bit.
     pub async fn audio_played_receipt_sent(&self, message: &StoredMessage) -> Result<bool> {
