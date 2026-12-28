@@ -474,7 +474,7 @@ pub(super) fn delete_chat_rows(
     bound: Option<&RangeBound>,
 ) -> QueryResult<()> {
     use schema::messages::dsl as m;
-    super::shared_history::retire_for_deletion(conn, device_id, chat, bound)?;
+    super::shared_history::retire_for_deletion(conn, device_id, chat, delete_starred, bound)?;
     // Every branch below deletes from the same set — this chat's rows, minus
     // the starred ones when they are spared — and differs only in the time
     // window it adds. A boxed statement is consumed by `execute`, and the
@@ -554,7 +554,11 @@ pub(super) fn delete_chat_rows(
 /// go with it; orphan rows (message never materialized) go only when the
 /// action covers them — an unranged clear covers everything, a ranged one
 /// covers orphans timestamped inside its range or named by its boundary
-/// keys. Table and column names are static literals from this list.
+/// keys. Every branch is guarded by the same survivor check: a satellite
+/// whose message row is still in the chat — a starred row the clear spared,
+/// named at the range boundary or sharing an id with a deleted twin — keeps
+/// its reactions, receipts, pin and votes. Table and column names are
+/// static literals from this list.
 fn delete_message_satellites(
     conn: &mut SqliteConnection,
     device_id: i32,
@@ -576,7 +580,8 @@ fn delete_message_satellites(
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut query = diesel::sql_query(format!(
                 "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
-                 AND {target} IN ({placeholders})"
+                 AND {target} IN ({placeholders}) AND {target} NOT IN \
+                 (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
             ))
             .bind::<Integer, _>(device_id)
             .bind::<Text, _>(chat)
@@ -584,7 +589,10 @@ fn delete_message_satellites(
             for id in chunk {
                 query = query.bind::<Text, _>(id);
             }
-            query.execute(conn)?;
+            query
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .execute(conn)?;
         }
         // Orphans: the message row is absent, so only the action's own
         // coverage can condemn the satellite.
@@ -626,12 +634,14 @@ fn delete_message_satellites(
                             .bind::<BigInt, _>(bound.second_start_ms)
                             .execute(conn)?;
                         // Orphans the boundary names explicitly are covered
-                        // whatever their own timestamp says.
+                        // whatever their own timestamp says; the survivor
+                        // guard keeps a spared starred row named there.
                         for chunk in keys.chunks(500) {
                             let placeholders = vec!["?"; chunk.len()].join(",");
                             let mut query = diesel::sql_query(format!(
                                 "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
-                                 AND {target} IN ({placeholders})"
+                                 AND {target} IN ({placeholders}) AND {target} NOT IN \
+                                 (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
                             ))
                             .bind::<Integer, _>(device_id)
                             .bind::<Text, _>(chat)
@@ -639,7 +649,10 @@ fn delete_message_satellites(
                             for id in chunk {
                                 query = query.bind::<Text, _>(id);
                             }
-                            query.execute(conn)?;
+                            query
+                                .bind::<Integer, _>(device_id)
+                                .bind::<Text, _>(chat)
+                                .execute(conn)?;
                         }
                     }
                 }
