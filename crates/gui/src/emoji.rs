@@ -67,13 +67,18 @@ pub(crate) fn artwork_missing(text: &str, cx: &gpui::App) -> bool {
 }
 
 /// Record that a cluster's artwork could not be drawn, so the next
-/// render shows the Unicode glyph instead of hiding it.
-pub(crate) fn mark_artwork_missing(text: &str, cx: &mut gpui::App) {
+/// render shows the Unicode glyph instead of hiding it. Says whether
+/// this call is the one that learned it: only then is a repaint owed,
+/// or a known miss would refresh the window on every paint forever.
+pub(crate) fn mark_artwork_missing(text: &str, cx: &mut gpui::App) -> bool {
     let cache = cx.default_global::<ArtworkCache>();
+    if cache.missing.contains(text) {
+        return false;
+    }
     if cache.missing.len() >= 256 {
         cache.missing.clear();
     }
-    cache.missing.insert(text.to_owned());
+    cache.missing.insert(text.to_owned())
 }
 
 pub(crate) fn image(
@@ -298,8 +303,10 @@ mod tests {
     fn known_missing_artwork_is_reported_for_text_fallback(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             assert!(!artwork_missing("\u{1f600}", cx));
-            mark_artwork_missing("\u{1f600}", cx);
+            assert!(mark_artwork_missing("\u{1f600}", cx));
             assert!(artwork_missing("\u{1f600}", cx));
+            // Already known: no repaint is owed for learning it again.
+            assert!(!mark_artwork_missing("\u{1f600}", cx));
             assert!(!artwork_missing("\u{1f601}", cx));
         });
     }

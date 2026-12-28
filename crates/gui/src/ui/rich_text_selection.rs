@@ -883,15 +883,21 @@ impl Element for SelectableRichText {
                 let Some(cluster) = self.text.get(range.clone()) else {
                     continue;
                 };
+                if crate::emoji::artwork_missing(cluster, cx) {
+                    // Known miss: the Unicode glyph is already the
+                    // fallback, and refreshing would loop every paint.
+                    continue;
+                }
                 let Some(image) = crate::emoji::image(cluster, window, cx) else {
-                    // `image` recorded the miss; repaint so the hidden
-                    // glyph comes back as Unicode text.
+                    // `image` just recorded the miss; repaint once so the
+                    // hidden glyph comes back as Unicode text.
                     window.refresh();
                     continue;
                 };
                 let Some(Ok(render_image)) = image.use_data(false, window, cx) else {
-                    crate::emoji::mark_artwork_missing(cluster, cx);
-                    window.refresh();
+                    if crate::emoji::mark_artwork_missing(cluster, cx) {
+                        window.refresh();
+                    }
                     continue;
                 };
                 let quad = selection_quad_bounds(&self.text, range.clone(), &layout)
