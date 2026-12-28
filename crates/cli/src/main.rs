@@ -805,12 +805,26 @@ fn execute_command(
                 Ok(())
             }
             Some(args::MessagesSubcommand::Starred(s)) => {
-                let resp = client.request(ClientRequest::ListStarredMessages { limit: s.limit })?;
-                if let DaemonResponse::Messages { messages, .. } = resp {
-                    print_result(output_mode, &messages, |items| {
-                        for m in items {
+                let resp = client.request(ClientRequest::ListStarredMessages {
+                    limit: s.limit,
+                    before: s.before,
+                })?;
+                if let DaemonResponse::Messages {
+                    messages,
+                    next_cursor,
+                } = resp
+                {
+                    let payload = serde_json::json!({
+                        "messages": messages,
+                        "next_cursor": next_cursor,
+                    });
+                    print_result(output_mode, &payload, |_| {
+                        for m in &messages {
                             let text = m.text.as_deref().unwrap_or(&m.kind);
                             println!("[{}] in {}: {text}", m.id, m.chat_jid);
+                        }
+                        if let Some(cursor) = &next_cursor {
+                            println!("Next cursor (--before): {}", cursor.0);
                         }
                     });
                 }

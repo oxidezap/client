@@ -71,6 +71,9 @@ pub enum ClientRequest {
     ListStarredMessages {
         #[serde(default = "default_limit")]
         limit: usize,
+        /// Pagination cursor (`next_cursor` from the previous page).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
     },
     StarMessage {
         chat_jid: String,

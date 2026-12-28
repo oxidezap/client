@@ -1981,7 +1981,10 @@ async fn starred_and_pending_media_reads_project_rehydrated_quotes() {
     // secondary reads, as the session does after a process restart.
     drop(chat_store);
     let chat_store = ChatStore::new(&store).await.expect("reopened chat store");
-    let starred = chat_store.starred_messages(10).await.expect("starred read");
+    let starred = chat_store
+        .starred_messages(None, 10)
+        .await
+        .expect("starred read");
     let projected = super::convert::stored_to_chat_message(
         starred
             .into_iter()
@@ -3680,6 +3683,99 @@ async fn deleting_names_every_same_second_sibling() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// More starred messages than a page holds are reachable by cursor,
+/// not hidden behind the page size: the first page hands back where
+/// it stopped, the page after it holds the rest and no cursor.
+#[tokio::test]
+async fn starred_pages_reach_past_the_first_page() {
+    use whatsapp_rust::wacore::types::events::{BatchOrigin, Event, InboundMessage, MessageBatch};
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (chat_store, client) = test_session("starred-paging").await;
+    let chat: Jid = TEST_PEER.parse().expect("test JID");
+    let messages: Vec<InboundMessage> = (0..205)
+        .map(|n| {
+            InboundMessage::builder()
+                .message(Arc::new(wa::Message::text("starred")))
+                .info(Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: chat.clone(),
+                        sender: chat.clone(),
+                        ..Default::default()
+                    },
+                    id: format!("STAR-{n:03}").into(),
+                    timestamp: whatsapp_rust::wacore::time::from_secs(1_700_000_000)
+                        .expect("test timestamp"),
+                    ..Default::default()
+                }))
+                .build()
+        })
+        .collect();
+    feed(
+        &chat_store,
+        Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from(messages))
+                .origin(BatchOrigin::Live)
+                .build(),
+        ),
+    )
+    .await;
+    let now = oxidezap_core::time::now_utc();
+    for n in 0..205 {
+        chat_store
+            .record_star_message(&chat, &format!("STAR-{n:03}"), false, None, true, now)
+            .expect("star");
+    }
+    chat_store.flush().await.expect("flush stars");
+
+    let names = Arc::new(book_with(&chat_store));
+    let first = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some(TEST_PEER.into()),
+        None,
+        200,
+    )
+    .await
+    .expect("first starred page");
+    assert_eq!(first.items.len(), 200);
+    assert_eq!(first.items[0].1.id, "STAR-204");
+    let next = first.next.expect("a cursor past the first page");
+
+    let rest = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some(TEST_PEER.into()),
+        Some(next),
+        200,
+    )
+    .await
+    .expect("second starred page");
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|(_, m)| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["STAR-004", "STAR-003", "STAR-002", "STAR-001", "STAR-000"]
+    );
+    assert_eq!(rest.next, None, "the end of the list hands back no cursor");
+
+    // A cursor this side did not write is refused, not read as the top.
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        None,
+        Some("not-a-cursor".into()),
+        200,
+    )
+    .await;
+    assert!(refused.is_err());
 }
 
 /// Business mention contexts may be on the template or its interactive body.

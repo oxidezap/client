@@ -326,7 +326,15 @@ use std::path::PathBuf;
 ///
 /// 51 adds `CreateCommunity`, `ClearChat`, `DeleteChat` and
 /// `SendStickerReaction`, which an older daemon would refuse as malformed.
-pub const PROTOCOL_VERSION: u32 = 51;
+///
+/// 52 pages starred messages: `LoadStarredMessages` carries a `before`
+/// cursor and its result hands back `next`, so a list longer than one
+/// page is reachable instead of truncated at the page size. Both fields
+/// are optional and an older frame parses as the newest page — but a
+/// v51 daemon would ignore `before` and answer every page with the
+/// first one, so the pair is refused at the hello instead of paging in
+/// a circle. The same case v34 was bumped for.
+pub const PROTOCOL_VERSION: u32 = 52;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

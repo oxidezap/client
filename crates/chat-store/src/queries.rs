@@ -3749,18 +3749,39 @@ impl ChatStore {
             .await?)
     }
 
-    /// Starred messages across every chat, newest first.
-    pub async fn starred_messages(&self, limit: i64) -> Result<Vec<StoredMessage>> {
+    /// Starred messages across every chat, newest first, paging before
+    /// an exact `(timestamp, seq)` cursor — the page order's own
+    /// tiebreak, so a boundary inside a same-second run neither skips
+    /// nor repeats a row, and deleting the boundary row between pages
+    /// cannot skip what shared its timestamp.
+    pub async fn starred_messages(
+        &self,
+        before: Option<MessageCursor>,
+        limit: i64,
+    ) -> Result<Vec<StoredMessage>> {
         use schema::messages::dsl;
         let device_id = self.device_id();
+        let limit = limit.max(0);
         let rows: Vec<StoredMessage> = self
             .db()
             .read(move |conn| {
-                let rows: Vec<MessageRow> = dsl::messages
+                let query = dsl::messages
                     .filter(dsl::rendition_parent_id.is_null())
                     .filter(dsl::device_id.eq(device_id).and(dsl::starred.eq(true)))
+                    .into_boxed();
+                let query = match before {
+                    Some(cursor) => query.filter(
+                        dsl::timestamp_ms
+                            .lt(cursor.timestamp_ms)
+                            .or(dsl::timestamp_ms
+                                .eq(cursor.timestamp_ms)
+                                .and(dsl::id.lt(cursor.seq))),
+                    ),
+                    None => query,
+                };
+                let rows: Vec<MessageRow> = query
                     .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
-                    .limit(limit.max(0))
+                    .limit(limit)
                     .load(conn)
                     .map_err(db_err)?;
                 finalize_messages(conn, device_id, rows)
@@ -3769,10 +3790,13 @@ impl ChatStore {
         Ok(rows)
     }
 
-    /// Starred messages within a single chat (resolving PN/LID aliases), newest first.
+    /// Starred messages within a single chat (resolving PN/LID aliases),
+    /// newest first, paging before the same exact cursor as
+    /// [`Self::starred_messages`].
     pub async fn starred_messages_in_chat(
         &self,
         chat_jid: &str,
+        before: Option<MessageCursor>,
         limit: i64,
     ) -> Result<Vec<StoredMessage>> {
         use schema::messages::dsl;
@@ -3784,7 +3808,7 @@ impl ChatStore {
             .read(move |conn| {
                 let keys =
                     crate::lid::chat_key_candidates(conn, device_id, &chat_jid).map_err(db_err)?;
-                let rows: Vec<MessageRow> = dsl::messages
+                let query = dsl::messages
                     .filter(dsl::rendition_parent_id.is_null())
                     .filter(
                         dsl::device_id
@@ -3792,6 +3816,18 @@ impl ChatStore {
                             .and(dsl::chat_jid.eq_any(keys))
                             .and(dsl::starred.eq(true)),
                     )
+                    .into_boxed();
+                let query = match before {
+                    Some(cursor) => query.filter(
+                        dsl::timestamp_ms
+                            .lt(cursor.timestamp_ms)
+                            .or(dsl::timestamp_ms
+                                .eq(cursor.timestamp_ms)
+                                .and(dsl::id.lt(cursor.seq))),
+                    ),
+                    None => query,
+                };
+                let rows: Vec<MessageRow> = query
                     .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
                     .limit(limit)
                     .load(conn)

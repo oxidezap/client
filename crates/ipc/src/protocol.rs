@@ -1136,6 +1136,12 @@ pub struct StarMessageRequest {
 pub struct LoadStarredRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_jid: Option<String>,
+    /// Where the previous page stopped: the `next` cursor its
+    /// [`StarredMessagesResult`] handed back, or `None` for the newest
+    /// page. Opaque, like every page cursor — the daemon owns the order
+    /// starred messages sort by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<PageCursor>,
     pub limit: u32,
 }
 
@@ -1177,6 +1183,10 @@ pub struct StarredMessage {
 pub struct StarredMessagesResult {
     pub id: RequestId,
     pub messages: Vec<StarredMessage>,
+    /// Where to continue, or `None` at the end of the list. Hand it
+    /// back as [`LoadStarredRequest::before`] for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<PageCursor>,
 }
 
 /// Shared media / docs / links query response. See [`DaemonMessage::SharedMedia`].
@@ -3088,6 +3098,7 @@ mod tests {
             },
             ClientRequest::LoadStarredMessages(Box::new(LoadStarredRequest {
                 chat_jid: Some("559900000001@s.whatsapp.net".into()),
+                before: Some(PageCursor::new("m1:1700000000123:4242")),
                 limit: 50,
             })),
             ClientRequest::LoadSharedMedia(Box::new(LoadSharedMediaRequest {
@@ -3176,6 +3187,7 @@ mod tests {
                     chat_jid: "120363000000000001@newsletter".into(),
                     message: msg,
                 }],
+                next: Some(PageCursor::new("m1:1699999999000:4100")),
             })),
             DaemonMessage::SharedMedia(Box::new(SharedMediaResult {
                 id: 6,
@@ -3218,6 +3230,25 @@ mod tests {
             assert!(!line.contains('\n'), "frames are newline-delimited");
             let back: DaemonMessage = serde_json::from_str(&line).expect("response parses");
             assert_eq!(back, resp);
+        }
+
+        // A starred frame from before paging existed carries neither
+        // cursor: absent reads as the newest page, and as the end of
+        // the list, which is what those frames meant.
+        let legacy_request: Request = serde_json::from_str(
+            r#"{"id":42,"request":"load_starred_messages","chat_jid":"559900000001@s.whatsapp.net","limit":50}"#,
+        )
+        .expect("legacy starred request parses");
+        match legacy_request.request {
+            ClientRequest::LoadStarredMessages(request) => assert_eq!(request.before, None),
+            other => panic!("not a load_starred_messages: {other:?}"),
+        }
+        let legacy_response: DaemonMessage =
+            serde_json::from_str(r#"{"type":"starred_messages","id":5,"messages":[]}"#)
+                .expect("legacy starred response parses");
+        match legacy_response {
+            DaemonMessage::StarredMessages(result) => assert_eq!(result.next, None),
+            other => panic!("not a starred_messages: {other:?}"),
         }
     }
 

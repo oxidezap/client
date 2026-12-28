@@ -4454,33 +4454,29 @@ impl WhatsAppClient {
     /// Starred messages, newest first, hydrated like search hits.
     ///
     /// Each message rides with its chat: starred spans conversations, and
-    /// the row is where the reader jumps to.
+    /// the row is where the reader jumps to. One page, continuing before
+    /// `before` — the cursor the previous page handed back — so a store
+    /// holding more starred messages than a page is not a list that
+    /// silently ends at the page size.
     pub fn list_starred(
         &self,
         limit: i64,
-    ) -> Task<Result<Vec<(String, oxidezap_core::ChatMessage)>, String>> {
+        before: Option<String>,
+    ) -> Task<Result<super::paging::Page<(String, oxidezap_core::ChatMessage)>, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let rows = live
-                .chat_store
-                .starred_messages(limit.clamp(1, 200))
-                .await
-                .map_err(|e| format!("database query failed: {e}"))?;
-            let chats: Vec<String> = rows.iter().map(|s| s.chat_jid.to_string()).collect();
-            let mut messages: Vec<oxidezap_core::ChatMessage> =
-                rows.into_iter().map(stored_to_chat_message).collect();
-            Self::hydrate_sender_names(
+            Self::starred_page(
                 &live.chat_store,
                 &live.client,
-                &mut messages,
                 &live.names,
-                false,
+                None,
+                before,
+                limit,
             )
-            .await;
-            Ok(chats.into_iter().zip(messages).collect())
+            .await
         })
     }
 
@@ -4791,47 +4787,83 @@ impl WhatsAppClient {
 
     /// Starred messages globally (`chat_jid: None`) or scoped to one chat, newest first.
     /// Returns `(chat_jid, message)` pairs so callers can open or unstar
-    /// messages from global all-chat results.
+    /// messages from global all-chat results. One page, continuing
+    /// before `before`; `next` is `None` only at the end of the list.
     pub fn get_starred_messages(
         &self,
         chat_jid: Option<String>,
+        before: Option<String>,
         limit: u32,
-    ) -> Task<Result<Vec<(String, oxidezap_core::ChatMessage)>, String>> {
+    ) -> Task<Result<super::paging::Page<(String, oxidezap_core::ChatMessage)>, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let limit = i64::from(limit.clamp(1, 200));
-            let rows = match chat_jid {
-                Some(jid_str) => {
-                    let chat: Jid = jid_str
-                        .parse()
-                        .map_err(|_| "not a chat address".to_string())?;
-                    let canonical = live
-                        .names
-                        .chat_key(&live.client, &chat)
-                        .await
-                        .unwrap_or_else(|| chat.to_non_ad_string());
-                    live.chat_store
-                        .starred_messages_in_chat(&canonical, limit)
-                        .await
-                }
-                None => live.chat_store.starred_messages(limit).await,
-            }
-            .map_err(|e| format!("database query failed: {e}"))?;
-            let chat_jids: Vec<String> = rows.iter().map(|r| r.chat_jid.to_string()).collect();
-            let mut messages: Vec<oxidezap_core::ChatMessage> =
-                rows.into_iter().map(stored_to_chat_message).collect();
-            Self::hydrate_sender_names(
+            Self::starred_page(
                 &live.chat_store,
                 &live.client,
-                &mut messages,
                 &live.names,
-                false,
+                chat_jid,
+                before,
+                i64::from(limit),
             )
-            .await;
-            Ok(chat_jids.into_iter().zip(messages).collect())
+            .await
+        })
+    }
+
+    /// One page of starred messages, global or scoped to one chat.
+    ///
+    /// The cursor is this side's to write and to read, in the same
+    /// `(timestamp, seq)` spelling a history page uses: starred rows
+    /// sort by exactly that pair, so the token names a position in
+    /// either list. One row past the page is read so `next` is exact —
+    /// a full page that happens to end the list hands back no cursor
+    /// rather than one whose page is empty.
+    pub(super) async fn starred_page(
+        chat_store: &std::sync::Arc<oxidezap_chat_store::ChatStore>,
+        client: &std::sync::Arc<whatsapp_rust::Client>,
+        names: &std::sync::Arc<crate::names::NameBook>,
+        chat_jid: Option<String>,
+        before: Option<String>,
+        limit: i64,
+    ) -> Result<super::paging::Page<(String, oxidezap_core::ChatMessage)>, String> {
+        let before = before
+            .map(|cursor| {
+                super::paging::parse_message_cursor(&cursor)
+                    .ok_or_else(|| "unreadable cursor".to_string())
+            })
+            .transpose()?;
+        let limit = limit.clamp(1, 200);
+        let mut rows = match chat_jid {
+            Some(jid_str) => {
+                let chat: Jid = jid_str
+                    .parse()
+                    .map_err(|_| "not a chat address".to_string())?;
+                let canonical = names
+                    .chat_key(client, &chat)
+                    .await
+                    .unwrap_or_else(|| chat.to_non_ad_string());
+                chat_store
+                    .starred_messages_in_chat(&canonical, before, limit + 1)
+                    .await
+            }
+            None => chat_store.starred_messages(before, limit + 1).await,
+        }
+        .map_err(|e| format!("database query failed: {e}"))?;
+        let next = ((rows.len() as i64) > limit)
+            .then(|| {
+                rows.truncate(limit as usize);
+                rows.last().map(super::paging::message_cursor)
+            })
+            .flatten();
+        let chat_jids: Vec<String> = rows.iter().map(|r| r.chat_jid.to_string()).collect();
+        let mut messages: Vec<oxidezap_core::ChatMessage> =
+            rows.into_iter().map(stored_to_chat_message).collect();
+        Self::hydrate_sender_names(chat_store, client, &mut messages, names, false).await;
+        Ok(super::paging::Page {
+            items: chat_jids.into_iter().zip(messages).collect(),
+            next,
         })
     }
 

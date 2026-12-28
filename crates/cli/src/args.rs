@@ -295,6 +295,9 @@ pub struct MessagesStarredArgs {
     /// Maximum number of results
     #[usage(long, default = "50")]
     pub limit: usize,
+    /// Pagination cursor (next_cursor from the previous page)
+    #[usage(long)]
+    pub before: Option<String>,
 }
 
 #[derive(Args)]

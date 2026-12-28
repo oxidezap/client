@@ -672,7 +672,10 @@ mod tests {
             .unwrap();
         store.flush().await.unwrap();
 
-        let starred = store.starred_messages_in_chat(peer, 10).await.unwrap();
+        let starred = store
+            .starred_messages_in_chat(peer, None, 10)
+            .await
+            .unwrap();
         assert_eq!(starred.len(), 1);
         assert_eq!(starred[0].id, "LINK1");
         assert!(starred[0].starred);

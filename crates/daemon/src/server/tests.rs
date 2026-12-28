@@ -2510,7 +2510,10 @@ async fn wire_phase56_requests_reach_the_session() {
             to: chat.clone(),
             file_path: "/tmp/fig.webp".into(),
         },
-        WireRequest::ListStarredMessages { limit: 10 },
+        WireRequest::ListStarredMessages {
+            limit: 10,
+            before: None,
+        },
         WireRequest::ListGroups,
         WireRequest::GetGroupInfo {
             group_jid: group.clone(),
@@ -2939,6 +2942,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
         },
         ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
             chat_jid: Some("1@s.whatsapp.net".into()),
+            before: None,
             limit: 50,
         })),
         ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {

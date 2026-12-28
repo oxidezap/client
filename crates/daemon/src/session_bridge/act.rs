@@ -1008,13 +1008,19 @@ impl Bridge {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.get_starred_messages(request.chat_jid, request.limit);
+                let task = client.get_starred_messages(
+                    request.chat_jid,
+                    request.before.map(|cursor| cursor.as_str().to_owned()),
+                    request.limit,
+                );
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
                 let epoch = account_media.epoch();
                 oxidezap_session::spawn(async move {
                     let answer = match task.await {
-                        Ok(Ok(pairs)) => {
-                            let (jids, mut messages): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+                        Ok(Ok(page)) => {
+                            let next = page.next.map(PageCursor::new);
+                            let (jids, mut messages): (Vec<_>, Vec<_>) =
+                                page.items.into_iter().unzip();
                             externalize_messages(&account_media, epoch, &mut messages);
                             let starred = jids
                                 .into_iter()
@@ -1028,6 +1034,7 @@ impl Bridge {
                                 oxidezap_ipc::StarredMessagesResult {
                                     id,
                                     messages: starred,
+                                    next,
                                 },
                             )))
                         }
@@ -2223,15 +2230,16 @@ impl Bridge {
                     }
                 });
             }
-            WireRequest::ListStarredMessages { limit } => {
-                let task = client.list_starred(limit as i64);
-                run_wire(answer_to.clone(), id, reply, permit, task, |starred| {
+            WireRequest::ListStarredMessages { limit, before } => {
+                let task = client.list_starred(limit as i64, before);
+                run_wire(answer_to.clone(), id, reply, permit, task, |page| {
                     DaemonResponse::Messages {
-                        messages: starred
+                        messages: page
+                            .items
                             .into_iter()
                             .map(|(chat_jid, message)| chat_message_to_dto(&chat_jid, message))
                             .collect(),
-                        next_cursor: None,
+                        next_cursor: page.next.map(oxidezap_wire::envelope::PageCursor::new),
                     }
                 });
             }
