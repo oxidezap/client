@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::calls::CallRegistry;
 use super::history::{
     LoadedHistory, ReloadScope, apply_status_views, merge_alias_history_messages,
+    should_publish_catalog,
 };
 use super::paging::{
     ReadBoundary, chat_cursor, message_cursor, parse_chat_cursor, parse_message_cursor,
@@ -2145,6 +2146,21 @@ fn list_level_invalidations_widen_the_reload() {
         scope.widen(Some(&messages_change("120363000000000001@g.us")));
         assert_eq!(scope.chats(), None, "{change:?} must force a full reload");
     }
+}
+
+/// The dedup remembers what the daemon published, not what an attaching
+/// front end holds: an explicit ask replays the catalog even unchanged or
+/// empty, while a store-driven reload publishes only a change.
+#[test]
+fn an_attach_replays_the_catalog_a_store_reload_would_dedup() {
+    let catalog = ["lbl-work"];
+    assert!(should_publish_catalog(true, Some(&catalog), &catalog));
+    assert!(should_publish_catalog::<&str>(true, Some(&[]), &[]));
+    assert!(should_publish_catalog(true, None, &catalog));
+    assert!(!should_publish_catalog(false, Some(&catalog), &catalog));
+    assert!(!should_publish_catalog::<&str>(false, None, &[]));
+    assert!(should_publish_catalog(false, None, &catalog));
+    assert!(should_publish_catalog(false, Some(&catalog), &[]));
 }
 
 /// A lagged receiver dropped changes it cannot name, so the reload has to
@@ -4371,6 +4387,94 @@ async fn history_reloader_survives_oversized_pages_and_later_store_changes() {
             .flat_map(|chat| &chat.messages)
             .any(|message| message.id == "FITS")
     );
+}
+
+/// A second window attaching to a daemon that already published the label
+/// catalog and the favorites holds neither: the explicit reload it asks for
+/// replays both, unchanged, instead of the dedup answering for a front end
+/// that was never told.
+#[tokio::test]
+async fn an_attach_reload_replays_the_label_catalog_and_favorites() {
+    use whatsapp_rust::wacore::types::events::{FavoritesUpdate, LabelEditUpdate};
+
+    let (store, bot) = test_bot("reloader-attach-catalog-replay").await;
+    let ts = whatsapp_rust::wacore::Timestamp::from_millis(1_700_000_000_000).unwrap();
+    feed(
+        &store,
+        Event::FavoritesUpdate(
+            FavoritesUpdate::builder()
+                .timestamp(ts)
+                .action(Box::new({
+                    let mut a = wa::sync_action_value::FavoritesAction::default();
+                    a.favorites = vec![{
+                        let mut f = wa::sync_action_value::favorites_action::Favorite::default();
+                        f.id = Some(TEST_PEER.into());
+                        f
+                    }];
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::LabelEditUpdate(
+            LabelEditUpdate::builder()
+                .label_id("lbl-work".into())
+                .timestamp(ts)
+                .action(Box::new({
+                    let mut a = wa::sync_action_value::LabelEditAction::default();
+                    a.name = Some("Work".into());
+                    a.color = Some(3);
+                    a.deleted = Some(false);
+                    a
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+
+    let reload = Arc::new(tokio::sync::Notify::new());
+    let budget = Arc::new(super::ui_queue::HistoryBudget::new());
+    let (tx, mut rx) = super::ui_queue::channel(reload.clone(), budget.clone());
+    let (stop, stopping) = tokio::sync::watch::channel(());
+    WhatsAppClient::spawn_history_reloader(
+        store.subscribe(),
+        store.clone(),
+        &bot,
+        &tx,
+        reload.clone(),
+        budget,
+        Arc::new(book_with(&store)),
+        stopping,
+    );
+
+    // Each attach is owed both catalogs; the second is the regression, since
+    // nothing changed between the two asks.
+    for attach in 1..=2 {
+        reload.notify_one();
+        let (mut favorites, mut labels) = (None, None);
+        while favorites.is_none() || labels.is_none() {
+            let event = crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(3))
+                .await
+                .flatten()
+                .unwrap_or_else(|| panic!("attach {attach} was not replayed both catalogs"));
+            match event {
+                oxidezap_core::UiEvent::FavoritesUpdated { jids } => favorites = Some(jids),
+                oxidezap_core::UiEvent::LabelsUpdated { labels: catalog } => labels = Some(catalog),
+                _ => {}
+            }
+        }
+        assert_eq!(favorites.unwrap(), [TEST_PEER], "attach {attach}");
+        let labels = labels.unwrap();
+        assert_eq!(labels.len(), 1, "attach {attach}");
+        assert_eq!(labels[0].id, "lbl-work", "attach {attach}");
+        assert_eq!(labels[0].name, "Work", "attach {attach}");
+    }
+    let _ = stop.send(());
 }
 
 #[tokio::test]

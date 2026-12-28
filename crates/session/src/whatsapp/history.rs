@@ -113,6 +113,30 @@ impl ReloadScope {
     }
 }
 
+/// Whether a whole-list reload owes the front ends a full-state catalog —
+/// the favorites, the label catalog — rather than only its changes.
+///
+/// `last` is what this daemon last published, which says nothing about what
+/// the asker holds: an explicit ask is a front end that has just attached
+/// (or a fresh connection asking on its behalf), and a second window onto an
+/// already-running daemon holds no catalog at all. Suppressing an unchanged
+/// catalog there leaves its custom-list dropdown empty until the catalog
+/// happens to change, so an ask always replays, empty included — that is
+/// also what clears a stale catalog in a window that reconnects. A
+/// store-driven reload keeps the dedup, initial empty included: nobody
+/// attached, and everybody already holds what was last published.
+pub(super) fn should_publish_catalog<T: PartialEq>(
+    asked: bool,
+    last: Option<&[T]>,
+    current: &[T],
+) -> bool {
+    asked
+        || match last {
+            None => !current.is_empty(),
+            Some(prev) => prev != current,
+        }
+}
+
 impl WhatsAppClient {
     pub(super) const HISTORY_CHAT_LIMIT: i64 = 100;
     /// How many of a chat's newest messages the attach load carries.
@@ -314,23 +338,27 @@ impl WhatsAppClient {
                                     }
                                 }
                             }
-                            let should_emit_fav = match &last_favorites {
-                                None => !fav_set.is_empty(),
-                                Some(prev) => prev != &fav_set,
-                            };
-                            if should_emit_fav {
-                                last_favorites = Some(fav_set.clone());
-                                let _ = ui_tx.send(UiEvent::FavoritesUpdated { jids: fav_set });
+                            // Recorded only once published: `last_*` is the
+                            // dedup's memory of what front ends were told,
+                            // and a catalog the queue refused was told to
+                            // nobody, so the next reload still owes it.
+                            if should_publish_catalog(asked, last_favorites.as_deref(), &fav_set)
+                                && ui_tx
+                                    .send(UiEvent::FavoritesUpdated {
+                                        jids: fav_set.clone(),
+                                    })
+                                    .is_ok()
+                            {
+                                last_favorites = Some(fav_set);
                             }
-                            let should_emit_labels = match &last_labels {
-                                None => !label_catalog.is_empty(),
-                                Some(prev) => prev != &label_catalog,
-                            };
-                            if should_emit_labels {
-                                last_labels = Some(label_catalog.clone());
-                                let _ = ui_tx.send(UiEvent::LabelsUpdated {
-                                    labels: label_catalog,
-                                });
+                            if should_publish_catalog(asked, last_labels.as_deref(), &label_catalog)
+                                && ui_tx
+                                    .send(UiEvent::LabelsUpdated {
+                                        labels: label_catalog.clone(),
+                                    })
+                                    .is_ok()
+                            {
+                                last_labels = Some(label_catalog);
                             }
                             for (chat_jid, label_ids) in label_memberships {
                                 let _ = ui_tx.send(UiEvent::ChatLabelsChanged {
