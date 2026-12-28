@@ -304,7 +304,7 @@ impl WhatsAppApp {
     }
 
     /// Request one status page, retaining its cursor across a failed request.
-    pub fn load_more_status(&mut self, cx: &mut App) {
+    pub fn load_more_status(&mut self, cx: &mut Context<Self>) {
         let jid = oxidezap_core::STATUS_BROADCAST_JID;
         if self.client.is_none() {
             return;
@@ -389,7 +389,14 @@ impl WhatsAppApp {
         }
     }
 
-    pub(super) fn want_older_messages(&mut self, jid: &str, cx: &mut App) {
+    pub(super) fn want_older_messages(&mut self, jid: &str, cx: &mut Context<Self>) {
+        // A channel's older posts live on the server, not in
+        // the store's history pages: once its newest page has
+        // been fetched, paging continues by server id. The
+        // store only answers for a channel never fetched.
+        if jid.ends_with("@newsletter") && self.want_older_channel_messages(jid, cx) {
+            return;
+        }
         let Some(client) = &self.client else {
             return;
         };

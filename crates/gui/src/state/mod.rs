@@ -817,6 +817,18 @@ pub struct WhatsAppApp {
     discover_results: Vec<Chat>,
     discover_searching: bool,
     loading_channel_messages: HashSet<String>,
+    /// Where each channel's server-side paging stands: the
+    /// initial fetch is one page, and scrolling to the top
+    /// asks for the page before the oldest post held.
+    channel_pages: HashMap<String, ChannelPage>,
+    /// Bumped only when the account view is cleared. Sidebar
+    /// form generations also bump when a form is merely left,
+    /// which is not the same event: a channel created for the
+    /// previous account must not land in the next one, while
+    /// one created after leaving the form still belongs here.
+    account_epoch: u64,
+    recommended_generation: u64,
+    discover_generation: u64,
     preview_channel: Option<Arc<Chat>>,
     sidebar_width_override: Option<f32>,
     sidebar_resize_drag: Option<(f32, f32)>,
@@ -1591,6 +1603,10 @@ impl WhatsAppApp {
             discover_results: Vec::new(),
             discover_searching: false,
             loading_channel_messages: HashSet::new(),
+            channel_pages: HashMap::new(),
+            account_epoch: 0,
+            recommended_generation: 0,
+            discover_generation: 0,
             preview_channel: None,
             sidebar_width_override: None,
             sidebar_resize_drag: None,
@@ -2152,11 +2168,18 @@ impl WhatsAppApp {
             return;
         };
         self.discover_channels_loading = true;
+        self.recommended_generation = self.recommended_generation.wrapping_add(1);
+        let generation = self.recommended_generation;
         let reply = client.discover_channels(None, None, 20);
         cx.notify();
         cx.spawn(async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update(cx, |this, cx| {
+                if this.recommended_generation != generation {
+                    // A newer request (or a new account) owns
+                    // the list and its loading flag now.
+                    return;
+                }
                 this.discover_channels_loading = false;
                 if let Ok(Ok(channels)) = outcome {
                     this.recommended_channels = channels;
@@ -2237,11 +2260,20 @@ impl WhatsAppApp {
             return;
         };
         self.discover_searching = true;
+        self.discover_generation = self.discover_generation.wrapping_add(1);
+        let generation = self.discover_generation;
         let reply = client.discover_channels(query, None, 25);
         cx.notify();
         cx.spawn(async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update(cx, |this, cx| {
+                if this.discover_generation != generation {
+                    // A newer search (or a new account) owns
+                    // the results and the searching flag now:
+                    // an older query landing last must not
+                    // overwrite them.
+                    return;
+                }
                 this.discover_searching = false;
                 if let Ok(Ok(channels)) = outcome {
                     this.discover_results = channels;
@@ -2288,7 +2320,7 @@ impl WhatsAppApp {
     pub fn open_unfollowed_channel(
         &mut self,
         channel: Chat,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let jid = channel.jid.clone();
@@ -2309,39 +2341,138 @@ impl WhatsAppApp {
         self.invalidate_message_cache(&jid, cx);
         cx.notify();
 
+        self.fetch_channel_messages(jid, None, true, cx);
+    }
+
+    /// Fetch one page of a channel's posts from the server:
+    /// the newest page when `before` is `None`, otherwise the
+    /// page before that server id. One fetch per channel at a
+    /// time, and a reply lands only if it is still the fetch
+    /// the channel is waiting for — an account switch clears
+    /// the page state, so a previous account's posts have
+    /// nowhere to land.
+    fn fetch_channel_messages(
+        &mut self,
+        jid: String,
+        before: Option<u64>,
+        scroll_to_end: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.channel_pages.get(&jid),
+            Some(ChannelPage::Loading { .. })
+        ) {
+            return;
+        }
         let Some(client) = &self.client else {
             return;
         };
+        self.channel_pages
+            .insert(jid.clone(), ChannelPage::Loading { before });
         self.loading_channel_messages.insert(jid.clone());
-        let reply = client.load_channel_messages(jid.clone(), 30, None);
-        cx.spawn_in(window, async move |app, cx| {
+        let reply = client.load_channel_messages(jid.clone(), CHANNEL_PAGE_SIZE, before);
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = reply.await;
-            let _ = app.update_in(cx, |this, _window, cx| {
-                this.loading_channel_messages.remove(&jid);
-                if let Ok(Ok(messages)) = outcome {
-                    if let Some(preview) = this.preview_channel.as_mut()
-                        && preview.jid == jid
-                    {
-                        let ch = Arc::make_mut(preview);
-                        for msg in messages {
-                            ch.add_message(msg);
-                        }
-                        this.invalidate_message_cache(&jid, cx);
-                        this.scroll_to_last_message();
-                        cx.notify();
-                    } else if let Some(chat) = this.find_chat_mut(&jid) {
-                        for msg in messages {
-                            chat.add_message(msg);
-                        }
-                        this.invalidate_message_cache(&jid, cx);
-                        cx.notify();
-                    }
-                } else {
-                    cx.notify();
+            let _ = entity.update(cx, |this, cx| {
+                if this.channel_pages.get(&jid) != Some(&ChannelPage::Loading { before }) {
+                    return;
                 }
+                this.loading_channel_messages.remove(&jid);
+                match outcome {
+                    Ok(Ok(messages)) => {
+                        let fetched = messages.len();
+                        let oldest = messages
+                            .iter()
+                            .filter_map(|message| message.channel_server_id)
+                            .min();
+                        this.channel_pages.insert(
+                            jid.clone(),
+                            channel_page_after(fetched, CHANNEL_PAGE_SIZE, oldest, before),
+                        );
+                        if let Some(chat) = this.find_chat_mut(&jid) {
+                            for msg in messages {
+                                if let Some(existing) =
+                                    chat.messages.iter_mut().find(|m| m.id == msg.id)
+                                {
+                                    if !msg.reactions.is_empty() {
+                                        existing.reactions = msg.reactions;
+                                    }
+                                    if msg.views_count.is_some() {
+                                        existing.views_count = msg.views_count;
+                                    }
+                                    if existing.link_preview.is_none() && msg.link_preview.is_some()
+                                    {
+                                        existing.link_preview = msg.link_preview;
+                                    }
+                                    existing.edited |= msg.edited;
+                                } else {
+                                    chat.add_message(msg);
+                                }
+                            }
+                            info!(
+                                target: "gpui_diag",
+                                "channel_fetch: jid={} before={:?} fetched={}",
+                                jid,
+                                before,
+                                fetched,
+                            );
+                            this.invalidate_message_cache(&jid, cx);
+                            if scroll_to_end {
+                                this.scroll_to_last_message();
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!(target: "gpui_diag", "channel_fetch failed for {jid}: {err}");
+                        this.channel_page_failed(&jid, before);
+                    }
+                    Err(_) => {
+                        warn!(target: "gpui_diag", "channel_fetch cancelled for {jid}");
+                        this.channel_page_failed(&jid, before);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn channel_page_failed(&mut self, jid: &str, before: Option<u64>) {
+        // A failed newest page forgets itself, so reopening
+        // the channel retries; a failed older page parks at
+        // its cursor instead of re-asking on every render
+        // near the top. Reopening resets it through the
+        // newest fetch.
+        match before {
+            None => {
+                self.channel_pages.remove(jid);
+            }
+            Some(oldest) => {
+                self.channel_pages
+                    .insert(jid.to_string(), ChannelPage::Failed { oldest });
+            }
+        }
+    }
+
+    /// Scrolling near a channel's top: ask the server for the
+    /// page before the oldest post held. Returns whether the
+    /// channel's own paging owns this — `false` only when no
+    /// server page was ever fetched, leaving the store's
+    /// history paging to answer.
+    pub(super) fn want_older_channel_messages(
+        &mut self,
+        jid: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match self.channel_pages.get(jid) {
+            Some(ChannelPage::More { oldest }) => {
+                let oldest = *oldest;
+                self.fetch_channel_messages(jid.to_string(), Some(oldest), false, cx);
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 
     pub fn scroll_to_last_message_and_notify(&mut self, cx: &mut Context<Self>) {
@@ -2382,11 +2513,19 @@ impl WhatsAppApp {
         self.create_channel_busy = true;
         self.create_channel_status = Some("Creating channel...".to_string());
         let generation = self.sidebar_form_generation;
+        let epoch = self.account_epoch;
         let reply = client.create_channel(name, description, picture);
         cx.notify();
         cx.spawn_in(window, async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update_in(cx, |this, window, cx| {
+                if this.account_epoch != epoch {
+                    // Created under the previous account: the
+                    // channel, its error and its busy flag all
+                    // belong to that account's view, which is
+                    // gone. Nothing lands here.
+                    return;
+                }
                 if this.sidebar_form_generation != generation {
                     // The form was left (and maybe reopened) in flight:
                     // keep the created channel, touch nothing else.
@@ -2469,11 +2608,17 @@ impl WhatsAppApp {
         self.new_chat_busy = true;
         self.new_chat_status = Some("Checking number...".to_string());
         let generation = self.sidebar_form_generation;
+        let epoch = self.account_epoch;
         let reply = client.check_contact(digits.clone());
         cx.notify();
         cx.spawn_in(window, async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update_in(cx, |this, window, cx| {
+                if this.account_epoch != epoch {
+                    // Checked under the previous account: no
+                    // chat, toast or busy flag lands here.
+                    return;
+                }
                 if this.sidebar_form_generation != generation {
                     // Left (and maybe reopened) in flight: the newer
                     // form keeps its inputs, busy flag and place.
@@ -4151,7 +4296,7 @@ impl WhatsAppApp {
         chat_jid: &str,
         typing: Option<TypingSummary>,
         layout: ResponsiveLayout,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> MessageListCache {
         let rows = {
             let Some(chat) = self.find_chat(chat_jid) else {
@@ -4458,6 +4603,25 @@ impl WhatsAppApp {
         self.new_list_generation = self.new_list_generation.wrapping_add(1);
         self.new_community_generation = self.new_community_generation.wrapping_add(1);
         self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
+        self.account_epoch = self.account_epoch.wrapping_add(1);
+        self.recommended_generation = self.recommended_generation.wrapping_add(1);
+        self.discover_generation = self.discover_generation.wrapping_add(1);
+        self.sidebar_action_panel = None;
+        self.create_channel_status = None;
+        self.create_channel_busy = false;
+        self.create_channel_avatar = None;
+        self.create_channel_emoji_for = None;
+        self.create_channel_emoji_modal_open = false;
+        self.new_chat_status = None;
+        self.new_chat_busy = false;
+        self.recommended_channels.clear();
+        self.discover_channels_loading = false;
+        self.discover_results.clear();
+        self.discover_searching = false;
+        self.discover_search_debounce = None;
+        self.preview_channel = None;
+        self.channel_pages.clear();
+        self.loading_channel_messages.clear();
         self.starred_view = None;
         self.pending_jump = None;
         self.starred_generation = self.starred_generation.wrapping_add(1);
@@ -5074,81 +5238,8 @@ impl WhatsAppApp {
                 chat.status_count,
             );
         }
-        if jid.ends_with("@newsletter")
-            && let Some(client) = &self.client
-        {
-            let refresh_jid = jid.clone();
-            self.loading_channel_messages.insert(refresh_jid.clone());
-            let reply = client.load_channel_messages(refresh_jid.clone(), 30, None);
-            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-                let outcome = reply.await;
-                let _ = entity.update(cx, |this, cx| {
-                    this.loading_channel_messages.remove(&refresh_jid);
-                    match outcome {
-                        Ok(Ok(live_msgs)) => {
-                            let fetched = live_msgs.len();
-                            let mut merged_reactions = 0usize;
-                            let mut added = 0usize;
-                            if let Some(chat) = this.find_chat_mut(&refresh_jid) {
-                                for msg in live_msgs {
-                                    if let Some(existing) =
-                                        chat.messages.iter_mut().find(|m| m.id == msg.id)
-                                    {
-                                        if !msg.reactions.is_empty() {
-                                            existing.reactions = msg.reactions;
-                                            merged_reactions += 1;
-                                        }
-                                        if msg.views_count.is_some() {
-                                            existing.views_count = msg.views_count;
-                                        }
-                                        if existing.link_preview.is_none()
-                                            && msg.link_preview.is_some()
-                                        {
-                                            existing.link_preview = msg.link_preview;
-                                        }
-                                        existing.edited |= msg.edited;
-                                    } else {
-                                        chat.add_message(msg);
-                                        added += 1;
-                                    }
-                                }
-                                let total_rx: u64 = chat
-                                    .messages
-                                    .iter()
-                                    .flat_map(|m| m.reactions.values())
-                                    .flat_map(|v| v.iter())
-                                    .map(|s| {
-                                        s.strip_prefix("count:")
-                                            .and_then(|rest| rest.split(':').next())
-                                            .and_then(|d| d.parse::<u64>().ok())
-                                            .unwrap_or(1)
-                                    })
-                                    .sum();
-                                info!(
-                                    target: "gpui_diag",
-                                    "channel_refresh: jid={} fetched={} added={} merged_reactions={} total_reactions={}",
-                                    refresh_jid,
-                                    fetched,
-                                    added,
-                                    merged_reactions,
-                                    total_rx,
-                                );
-                                this.invalidate_message_cache(&refresh_jid, cx);
-                                cx.notify();
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            warn!(target: "gpui_diag", "channel_refresh failed for {refresh_jid}: {err}");
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            warn!(target: "gpui_diag", "channel_refresh cancelled for {refresh_jid}");
-                            cx.notify();
-                        }
-                    }
-                });
-            })
-            .detach();
+        if jid.ends_with("@newsletter") {
+            self.fetch_channel_messages(jid.clone(), None, false, cx);
         }
         if let Some(unread_id) = first_unread_id {
             self.jump_to_message(&unread_id, cx);
@@ -6371,6 +6462,51 @@ pub struct StickerPackInfoModal {
     pub cover: Option<RetainedImage>,
 }
 
+/// How many channel posts one server fetch asks for.
+const CHANNEL_PAGE_SIZE: u32 = 30;
+
+/// Where a channel's server-side paging stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelPage {
+    Loading {
+        before: Option<u64>,
+    },
+    /// A full page landed; older posts continue before this
+    /// server id, the oldest of that page.
+    More {
+        oldest: u64,
+    },
+    /// A short page (or one with no usable cursor) landed:
+    /// the beginning of the channel is held.
+    Done,
+    /// The older page before this cursor failed; parked
+    /// until the channel is reopened, never re-asked from
+    /// render.
+    Failed {
+        oldest: u64,
+    },
+}
+
+/// The paging state after a page lands. Only a full page
+/// whose oldest server id actually advances the cursor
+/// promises another page; anything else is the beginning,
+/// so scrolling to the top cannot ask forever.
+fn channel_page_after(
+    fetched: usize,
+    requested: u32,
+    oldest: Option<u64>,
+    before: Option<u64>,
+) -> ChannelPage {
+    match oldest {
+        Some(oldest)
+            if fetched >= requested as usize && before.is_none_or(|before| oldest < before) =>
+        {
+            ChannelPage::More { oldest }
+        }
+        _ => ChannelPage::Done,
+    }
+}
+
 /// The loaded messages a clear request covers, captured when it
 /// is sent. Messages outside it — arriving while the ack was in
 /// flight, past the newest loaded timestamp — are ones WhatsApp
@@ -6775,6 +6911,37 @@ mod tests {
             assert!(!app.shared_starred("111@newsletter", "ch-1"));
             assert!(app.shared_starred("222@newsletter", "ch-1"));
         });
+    }
+
+    #[test]
+    fn channel_paging_only_promises_another_page_it_can_ask_for() {
+        // A full newest page continues before its oldest post.
+        assert_eq!(
+            channel_page_after(30, 30, Some(100), None),
+            ChannelPage::More { oldest: 100 }
+        );
+        // A full older page that advances the cursor continues.
+        assert_eq!(
+            channel_page_after(30, 30, Some(70), Some(100)),
+            ChannelPage::More { oldest: 70 }
+        );
+        // A short page is the beginning of the channel.
+        assert_eq!(
+            channel_page_after(12, 30, Some(5), Some(100)),
+            ChannelPage::Done
+        );
+        assert_eq!(
+            channel_page_after(0, 30, None, Some(100)),
+            ChannelPage::Done
+        );
+        // A full page with no server ids, or one that does not
+        // advance past the cursor it was asked from, must not
+        // ask again forever.
+        assert_eq!(channel_page_after(30, 30, None, None), ChannelPage::Done);
+        assert_eq!(
+            channel_page_after(30, 30, Some(100), Some(100)),
+            ChannelPage::Done
+        );
     }
 
     #[test]
