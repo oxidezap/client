@@ -462,17 +462,40 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("chat info arrived for a cancelled request"),
             },
-            DaemonMessage::StarredMessages(result) => match take_pending(self.pending, result.id) {
-                Some(Awaiting::Starred(tx)) => {
-                    let _ = tx.send(Ok(result.messages));
+            DaemonMessage::StarredMessages(mut result) => {
+                match take_pending(self.pending, result.id) {
+                    Some(Awaiting::Starred(tx)) => {
+                        // Media-bearing like a page: IPC omits the bytes
+                        // and names cache keys, and nothing downstream
+                        // fills a starred row the timeline never loaded.
+                        // On the web the keys were fetched for this
+                        // frame; natively `fill_many` defers and the
+                        // surface that draws them hydrates instead.
+                        fill_many(
+                            result
+                                .messages
+                                .iter_mut()
+                                .map(|starred| &mut starred.message.media),
+                            self.media,
+                        );
+                        let _ = tx.send(Ok(result.messages));
+                    }
+                    Some(waiting) => {
+                        self.fail(waiting, &Failure::permanent("unexpected starred answer"))
+                    }
+                    None => debug!("starred messages arrived for a cancelled request"),
                 }
-                Some(waiting) => {
-                    self.fail(waiting, &Failure::permanent("unexpected starred answer"))
-                }
-                None => debug!("starred messages arrived for a cancelled request"),
-            },
-            DaemonMessage::SharedMedia(result) => match take_pending(self.pending, result.id) {
+            }
+            DaemonMessage::SharedMedia(mut result) => match take_pending(self.pending, result.id) {
                 Some(Awaiting::SharedMedia(tx)) => {
+                    // Same as starred above: older gallery items are
+                    // exactly the ones the timeline does not hold,
+                    // so passing them through left cached photos and
+                    // posters as placeholders.
+                    fill_many(
+                        result.items.iter_mut().map(|item| &mut item.media),
+                        self.media,
+                    );
                     let _ = tx.send(Ok(*result));
                 }
                 Some(waiting) => self.fail(
@@ -1283,6 +1306,99 @@ mod tests {
         let before = event.clone();
         load_media(&mut event, &Deferred);
         assert_eq!(event, before);
+    }
+
+    /// Shared and starred answers are media-bearing like a page:
+    /// IPC omits the bytes and names cache keys, so the frame
+    /// fills them before answering. Passing them through left
+    /// older gallery photos as placeholders on the web, where the
+    /// keys had been fetched for exactly this frame.
+    #[test]
+    fn shared_and_starred_answers_fill_their_media() {
+        struct Cache;
+        impl MediaCache for Cache {
+            fn read(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
+                match key {
+                    "photo" => Ok(Arc::new(vec![1, 2, 3])),
+                    "poster" => Ok(Arc::new(vec![4, 5])),
+                    _ => Err("missing".into()),
+                }
+            }
+            fn stage(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn discard(&self, _: &str) {
+                unreachable!()
+            }
+        }
+        let media = |key: &str| {
+            let mut media = MediaContent::image(Arc::new(Vec::new()), "image/jpeg".into(), true);
+            media.preview_cache_key = Some(key.into());
+            Some(media)
+        };
+        let (sink, _events) = super::super::sink::channel();
+        let pending = Pending::default();
+        let pictures = crate::video::LatestFrames::default();
+        let mut frames = Frames::new(&sink, &pending, &Cache, &pictures, Arc::new(|_, _| true));
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().unwrap().insert(7, Awaiting::SharedMedia(tx));
+        let item = oxidezap_core::SharedMediaItem {
+            message_id: "m1".into(),
+            seq: Some(1),
+            chat_jid: "peer@example.invalid".into(),
+            sender_name: None,
+            timestamp_ms: 1_000,
+            kind: "image".into(),
+            text: String::new(),
+            links: Vec::new(),
+            media: media("photo"),
+        };
+        assert!(
+            frames
+                .apply(DaemonMessage::SharedMedia(Box::new(
+                    oxidezap_ipc::SharedMediaResult {
+                        id: 7,
+                        chat_jid: "peer@example.invalid".into(),
+                        tab: oxidezap_core::SharedMediaTab::Media,
+                        items: vec![item],
+                        has_more: false,
+                    }
+                )))
+                .is_continue()
+        );
+        let result = rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            result.items[0].media.as_ref().unwrap().data.as_slice(),
+            [1, 2, 3]
+        );
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().unwrap().insert(8, Awaiting::Starred(tx));
+        let mut message = oxidezap_core::ChatMessage::new_incoming(
+            "m2".into(),
+            "peer@example.invalid".into(),
+            String::new(),
+        );
+        message.media = media("poster");
+        assert!(
+            frames
+                .apply(DaemonMessage::StarredMessages(Box::new(
+                    oxidezap_ipc::StarredMessagesResult {
+                        id: 8,
+                        messages: vec![oxidezap_ipc::StarredMessage {
+                            chat_jid: "peer@example.invalid".into(),
+                            message,
+                        }],
+                    }
+                )))
+                .is_continue()
+        );
+        let messages = rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            messages[0].message.media.as_ref().unwrap().data.as_slice(),
+            [4, 5]
+        );
     }
 
     struct NoMedia;

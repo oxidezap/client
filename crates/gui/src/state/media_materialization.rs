@@ -12,6 +12,10 @@ enum Owner {
     Conversation(String),
     Status(String),
     Viewer(String, String),
+    /// A scoped media hub or an info drawer, by chat: its tiles
+    /// are shared items the timeline may never have loaded, and
+    /// nothing else hydrates those.
+    Gallery(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -21,8 +25,6 @@ struct Target {
     account: (Option<String>, Option<String>),
     jid: String,
     id: String,
-    content: String,
-    edited: bool,
     expected: MediaContent,
     key: String,
     preview: bool,
@@ -44,8 +46,52 @@ impl Target {
             })
     }
 
+    /// What a gallery tile can show from cache: a photo's full
+    /// bytes, or a video's poster. A video's full-file key is
+    /// never a poster, and reading it for a tile would put the
+    /// whole film in `data` where a still is expected.
+    fn gallery_reference(message: &ChatMessage) -> Option<(&String, bool)> {
+        let media = message.media.as_ref()?;
+        if message.revoked || (!media.data.is_empty() && !media.data_is_preview) {
+            return None;
+        }
+        match media.media_type {
+            oxidezap_core::MediaType::Image => media
+                .cache_key
+                .as_ref()
+                .map(|key| (key, false))
+                .or_else(|| {
+                    media.data.is_empty().then_some(())?;
+                    media.preview_cache_key.as_ref().map(|key| (key, true))
+                }),
+            oxidezap_core::MediaType::Video => {
+                media.data.is_empty().then_some(())?;
+                media.preview_cache_key.as_ref().map(|key| (key, true))
+            }
+            _ => None,
+        }
+    }
+
     fn new(app: &WhatsAppApp, owner: Owner, jid: &str, message: &ChatMessage) -> Option<Self> {
-        let (key, preview) = Self::reference(message)?;
+        Self::with_reference(app, owner, jid, message, Self::reference(message)?)
+    }
+
+    fn new_gallery(
+        app: &WhatsAppApp,
+        owner: Owner,
+        jid: &str,
+        message: &ChatMessage,
+    ) -> Option<Self> {
+        Self::with_reference(app, owner, jid, message, Self::gallery_reference(message)?)
+    }
+
+    fn with_reference(
+        app: &WhatsAppApp,
+        owner: Owner,
+        jid: &str,
+        message: &ChatMessage,
+        (key, preview): (&String, bool),
+    ) -> Option<Self> {
         let media = message.media.as_ref()?;
         Some(Self {
             owner,
@@ -53,8 +99,6 @@ impl Target {
             account: (app.account_jid.clone(), app.account_lid.clone()),
             jid: jid.into(),
             id: message.id.clone(),
-            content: message.content.clone(),
-            edited: message.edited,
             expected: media.clone(),
             key: key.clone(),
             preview,
@@ -62,11 +106,7 @@ impl Target {
     }
 
     fn matches(&self, message: &ChatMessage) -> bool {
-        message.id == self.id
-            && !message.revoked
-            && message.content == self.content
-            && message.edited == self.edited
-            && message.media.as_ref() == Some(&self.expected)
+        message.id == self.id && !message.revoked && message.media.as_ref() == Some(&self.expected)
     }
 }
 
@@ -184,6 +224,18 @@ impl WhatsAppApp {
         if self.destination == Destination::Status {
             return self.status_pane.shown().map(|id| Owner::Status(id.into()));
         }
+        if self.media_hub_open
+            && self.media_hub_tab == MediaHubTab::Media
+            && let Some(jid) = &self.media_hub_chat
+        {
+            return Some(Owner::Gallery(jid.clone()));
+        }
+        if let Some(info) = &self.contact_info {
+            return Some(Owner::Gallery(info.jid.clone()));
+        }
+        if let Some(info) = &self.group_info {
+            return Some(Owner::Gallery(info.jid.clone()));
+        }
         self.visible_chat.clone().map(Owner::Conversation)
     }
 
@@ -193,6 +245,20 @@ impl WhatsAppApp {
             .filter(|cache| cache.defers_message_media())
             .and_then(|_| self.materialization_owner(cx));
         self.media_materialization.surface(owner);
+    }
+
+    /// A message wherever this window holds it: timeline row,
+    /// shared page, or the viewer's fallback copy.
+    fn held_message(&self, jid: &str, id: &str, cx: &App) -> Option<ChatMessage> {
+        self.chat_named(jid)
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == id).cloned())
+            .or_else(|| self.shared_message(jid, id))
+            .or_else(|| {
+                self.viewer
+                    .read(cx)
+                    .showing()
+                    .and_then(|viewer| viewer.fallback_message(id).cloned())
+            })
     }
 
     /// Called after the connected view has reconciled its visible surfaces.
@@ -208,24 +274,64 @@ impl WhatsAppApp {
             _ => None,
         };
         if let Some((jid, id)) = row {
-            let targets = self
+            let in_timeline = self
                 .chat_named(&jid)
-                .and_then(|chat| chat.messages.iter().find(|m| m.id == id))
+                .is_some_and(|chat| chat.messages.iter().any(|m| m.id == id));
+            let targets = self
+                .held_message(&jid, &id, cx)
                 .and_then(|message| {
-                    Target::new(
-                        self,
-                        owner.clone().expect("row has an owner"),
-                        &jid,
-                        message,
-                    )
+                    let owner = owner.clone().expect("row has an owner");
+                    // A shared item the timeline never loaded
+                    // hydrates like a gallery tile; a timeline row
+                    // keeps the timeline's own reference.
+                    if in_timeline {
+                        Target::new(self, owner, &jid, &message)
+                    } else {
+                        Target::new_gallery(self, owner, &jid, &message)
+                    }
                 })
                 .into_iter()
                 .collect();
             self.media_materialization.set_desired(targets);
         }
+        if let Some(Owner::Gallery(jid)) = &owner {
+            let targets = self.gallery_targets(jid, owner.clone().expect("gallery owner"));
+            self.media_materialization.set_desired(targets);
+        }
         if !matches!(owner, Some(Owner::Conversation(_))) {
             self.pump_materialization(cx);
         }
+    }
+
+    /// The newest gallery tiles still missing their bytes, from
+    /// the shared page and the loaded timeline alike. Demand is
+    /// bounded and re-asked as tiles land, so older items hydrate
+    /// as the surface is scrolled and re-rendered.
+    fn gallery_targets(&self, jid: &str, owner: Owner) -> Vec<Target> {
+        let mut candidates: Vec<(i64, ChatMessage)> = Vec::new();
+        if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
+            candidates.extend(
+                page.items
+                    .iter()
+                    .map(|item| (item.timestamp_ms, shared_item_message(item))),
+            );
+        }
+        if let Some(chat) = self.chat_named(jid) {
+            candidates.extend(
+                chat.messages
+                    .iter()
+                    .filter(|message| message.media.is_some())
+                    .map(|message| (message.timestamp.timestamp_millis(), message.clone())),
+            );
+        }
+        candidates.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
+        let mut seen = std::collections::HashSet::new();
+        candidates
+            .into_iter()
+            .filter(|(_, message)| seen.insert(message.id.clone()))
+            .filter_map(|(_, message)| Target::new_gallery(self, owner.clone(), jid, &message))
+            .take(MAX_DEMAND)
+            .collect()
     }
 
     /// The list reports only rows intersecting its viewport, excluding overdraw.
@@ -261,9 +367,8 @@ impl WhatsAppApp {
             && target.account == (self.account_jid.clone(), self.account_lid.clone())
             && self.materialization_owner(cx).as_ref() == Some(&target.owner)
             && self
-                .chat_named(&target.jid)
-                .and_then(|chat| chat.messages.iter().find(|m| m.id == target.id))
-                .is_some_and(|message| target.matches(message))
+                .held_message(&target.jid, &target.id, cx)
+                .is_some_and(|message| target.matches(&message))
     }
 
     fn pump_materialization(&mut self, cx: &mut Context<Self>) {
@@ -310,23 +415,60 @@ impl WhatsAppApp {
                             .cloned()
                             .collect();
                         for recipient in recipients {
-                            let message = app
+                            // Every holder of this message takes the
+                            // bytes: timeline row, shared page, and
+                            // the viewer's fallback copy, so no
+                            // surface keeps the placeholder another
+                            // just filled. Only copies still matching
+                            // the target are touched.
+                            let adopt = |media: &mut MediaContent| {
+                                if recipient.preview {
+                                    media.preview_cache_key = None;
+                                    media.data = Arc::clone(&bytes);
+                                } else {
+                                    media.cache_key = None;
+                                    media.adopt_full_bytes(Arc::clone(&bytes));
+                                }
+                            };
+                            if let Some(media) = app
                                 .find_chat_mut(&recipient.jid)
                                 .and_then(|chat| {
                                     chat.messages.iter_mut().find(|m| m.id == recipient.id)
                                 })
-                                .expect("recipient checked immediately above");
-                            let media = message
-                                .media
-                                .as_mut()
-                                .expect("recipient checked immediately above");
-                            if recipient.preview {
-                                media.preview_cache_key = None;
-                                media.data = Arc::clone(&bytes);
-                            } else {
-                                media.cache_key = None;
-                                media.adopt_full_bytes(Arc::clone(&bytes));
+                                .and_then(|message| message.media.as_mut())
+                                .filter(|media| **media == recipient.expected)
+                            {
+                                adopt(media);
                             }
+                            for ((chat, _), page) in app.shared_media.iter_mut() {
+                                if chat != &recipient.jid
+                                    && !page.items.iter().any(|item| item.chat_jid == recipient.jid)
+                                {
+                                    continue;
+                                }
+                                for item in page
+                                    .items
+                                    .iter_mut()
+                                    .filter(|item| item.message_id == recipient.id)
+                                {
+                                    if let Some(media) = item
+                                        .media
+                                        .as_mut()
+                                        .filter(|media| **media == recipient.expected)
+                                    {
+                                        adopt(media);
+                                    }
+                                }
+                            }
+                            app.viewer.update(cx, |viewer, cx| {
+                                viewer.adopt_fallback_bytes(
+                                    &recipient.id,
+                                    &recipient.expected,
+                                    Arc::clone(&bytes),
+                                    recipient.preview,
+                                    cx,
+                                );
+                            });
                             app.decoded_images.borrow_mut().shift_remove(&recipient.id);
                             app.sticker_validation
                                 .borrow_mut()
@@ -344,5 +486,50 @@ impl WhatsAppApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Target;
+    use oxidezap_core::{MediaType, fixtures};
+
+    fn message(media_type: MediaType) -> oxidezap_core::ChatMessage {
+        let mut message = fixtures::message("m1", fixtures::PEER, "");
+        message.media = Some(fixtures::media(media_type));
+        message
+    }
+
+    #[test]
+    fn a_gallery_tile_hydrates_a_photo_or_a_poster_never_a_film() {
+        // Cached photo: full bytes.
+        let mut photo = message(MediaType::Image);
+        photo.media.as_mut().unwrap().cache_key = Some("full".into());
+        photo.media.as_mut().unwrap().preview_cache_key = Some("thumb".into());
+        assert_eq!(
+            Target::gallery_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
+            Some(("full", false))
+        );
+        // Preview-only photo: the thumbnail.
+        photo.media.as_mut().unwrap().cache_key = None;
+        assert_eq!(
+            Target::gallery_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
+            Some(("thumb", true))
+        );
+        // Video: the poster, even when the film itself is cached.
+        let mut video = message(MediaType::Video);
+        video.media.as_mut().unwrap().cache_key = Some("film".into());
+        video.media.as_mut().unwrap().preview_cache_key = Some("poster".into());
+        assert_eq!(
+            Target::gallery_reference(&video).map(|(key, preview)| (key.as_str(), preview)),
+            Some(("poster", true))
+        );
+        // Film cached but no poster: nothing a tile can show.
+        video.media.as_mut().unwrap().preview_cache_key = None;
+        assert_eq!(Target::gallery_reference(&video), None);
+        // Bytes already in hand need no hydration.
+        photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
+        photo.media.as_mut().unwrap().data_is_preview = false;
+        assert_eq!(Target::gallery_reference(&photo), None);
     }
 }

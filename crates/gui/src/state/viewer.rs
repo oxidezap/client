@@ -126,6 +126,34 @@ impl Viewer {
         }
     }
 
+    /// Adopt cache-hydrated bytes into a fallback message, when
+    /// it still holds the media the hydration was asked for.
+    pub fn adopt_fallback_bytes(
+        &mut self,
+        message_id: &str,
+        expected: &oxidezap_core::MediaContent,
+        data: std::sync::Arc<Vec<u8>>,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(media) = self
+            .showing
+            .as_mut()
+            .and_then(|viewer| viewer.fallback.get_mut(message_id))
+            .and_then(|message| message.media.as_mut())
+            .filter(|media| *media == expected)
+        {
+            if preview {
+                media.preview_cache_key = None;
+                media.data = data;
+            } else {
+                media.cache_key = None;
+                media.adopt_full_bytes(data);
+            }
+            cx.notify();
+        }
+    }
+
     /// Close a viewer whose conversation has gone.
     pub fn close_if_about_any(&mut self, jids: &[String], cx: &mut Context<Self>) {
         if self
