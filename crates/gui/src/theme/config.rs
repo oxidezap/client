@@ -42,6 +42,14 @@ pub const MAX_FONT_SIZE: f32 = 24.0;
 pub struct ThemeFile {
     /// Preset to start from. Omitted means the product default (`"emerald"`).
     pub preset: Option<String>,
+    /// The preset's name before it was renamed from `extends`:
+    /// every document written before the rename carries it, so
+    /// it is still read (and never written back) instead of
+    /// failing the whole document and discarding the language,
+    /// font size, density and colours alongside it. When both
+    /// are present, `preset` wins.
+    #[serde(default, skip_serializing)]
+    pub extends: Option<String>,
     /// Brightness mode (`"system"`, `"light"`, or `"dark"`). Omitted means `"system"`.
     pub mode: Option<String>,
     /// `compact` or `comfortable`.
@@ -116,7 +124,7 @@ impl ThemeSettings {
     pub fn resolve_with_appearance(file: &ThemeFile, system_is_dark: bool) -> Self {
         let mut problems = Vec::new();
 
-        let preset = match file.preset.as_deref() {
+        let preset = match file.preset.as_deref().or(file.extends.as_deref()) {
             None => Preset::default(),
             Some(name) => match name.parse::<Preset>() {
                 Ok(preset) => preset,
@@ -230,6 +238,7 @@ impl ThemeSettings {
 
         ThemeFile {
             preset: Some(self.preset.id().to_string()),
+            extends: None,
             mode: Some(self.mode.id().to_string()),
             density: Some(self.density.id().to_string()),
             font_size: Some(self.font_size),
@@ -442,6 +451,44 @@ mod tests {
         assert_eq!(settings.font_size, 18.0);
         let saved = serde_json::to_string(&settings.to_file()).unwrap();
         assert_eq!(parse(&saved).language, Language::Portuguese);
+    }
+
+    #[test]
+    fn a_document_from_before_the_preset_rename_still_loads() {
+        // Every document written before `extends` became
+        // `preset` carries the old field: it must migrate,
+        // keeping the rest of the settings, not fail whole
+        // and reset language, font size, density and colours.
+        let settings = resolve(
+            r##"{
+                "extends": "fluent-cobalt",
+                "mode": "dark",
+                "density": "compact",
+                "font_size": 18,
+                "language": "pt-BR",
+                "colors": { "primary": "#00a884" }
+            }"##,
+        );
+        assert!(settings.problems.is_empty(), "{:?}", settings.problems);
+        assert_eq!(settings.preset, Preset::FluentCobalt);
+        assert_eq!(settings.density, Density::Compact);
+        assert_eq!(settings.font_size, 18.0);
+        assert_eq!(settings.language, crate::i18n::Language::Portuguese);
+        assert_eq!(settings.palette.primary, Rgb(0x00a884));
+
+        // An old preset that no longer exists falls back on
+        // its own; the neighbours still apply. When both
+        // spellings are present the new one wins, and writing
+        // back never resurrects the old field.
+        let settings = resolve(r##"{ "extends": "dracula", "font_size": 18 }"##);
+        assert_eq!(settings.preset, Preset::Emerald);
+        assert_eq!(settings.font_size, 18.0);
+        assert_eq!(settings.problems.len(), 1);
+        let settings = resolve(r##"{ "extends": "dracula", "preset": "fluent-cobalt" }"##);
+        assert!(settings.problems.is_empty(), "{:?}", settings.problems);
+        assert_eq!(settings.preset, Preset::FluentCobalt);
+        let written = serde_json::to_string(&settings.to_file()).unwrap();
+        assert!(!written.contains("extends"), "{written}");
     }
 
     #[test]
