@@ -2469,6 +2469,12 @@ impl WhatsAppApp {
                     }
                 }
                 cx.notify();
+                // A jump waiting on this channel resumes from
+                // wherever this page left paging — the next
+                // server page, the store after a failure, or
+                // giving up when both histories are exhausted —
+                // instead of stalling mid-search.
+                this.chase_pending_jump(&jid, cx);
             });
         })
         .detach();
@@ -2479,8 +2485,8 @@ impl WhatsAppApp {
         // the channel retries, keeping any older cursor it
         // had already reached; a failed older page parks at
         // its cursor instead of re-asking on every render
-        // near the top. Reopening resets it through the
-        // newest fetch.
+        // near the top; scrolling falls back to the store
+        // meanwhile, and a reconnect or a reopen un-parks it.
         match before {
             None => match resume {
                 Some(oldest) => {
@@ -2495,27 +2501,6 @@ impl WhatsAppApp {
                 self.channel_pages
                     .insert(jid.to_string(), ChannelPage::Failed { oldest });
             }
-        }
-    }
-
-    /// Scrolling near a channel's top: ask the server for the
-    /// page before the oldest post held. Returns whether the
-    /// channel's own paging owns this — `false` only when no
-    /// server page was ever fetched, leaving the store's
-    /// history paging to answer.
-    pub(super) fn want_older_channel_messages(
-        &mut self,
-        jid: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        match self.channel_pages.get(jid) {
-            Some(ChannelPage::More { oldest }) => {
-                let oldest = *oldest;
-                self.fetch_channel_messages(jid.to_string(), Some(oldest), false, cx);
-                true
-            }
-            Some(_) => true,
-            None => false,
         }
     }
 
@@ -6769,8 +6754,8 @@ enum ChannelPage {
     /// the beginning of the channel is held.
     Done,
     /// The older page before this cursor failed; parked
-    /// until the channel is reopened, never re-asked from
-    /// render.
+    /// until a reconnect or a reopen, never re-asked from
+    /// render. The store answers older posts meanwhile.
     Failed { oldest: u64 },
 }
 

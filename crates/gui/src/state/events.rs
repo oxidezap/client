@@ -228,6 +228,7 @@ impl WhatsAppApp {
             UiEvent::Connected => {
                 self.recovery.update(cx, |recovering, _| recovering.stop());
                 self.app_state = AppState::Connected;
+                self.retry_failed_channel_pages(cx);
                 self.avatar_manager.reset_connection();
                 self.last_avatar_window_fingerprint = None;
                 self.demand_self_avatar();

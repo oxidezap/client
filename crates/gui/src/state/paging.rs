@@ -8,7 +8,7 @@ use oxidezap_core::{Chat, ChatMessage};
 use oxidezap_ipc::PageCursor;
 use wacore_binary::jid::observe_str;
 
-use super::WhatsAppApp;
+use super::{ChannelPage, WhatsAppApp};
 
 /// How close to the end of the drawn rows is close enough to ask for more.
 pub const LOOKAHEAD_ROWS: usize = 8;
@@ -284,6 +284,63 @@ fn reconcile_departures(
     departed.extend(archived_deferred);
 }
 
+/// Where a channel's next older posts come from. A channel has
+/// two histories — the server's, paged by server id, and the
+/// store's, paged by cursor — and scrolling, a jump, and a fetch
+/// completion all have to agree on which one answers next, or
+/// the saved posts become unreachable the moment a server page
+/// exists and a jump stalls between pages nobody resumes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OlderChannelStep {
+    /// Ask the server for the page before this server id.
+    Server(u64),
+    /// Ask the local store: its first page, or the page before
+    /// the oldest post it already gave.
+    Store,
+    /// A page from one of the two histories is already in flight.
+    Wait,
+    /// Both histories are at their beginning.
+    Exhausted,
+    /// The store is at its beginning and the server cannot be
+    /// asked right now — offline, or its last page failed and
+    /// is parked until a reconnect or a reopen.
+    Unavailable,
+}
+
+/// The one decision behind channel paging. Online, the server
+/// answers first: it holds posts the store never saved. Offline
+/// or after a failed server page, the store answers instead of
+/// the attempt being swallowed — what was saved stays reachable
+/// while WhatsApp is gone. A failed page is never re-asked from
+/// here, so render near the top cannot hammer a dead fetch; a
+/// reconnect un-parks it (see `retry_failed_channel_pages`).
+pub(super) fn older_channel_step(
+    page: Option<&ChannelPage>,
+    connected: bool,
+    store: Option<&Paging>,
+) -> OlderChannelStep {
+    match page {
+        Some(ChannelPage::Loading { .. }) => return OlderChannelStep::Wait,
+        Some(ChannelPage::More { oldest }) if connected => {
+            return OlderChannelStep::Server(*oldest);
+        }
+        _ => {}
+    }
+    match store {
+        None | Some(Paging::Unasked | Paging::More(_)) => OlderChannelStep::Store,
+        Some(Paging::Loading { .. }) => OlderChannelStep::Wait,
+        Some(Paging::Done { .. } | Paging::Stalled { .. }) => match page {
+            // Only the server saying this is the beginning,
+            // with the store agreeing, is exhaustion. No page
+            // at all means the newest fetch never landed, and
+            // a parked failure means it could not: both are
+            // unavailable, not proof nothing older exists.
+            Some(ChannelPage::Done) => OlderChannelStep::Exhausted,
+            _ => OlderChannelStep::Unavailable,
+        },
+    }
+}
+
 impl WhatsAppApp {
     /// An already open Status view also needs its first page after reconnect.
     pub fn ensure_status_page(&mut self, cx: &mut App) {
@@ -372,6 +429,38 @@ impl WhatsAppApp {
             cx.notify();
             return;
         }
+        if jid.ends_with("@newsletter") {
+            // A channel jump chases both histories through the
+            // same step scrolling uses, and every page that
+            // lands — server or store — calls back here, so a
+            // target several pages back is reached page by page
+            // instead of stalling after the first.
+            match self.older_channel_step(jid, cx) {
+                OlderChannelStep::Server(_) | OlderChannelStep::Store => {
+                    self.want_older_messages(jid, cx)
+                }
+                OlderChannelStep::Wait => {}
+                OlderChannelStep::Exhausted => {
+                    self.pending_jump = None;
+                    self.notify_user(
+                        "That message is no longer in this chat.",
+                        super::notices::Tone::Problem,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                OlderChannelStep::Unavailable => {
+                    self.pending_jump = None;
+                    self.notify_user(
+                        "Could not load older messages to reach that message.",
+                        super::notices::Tone::Problem,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let state = self.pages.read(cx).timelines.get(jid).cloned();
         match state {
             None | Some(Paging::Unasked) => self.ensure_timeline_page(jid, cx),
@@ -389,19 +478,61 @@ impl WhatsAppApp {
         }
     }
 
+    fn older_channel_step(&self, jid: &str, cx: &App) -> OlderChannelStep {
+        let store = self.pages.read(cx).timelines.get(jid).cloned();
+        older_channel_step(
+            self.channel_pages.get(jid),
+            self.is_connected(),
+            store.as_ref(),
+        )
+    }
+
+    /// A reconnect un-parks every failed channel page: the
+    /// failure that parked it belonged to the connection that
+    /// just came back, so scrolling may ask the server again.
+    /// A jump still waiting on one of those channels resumes.
+    pub(super) fn retry_failed_channel_pages(&mut self, cx: &mut Context<Self>) {
+        for page in self.channel_pages.values_mut() {
+            if let ChannelPage::Failed { oldest } = *page {
+                *page = ChannelPage::More { oldest };
+            }
+        }
+        if let Some((chat, _)) = self.pending_jump.clone() {
+            self.chase_pending_jump(&chat, cx);
+        }
+    }
+
     pub(super) fn want_older_messages(&mut self, jid: &str, cx: &mut Context<Self>) {
-        // A channel's older posts live on the server, not in
-        // the store's history pages: once its newest page has
-        // been fetched, paging continues by server id. The
-        // store only answers for a channel never fetched.
-        if jid.ends_with("@newsletter") && self.want_older_channel_messages(jid, cx) {
+        if jid.ends_with("@newsletter") {
+            match self.older_channel_step(jid, cx) {
+                OlderChannelStep::Server(oldest) => {
+                    self.fetch_channel_messages(jid.to_string(), Some(oldest), false, cx);
+                }
+                OlderChannelStep::Store => self.want_older_store_messages(jid, cx),
+                OlderChannelStep::Wait
+                | OlderChannelStep::Exhausted
+                | OlderChannelStep::Unavailable => {}
+            }
             return;
         }
+        self.want_older_store_messages(jid, cx);
+    }
+
+    /// The store's older page, or its first page when none was
+    /// asked for yet — a channel whose server paging is parked
+    /// or offline may never have asked the store at all.
+    fn want_older_store_messages(&mut self, jid: &str, cx: &mut Context<Self>) {
         let Some(client) = &self.client else {
             return;
         };
-        if let Some(cursor) = self.pages.update(cx, |pages, _| pages.older(jid)) {
-            client.load_messages(jid.to_string(), Some(cursor));
+        match self.pages.read(cx).timelines.get(jid) {
+            None | Some(Paging::Unasked) => self.ensure_timeline_page(jid, cx),
+            Some(Paging::More(_)) => {
+                if let Some(cursor) = self.pages.update(cx, |pages, _| pages.older(jid)) {
+                    client.load_messages(jid.to_string(), Some(cursor));
+                }
+            }
+            Some(Paging::Loading { .. } | Paging::Done { .. } | Paging::Stalled { .. }) => {}
         }
     }
 
@@ -746,12 +877,119 @@ fn page_materializes_row(jid: &str, selected: Option<&str>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::page_materializes_row;
+    use super::{OlderChannelStep, Paging, older_channel_step, page_materializes_row};
+    use crate::state::ChannelPage;
+    use oxidezap_ipc::PageCursor;
 
     #[test]
     fn a_page_only_materializes_the_row_being_shown_or_jumped_to() {
         assert!(page_materializes_row("a@g.us", Some("a@g.us")));
         assert!(!page_materializes_row("a@g.us", Some("b@g.us")));
         assert!(!page_materializes_row("a@g.us", None));
+    }
+
+    fn store_more() -> Paging {
+        Paging::More(PageCursor::new("m1:1000:7"))
+    }
+
+    /// Saved posts stay reachable when the server cannot answer:
+    /// offline, after a failed page, and past the server's
+    /// beginning, the store is asked instead of the attempt
+    /// being swallowed by the channel's server paging state.
+    #[test]
+    fn older_channel_posts_fall_back_to_the_store() {
+        let more = ChannelPage::More { oldest: 100 };
+        let failed = ChannelPage::Failed { oldest: 100 };
+        // Online, the server answers first.
+        assert_eq!(
+            older_channel_step(Some(&more), true, Some(&store_more())),
+            OlderChannelStep::Server(100)
+        );
+        // Offline with a server cursor held, the store answers.
+        assert_eq!(
+            older_channel_step(Some(&more), false, Some(&store_more())),
+            OlderChannelStep::Store
+        );
+        // A failed server page falls back instead of parking
+        // scrolling forever, connected or not.
+        for connected in [true, false] {
+            assert_eq!(
+                older_channel_step(Some(&failed), connected, Some(&store_more())),
+                OlderChannelStep::Store
+            );
+        }
+        // Past the server's beginning, saved posts still page.
+        assert_eq!(
+            older_channel_step(Some(&ChannelPage::Done), true, Some(&store_more())),
+            OlderChannelStep::Store
+        );
+        // Never fetched, never asked the store: ask it now.
+        assert_eq!(
+            older_channel_step(None, false, Some(&Paging::Unasked)),
+            OlderChannelStep::Store
+        );
+        assert_eq!(
+            older_channel_step(None, false, None),
+            OlderChannelStep::Store
+        );
+    }
+
+    /// The step a jump chases page by page: each landed page
+    /// re-decides, so a target two server pages back asks for
+    /// the second page, and exhaustion or failure settles the
+    /// jump instead of leaving it pending.
+    #[test]
+    fn a_channel_jump_steps_until_it_lands_or_settles() {
+        let store_done = Paging::Done { from: None };
+        // First page landed, target still older: ask again.
+        assert_eq!(
+            older_channel_step(
+                Some(&ChannelPage::More { oldest: 70 }),
+                true,
+                Some(&store_done)
+            ),
+            OlderChannelStep::Server(70)
+        );
+        // A page in flight is waited on, whichever history.
+        assert_eq!(
+            older_channel_step(
+                Some(&ChannelPage::Loading {
+                    before: Some(70),
+                    resume: None,
+                    generation: 1,
+                }),
+                true,
+                Some(&store_done)
+            ),
+            OlderChannelStep::Wait
+        );
+        // Both histories at their beginning: exhausted.
+        assert_eq!(
+            older_channel_step(Some(&ChannelPage::Done), true, Some(&store_done)),
+            OlderChannelStep::Exhausted
+        );
+        // Failure or offline with nothing saved older:
+        // unavailable, never a silent stall and never a
+        // re-ask of the parked fetch.
+        assert_eq!(
+            older_channel_step(
+                Some(&ChannelPage::Failed { oldest: 70 }),
+                true,
+                Some(&store_done)
+            ),
+            OlderChannelStep::Unavailable
+        );
+        assert_eq!(
+            older_channel_step(
+                Some(&ChannelPage::More { oldest: 70 }),
+                false,
+                Some(&store_done)
+            ),
+            OlderChannelStep::Unavailable
+        );
+        assert_eq!(
+            older_channel_step(None, false, Some(&store_done)),
+            OlderChannelStep::Unavailable
+        );
     }
 }
