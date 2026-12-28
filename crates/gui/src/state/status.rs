@@ -460,85 +460,70 @@ impl WhatsAppApp {
         if !self.require_client(cx) {
             return;
         }
-        let is_shared = self.shared_message(jid, message_id).is_some();
-        // A shared item the timeline never loaded has no flag of
-        // its own; the recorded state is what the menu offered, so
-        // it is what toggles. Recording the new state is what lets
-        // the menu offer "Unstar" next time.
-        let recorded = self.shared_starred(jid, message_id);
-        let (previous, new_starred) = {
-            match self
-                .find_chat_mut(jid)
-                .and_then(|chat| chat.messages.iter_mut().find(|m| m.id == message_id))
-            {
-                Some(msg) => {
-                    let previous = msg.starred;
-                    let new_starred = !msg.starred;
-                    msg.starred = new_starred;
-                    (previous, new_starred)
-                }
-                None if is_shared => (recorded, !recorded),
-                None => return,
-            }
+        // The record decides what toggles, what is displayed while
+        // the request is in flight, and what a failure reverts to;
+        // this only carries the request and reports its outcome.
+        let Some(toggle) = self.begin_star_toggle(jid, message_id, cx) else {
+            return;
         };
-        self.shared_starred
-            .insert((jid.to_string(), message_id.to_string()), new_starred);
-        self.invalidate_message_cache(jid, cx);
-        cx.notify();
-        if let Some(client) = &self.client {
-            let jid_owned = jid.to_owned();
-            let id_owned = message_id.to_owned();
-            let reply = client.star_message(jid_owned.clone(), id_owned.clone(), new_starred);
-            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
-                let res = reply.await;
-                let _ = entity.update(cx, |app, cx| match res {
+        let new_starred = toggle.target;
+        let Some(client) = &self.client else {
+            self.resolve_star_toggle(jid, message_id, toggle, false, cx);
+            self.notify_user(
+                "Not connected to the daemon.",
+                super::notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let jid_owned = jid.to_owned();
+        let id_owned = message_id.to_owned();
+        let reply = client.star_message(jid_owned.clone(), id_owned.clone(), new_starred);
+        cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                // `false` means the account changed under the
+                // request: no record was written and no toast from
+                // the old account lands in the new one.
+                match res {
                     Ok(Ok(())) => {
-                        log::info!(
-                            target: "gpui_diag",
-                            "star_message ok: jid={jid_owned} msg={id_owned} starred={new_starred}"
-                        );
+                        if app.resolve_star_toggle(&jid_owned, &id_owned, toggle, true, cx) {
+                            log::info!(
+                                target: "gpui_diag",
+                                "star_message ok: jid={jid_owned} msg={id_owned} starred={new_starred}"
+                            );
+                        }
                     }
                     Ok(Err(err)) => {
                         log::warn!(
                             target: "gpui_diag",
                             "star_message failed: jid={jid_owned} msg={id_owned} err={err}"
                         );
-                        if let Some(chat) = app.find_chat_mut(&jid_owned)
-                            && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == id_owned)
-                        {
-                            msg.starred = previous;
-                            app.invalidate_message_cache(&jid_owned, cx);
+                        if app.resolve_star_toggle(&jid_owned, &id_owned, toggle, false, cx) {
+                            app.notify_user(
+                                super::notices::what_went_wrong("Could not update star", &err),
+                                super::notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
                         }
-                        app.shared_starred
-                            .insert((jid_owned.clone(), id_owned.clone()), previous);
-                        app.notify_user(
-                            super::notices::what_went_wrong("Could not update star", &err),
-                            super::notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
                     }
                     Err(_) => {
                         log::warn!(target: "gpui_diag", "star_message cancelled: jid={jid_owned}");
-                        if let Some(chat) = app.find_chat_mut(&jid_owned)
-                            && let Some(msg) = chat.messages.iter_mut().find(|m| m.id == id_owned)
-                        {
-                            msg.starred = previous;
-                            app.invalidate_message_cache(&jid_owned, cx);
+                        if app.resolve_star_toggle(&jid_owned, &id_owned, toggle, false, cx) {
+                            app.notify_user(
+                                "Could not update star: the daemon did not respond.",
+                                super::notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
                         }
-                        app.shared_starred
-                            .insert((jid_owned.clone(), id_owned.clone()), previous);
-                        app.notify_user(
-                            "Could not update star: the daemon did not respond.",
-                            super::notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
                     }
-                });
-            })
-            .detach();
-        }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn close_selected_chat(&mut self, cx: &mut Context<Self>) {

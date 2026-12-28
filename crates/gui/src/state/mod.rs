@@ -846,8 +846,10 @@ pub struct WhatsAppApp {
     /// Star state this window has set or heard for messages the
     /// timeline may not hold. Shared items carry no starred flag,
     /// so without this record a gallery item could be starred but
-    /// never unstarred: the menu kept offering "Star".
-    shared_starred: HashMap<(String, String), bool>,
+    /// never unstarred: the menu kept offering "Star". One record
+    /// per message, written under every known PN/LID spelling of
+    /// its chat at once, so no spelling can keep a stale value.
+    stars: StarState,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -1606,7 +1608,7 @@ impl WhatsAppApp {
             media_hub_scroll: gpui::ScrollHandle::new(),
             shared_media: HashMap::new(),
             shared_media_generation: 0,
-            shared_starred: HashMap::new(),
+            stars: StarState::default(),
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -2707,50 +2709,217 @@ impl WhatsAppApp {
             .map(shared_item_message)
     }
 
-    /// The recorded star state of a shared item, for its menu.
-    pub fn shared_starred(&self, jid: &str, message_id: &str) -> bool {
-        if let Some(starred) = self
-            .shared_starred
-            .get(&(jid.to_string(), message_id.to_string()))
-        {
-            return *starred;
-        }
-        // The other alias spelling: the page that holds this item
-        // names both — its key is one spelling, the item's
-        // `chat_jid` the canonical other.
+    /// Every spelling this chat is known under for one message:
+    /// the caller's, plus both names on any shared page holding
+    /// the item — the page key is the spelling it was fetched
+    /// under, the item's `chat_jid` the canonical other. Star
+    /// records are read and written under all of them together,
+    /// so an update heard under the canonical LID cannot leave a
+    /// stale value behind for the PN gallery (or the reverse).
+    fn star_spellings(&self, jid: &str, message_id: &str) -> Vec<String> {
+        let mut spellings = vec![jid.to_string()];
         for ((chat, _), page) in &self.shared_media {
-            if let Some(item) = page.items.iter().find(|item| item.message_id == message_id)
-                && (chat == jid || item.chat_jid == jid)
-            {
-                for spelling in [chat.as_str(), item.chat_jid.as_str()] {
-                    if let Some(starred) = self
-                        .shared_starred
-                        .get(&(spelling.to_string(), message_id.to_string()))
-                    {
-                        return *starred;
+            for item in &page.items {
+                if item.message_id == message_id && (chat == jid || item.chat_jid == jid) {
+                    for spelling in [chat, &item.chat_jid] {
+                        if !spellings.contains(spelling) {
+                            spellings.push(spelling.clone());
+                        }
                     }
                 }
             }
         }
-        false
+        spellings
+    }
+
+    /// The newest star record held under any of `spellings`. The
+    /// copies are written together, so they agree; picking by
+    /// revision only matters for a record made before a page
+    /// named the other spelling, which the next write then
+    /// reconciles under both.
+    fn star_record(&self, spellings: &[String], message_id: &str) -> Option<StarRecord> {
+        spellings
+            .iter()
+            .filter_map(|spelling| {
+                self.stars
+                    .records
+                    .get(&(spelling.clone(), message_id.to_string()))
+            })
+            .max_by_key(|record| record.revision)
+            .cloned()
+    }
+
+    fn store_star_record(&mut self, spellings: &[String], message_id: &str, record: StarRecord) {
+        for spelling in spellings {
+            self.stars
+                .records
+                .insert((spelling.clone(), message_id.to_string()), record.clone());
+        }
+    }
+
+    /// The timeline copy's star flag, under any spelling.
+    fn timeline_starred(&self, spellings: &[String], message_id: &str) -> Option<bool> {
+        spellings.iter().find_map(|spelling| {
+            self.find_chat(spelling).and_then(|chat| {
+                chat.messages
+                    .iter()
+                    .find(|message| message.id == message_id)
+                    .map(|message| message.starred)
+            })
+        })
+    }
+
+    /// The star state every surface offers for one message: the
+    /// record's displayed value when one exists, else the
+    /// timeline copy's flag.
+    pub fn shared_starred(&self, jid: &str, message_id: &str) -> bool {
+        let spellings = self.star_spellings(jid, message_id);
+        self.star_record(&spellings, message_id)
+            .map(|record| record.displayed())
+            .or_else(|| self.timeline_starred(&spellings, message_id))
+            .unwrap_or(false)
+    }
+
+    /// Bring every held copy of the message to `displayed`: the
+    /// timeline rows under each spelling, and — once the value is
+    /// settled rather than optimistic — the starred list, which
+    /// drops a row that is no longer starred.
+    fn sync_star_copies(
+        &mut self,
+        spellings: &[String],
+        message_id: &str,
+        displayed: bool,
+        settled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for spelling in spellings {
+            if let Some(chat) = self.find_chat_mut(spelling)
+                && let Some(message) = chat
+                    .messages
+                    .iter_mut()
+                    .find(|message| message.id == message_id)
+                && message.starred != displayed
+            {
+                message.starred = displayed;
+                self.invalidate_message_cache(spelling, cx);
+            }
+        }
+        if settled
+            && !displayed
+            && let Some(view) = self
+                .starred_view
+                .as_mut()
+                .filter(|view| spellings.contains(&view.chat_jid))
+            && let Some(messages) = view.messages.as_mut()
+        {
+            messages.retain(|starred| starred.message.id != message_id);
+        }
+    }
+
+    /// Start one optimistic star toggle. The record is the single
+    /// decision point for what the menus offer, what a failure
+    /// reverts to, and which spellings hear about it; the caller
+    /// only carries the request to the daemon and reports its
+    /// outcome back through `resolve_star_toggle`. `None` when
+    /// neither the timeline nor a shared page holds the message.
+    fn begin_star_toggle(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<StarToggle> {
+        let spellings = self.star_spellings(jid, message_id);
+        let timeline = self.timeline_starred(&spellings, message_id);
+        if timeline.is_none() && self.shared_message(jid, message_id).is_none() {
+            return None;
+        }
+        let mut record = self
+            .star_record(&spellings, message_id)
+            .unwrap_or_else(|| StarRecord::settled(timeline.unwrap_or(false)));
+        let target = !record.displayed();
+        let seq = self.stars.next_seq();
+        record.begin(seq, target);
+        self.store_star_record(&spellings, message_id, record);
+        self.sync_star_copies(&spellings, message_id, target, false, cx);
+        cx.notify();
+        Some(StarToggle {
+            target,
+            seq,
+            epoch: self.stars.epoch,
+        })
+    }
+
+    /// Land one toggle request's outcome. Returns `false` when
+    /// the account changed under the request: the caller must not
+    /// toast, and nothing is written into the new account's
+    /// records. A record forgotten by a clear or delete while the
+    /// request was in flight is not recreated.
+    fn resolve_star_toggle(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        toggle: StarToggle,
+        succeeded: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if toggle.epoch != self.stars.epoch {
+            return false;
+        }
+        let spellings = self.star_spellings(jid, message_id);
+        if let Some(mut record) = self.star_record(&spellings, message_id) {
+            let revision = self.stars.next_seq();
+            record.resolve(toggle.seq, succeeded, revision);
+            let displayed = record.displayed();
+            let settled = record.pending.is_empty();
+            self.store_star_record(&spellings, message_id, record);
+            self.sync_star_copies(&spellings, message_id, displayed, settled, cx);
+            cx.notify();
+        }
+        true
+    }
+
+    /// A star change heard from the daemon (`MessageStarred`):
+    /// the settled value moves, any toggle still in flight keeps
+    /// deciding what is displayed until it resolves, and the
+    /// window redraws even when no timeline row holds the
+    /// message — an open gallery's menu is a surface too.
+    fn hear_star(&mut self, jid: &str, message_id: &str, starred: bool, cx: &mut Context<Self>) {
+        let spellings = self.star_spellings(jid, message_id);
+        let mut record = self
+            .star_record(&spellings, message_id)
+            .unwrap_or_else(|| StarRecord::settled(starred));
+        let revision = self.stars.next_seq();
+        record.heard(starred, revision);
+        let displayed = record.displayed();
+        let settled = record.pending.is_empty();
+        self.store_star_record(&spellings, message_id, record);
+        self.sync_star_copies(&spellings, message_id, displayed, settled, cx);
+        cx.notify();
     }
 
     /// Drop a chat's shared pages and star records together, so a
     /// clear or delete cannot leave either behind to resurface.
+    /// Records drop only under this chat's own spellings: message
+    /// ids repeat across chats (a channel's `ch-<server_id>`), so
+    /// matching ids alone would unstar another chat's gallery.
     fn forget_shared_chat(&mut self, jid: &str) {
-        let ids: std::collections::HashSet<String> = self
-            .shared_media
-            .iter()
-            .filter(|((chat, _), page)| {
-                chat == jid || page.items.iter().any(|item| item.chat_jid == jid)
-            })
-            .flat_map(|(_, page)| page.items.iter().map(|item| item.message_id.clone()))
-            .collect();
+        let mut spellings: HashSet<String> = HashSet::from([jid.to_string()]);
+        let mut ids: HashSet<String> = HashSet::new();
+        for ((chat, _), page) in &self.shared_media {
+            for item in &page.items {
+                if chat == jid || item.chat_jid == jid {
+                    spellings.insert(chat.clone());
+                    spellings.insert(item.chat_jid.clone());
+                    ids.insert(item.message_id.clone());
+                }
+            }
+        }
         self.shared_media.retain(|(chat, _), page| {
             chat != jid && !page.items.iter().any(|item| item.chat_jid == jid)
         });
-        self.shared_starred
-            .retain(|(chat, id), _| chat != jid && !ids.contains(id));
+        self.stars
+            .records
+            .retain(|(chat, id), _| chat != jid && !(spellings.contains(chat) && ids.contains(id)));
     }
 
     /// The drawer's four media thumbnails: loaded timeline first,
@@ -4275,7 +4444,7 @@ impl WhatsAppApp {
         self.media_hub_open = false;
         self.media_hub_chat = None;
         self.shared_media.clear();
-        self.shared_starred.clear();
+        self.stars.forget_account();
         self.collapsed_communities.clear();
         self.selected_chat = None;
         self.visible_chat = None;
@@ -6067,6 +6236,94 @@ pub struct StarredView {
     pub error: Option<String>,
 }
 
+/// All star records this window holds, the sequence that orders
+/// their writes, and the account epoch they belong to. Clearing
+/// the account view bumps the epoch, so a toggle reply from the
+/// old account can neither write a record nor toast into the new
+/// one.
+#[derive(Default)]
+struct StarState {
+    records: HashMap<(String, String), StarRecord>,
+    seq: u64,
+    epoch: u64,
+}
+
+impl StarState {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    fn forget_account(&mut self) {
+        self.records.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+
+/// One message's star state: the last value the daemon is known
+/// to hold, plus every toggle still in flight in request order.
+/// What surfaces offer is the newest pending target, or the
+/// settled value when nothing is in flight — so two quick toggles
+/// that both fail settle back on the value before either, never
+/// on the first toggle's optimistic display.
+#[derive(Clone)]
+struct StarRecord {
+    settled: bool,
+    /// Sequence of the newest toggle whose success set `settled`;
+    /// an older success landing late must not overwrite it.
+    settled_seq: u64,
+    pending: Vec<(u64, bool)>,
+    /// Sequence of the last write, to pick the newest copy when
+    /// spellings were recorded before they were known to match.
+    revision: u64,
+}
+
+impl StarRecord {
+    fn settled(starred: bool) -> Self {
+        Self {
+            settled: starred,
+            settled_seq: 0,
+            pending: Vec::new(),
+            revision: 0,
+        }
+    }
+
+    fn displayed(&self) -> bool {
+        self.pending
+            .last()
+            .map_or(self.settled, |&(_, target)| target)
+    }
+
+    fn begin(&mut self, seq: u64, target: bool) {
+        self.pending.push((seq, target));
+        self.revision = seq;
+    }
+
+    fn resolve(&mut self, seq: u64, succeeded: bool, revision: u64) {
+        if let Some(index) = self.pending.iter().position(|&(pending, _)| pending == seq) {
+            let (_, target) = self.pending.remove(index);
+            if succeeded && seq > self.settled_seq {
+                self.settled = target;
+                self.settled_seq = seq;
+            }
+        }
+        self.revision = revision;
+    }
+
+    fn heard(&mut self, starred: bool, revision: u64) {
+        self.settled = starred;
+        self.revision = revision;
+    }
+}
+
+/// One in-flight star toggle, carried from `begin_star_toggle`
+/// to `resolve_star_toggle`.
+struct StarToggle {
+    target: bool,
+    seq: u64,
+    epoch: u64,
+}
+
 /// Which destructive chat action a confirmation is asking about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatConfirmationKind {
@@ -6347,8 +6604,7 @@ mod tests {
             // A star recorded under the canonical spelling is the
             // state the alias-scoped gallery menu offers to undo.
             assert!(!app.shared_starred("5511999@s.whatsapp.net", "m1"));
-            app.shared_starred
-                .insert(("123@lid".into(), "m1".into()), true);
+            app.hear_star("123@lid", "m1", true, _cx);
             assert!(app.shared_starred("5511999@s.whatsapp.net", "m1"));
             assert_eq!(
                 app.shared_page_key("123@lid", MediaHubTab::Media)
@@ -6371,6 +6627,132 @@ mod tests {
                 .held_message_media("m1", _cx)
                 .expect("shared photo held");
             assert_eq!(held.data.as_slice(), [1, 2, 3]);
+        });
+    }
+
+    /// Two quick toggles are two pending writes over one settled
+    /// value: whichever way their outcomes land, the display
+    /// settles on the newest write that actually succeeded — or
+    /// on the value before both when neither did.
+    #[test]
+    fn failed_star_toggles_settle_on_the_last_write_that_landed() {
+        // Star then unstar, both fail: unstarred, in either
+        // resolution order.
+        for order in [[1, 2], [2, 1]] {
+            let mut record = StarRecord::settled(false);
+            record.begin(1, true);
+            record.begin(2, false);
+            assert!(!record.displayed());
+            for seq in order {
+                record.resolve(seq, false, seq + 10);
+            }
+            assert!(!record.displayed(), "order {order:?}");
+        }
+        // Star lands, the quick unstar fails: still starred.
+        let mut record = StarRecord::settled(false);
+        record.begin(1, true);
+        record.begin(2, false);
+        record.resolve(2, false, 12);
+        assert!(record.displayed());
+        record.resolve(1, true, 13);
+        assert!(record.displayed());
+        // Both land, replies reversed: the newer write wins.
+        let mut record = StarRecord::settled(false);
+        record.begin(1, true);
+        record.begin(2, false);
+        record.resolve(2, true, 12);
+        record.resolve(1, true, 13);
+        assert!(!record.displayed());
+        // A heard change moves the settled value under a toggle
+        // still in flight, whose failure then reveals it.
+        let mut record = StarRecord::settled(false);
+        record.begin(1, true);
+        record.heard(true, 11);
+        assert!(record.displayed());
+        record.resolve(1, false, 12);
+        assert!(record.displayed());
+    }
+
+    /// The PN gallery, the canonical LID event, a failed toggle,
+    /// an account switch, and clearing another channel all act
+    /// on the same record — never on a per-spelling copy.
+    #[gpui::test]
+    fn star_state_is_one_record_across_spellings_failures_and_accounts(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let pn = "5511999@s.whatsapp.net";
+            let lid = "123@lid";
+            app.shared_media.insert(
+                (pn.into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![oxidezap_core::SharedMediaItem {
+                        message_id: "m1".into(),
+                        seq: Some(1),
+                        chat_jid: lid.into(),
+                        sender_name: None,
+                        timestamp_ms: 1_000,
+                        kind: "image".into(),
+                        text: String::new(),
+                        links: Vec::new(),
+                        media: None,
+                    }],
+                    ..Default::default()
+                },
+            );
+            // Star from the PN gallery, unstar from the LID one,
+            // both requests fail: neither spelling offers Unstar.
+            let star = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            assert!(star.target);
+            assert!(app.shared_starred(pn, "m1") && app.shared_starred(lid, "m1"));
+            let unstar = app.begin_star_toggle(lid, "m1", cx).expect("shared item");
+            assert!(!unstar.target);
+            assert!(app.resolve_star_toggle(lid, "m1", unstar, false, cx));
+            assert!(app.shared_starred(pn, "m1"), "star still in flight");
+            assert!(app.resolve_star_toggle(pn, "m1", star, false, cx));
+            assert!(!app.shared_starred(pn, "m1") && !app.shared_starred(lid, "m1"));
+            // Heard under the canonical spelling, read under both;
+            // unstarred through the alias, heard under neither.
+            app.hear_star(lid, "m1", true, cx);
+            assert!(app.shared_starred(pn, "m1") && app.shared_starred(lid, "m1"));
+            let unstar = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            assert!(!unstar.target);
+            assert!(app.resolve_star_toggle(pn, "m1", unstar, true, cx));
+            assert!(!app.shared_starred(pn, "m1") && !app.shared_starred(lid, "m1"));
+            // A reply from before an account switch writes nothing
+            // and asks for no toast in the new account.
+            let star = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            app.stars.forget_account();
+            assert!(!app.resolve_star_toggle(pn, "m1", star, false, cx));
+            assert!(app.stars.records.is_empty());
+            assert!(!app.shared_starred(pn, "m1"));
+            // Clearing one channel keeps another channel's star
+            // for the same per-channel message id.
+            app.hear_star("111@newsletter", "ch-1", true, cx);
+            app.hear_star("222@newsletter", "ch-1", true, cx);
+            app.shared_media.insert(
+                ("111@newsletter".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![oxidezap_core::SharedMediaItem {
+                        message_id: "ch-1".into(),
+                        seq: Some(1),
+                        chat_jid: "111@newsletter".into(),
+                        sender_name: None,
+                        timestamp_ms: 1_000,
+                        kind: "image".into(),
+                        text: String::new(),
+                        links: Vec::new(),
+                        media: None,
+                    }],
+                    ..Default::default()
+                },
+            );
+            app.forget_shared_chat("111@newsletter");
+            assert!(!app.shared_starred("111@newsletter", "ch-1"));
+            assert!(app.shared_starred("222@newsletter", "ch-1"));
         });
     }
 
