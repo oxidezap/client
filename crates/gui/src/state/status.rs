@@ -6,8 +6,8 @@ use oxidezap_core::{
     ChatMessage, MediaType, QuotedKind, QuotedMessage, STATUS_BROADCAST_JID, StatusFeed,
 };
 
-use super::WhatsAppApp;
 use super::notices::Tone;
+use super::{ReadBound, WhatsAppApp, read_bound};
 use crate::ui::MobilePanel;
 
 pub(super) struct StatusReply {
@@ -533,16 +533,9 @@ impl WhatsAppApp {
     }
 
     pub fn unfollow_channel(&mut self, jid: String, cx: &mut Context<Self>) {
-        if let Some(client) = &self.client {
-            drop(client.leave_channel(jid.clone()));
-        }
-        self.channel_info_open = false;
-        self.chats.retain(|c| c.jid != jid);
-        if self.selected_chat.as_deref() == Some(jid.as_str()) {
-            self.selected_chat = None;
-        }
-        self.invalidate_chat_cache();
-        cx.notify();
+        // Confirmation first; the row goes only on the
+        // daemon's ack (see `request_unfollow_channel`).
+        self.request_unfollow_channel(jid, cx);
     }
 
     pub fn toggle_chat_archive(&mut self, jid: String, cx: &mut Context<Self>) {
@@ -609,7 +602,12 @@ impl WhatsAppApp {
         let chat = std::sync::Arc::make_mut(chat);
         let previous_unread = chat.unread_count;
         let previous_manual = chat.manually_unread;
-        let newest = chat.messages.last().map(|m| m.id.clone());
+        // The same bound opening the chat would use. An empty
+        // chat (marked unread by hand, nothing behind it) has
+        // no newest message to name, and naming none is the
+        // read the daemon accepts for it; skipping the request
+        // left the badge to return on the next hydration.
+        let bound = read_bound(chat);
         let mark_unread = if chat.unread_count > 0 || chat.manually_unread {
             chat.unread_count = 0;
             chat.manually_unread = false;
@@ -664,9 +662,20 @@ impl WhatsAppApp {
                     });
                 })
                 .detach();
-            } else if let Some(msg_id) = newest {
-                client.mark_chat_read(&jid, Some(msg_id));
-                log::info!(target: "gpui_diag", "mark_read sent: jid={jid}");
+            } else {
+                match bound {
+                    ReadBound::Now(through) => {
+                        client.mark_chat_read(&jid, through);
+                        log::info!(target: "gpui_diag", "mark_read sent: jid={jid}");
+                    }
+                    ReadBound::WhenLoaded => {
+                        // A preview but no loaded message to
+                        // bound the read by: owe it until the
+                        // page lands, like opening the chat.
+                        self.owed_reads.insert(jid.clone());
+                        self.ensure_timeline_page(&jid, cx);
+                    }
+                }
             }
         }
     }

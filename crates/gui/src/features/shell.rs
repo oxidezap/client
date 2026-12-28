@@ -1007,6 +1007,12 @@ fn render_leave_group_modal(
             "Delete chat",
             "Deleting…",
         ),
+        crate::state::ChatConfirmationKind::UnfollowChannel => (
+            format!("Unfollow \"{name}\"?"),
+            "You will no longer receive updates from this channel.",
+            "Unfollow",
+            "Unfollowing…",
+        ),
     };
     let close_entity = entity.clone();
     let cancel_entity = entity.clone();

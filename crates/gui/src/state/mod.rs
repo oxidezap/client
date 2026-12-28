@@ -3894,6 +3894,24 @@ impl WhatsAppApp {
         self.request_confirmation(ChatConfirmationKind::DeleteChat, chat_jid, chat_name, cx);
     }
 
+    /// Unfollowing asks first, like leaving a group: it is
+    /// destructive, and the row only goes once the daemon
+    /// agrees — a failed unfollow used to remove the channel
+    /// locally anyway and say nothing.
+    pub fn request_unfollow_channel(&mut self, chat_jid: String, cx: &mut Context<Self>) {
+        let chat_name = self
+            .chat_named(&chat_jid)
+            .map(|chat| chat.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| chat_jid.clone());
+        self.request_confirmation(
+            ChatConfirmationKind::UnfollowChannel,
+            chat_jid,
+            chat_name,
+            cx,
+        );
+    }
+
     fn request_confirmation(
         &mut self,
         kind: ChatConfirmationKind,
@@ -3962,6 +3980,7 @@ impl WhatsAppApp {
             ChatConfirmationKind::LeaveGroup => "leave group",
             ChatConfirmationKind::ClearChat => "clear chat",
             ChatConfirmationKind::DeleteChat => "delete chat",
+            ChatConfirmationKind::UnfollowChannel => "unfollow channel",
         };
         let Some(client) = &self.client else {
             self.leave_group_confirmation = None;
@@ -4005,6 +4024,7 @@ impl WhatsAppApp {
             ChatConfirmationKind::LeaveGroup => client.leave_group(jid.clone()),
             ChatConfirmationKind::ClearChat => client.clear_chat(jid.clone()),
             ChatConfirmationKind::DeleteChat => client.delete_chat(jid.clone()),
+            ChatConfirmationKind::UnfollowChannel => client.leave_channel(jid.clone()),
         };
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
@@ -4089,6 +4109,26 @@ impl WhatsAppApp {
                             }
                             app.notify_user(
                                 format!("Chat \"{name}\" deleted"),
+                                notices::Tone::Info,
+                                cx,
+                            );
+                        }
+                        ChatConfirmationKind::UnfollowChannel => {
+                            app.channel_info_open = false;
+                            app.chats.retain(|chat| chat.jid != jid);
+                            if app.preview_channel.as_ref().is_some_and(|p| p.jid == jid) {
+                                app.preview_channel = None;
+                            }
+                            if app.selected_chat.as_deref() == Some(jid.as_str()) {
+                                app.selected_chat = None;
+                            }
+                            app.channel_pages.remove(&jid);
+                            app.loading_channel_messages.remove(&jid);
+                            app.forget_shared_chat(&jid);
+                            app.forget_missing_selection(cx);
+                            app.invalidate_chat_cache();
+                            app.notify_user(
+                                format!("You unfollowed \"{name}\""),
                                 notices::Tone::Info,
                                 cx,
                             );
@@ -6204,6 +6244,7 @@ fn advance_authorless_self_play(chat: &mut Chat, chat_jid: &str, ids: &[String])
     changed
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ReadBound {
     Now(Option<String>),
     WhenLoaded,
@@ -6526,6 +6567,7 @@ pub enum ChatConfirmationKind {
     LeaveGroup,
     ClearChat,
     DeleteChat,
+    UnfollowChannel,
 }
 
 /// A pending destructive chat confirmation (exit group, clear, delete).
@@ -7008,6 +7050,23 @@ mod tests {
             assert!(!app.shared_starred("111@newsletter", "ch-1"));
             assert!(app.shared_starred("222@newsletter", "ch-1"));
         });
+    }
+
+    #[test]
+    fn an_empty_chat_can_be_marked_read_with_nothing_to_name() {
+        // Marked unread by hand, no messages, no preview:
+        // the read names no message and the daemon accepts
+        // exactly that for a chat with nothing behind it.
+        let mut chat = Chat::new(fixtures::PEER.to_string());
+        chat.unread_count = 1;
+        chat.manually_unread = true;
+        assert_eq!(read_bound(&chat), ReadBound::Now(None));
+        // A preview with no loaded message must wait for the
+        // page that bounds the read.
+        chat.last_message = Some("hi".to_string());
+        assert_eq!(read_bound(&chat), ReadBound::WhenLoaded);
+        chat.messages = vec![fixtures::message("m1", fixtures::PEER, "hi")];
+        assert_eq!(read_bound(&chat), ReadBound::Now(Some("m1".to_string())));
     }
 
     #[test]
