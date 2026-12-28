@@ -4271,6 +4271,51 @@ async fn a_saturated_control_lane_triggers_recovery_without_waiting_for_its_hand
     ));
 }
 
+// A reload queues history first, but the receiver drains control events first.
+async fn receive_reloaded_chats(
+    rx: &mut super::UiEventReceiver,
+    timeout: std::time::Duration,
+) -> Vec<Chat> {
+    use oxidezap_core::UiEvent;
+
+    crate::exec::with_timeout(
+        async {
+            loop {
+                match rx.recv().await.expect("history queue closed") {
+                    UiEvent::HistoryLoaded { chats, .. } => return chats,
+                    UiEvent::FavoritesUpdated { jids } if jids.is_empty() => {}
+                    UiEvent::LabelsUpdated { labels } if labels.is_empty() => {}
+                    event => panic!("unexpected event during history reload: {event:?}"),
+                }
+            }
+        },
+        timeout,
+    )
+    .await
+    .expect("timed out waiting for history")
+}
+
+#[tokio::test]
+async fn history_reload_accepts_catalogs_that_overtake_the_snapshot() {
+    use oxidezap_core::UiEvent;
+
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    tx.send(UiEvent::HistoryLoaded {
+        chats: vec![],
+        complete: true,
+        next: None,
+    })
+    .unwrap();
+    tx.send(UiEvent::FavoritesUpdated { jids: vec![] }).unwrap();
+    tx.send(UiEvent::LabelsUpdated { labels: vec![] }).unwrap();
+
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(3)).await;
+    assert!(chats.is_empty());
+}
+
 /// A full control queue must not make its recovery notification spin the
 /// reloader, and freeing capacity must allow the pending reload to complete.
 #[tokio::test]
@@ -4319,10 +4364,8 @@ async fn history_reloader_backs_off_when_control_queue_is_full() {
             Ok(oxidezap_core::UiEvent::Error(_))
         ));
     }
-    assert!(matches!(
-        crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(3)).await,
-        Some(Some(oxidezap_core::UiEvent::HistoryLoaded { .. }))
-    ));
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(3)).await;
+    assert!(chats.is_empty());
     let _ = stop.send(());
 }
 
@@ -4377,10 +4420,7 @@ async fn history_reloader_survives_oversized_pages_and_later_store_changes() {
     )
     .await;
     reload.notify_one();
-    let event = crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(5)).await;
-    let Some(Some(oxidezap_core::UiEvent::HistoryLoaded { chats, .. })) = event else {
-        panic!("history reloader stopped after admission rejection");
-    };
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(5)).await;
     assert!(
         chats
             .iter()
