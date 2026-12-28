@@ -12,7 +12,7 @@ fn notice(id: &str, index: u32) -> Event {
             .action_index(index)
             .participant(jid(PEER))
             .timestamp(sdk_timestamp(ts(1_700_000_000)))
-            .is_lid_addressing_mode(true)
+            .addressing_mode(wacore::types::message::AddressingMode::Lid)
             .action(Box::new(
                 GroupNotificationAction::add()
                     .participants(vec![

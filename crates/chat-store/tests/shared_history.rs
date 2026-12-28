@@ -560,7 +560,7 @@ async fn review_245_deleted_pending_import(delete: bool) {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 1)))
                 .action(Box::new(wa::sync_action_value::DeleteChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     } else {
@@ -571,7 +571,7 @@ async fn review_245_deleted_pending_import(delete: bool) {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 1)))
                 .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     };
@@ -768,7 +768,7 @@ async fn review_245_ranged_clear_retires_only_covered_attachment_keys() {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 2)))
                 .action(Box::new(action))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )

@@ -154,6 +154,57 @@ fn running() -> Option<Arc<AccountRegistry>> {
     })
 }
 
+/// Wait until this tab is the one holding the account.
+///
+/// A tab that lost the claim attaches to the tab that won it and draws the
+/// account through that connection. This is how it learns the connection is
+/// over for the one reason that matters — the other tab has gone — and what
+/// it does next is [`start`], which now succeeds.
+///
+/// Answers [`Promotion::Superseded`] where a later connection has taken over
+/// the wait: this caller's connection has already been remade, and there is
+/// nothing for it to do.
+///
+/// # Errors
+///
+/// The browser has no lock manager, so nothing here can tell when the tab
+/// holding the account leaves.
+#[cfg(target_family = "wasm")]
+pub async fn promotion() -> Result<Promotion, String> {
+    crate::claim::promotion().await
+}
+
+#[cfg(target_family = "wasm")]
+pub use crate::claim::Promotion;
+
+/// Why a session did not start here.
+///
+/// A refused origin claim differs from a database opening failure:
+/// a refused claim is **settled**. Another tab holds this account, and asking
+/// again in ten seconds cannot change that — only the person closing the
+/// other tab can. A front end that retries it anyway does the thing
+/// `ifAvailable` was chosen to prevent: it sits looking like a page that is
+/// starting, and the moment the other tab closes it silently takes an account
+/// nobody was looking at.
+#[derive(Debug)]
+pub enum StartFailed {
+    /// Something else already holds this account. The string says who, as far
+    /// as the platform can tell, and is written for the person reading it.
+    Claimed(String),
+    /// The retained account database could not be opened.
+    Storage(String),
+}
+
+impl std::fmt::Display for StartFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Claimed(who) | Self::Storage(who) => f.write_str(who),
+        }
+    }
+}
+
+impl std::error::Error for StartFailed {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,54 +256,3 @@ mod tests {
         );
     }
 }
-
-/// Wait until this tab is the one holding the account.
-///
-/// A tab that lost the claim attaches to the tab that won it and draws the
-/// account through that connection. This is how it learns the connection is
-/// over for the one reason that matters — the other tab has gone — and what
-/// it does next is [`start`], which now succeeds.
-///
-/// Answers [`Promotion::Superseded`] where a later connection has taken over
-/// the wait: this caller's connection has already been remade, and there is
-/// nothing for it to do.
-///
-/// # Errors
-///
-/// The browser has no lock manager, so nothing here can tell when the tab
-/// holding the account leaves.
-#[cfg(target_family = "wasm")]
-pub async fn promotion() -> Result<Promotion, String> {
-    crate::claim::promotion().await
-}
-
-#[cfg(target_family = "wasm")]
-pub use crate::claim::Promotion;
-
-/// Why a session did not start here.
-///
-/// A refused origin claim differs from a database opening failure:
-/// a refused claim is **settled**. Another tab holds this account, and asking
-/// again in ten seconds cannot change that — only the person closing the
-/// other tab can. A front end that retries it anyway does the thing
-/// `ifAvailable` was chosen to prevent: it sits looking like a page that is
-/// starting, and the moment the other tab closes it silently takes an account
-/// nobody was looking at.
-#[derive(Debug)]
-pub enum StartFailed {
-    /// Something else already holds this account. The string says who, as far
-    /// as the platform can tell, and is written for the person reading it.
-    Claimed(String),
-    /// The retained account database could not be opened.
-    Storage(String),
-}
-
-impl std::fmt::Display for StartFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Claimed(who) | Self::Storage(who) => f.write_str(who),
-        }
-    }
-}
-
-impl std::error::Error for StartFailed {}

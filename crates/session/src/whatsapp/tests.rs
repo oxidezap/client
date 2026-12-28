@@ -388,7 +388,7 @@ fn a_contact_sync_burst_is_not_dropped_at_identity_ingress() {
                 constructed.lid_jid = Some(TEST_AUTHOR.to_string());
                 constructed
             }))
-            .from_full_sync(true)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
             .build(),
     ));
 
@@ -1083,7 +1083,7 @@ async fn live_message_carries_store_notification_decision() {
                     constructed.mute_end_timestamp = Some(-1);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1124,7 +1124,7 @@ async fn live_message_carries_store_notification_decision() {
                     constructed.muted = Some(false);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1192,7 +1192,7 @@ async fn direct_group_mention_respects_mute_and_archive() {
                     constructed.mute_end_timestamp = Some(-1);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1209,7 +1209,7 @@ async fn direct_group_mention_respects_mute_and_archive() {
                     constructed.archived = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1903,7 +1903,7 @@ async fn starred_and_pending_media_reads_project_rehydrated_quotes() {
                     constructed.starred = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
     chat_store.flush().await.expect("star text reply");
@@ -2466,7 +2466,7 @@ async fn a_scoped_load_skips_an_archived_chat() {
                     constructed.archived = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -2662,7 +2662,7 @@ async fn a_contact_update_repairs_an_already_seen_lid_chat() {
                 constructed.lid_jid = Some(lid.to_string());
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     feed(&chat_store, update.clone()).await;
@@ -3219,7 +3219,7 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -3286,7 +3286,7 @@ async fn offline_replays_keep_phone_read_flags_without_alerting() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -3572,7 +3572,7 @@ async fn membership_labels_refresh_from_contacts_after_persistence_and_history_r
         .notification_id("MEMBERSHIP".to_owned())
         .participant("559900000002@s.whatsapp.net".parse().unwrap())
         .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
-        .is_lid_addressing_mode(true)
+        .addressing_mode(wacore::types::message::AddressingMode::Lid)
         .action(Box::new(
             GroupNotificationAction::add()
                 .participants(vec![
@@ -3618,7 +3618,7 @@ async fn membership_labels_refresh_from_contacts_after_persistence_and_history_r
                         action.full_name = Some(name.to_owned());
                         action
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         )
@@ -4001,7 +4001,7 @@ async fn history_backfill_wait_uses_coverage_even_when_notice_predates_anchor() 
         .notification_id("BASELINE-NOTICE".to_owned())
         .participant(TEST_PEER.parse().unwrap())
         .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
-        .is_lid_addressing_mode(false)
+        .addressing_mode(wacore::types::message::AddressingMode::Pn)
         .action(Box::new(
             GroupNotificationAction::add()
                 .participants(vec![

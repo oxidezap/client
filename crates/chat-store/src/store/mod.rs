@@ -1104,7 +1104,7 @@ impl ChatStore {
                 constructed.message_timestamp = Some(message_timestamp_ms);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::DeleteMessageForMeUpdate(

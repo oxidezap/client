@@ -1123,7 +1123,7 @@ async fn delete_for_me_normalizes_device_qualified_participants_without_hitting_
             .action(Box::new(
                 wa::sync_action_value::DeleteMessageForMeAction::default(),
             ))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     feed(
