@@ -25,6 +25,20 @@ use super::paging::chat_cursor;
 use super::ui_queue::Sender as UiEventSender;
 use crate::names::NameBook;
 
+/// Linked devices send their own JID. Local writes use an empty sender.
+/// Both must match the account identity used by the reaction picker.
+pub(super) async fn reaction_sender(
+    client: &Arc<Client>,
+    names: &NameBook,
+    sender: &Jid,
+    from_me: bool,
+) -> String {
+    if from_me && let Some(own) = client.lid().or_else(|| client.pn()) {
+        return own.to_string();
+    }
+    names.identity(client, sender).await.canonical_jid.clone()
+}
+
 /// What a history load has to say: the chats, whether they are the whole
 /// list, and where the list continues.
 ///
@@ -1049,11 +1063,13 @@ impl WhatsAppClient {
                 let canonical = if let Some(n) = entry.count {
                     format!("count:{n}:{}", entry.emoji)
                 } else {
-                    names
-                        .identity(client, &entry.sender_jid)
-                        .await
-                        .canonical_jid
-                        .clone()
+                    reaction_sender(
+                        client,
+                        names,
+                        &entry.sender_jid,
+                        entry.sender_jid.user.is_empty(),
+                    )
+                    .await
                 };
                 match latest.iter_mut().find(|(jid, _)| *jid == canonical) {
                     Some((_, emoji)) => *emoji = entry.emoji,

@@ -199,7 +199,7 @@ pub(super) async fn persist_status_view(
     {
         oxidezap_core::StatusPostKey {
             origin: origin.to_owned(),
-            sender: row.sender_jid.to_string(),
+            sender: row.sender_jid.to_non_ad_string(),
             from_me: row.from_me,
             id: row.id.clone(),
         }
@@ -4000,59 +4000,6 @@ impl WhatsAppClient {
                 .delete_chat(&target, true, Some(range))
                 .await
                 .map_err(|e| e.to_string())?;
-            Ok(())
-        })
-    }
-
-    /// Pin or unpin a message inside a chat (wire CLI variant supporting optional duration).
-    pub fn set_message_pinned(
-        &self,
-        chat_jid: String,
-        message_id: String,
-        pin: bool,
-        duration_seconds: Option<u32>,
-    ) -> Task<Result<(), String>> {
-        let session = self.session.clone();
-        self.exec.spawn(async move {
-            let chat: Jid = chat_jid
-                .parse()
-                .map_err(|_| "invalid chat JID".to_string())?;
-            let Some(live) = session.lock().await.clone() else {
-                return Err("no session yet".to_string());
-            };
-            let stored = live
-                .chat_store
-                .message(&chat, &message_id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "message not found in local store".to_string())?;
-            let participant = if chat.is_group() && !stored.from_me {
-                Some(stored.sender_jid.clone())
-            } else {
-                None
-            };
-            let msg_id = whatsapp_rust::MessageId::new(message_id)
-                .map_err(|e| format!("invalid message id: {e}"))?;
-            let target =
-                whatsapp_rust::MessageRef::new(&chat, msg_id, participant.as_ref(), stored.from_me)
-                    .map_err(|e| format!("invalid message ref: {e}"))?;
-            if pin {
-                let duration = match duration_seconds {
-                    Some(86_400) => whatsapp_rust::PinDuration::Hours24,
-                    Some(2_592_000) => whatsapp_rust::PinDuration::Days30,
-                    Some(0) => whatsapp_rust::PinDuration::Always,
-                    _ => whatsapp_rust::PinDuration::Days7,
-                };
-                live.client
-                    .pin_message(&target, duration)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                live.client
-                    .unpin_message(&target)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
             Ok(())
         })
     }

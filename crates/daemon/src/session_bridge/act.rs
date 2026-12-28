@@ -2336,11 +2336,14 @@ impl Bridge {
                 pin,
                 duration_seconds,
             } => {
-                if let Some(error) = pin_duration_error(pin, duration_seconds) {
-                    refuse_wire(&answer_to, id, reply, permit, error);
-                    return;
-                }
-                let task = client.set_message_pinned(chat_jid, message_id, pin, duration_seconds);
+                let task = match wire_pin_duration(pin, duration_seconds) {
+                    Ok(Some(duration)) => client.pin_message(chat_jid, message_id, duration),
+                    Ok(None) => client.unpin_message(chat_jid, message_id),
+                    Err(error) => {
+                        refuse_wire(&answer_to, id, reply, permit, error);
+                        return;
+                    }
+                };
                 run_wire(answer_to.clone(), id, reply, permit, task, |()| {
                     DaemonResponse::Ack
                 });
@@ -4109,17 +4112,27 @@ fn status_request_error(
     None
 }
 
-/// A pin duration WhatsApp does not offer, as a refusal. The session maps
-/// anything unrecognised to seven days, so the check belongs before it:
-/// `None` keeps that documented default, a named duration must be one of
-/// the offered ones.
-fn pin_duration_error(pin: bool, duration_seconds: Option<u32>) -> Option<ApiError> {
-    match (pin, duration_seconds) {
-        (true, Some(0 | 86_400 | 604_800 | 2_592_000)) | (true, None) | (false, _) => None,
-        (true, Some(other)) => Some(ApiError::invalid_argument(format!(
-            "unsupported pin duration {other}s; use 86400 (24h), 604800 (7d), 2592000 (30d) or 0 (always)"
-        ))),
+/// An omitted duration pins for seven days. Only an unpin produces `None`.
+fn wire_pin_duration(
+    pin: bool,
+    seconds: Option<u32>,
+) -> Result<Option<oxidezap_core::PinDuration>, ApiError> {
+    use oxidezap_core::PinDuration;
+    if !pin {
+        return Ok(None);
     }
+    let duration = match seconds {
+        None | Some(604_800) => PinDuration::Days7,
+        Some(0) => PinDuration::Always,
+        Some(86_400) => PinDuration::Hours24,
+        Some(2_592_000) => PinDuration::Days30,
+        Some(other) => {
+            return Err(ApiError::invalid_argument(format!(
+                "unsupported pin duration {other}s. Use 86400 (24h), 604800 (7d), 2592000 (30d) or 0 (always)"
+            )));
+        }
+    };
+    Ok(Some(duration))
 }
 
 /// [`run_wire`], for lookups that can miss: `None` is a not-found error,
@@ -4491,13 +4504,14 @@ mod tests {
 
     #[test]
     fn unsupported_pin_durations_are_refused_not_rounded_to_seven_days() {
-        for ok in [None, Some(0), Some(86_400), Some(604_800), Some(2_592_000)] {
-            assert!(pin_duration_error(true, ok).is_none(), "{ok:?}");
+        for seconds in [None, Some(0), Some(86_400), Some(604_800), Some(2_592_000)] {
+            let pin = wire_pin_duration(true, seconds).unwrap().unwrap();
+            assert_eq!(pin.as_secs(), seconds.unwrap_or(604_800));
         }
         for bad in [Some(1), Some(86_401), Some(1_209_600)] {
-            assert!(pin_duration_error(true, bad).is_some(), "{bad:?}");
+            assert!(wire_pin_duration(true, bad).is_err(), "{bad:?}");
         }
-        assert!(pin_duration_error(false, Some(1)).is_none());
+        assert_eq!(wire_pin_duration(false, Some(1)).unwrap(), None);
     }
 
     #[test]

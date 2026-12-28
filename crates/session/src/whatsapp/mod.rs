@@ -2386,12 +2386,18 @@ impl WhatsAppClient {
                 // under the phone number and its replacement or removal under
                 // the LID were two different people: the first emoji stayed up
                 // and the second was counted beside it.
-                let reactor = names.identity(client, &info.source.sender).await;
+                let reactor = history::reaction_sender(
+                    client,
+                    names,
+                    &info.source.sender,
+                    info.source.is_from_me,
+                )
+                .await;
 
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
                     chat_jid,
                     message_id: target_id.clone(),
-                    sender: reactor.canonical_jid.clone(),
+                    sender: reactor,
                     emoji,
                 });
             }
@@ -2440,27 +2446,30 @@ impl WhatsAppClient {
                     Some(data) => format!("webp:{}", oxidezap_core::base64::encode(data)),
                     None => "[sticker]".to_string(),
                 };
-                // Upgrade the placeholder/thumbnail the inbound writer
-                // stored under this sender's own key with the downloaded
-                // sticker; another sender's row and this account's own
-                // reaction stay untouched.
-                if emoji.starts_with("webp:")
+                if bytes.is_some()
                     && let Some(store) = names.chat_store()
-                {
-                    let ts = oxidezap_core::time::from_sdk(info.timestamp);
-                    let _ = store.record_reaction_from(
+                    && let Err(error) = record_sticker_upgrade(
+                        store,
                         &chat,
                         parent_key,
-                        &info.source.sender,
+                        &info.source,
                         &emoji,
-                        ts,
-                    );
+                        info.timestamp,
+                    )
+                {
+                    warn!("sticker reaction upgrade could not be queued: {error}");
                 }
-                let reactor = names.identity(client, &info.source.sender).await;
+                let reactor = history::reaction_sender(
+                    client,
+                    names,
+                    &info.source.sender,
+                    info.source.is_from_me,
+                )
+                .await;
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
                     chat_jid,
                     message_id: target_id.clone(),
-                    sender: reactor.canonical_jid.clone(),
+                    sender: reactor,
                     emoji,
                 });
             }
@@ -3547,6 +3556,22 @@ impl WhatsAppClient {
                 warn!("Failed to mark chat {} as read: {}", target.observe(), e);
             }
         })
+    }
+}
+
+fn record_sticker_upgrade(
+    store: &ChatStore,
+    chat: &Jid,
+    target: &wa::MessageKey,
+    source: &whatsapp_rust::wacore::types::message::MessageSource,
+    emoji: &str,
+    timestamp: whatsapp_rust::wacore::Timestamp,
+) -> oxidezap_chat_store::Result<()> {
+    let when = oxidezap_core::time::from_sdk(timestamp);
+    if source.is_from_me {
+        store.record_reaction(chat, target, emoji, when)
+    } else {
+        store.record_reaction_from(chat, target, &source.sender, emoji, when)
     }
 }
 
