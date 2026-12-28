@@ -3203,6 +3203,7 @@ mod tests {
                     text: "https://example.invalid".into(),
                     links: vec!["https://example.invalid".into()],
                     media: None,
+                    starred: true,
                 }],
                 has_more: false,
             })),

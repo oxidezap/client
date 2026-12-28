@@ -650,6 +650,46 @@ async fn status_audience(
     Ok((audience, privacy))
 }
 
+/// Stored rows as gallery items. Every field the row carries that a
+/// gallery surface acts on crosses here — the star flag included, or
+/// an item older than the loaded timeline reads unstarred after a
+/// restart and its menu stars it again instead of unstarring.
+fn shared_media_items(
+    messages: Vec<oxidezap_core::ChatMessage>,
+    kinds: Vec<String>,
+    seqs: Vec<i64>,
+    canonical: &str,
+) -> Vec<oxidezap_core::SharedMediaItem> {
+    messages
+        .into_iter()
+        .zip(kinds)
+        .zip(seqs)
+        .map(|((msg, kind), seq)| {
+            let links = oxidezap_core::find_message_links(&msg.content)
+                .into_iter()
+                .map(|span| span.target)
+                .collect();
+            let sender_name = if msg.is_from_me {
+                Some("You".to_string())
+            } else {
+                msg.sender_name
+            };
+            oxidezap_core::SharedMediaItem {
+                message_id: msg.id,
+                seq: Some(seq),
+                chat_jid: canonical.to_string(),
+                sender_name,
+                timestamp_ms: msg.timestamp.timestamp_millis(),
+                kind,
+                text: msg.content,
+                links,
+                media: msg.media,
+                starred: msg.starred,
+            }
+        })
+        .collect()
+}
+
 impl WhatsAppClient {
     /// Interrupt the library's current reconnect wait. Pause/resume wakes the
     /// running supervisor; it does not construct another bot or open a store.
@@ -4942,33 +4982,7 @@ impl WhatsAppClient {
                 false,
             )
             .await;
-            let items = messages
-                .into_iter()
-                .zip(kinds)
-                .zip(seqs)
-                .map(|((msg, kind), seq)| {
-                    let links = oxidezap_core::find_message_links(&msg.content)
-                        .into_iter()
-                        .map(|span| span.target)
-                        .collect();
-                    let sender_name = if msg.is_from_me {
-                        Some("You".to_string())
-                    } else {
-                        msg.sender_name
-                    };
-                    oxidezap_core::SharedMediaItem {
-                        message_id: msg.id,
-                        seq: Some(seq),
-                        chat_jid: canonical.clone(),
-                        sender_name,
-                        timestamp_ms: msg.timestamp.timestamp_millis(),
-                        kind,
-                        text: msg.content,
-                        links,
-                        media: msg.media,
-                    }
-                })
-                .collect();
+            let items = shared_media_items(messages, kinds, seqs, &canonical);
             Ok((items, has_more))
         })
     }
@@ -5822,6 +5836,32 @@ fn build_vcard(display_name: &str, phone: &str, org: Option<&str>) -> String {
 #[cfg(test)]
 mod status_exclusion_tests {
     use super::*;
+
+    /// A persisted star survives the shared-media projection, so the
+    /// gallery menu can offer Unstar for an item the timeline never
+    /// loaded this session.
+    #[test]
+    fn a_shared_item_keeps_its_persisted_star() {
+        let mut starred = oxidezap_core::ChatMessage::new_incoming(
+            "m1".into(),
+            "559900000001@s.whatsapp.net".into(),
+            String::new(),
+        );
+        starred.starred = true;
+        let plain = oxidezap_core::ChatMessage::new_incoming(
+            "m2".into(),
+            "559900000001@s.whatsapp.net".into(),
+            String::new(),
+        );
+        let items = shared_media_items(
+            vec![starred, plain],
+            vec!["image".into(), "image".into()],
+            vec![7, 6],
+            "559900000001@s.whatsapp.net",
+        );
+        assert!(items[0].starred);
+        assert!(!items[1].starred);
+    }
 
     #[test]
     fn a_roster_matches_a_contact_across_the_lid_pn_pair() {

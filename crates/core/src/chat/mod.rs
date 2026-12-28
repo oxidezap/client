@@ -173,6 +173,13 @@ pub struct SharedMediaItem {
     pub links: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaContent>,
+    /// The stored star flag, so a gallery item older than the loaded
+    /// timeline still offers Unstar after a restart instead of
+    /// starring it again. Absent from a daemon predating the field,
+    /// which reads as unstarred — the rendering that daemon's
+    /// clients always had.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
 }
 
 /// Summary of a group in common with a 1:1 contact.
@@ -745,6 +752,27 @@ mod tests {
     /// ever look at the timeline cache.
     ///
     /// `cargo test -p oxidezap-core --release -- --ignored conversation_clone_cost`
+    /// The persisted star rides the shared-media wire, and a frame
+    /// from before the field existed still parses, as unstarred.
+    #[test]
+    fn a_shared_item_carries_its_star_across_the_wire() {
+        let legacy: SharedMediaItem = serde_json::from_str(
+            r#"{"message_id":"m1","chat_jid":"a@s.whatsapp.net","timestamp_ms":1,"kind":"image"}"#,
+        )
+        .expect("legacy shared item parses");
+        assert!(!legacy.starred);
+
+        let starred = SharedMediaItem {
+            starred: true,
+            ..legacy
+        };
+        let line = serde_json::to_string(&starred).expect("shared item serializes");
+        assert!(line.contains(r#""starred":true"#), "{line}");
+        let decoded: SharedMediaItem =
+            serde_json::from_str(&line).expect("starred shared item parses");
+        assert!(decoded.starred);
+    }
+
     #[test]
     #[ignore = "a stopwatch, not a test"]
     fn conversation_clone_cost() {
