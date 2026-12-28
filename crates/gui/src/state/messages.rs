@@ -183,11 +183,12 @@ impl MessageListCache {
         let mut album_children: std::collections::HashMap<String, Vec<usize>> =
             std::collections::HashMap::new();
         for (ix, m) in messages.iter().enumerate() {
-            if let Some(parent_id) = m
-                .album
-                .as_ref()
-                .and_then(|a| a.parent_album_id.as_deref())
-                .filter(|pid| parent_ids.contains(pid))
+            if !m.revoked
+                && let Some(parent_id) = m
+                    .album
+                    .as_ref()
+                    .and_then(|a| a.parent_album_id.as_deref())
+                    .filter(|pid| parent_ids.contains(pid))
             {
                 album_children
                     .entry(parent_id.to_owned())
@@ -370,9 +371,13 @@ mod tests {
             expected_video_count: 0,
             parent_album_id: Some("album".into()),
         });
-        let cache = MessageListCache::new(&[parent, child], false, None);
+        let cache = MessageListCache::new(&[parent.clone(), child.clone()], false, None);
         let parent_row = cache.item_ix_for_message(0).expect("parent row");
         assert_eq!(cache.item_ix_for_message(1), Some(parent_row));
         assert_eq!(cache.item_ix_for_message(2), None);
+        child.mark_revoked();
+        let cache = MessageListCache::new(&[parent, child], false, None);
+        assert!(cache.album_children.is_empty());
+        assert!(cache.item_ix_for_message(1).is_none());
     }
 }

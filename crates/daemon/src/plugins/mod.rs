@@ -365,6 +365,7 @@ impl Commands for Bridge {
 
     fn mark_read(&self, jid: &str, message_id: Option<&str>) -> Outcome {
         self.ask(Action::MarkRead(oxidezap_ipc::MarkRead {
+            expected_unread: None,
             jid: jid.to_owned(),
             through_message_id: message_id.map(str::to_owned),
         }))

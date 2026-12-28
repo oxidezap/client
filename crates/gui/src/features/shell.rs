@@ -102,6 +102,7 @@ pub fn render_connected_view(
         && layout.show_chat_area()
         && !app.paste_preview_showing()
         && app.forward_pick().is_none()
+        && !app.is_media_hub_open()
         && app.media_viewer(cx).is_none()
         && !info_or_search_page_showing(app, selected_jid.as_deref(), cx))
     .then(|| selected_jid.clone())
@@ -172,7 +173,8 @@ pub fn render_connected_view(
             render_media_viewer(
                 viewer,
                 ViewerProps {
-                    in_selected_chat: app.can_send()
+                    in_selected_chat: app.can_begin_message_delete()
+                        && app.can_send()
                         && selected_jid.as_deref() == Some(viewer.jid.as_str()),
                     message,
                     image,

@@ -662,7 +662,7 @@ impl WhatsAppApp {
         for message in messages {
             moved |= chat.insert_history_message(message);
         }
-        self.finish_deferred_read(&jid);
+        self.finish_deferred_read(&jid, cx);
         if !moved {
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();

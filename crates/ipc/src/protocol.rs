@@ -993,6 +993,10 @@ pub struct Download {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkRead {
     pub jid: String,
+    /// A deferred sidebar read must still describe the badge the user clicked.
+    /// Another unread message can share the boundary second and its receipt batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_unread: Option<u32>,
     /// The preview the requester holds for this chat, by id. See
     /// [`ClientRequest::MarkRead`], which is where the checking is explained.
     pub through_message_id: Option<String>,
@@ -2394,6 +2398,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deferred_reads_preserve_the_click_time_badge_on_the_wire() {
+        let request = ClientRequest::MarkRead(MarkRead {
+            jid: "1@lid".into(),
+            through_message_id: Some("first".into()),
+            expected_unread: Some(0),
+        });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let ClientRequest::MarkRead(read) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("wrong request");
+        };
+        assert_eq!(read.expected_unread, Some(0));
+        let legacy: MarkRead =
+            serde_json::from_str(r#"{"jid":"1@lid","through_message_id":"first"}"#).unwrap();
+        assert_eq!(legacy.expected_unread, None);
+    }
+
     /// The envelope is flat on the wire: one object per frame, with the id
     /// beside the request rather than wrapping it.
     #[test]
@@ -2401,6 +2422,7 @@ mod tests {
         let line = serde_json::to_string(&Request {
             id: Some(7),
             request: ClientRequest::MarkRead(MarkRead {
+                expected_unread: None,
                 jid: "1@s.whatsapp.net".into(),
                 through_message_id: Some("3EB0".into()),
             }),
@@ -2744,6 +2766,7 @@ mod tests {
             ),
             (
                 ClientRequest::MarkRead(MarkRead {
+            expected_unread: None,
                     jid: "559900000001@s.whatsapp.net".into(),
                     through_message_id: Some("3EB0".into()),
                 }),

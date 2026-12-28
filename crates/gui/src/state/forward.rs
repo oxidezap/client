@@ -104,11 +104,12 @@ fn expand_album_ids(messages: &[oxidezap_core::ChatMessage], ids: Vec<String>) -
         });
         if is_album_parent {
             for child in messages.iter().filter(|message| {
-                message
-                    .album
-                    .as_ref()
-                    .and_then(|album| album.parent_album_id.as_deref())
-                    == Some(id.as_str())
+                !message.revoked
+                    && message
+                        .album
+                        .as_ref()
+                        .and_then(|album| album.parent_album_id.as_deref())
+                        == Some(id.as_str())
             }) {
                 if seen.insert(child.id.clone()) {
                     expanded.push(child.id.clone());

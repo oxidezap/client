@@ -310,12 +310,7 @@ fn render_bar(
                     };
                     menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
                         entity.update(cx, |app, cx| {
-                            if app.media_viewer(cx).is_some_and(|viewer| {
-                                viewer.jid == jid && viewer.current_id() == Some(id.as_str())
-                            }) {
-                                app.close_media_viewer(cx);
-                                app.begin_message_delete(&jid, &id, everyone, cx);
-                            }
+                            app.begin_viewer_delete(&jid, &id, everyone, cx);
                         });
                     }));
                 }

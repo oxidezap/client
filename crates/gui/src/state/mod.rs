@@ -3704,6 +3704,7 @@ impl WhatsAppApp {
     ) {
         self.media_hub_chat = scope;
         self.media_hub_open = true;
+        self.visible_chat = None;
         // A scoped hub asks the daemon for the chat's shared items:
         // the loaded timeline window alone can look empty when the
         // media is older than it.
@@ -5334,19 +5335,55 @@ impl WhatsAppApp {
         }));
     }
 
-    fn finish_deferred_read(&mut self, jid: &str) {
+    fn conversation_visible(&self, jid: &str) -> bool {
+        !self.is_media_hub_open() && self.visible_chat.as_deref() == Some(jid)
+    }
+
+    fn finish_deferred_read(&mut self, jid: &str, cx: &mut Context<Self>) {
         let Some(intent) = self.owed_reads.get(jid) else {
             return;
         };
         let Some(client) = &self.client else { return };
-        let visible = self.visible_chat.as_deref() == Some(jid)
+        let visible = self.conversation_visible(jid)
             && self.window_focused
             && crate::platform::application_is_active();
         if let Some(id) = self
             .find_chat(jid)
             .and_then(|chat| intent.boundary(chat, visible))
         {
-            client.mark_chat_read(jid, Some(id));
+            match *intent {
+                DeferredRead::Visible => client.mark_chat_read(jid, Some(id)),
+                DeferredRead::Explicit { unread, .. } => {
+                    let reply = client.mark_sidebar_read(jid, id.clone(), unread);
+                    let epoch = self.account_epoch;
+                    let target = jid.to_owned();
+                    cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+                        let accepted = matches!(reply.await, Ok(Ok(())));
+                        let _ = entity.update(cx, |app, cx| {
+                            if app.account_epoch != epoch {
+                                return;
+                            }
+                            if !accepted {
+                                app.notify_user(
+                                    crate::tr!(SidebarReadFailed),
+                                    notices::Tone::Problem,
+                                    cx,
+                                );
+                            } else if !app.pending_unread.contains_key(&target)
+                                && let Some(chat) = app.find_chat_mut(&target)
+                                && chat.unread_count == unread
+                                && newest_shared_message(chat).as_ref() == Some(&id)
+                            {
+                                chat.mark_as_read();
+                                app.invalidate_chat_cache();
+                                app.invalidate_message_cache(&target, cx);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
             self.owed_reads.remove(jid);
         }
     }
@@ -6359,6 +6396,15 @@ impl WhatsAppApp {
         cx: &mut App,
     ) {
         self.note_clear_arrival(&chat_jid, &message.id);
+        if !message.is_from_me
+            && !message.is_read
+            && matches!(
+                self.owed_reads.get(&chat_jid),
+                Some(DeferredRead::Explicit { .. })
+            )
+        {
+            self.owed_reads.remove(&chat_jid);
+        }
         let jid = chat_jid.parse::<Jid>().ok();
         let is_group = jid.as_ref().is_some_and(|j| j.is_group());
         let is_status = jid.as_ref().is_some_and(|j| j.is_status_broadcast());
@@ -6366,7 +6412,7 @@ impl WhatsAppApp {
         let read_now = read_is_allowed(
             self.window_focused,
             crate::platform::application_is_active(),
-            self.visible_chat.as_deref() == Some(chat_jid.as_str()),
+            self.conversation_visible(&chat_jid),
             message.is_from_me,
         );
 
@@ -6915,14 +6961,20 @@ fn advance_authorless_self_play(chat: &mut Chat, chat_jid: &str, ids: &[String])
 #[derive(Debug, PartialEq, Eq)]
 enum DeferredRead {
     Visible,
-    Explicit(Option<chrono::DateTime<chrono::Utc>>),
+    Explicit {
+        through: Option<chrono::DateTime<chrono::Utc>>,
+        unread: u32,
+    },
 }
 
 impl DeferredRead {
     fn boundary(&self, chat: &Chat, visible: bool) -> Option<String> {
         match self {
             Self::Visible if !visible => None,
-            Self::Explicit(Some(through)) => chat
+            Self::Explicit {
+                through: Some(through),
+                ..
+            } => chat
                 .messages
                 .iter()
                 .rev()
@@ -8377,11 +8429,54 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn hub_blocks_reads_and_a_live_sibling_cancels_a_deferred_sidebar_read(
+        cx: &mut TestAppContext,
+    ) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let jid = fixtures::PEER;
+            let mut chat = fixtures::chat(jid, 1);
+            let when = fixtures::at(10);
+            chat.last_message_time = Some(when);
+            app.chats.push(Arc::new(chat));
+            app.owed_reads.insert(
+                jid.into(),
+                DeferredRead::Explicit {
+                    through: Some(when),
+                    unread: 1,
+                },
+            );
+            app.visible_chat = Some(jid.into());
+            app.media_hub_open = true;
+            app.window_focused = true;
+            assert!(!app.conversation_visible(jid));
+            let mut second = fixtures::message("later", jid, "later");
+            second.timestamp = when;
+            app.handle_message_received(
+                jid.into(),
+                second,
+                None,
+                IncomingMessageMetadata::new(false, None, None, None),
+                cx,
+            );
+            assert!(!app.owed_reads.contains_key(jid));
+            assert_eq!(app.find_chat(jid).unwrap().unread_count, 2);
+        });
+    }
+
     #[test]
     fn sidebar_read_waits_for_its_page_without_consuming_new_arrivals() {
         let mut chat = fixtures::chat(fixtures::PEER, 1);
         chat.last_message_time = Some(fixtures::at(10));
-        let explicit = DeferredRead::Explicit(chat.last_message_time);
+        let explicit = DeferredRead::Explicit {
+            through: chat.last_message_time,
+            unread: 1,
+        };
         let mut earlier = fixtures::message("seen", fixtures::PEER, "earlier");
         earlier.timestamp = fixtures::at(10);
         chat.insert_history_message(earlier);

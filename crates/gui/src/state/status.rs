@@ -655,8 +655,18 @@ impl WhatsAppApp {
         // no newest message to name, and naming none is the
         // read the daemon accepts for it; skipping the request
         // left the badge to return on the next hydration.
-        let through = chat.last_message_time;
         let bound = read_bound(chat);
+        if (chat.unread_count > 0 || chat.manually_unread) && bound == ReadBound::WhenLoaded {
+            self.owed_reads.insert(
+                jid.clone(),
+                super::DeferredRead::Explicit {
+                    through: chat.last_message_time,
+                    unread: chat.unread_count,
+                },
+            );
+            self.ensure_timeline_page(&jid, cx);
+            return;
+        }
         let mark_unread = toggle_unread(chat);
         self.invalidate_chat_cache();
         cx.notify();
@@ -665,20 +675,8 @@ impl WhatsAppApp {
             if mark_unread {
                 let reply = client.mark_chat_unread(jid.clone());
                 self.track_unread(jid, reply, cx);
-            } else {
-                match bound {
-                    ReadBound::Now(through) => {
-                        client.mark_chat_read(&jid, through);
-                    }
-                    ReadBound::WhenLoaded => {
-                        // A preview but no loaded message to
-                        // bound the read by: owe it until the
-                        // page lands, like opening the chat.
-                        self.owed_reads
-                            .insert(jid.clone(), super::DeferredRead::Explicit(through));
-                        self.ensure_timeline_page(&jid, cx);
-                    }
-                }
+            } else if let ReadBound::Now(through) = bound {
+                client.mark_chat_read(&jid, through);
             }
         }
     }

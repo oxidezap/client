@@ -338,7 +338,10 @@ use std::path::PathBuf;
 /// v51 daemon would ignore `before` and answer every page with the
 /// first one, so the pair is refused at the hello instead of paging in
 /// a circle. The same case v34 was bumped for.
-pub const PROTOCOL_VERSION: u32 = 53;
+///
+/// Version 54 checks the unread count captured by a deferred sidebar read.
+/// A v53 daemon would ignore that guard and clear a later arrival in the same second.
+pub const PROTOCOL_VERSION: u32 = 54;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

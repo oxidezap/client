@@ -1642,7 +1642,8 @@ impl Bridge {
             } => {
                 // Answered here, not from a task: the read is bounded and
                 // applied synchronously, and the receipts leave on their own.
-                let outcome = self.mark_read(client, &chat_jid, through_message_id.as_deref());
+                let outcome =
+                    self.mark_read(client, &chat_jid, through_message_id.as_deref(), None);
                 let result = match outcome {
                     CommandOutcome::Accepted => Ok(DaemonResponse::Ack),
                     CommandOutcome::NoSession(detail) => Err(ApiError::not_connected(detail)),
@@ -3342,7 +3343,8 @@ impl Bridge {
             Action::MarkRead(oxidezap_ipc::MarkRead {
                 jid,
                 through_message_id,
-            }) => self.mark_read(client, &jid, through_message_id.as_deref()),
+                expected_unread,
+            }) => self.mark_read(client, &jid, through_message_id.as_deref(), expected_unread),
             // Answered from a task of its own. See `begin_slow`.
             Action::MarkAudioPlayed(_)
             | Action::MarkStatusWatched(_)
@@ -3713,8 +3715,9 @@ impl Bridge {
         client: &WhatsAppClient,
         jid: &str,
         through_message_id: Option<&str>,
+        expected_unread: Option<u32>,
     ) -> CommandOutcome {
-        let (boundary, read) = match self.read_plan(jid, through_message_id) {
+        let (boundary, read) = match self.read_plan(jid, through_message_id, expected_unread) {
             Ok(plan) => plan,
             Err(reason) => return CommandOutcome::Refused(reason),
         };
@@ -3757,11 +3760,15 @@ impl Bridge {
         &self,
         jid: &str,
         through_message_id: Option<&str>,
+        expected_unread: Option<u32>,
     ) -> Result<(Option<ReadBoundary>, ReadRecord), String> {
         let Some(summary) = self.hub.chat(jid) else {
             return Err(format!("no such chat: {}", observe_str(jid)));
         };
 
+        if expected_unread.is_some_and(|expected| expected != summary.unread) {
+            return Err("the unread count changed while the timeline was loading".to_owned());
+        }
         match self.reads().boundary(jid) {
             Some((secs, ids)) => {
                 // What the requester says it is looking at, against the second
@@ -4895,9 +4902,30 @@ mod tests {
     fn a_read_for_an_unknown_chat_is_refused() {
         let bridge = bridge();
         let refusal = bridge
-            .read_plan(fixtures::PEER, Some("3EB0"))
+            .read_plan(fixtures::PEER, Some("3EB0"), None)
             .expect_err("no such chat");
         assert!(refusal.contains("no such chat"), "{refusal}");
+    }
+
+    #[test]
+    fn deferred_read_refuses_a_new_same_second_sibling_before_receipts_leave() {
+        let mut bridge = bridge();
+        for id in ["first", "later"] {
+            bridge.observe(received(
+                fixtures::PEER,
+                message(id, fixtures::PEER, 10, false, false),
+                None,
+            ));
+        }
+        for id in ["first", "later"] {
+            assert!(bridge.read_plan(fixtures::PEER, Some(id), Some(1)).is_err());
+        }
+        assert_eq!(bridge.reads().take_receipts(fixtures::PEER).len(), 2);
+        assert!(
+            bridge
+                .read_plan(fixtures::PEER, Some("first"), Some(2))
+                .is_ok()
+        );
     }
 
     /// Naming a message from an older second is a requester that has fallen
@@ -4918,7 +4946,7 @@ mod tests {
         ));
 
         let refusal = bridge
-            .read_plan(fixtures::PEER, Some("m1"))
+            .read_plan(fixtures::PEER, Some("m1"), None)
             .expect_err("the preview is behind");
         assert!(
             refusal.contains("take a snapshot and ask again"),
@@ -4928,7 +4956,7 @@ mod tests {
         // The newest second is an honest claim, and it is what bounds the
         // read.
         let (boundary, _) = bridge
-            .read_plan(fixtures::PEER, Some("m2"))
+            .read_plan(fixtures::PEER, Some("m2"), None)
             .expect("a plan");
         assert_eq!(boundary.expect("a boundary").0, 20);
     }
@@ -4940,7 +4968,9 @@ mod tests {
         let mut bridge = bridge();
         bridge.observe(loaded(vec![stored_chat(fixtures::PEER, 0, vec![])]));
 
-        let (boundary, _) = bridge.read_plan(fixtures::PEER, None).expect("a plan");
+        let (boundary, _) = bridge
+            .read_plan(fixtures::PEER, None, None)
+            .expect("a plan");
         assert!(boundary.is_none(), "there is nothing to bound");
     }
 

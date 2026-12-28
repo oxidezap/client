@@ -555,7 +555,9 @@ async fn the_hub_is_current_before_anyone_is_told() {
     let frame: DaemonMessage = serde_json::from_str(&sessions.recv().await.unwrap()).unwrap();
     assert!(matches!(frame, DaemonMessage::Session { .. }));
     assert!(
-        bridge.read_plan("1@s.whatsapp.net", Some("m1")).is_ok(),
+        bridge
+            .read_plan("1@s.whatsapp.net", Some("m1"), None)
+            .is_ok(),
         "a read racing this event would have been refused as stale"
     );
 }

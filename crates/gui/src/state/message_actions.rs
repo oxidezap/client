@@ -143,31 +143,50 @@ impl WhatsAppApp {
         .detach();
     }
 
+    pub fn can_begin_message_delete(&self) -> bool {
+        self.delete_confirmation.is_none()
+            && self.edit_draft.is_none()
+            && self.paste_preview.is_none()
+    }
+
+    pub fn begin_viewer_delete(
+        &mut self,
+        jid: &str,
+        id: &str,
+        everyone: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .media_viewer(cx)
+            .is_some_and(|viewer| viewer.jid == jid && viewer.current_id() == Some(id))
+            && self.begin_message_delete(jid, id, everyone, cx)
+        {
+            self.close_media_viewer(cx);
+        }
+    }
+
     pub fn begin_message_delete(
         &mut self,
         jid: &str,
         message_id: &str,
         for_everyone: bool,
         cx: &mut Context<Self>,
-    ) {
-        if self.delete_confirmation.is_some()
-            || self.edit_draft.is_some()
-            || self.paste_preview.is_some()
-        {
-            return;
+    ) -> bool {
+        if !self.can_begin_message_delete() {
+            return false;
         }
         let Some(chat) = self
             .find_chat(jid)
             .filter(|_| self.selected_chat.as_deref() == Some(jid))
         else {
-            return;
+            return false;
         };
         let Some(message) = chat
             .messages
             .iter()
             .find(|message| message.id == message_id)
         else {
-            return;
+            return false;
         };
         if !self.can_send()
             || !can_delete_sent(message, for_everyone, wacore::time::now_millis())
@@ -183,7 +202,7 @@ impl WhatsAppApp {
                 notices::Tone::Problem,
                 cx,
             );
-            return;
+            return false;
         }
         let preview = message.preview_text();
         let message_preview: String = preview.chars().take(120).collect();
@@ -200,6 +219,7 @@ impl WhatsAppApp {
             message_time: crate::utils::format_time_local(&message.timestamp),
         });
         cx.notify();
+        true
     }
 
     pub fn cancel_message_delete(&mut self, cx: &mut Context<Self>) -> bool {
@@ -229,6 +249,40 @@ impl WhatsAppApp {
 mod tests {
     use super::revoke_locally;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn editing_blocks_delete_confirmation_without_dismissing_the_viewer(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(super::WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let jid = fixtures::PEER;
+            let mut child = fixtures::outgoing("child", "photo");
+            let mut media = fixtures::media(oxidezap_core::MediaType::Image);
+            media.cache_key = Some("photo".into());
+            child.media = Some(media);
+            let viewer =
+                super::MediaViewer::open_with_fallback(jid.into(), "child", &[child], Vec::new())
+                    .unwrap();
+            app.viewer.update(cx, |state, cx| state.open(viewer, cx));
+            app.edit_draft = Some(super::EditDraft {
+                jid: jid.into(),
+                id: "text".into(),
+                revision: 1,
+                previous_text: "draft".into(),
+            });
+            assert!(!app.can_begin_message_delete());
+            app.begin_viewer_delete(jid, "child", false, cx);
+            assert_eq!(app.media_viewer(cx).unwrap().current_id(), Some("child"));
+            assert!(app.delete_confirmation().is_none());
+            assert!(app.edit_draft.is_some());
+        });
+    }
 
     #[test]
     fn album_parent_cannot_be_deleted_as_a_single_message() {

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui::{App, Context};
+use gpui::Context;
 use oxidezap_core::Chat;
 
 use super::WhatsAppApp;
@@ -127,7 +127,7 @@ pub struct ChatListCache {
 
 impl WhatsAppApp {
     /// Fold hydrated chats into the list.
-    pub(super) fn merge_chats(&mut self, chats: Vec<Chat>, cx: &mut App) {
+    pub(super) fn merge_chats(&mut self, chats: Vec<Chat>, cx: &mut Context<Self>) {
         let mut index: HashMap<String, usize> = self
             .chats
             .iter()
@@ -145,12 +145,12 @@ impl WhatsAppApp {
                     Arc::make_mut(&mut self.chats[at]).merge_history(chat);
                     if self.window_focused
                         && crate::platform::application_is_active()
-                        && self.visible_chat.as_deref() == Some(jid.as_str())
+                        && self.conversation_visible(&jid)
                     {
                         self.pending_unread.remove(&jid);
                         Arc::make_mut(&mut self.chats[at]).mark_as_read();
                     }
-                    self.finish_deferred_read(&jid);
+                    self.finish_deferred_read(&jid, cx);
                     self.invalidate_message_cache(&jid, cx);
                 }
                 None => {

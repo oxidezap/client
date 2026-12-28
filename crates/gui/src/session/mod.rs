@@ -1946,8 +1946,27 @@ impl SessionHandle {
     pub fn mark_chat_read(&self, jid: &str, through_message_id: Option<String>) {
         self.tell(ClientRequest::MarkRead(MarkRead {
             jid: jid.to_string(),
+            expected_unread: None,
             through_message_id,
         }));
+    }
+
+    pub fn mark_sidebar_read(
+        &self,
+        jid: &str,
+        id: String,
+        unread: u32,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::MarkRead(MarkRead {
+                jid: jid.to_owned(),
+                through_message_id: Some(id),
+                expected_unread: Some(unread),
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
     }
 
     /// Vote on a poll by option index.

@@ -1172,6 +1172,7 @@ async fn a_refusal_at_execution_time_reaches_the_client() {
     let (commands, _taken) = bridge(CommandOutcome::Refused("has moved on".into()));
 
     let request = bare(ClientRequest::MarkRead(oxidezap_ipc::MarkRead {
+        expected_unread: None,
         jid: "a@s.whatsapp.net".into(),
         through_message_id: None,
     }));
