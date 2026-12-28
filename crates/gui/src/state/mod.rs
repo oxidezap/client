@@ -2374,14 +2374,20 @@ impl WhatsAppApp {
         let Some(client) = &self.client else {
             return;
         };
+        let resume = match (before, self.channel_pages.get(&jid)) {
+            (None, Some(ChannelPage::More { oldest } | ChannelPage::Failed { oldest })) => {
+                Some(*oldest)
+            }
+            _ => None,
+        };
         self.channel_pages
-            .insert(jid.clone(), ChannelPage::Loading { before });
+            .insert(jid.clone(), ChannelPage::Loading { before, resume });
         self.loading_channel_messages.insert(jid.clone());
         let reply = client.load_channel_messages(jid.clone(), CHANNEL_PAGE_SIZE, before);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let outcome = reply.await;
             let _ = entity.update(cx, |this, cx| {
-                if this.channel_pages.get(&jid) != Some(&ChannelPage::Loading { before }) {
+                if this.channel_pages.get(&jid) != Some(&ChannelPage::Loading { before, resume }) {
                     return;
                 }
                 this.loading_channel_messages.remove(&jid);
@@ -2392,10 +2398,14 @@ impl WhatsAppApp {
                             .iter()
                             .filter_map(|message| message.channel_server_id)
                             .min();
-                        this.channel_pages.insert(
-                            jid.clone(),
-                            channel_page_after(fetched, CHANNEL_PAGE_SIZE, oldest, before),
-                        );
+                        let page = channel_page_after(fetched, CHANNEL_PAGE_SIZE, oldest, before);
+                        let page = match (page, resume) {
+                            (ChannelPage::More { oldest }, Some(resume)) => ChannelPage::More {
+                                oldest: oldest.min(resume),
+                            },
+                            (page, _) => page,
+                        };
+                        this.channel_pages.insert(jid.clone(), page);
                         if let Some(chat) = this.find_chat_mut(&jid) {
                             for msg in messages {
                                 if let Some(existing) =
@@ -2431,11 +2441,11 @@ impl WhatsAppApp {
                     }
                     Ok(Err(err)) => {
                         warn!(target: "gpui_diag", "channel_fetch failed for {jid}: {err}");
-                        this.channel_page_failed(&jid, before);
+                        this.channel_page_failed(&jid, before, resume);
                     }
                     Err(_) => {
                         warn!(target: "gpui_diag", "channel_fetch cancelled for {jid}");
-                        this.channel_page_failed(&jid, before);
+                        this.channel_page_failed(&jid, before, resume);
                     }
                 }
                 cx.notify();
@@ -2444,16 +2454,23 @@ impl WhatsAppApp {
         .detach();
     }
 
-    fn channel_page_failed(&mut self, jid: &str, before: Option<u64>) {
+    fn channel_page_failed(&mut self, jid: &str, before: Option<u64>, resume: Option<u64>) {
         // A failed newest page forgets itself, so reopening
-        // the channel retries; a failed older page parks at
+        // the channel retries, keeping any older cursor it
+        // had already reached; a failed older page parks at
         // its cursor instead of re-asking on every render
         // near the top. Reopening resets it through the
         // newest fetch.
         match before {
-            None => {
-                self.channel_pages.remove(jid);
-            }
+            None => match resume {
+                Some(oldest) => {
+                    self.channel_pages
+                        .insert(jid.to_string(), ChannelPage::More { oldest });
+                }
+                None => {
+                    self.channel_pages.remove(jid);
+                }
+            },
             Some(oldest) => {
                 self.channel_pages
                     .insert(jid.to_string(), ChannelPage::Failed { oldest });
@@ -6596,21 +6613,21 @@ const CHANNEL_PAGE_SIZE: u32 = 30;
 enum ChannelPage {
     Loading {
         before: Option<u64>,
+        /// The older cursor already reached before a newest
+        /// refetch, so reopening a channel does not rewind
+        /// paging to the first page.
+        resume: Option<u64>,
     },
     /// A full page landed; older posts continue before this
     /// server id, the oldest of that page.
-    More {
-        oldest: u64,
-    },
+    More { oldest: u64 },
     /// A short page (or one with no usable cursor) landed:
     /// the beginning of the channel is held.
     Done,
     /// The older page before this cursor failed; parked
     /// until the channel is reopened, never re-asked from
     /// render.
-    Failed {
-        oldest: u64,
-    },
+    Failed { oldest: u64 },
 }
 
 /// The paging state after a page lands. Only a full page
