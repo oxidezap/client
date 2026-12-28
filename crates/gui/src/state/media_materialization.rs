@@ -134,8 +134,32 @@ impl Target {
         self.references[self.attempt].cap
     }
 
-    fn estimate(&self) -> usize {
-        self.references[self.attempt].estimate
+    /// What admission must reserve for this target from
+    /// `attempt` on: the largest reference it may still land,
+    /// not the first it asks for. A gallery tile admitted as
+    /// a 128 KiB preview whose preview entry is gone loads
+    /// the full original behind it; charging only the preview
+    /// let two such tiles in under one budget, and the second
+    /// original then evicted the first, higher-priority tile.
+    fn reserve(&self, attempt: usize) -> usize {
+        self.references[attempt..]
+            .iter()
+            .map(|reference| reference.estimate)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The earliest attempt whose reserve fits `remaining`,
+    /// with that reserve: a conversation photo whose full
+    /// file cannot fit is asked for its cached thumbnail
+    /// instead of being skipped whole — skipping it also
+    /// left it neither run nor failed, which blocked the
+    /// automatic preview request behind it.
+    fn fit(&self, remaining: usize) -> Option<(usize, usize)> {
+        (self.attempt..self.references.len()).find_map(|attempt| {
+            let reserve = self.reserve(attempt);
+            (reserve <= remaining).then_some((attempt, reserve))
+        })
     }
 
     /// A timeline row: the full file, or the inline preview
@@ -496,6 +520,15 @@ impl Materialization {
         }
         Some(running.target)
     }
+
+    /// Remember a target admission can never take, like a
+    /// cache miss: it must not occupy demand or hold
+    /// `awaiting_cached_media` open for this surface's epoch.
+    fn note_failed(&mut self, target: Target) {
+        if !self.failed.contains(&target) {
+            self.failed.push(target);
+        }
+    }
 }
 
 /// Which gallery tiles to hydrate, in asking order, under the
@@ -801,13 +834,25 @@ impl WhatsAppApp {
                 );
             }
         }
+        // Failed targets are out before admission charges
+        // anything: a missing original with no preview key
+        // used to consume the whole allowance in the ordering
+        // and then be filtered from the output, keeping
+        // smaller cached neighbours blank on every recompute.
+        // The charge is the reserve — the largest reference
+        // the tile may land — not the preview it asks first.
         let order = gallery_candidate_order(
             &candidates
                 .iter()
+                .filter(|(_, key, message)| {
+                    Target::new_gallery_tile(self, owner.clone(), key.chat(), message)
+                        .is_some_and(|target| !self.media_materialization.failed.contains(&target))
+                })
                 .map(|(timestamp_ms, key, message)| {
                     let estimate = Target::tile_reference(message)
-                        .first()
+                        .iter()
                         .map(|reference| reference.estimate)
+                        .max()
                         .unwrap_or(PREVIEW_ESTIMATE);
                     (
                         *timestamp_ms,
@@ -919,11 +964,12 @@ impl WhatsAppApp {
             .sum();
         let mut weight = held_visible;
         let mut targets = Vec::new();
+        let mut unadmittable = Vec::new();
         for id in &ids {
             let Some(message) = chat.messages.iter().find(|m| &m.id == id) else {
                 continue;
             };
-            let Some(target) = Target::new(
+            let Some(mut target) = Target::new(
                 self,
                 owner.clone().expect("conversation owner checked"),
                 &jid,
@@ -931,15 +977,40 @@ impl WhatsAppApp {
             ) else {
                 continue;
             };
-            let key = MediaKey::new(jid.clone(), id.clone());
-            let estimate = self
-                .media_materialization
-                .admission_estimate(&key, target.estimate());
-            if weight.saturating_add(estimate) > BUDGET {
+            // A failed target charges nothing: its estimate
+            // used to consume the allowance before demand
+            // filtering dropped it, blanking smaller neighbours.
+            if self.media_materialization.failed.contains(&target) {
                 continue;
             }
-            weight = weight.saturating_add(estimate);
-            targets.push(target);
+            let key = MediaKey::new(jid.clone(), id.clone());
+            let evicted = self.media_materialization.admission_estimate(&key, 0);
+            let remaining = BUDGET.saturating_sub(weight);
+            // The earliest reference whose reserve fits what
+            // is left: a full file over the remaining budget
+            // falls back to its cached thumbnail instead of
+            // skipping the photo whole.
+            match target.fit(remaining).filter(|_| evicted <= remaining) {
+                Some((attempt, reserve)) => {
+                    target.attempt = attempt;
+                    weight = weight.saturating_add(evicted.max(reserve));
+                    targets.push(target);
+                }
+                None => {
+                    // No reference could ever fit the budget,
+                    // even an empty viewport: record the miss
+                    // instead of leaving the target neither run
+                    // nor failed, which held
+                    // `awaiting_cached_media` true and blocked
+                    // the automatic preview request forever.
+                    if target.fit(BUDGET).is_none() {
+                        unadmittable.push(target);
+                    }
+                }
+            }
+        }
+        for target in unadmittable {
+            self.media_materialization.note_failed(target);
         }
         self.media_materialization.set_desired(targets);
         self.pump_materialization(cx);
@@ -1063,10 +1134,13 @@ impl WhatsAppApp {
                                 .shift_remove(&recipient.id);
                         }
                         app.invalidate_message_cache(&target.jid, cx);
-                        app.sweep_retained_media_keeping(
-                            Some(MediaKey::new(target.jid.clone(), target.id.clone())),
-                            cx,
-                        );
+                        // No pin for the just-landed target: it
+                        // already holds its priority tier, and
+                        // pinning it let a later, lower-priority
+                        // original evict the visible tile ahead
+                        // of it whenever the landed bytes
+                        // outweighed their estimate.
+                        app.sweep_retained_media(cx);
                     }
                     if matches!(target.owner, Owner::Status(_)) {
                         app.fetch_shown_status_after_cache(cx);
@@ -1271,5 +1345,63 @@ mod tests {
         let landed = materialization.finish(ticket, true).expect("full landed");
         assert_eq!(landed.key(), "full-a");
         assert!(!landed.preview());
+    }
+
+    /// Admission reserves the largest reference a target may
+    /// land, and a reference that cannot fit falls back to
+    /// the next one instead of skipping the photo: two
+    /// gallery tiles admitted as previews used to load two
+    /// 7 MiB originals under a 12 MiB budget, the second
+    /// evicting the first; a 20 MiB conversation photo used
+    /// to skip its cached thumbnail whole.
+    #[test]
+    fn admission_reserves_the_fallback_and_falls_back_to_the_thumbnail() {
+        const MIB: usize = 1024 * 1024;
+        let sized = |id: &str, references: Vec<(&str, bool, usize)>| {
+            let mut target = target_with(
+                id,
+                references
+                    .iter()
+                    .map(|(key, preview, _)| (*key, *preview))
+                    .collect(),
+            );
+            for (reference, (_, _, estimate)) in target.references.iter_mut().zip(references.iter())
+            {
+                reference.estimate = *estimate;
+            }
+            target
+        };
+
+        // Gallery tile: preview first, original behind it.
+        // The reserve is the original, so only one of two
+        // such visible tiles is admitted under the budget.
+        let tile = sized(
+            "a",
+            vec![("thumb", true, 128 * 1024), ("full", false, 7 * MIB)],
+        );
+        assert_eq!(tile.reserve(0), 7 * MIB);
+        let key = |id: &str| MediaKey::new("chat", id);
+        let candidates = vec![
+            (20, key("a"), tile.reserve(0)),
+            (10, key("b"), tile.reserve(0)),
+        ];
+        assert_eq!(
+            gallery_candidate_order(&candidates, &[key("a"), key("b")], 0, 0, 12 * MIB),
+            [key("a")]
+        );
+
+        // Conversation photo: full first, thumbnail behind
+        // it. What fits decides where asking starts.
+        let photo = sized(
+            "c",
+            vec![("full", false, 20 * MIB), ("thumb", true, 128 * 1024)],
+        );
+        assert_eq!(photo.fit(24 * MIB), Some((0, 20 * MIB)));
+        assert_eq!(photo.fit(12 * MIB), Some((1, 128 * 1024)));
+        assert_eq!(photo.fit(64 * 1024), None);
+        // Nothing fits even an empty budget: the caller
+        // records the miss rather than awaiting forever.
+        let huge = sized("d", vec![("full", false, 20 * MIB)]);
+        assert_eq!(huge.fit(12 * MIB), None);
     }
 }
