@@ -908,6 +908,22 @@ fn render_starred_modal(
                                 .child(preview),
                         )
                 }))
+                .when(
+                    messages.len() >= crate::session::STARRED_MESSAGE_LIMIT as usize,
+                    |pane| {
+                        pane.child(
+                            div()
+                                .px(metrics.space_xl())
+                                .py(metrics.space_md())
+                                .text_size(metrics.text_small())
+                                .text_color(parts::subtle(cx))
+                                .child(format!(
+                                    "Showing the newest {} starred messages. Older ones are still starred, but cannot be listed yet.",
+                                    crate::session::STARRED_MESSAGE_LIMIT
+                                )),
+                        )
+                    },
+                )
                 .into_any_element()
         }
     } else {

@@ -137,6 +137,10 @@ pub struct Attachment {
 /// one transport uses.
 pub use oxidezap_core::Fault;
 
+/// How many starred messages one request asks for; also the daemon's
+/// clamp, so reaching it means older ones may exist unlisted.
+pub const STARRED_MESSAGE_LIMIT: u32 = 200;
+
 pub enum FromDaemon {
     AccountRetired {
         account: AccountId,
@@ -1364,6 +1368,9 @@ impl SessionHandle {
     }
 
     /// Starred messages in one chat, newest first as the daemon orders them.
+    /// The daemon clamps the limit to this and the request carries no
+    /// cursor, so a full page may hide older starred messages; the
+    /// modal says so instead of pretending the list is complete.
     pub fn load_starred_messages(
         &self,
         chat_jid: String,
@@ -1372,7 +1379,7 @@ impl SessionHandle {
         self.ask(
             ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
                 chat_jid: Some(chat_jid),
-                limit: 200,
+                limit: STARRED_MESSAGE_LIMIT,
             })),
             Awaiting::Starred(tx),
         );
