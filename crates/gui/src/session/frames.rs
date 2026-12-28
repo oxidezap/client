@@ -1360,6 +1360,7 @@ mod tests {
             text: String::new(),
             links: Vec::new(),
             media: media("photo"),
+            starred: false,
         };
         assert!(
             frames

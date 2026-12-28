@@ -940,11 +940,13 @@ pub struct WhatsAppApp {
     /// of recreating the page with rows from before the clear.
     shared_media_generation: u64,
     /// Star state this window has set or heard for messages the
-    /// timeline may not hold. Shared items carry no starred flag,
-    /// so without this record a gallery item could be starred but
-    /// never unstarred: the menu kept offering "Star". One record
-    /// per message, written under every known PN/LID spelling of
-    /// its chat at once, so no spelling can keep a stale value.
+    /// timeline may not hold, seeded from the persisted flag a
+    /// shared-media page carries when it lands. Without the
+    /// record a gallery item older than the timeline could be
+    /// starred but never unstarred: the menu kept offering
+    /// "Star". One record per message, written under every known
+    /// PN/LID spelling of its chat at once, so no spelling can
+    /// keep a stale value.
     stars: StarState,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
@@ -2905,37 +2907,45 @@ impl WhatsAppApp {
                 // its answer. A clear, delete, or account reset
                 // removed that page, and a newer request replaced
                 // its generation; either way these rows predate the
-                // removal and must not recreate it.
-                let Some(page) = app
+                // removal and must not recreate it — nor seed star
+                // records the removal already forgot.
+                let lands = app
                     .shared_media
-                    .get_mut(&(jid, tab))
-                    .filter(|page| shared_reply_lands(page, generation))
-                else {
+                    .get(&(jid.clone(), tab))
+                    .is_some_and(|page| shared_reply_lands(page, generation));
+                if !lands {
+                    return;
+                }
+                let (mut result, failure) = match res {
+                    Ok(Ok(result)) => (Some(result), None),
+                    Ok(Err(err)) => (None, Some((err.detail, cursor))),
+                    Err(_) => (
+                        None,
+                        Some(("The daemon did not respond.".to_string(), cursor)),
+                    ),
+                };
+                if let Some(result) = &mut result {
+                    app.seed_shared_stars(&jid, &mut result.items);
+                }
+                let Some(page) = app.shared_media.get_mut(&(jid, tab)) else {
                     return;
                 };
                 page.loading = false;
-                match res {
-                    Ok(Ok(result)) => {
-                        page.has_more = result.has_more;
-                        page.failed_cursor = None;
-                        for item in result.items {
-                            if !page
-                                .items
-                                .iter()
-                                .any(|held| held.message_id == item.message_id)
-                            {
-                                page.items.push(item);
-                            }
+                if let Some(result) = result {
+                    page.has_more = result.has_more;
+                    page.failed_cursor = None;
+                    for item in result.items {
+                        if !page
+                            .items
+                            .iter()
+                            .any(|held| held.message_id == item.message_id)
+                        {
+                            page.items.push(item);
                         }
                     }
-                    Ok(Err(err)) => {
-                        page.error = Some(err.detail);
-                        page.failed_cursor = cursor;
-                    }
-                    Err(_) => {
-                        page.error = Some("The daemon did not respond.".to_string());
-                        page.failed_cursor = cursor;
-                    }
+                } else if let Some((error, failed_cursor)) = failure {
+                    page.error = Some(error);
+                    page.failed_cursor = failed_cursor;
                 }
                 cx.notify();
             });
@@ -3026,10 +3036,42 @@ impl WhatsAppApp {
             .unwrap_or(false)
     }
 
-    /// Bring every held copy of the message to `displayed`: the
-    /// timeline rows under each spelling, and — once the value is
-    /// settled rather than optimistic — the starred list, which
-    /// drops a row that is no longer starred.
+    /// Seed star records from a shared-media page that just
+    /// landed: an item the daemon holds starred gets a settled
+    /// record under both spellings the page names, so its menu
+    /// offers Unstar even when the timeline never loaded it.
+    /// Only a starred item seeds — unstarred is the default
+    /// every surface already renders, and a daemon predating
+    /// the flag reports it absent, which must not overwrite a
+    /// timeline copy that knows better. A record this window
+    /// already set or heard is newer knowledge than the page's
+    /// snapshot (the query may predate the toggle it would
+    /// undo), so the record wins and the item's flag is
+    /// reconciled to it instead of the other way round.
+    fn seed_shared_stars(&mut self, page_jid: &str, items: &mut [oxidezap_core::SharedMediaItem]) {
+        for item in items {
+            let mut spellings = vec![page_jid.to_string()];
+            if item.chat_jid != page_jid {
+                spellings.push(item.chat_jid.clone());
+            }
+            match self.star_record(&spellings, &item.message_id) {
+                Some(record) => {
+                    item.starred = record.displayed();
+                    self.store_star_record(&spellings, &item.message_id, record);
+                }
+                None if item.starred => {
+                    self.store_star_record(&spellings, &item.message_id, StarRecord::settled(true));
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// Bring every held copy of the message to `displayed`:
+    /// timeline rows and shared-page items under each spelling,
+    /// and — once the value is settled rather than optimistic —
+    /// the starred list, which drops a row that is no longer
+    /// starred.
     fn sync_star_copies(
         &mut self,
         spellings: &[String],
@@ -3048,6 +3090,15 @@ impl WhatsAppApp {
             {
                 message.starred = displayed;
                 self.invalidate_message_cache(spelling, cx);
+            }
+        }
+        for ((chat, _), page) in &mut self.shared_media {
+            for item in &mut page.items {
+                if item.message_id == message_id
+                    && (spellings.contains(chat) || spellings.contains(&item.chat_jid))
+                {
+                    item.starred = displayed;
+                }
             }
         }
         if settled
@@ -3076,12 +3127,18 @@ impl WhatsAppApp {
     ) -> Option<StarToggle> {
         let spellings = self.star_spellings(jid, message_id);
         let timeline = self.timeline_starred(&spellings, message_id);
-        if timeline.is_none() && self.shared_message(jid, message_id).is_none() {
+        let shared = self.shared_message(jid, message_id);
+        if timeline.is_none() && shared.is_none() {
             return None;
         }
+        // No record means this window neither set nor heard the
+        // star, so either held copy naming it starred is the
+        // settled value: a page seeded the record when it
+        // landed, and this covers a copy held without one.
+        let settled = timeline.unwrap_or(false) || shared.is_some_and(|message| message.starred);
         let mut record = self
             .star_record(&spellings, message_id)
-            .unwrap_or_else(|| StarRecord::settled(timeline.unwrap_or(false)));
+            .unwrap_or_else(|| StarRecord::settled(settled));
         let target = !record.displayed();
         let seq = self.stars.next_seq();
         record.begin(seq, target);
@@ -6640,6 +6697,7 @@ fn shared_item_message(item: &oxidezap_core::SharedMediaItem) -> ChatMessage {
         chrono::DateTime::from_timestamp_millis(item.timestamp_ms).unwrap_or_default();
     message.is_text = item.media.is_none();
     message.media = item.media.clone();
+    message.starred = item.starred;
     message.is_read = true;
     message
 }
@@ -7182,6 +7240,7 @@ mod tests {
                 text: String::new(),
                 links: Vec::new(),
                 media: None,
+                starred: false,
             };
             app.shared_media.insert(
                 ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
@@ -7280,6 +7339,7 @@ mod tests {
                         text: String::new(),
                         links: Vec::new(),
                         media: Some(photo),
+                        starred: false,
                     }],
                     ..Default::default()
                 },
@@ -7378,6 +7438,7 @@ mod tests {
                         text: String::new(),
                         links: Vec::new(),
                         media: None,
+                        starred: false,
                     }],
                     ..Default::default()
                 },
@@ -7425,6 +7486,7 @@ mod tests {
                         text: String::new(),
                         links: Vec::new(),
                         media: None,
+                        starred: false,
                     }],
                     ..Default::default()
                 },
@@ -7432,6 +7494,85 @@ mod tests {
             app.forget_shared_chat("111@newsletter");
             assert!(!app.shared_starred("111@newsletter", "ch-1"));
             assert!(app.shared_starred("222@newsletter", "ch-1"));
+        });
+    }
+
+    /// A shared page landing after a restart seeds the ledger
+    /// from the persisted flag: the gallery offers Unstar for
+    /// an item the timeline never loaded, under either
+    /// spelling, and the held item copy follows the toggle.
+    /// The seed never overwrites a record this window set or
+    /// heard, and an unstarred item — the absent flag of a
+    /// daemon predating it — leaves a timeline copy that
+    /// knows the star in charge.
+    #[gpui::test]
+    fn a_landed_shared_page_seeds_the_star_ledger(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let pn = "5511999@s.whatsapp.net";
+            let lid = "123@lid";
+            let item = |id: &str, starred: bool| oxidezap_core::SharedMediaItem {
+                message_id: id.into(),
+                seq: Some(1),
+                chat_jid: lid.into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: None,
+                starred,
+            };
+            // Seeded as the landing seeds it, then held as the
+            // fetch leaves it. m3 is held without a seed, as a
+            // copy that reached the page some other way.
+            let mut landed = vec![item("m1", true), item("m2", false)];
+            app.seed_shared_stars(pn, &mut landed);
+            landed.push(item("m3", true));
+            app.shared_media.insert(
+                (pn.into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: landed,
+                    ..Default::default()
+                },
+            );
+            assert!(app.shared_starred(pn, "m1") && app.shared_starred(lid, "m1"));
+            assert!(!app.shared_starred(pn, "m2"));
+            assert!(app.shared_message(pn, "m1").expect("held item").starred);
+            // The menu's toggle unstars instead of starring
+            // again, and the held copy follows it down.
+            let unstar = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            assert!(!unstar.target);
+            assert!(app.resolve_star_toggle(pn, "m1", unstar, true, cx));
+            assert!(!app.shared_starred(pn, "m1") && !app.shared_starred(lid, "m1"));
+            assert!(!app.shared_message(pn, "m1").expect("held item").starred);
+            // A page queried before that unstar lands late: its
+            // snapshot neither resurrects the star nor keeps
+            // the flag it arrived with.
+            let mut stale = vec![item("m1", true)];
+            app.seed_shared_stars(pn, &mut stale);
+            assert!(!stale[0].starred);
+            assert!(!app.shared_starred(pn, "m1") && !app.shared_starred(lid, "m1"));
+            // An unstarred item seeds nothing, so a timeline
+            // copy holding the star still decides.
+            let mut chat = Chat::new(lid.to_string());
+            let mut message = fixtures::message("m2", lid, "kept");
+            message.starred = true;
+            chat.messages = vec![message];
+            app.chats.push(Arc::new(chat));
+            let mut unstarred = vec![item("m2", false)];
+            app.seed_shared_stars(pn, &mut unstarred);
+            assert!(app.shared_starred(pn, "m2") && app.shared_starred(lid, "m2"));
+            let unstar = app.begin_star_toggle(lid, "m2", cx).expect("timeline item");
+            assert!(!unstar.target);
+            // A held copy with no record toggles from its own
+            // persisted flag.
+            let unstar = app.begin_star_toggle(pn, "m3", cx).expect("shared item");
+            assert!(!unstar.target);
         });
     }
 
