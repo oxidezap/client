@@ -419,8 +419,8 @@ tokens! {
 
     // ---- timeline -----------------------------------------------------
 
-    bubble_padding_x = dense(13.0);
-    bubble_padding_y = dense(9.0);
+    bubble_padding_x = dense(12.35);
+    bubble_padding_y = dense(8.55);
     /// Between consecutive bubbles from the same author.
     bubble_gap_grouped = dense(2.0);
     /// Where authorship changes.
@@ -558,16 +558,15 @@ tokens! {
 
     /// How wide a bubble may get where there is a conversation pane to spare,
     /// and where the conversation is the whole window.
-    bubble_max_width = scaled(520.0);
-    bubble_max_width_compact = scaled(420.0);
-    bubble_max_width_phone = scaled(350.0);
+    bubble_max_width = scaled(494.0);
+    bubble_max_width_compact = scaled(399.0);
+    bubble_max_width_phone = scaled(332.5);
 
-    media_max_size = scaled(300.0);
-    media_max_size_compact = scaled(280.0);
+    media_max_size = scaled(285.0);
+    media_max_size_compact = scaled(266.0);
 
     /// A sticker's square canvas, independent of encoded or declared size.
-    /// Retains the existing 300px nominal media size at the reference rem.
-    sticker_size = scaled(300.0);
+    sticker_size = scaled(172.0);
 
     // ---- thumbnails, cards, skeletons & modals ------------------------
 

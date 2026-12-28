@@ -367,6 +367,9 @@ impl<'a> Frames<'a> {
             DaemonMessage::AvatarFailed { jid, retryable } => {
                 self.publish(FromDaemon::AvatarFailed { jid, retryable })?;
             }
+            DaemonMessage::PhonesResolved { mappings } => {
+                self.publish(FromDaemon::PhonesResolved { mappings })?;
+            }
             // The daemon truncated our stream, so arbitrary events are gone.
             // Asking for the history back would restore the chats and nothing
             // else: a `LoggedOut`, a `CallEnded`, a `SendFailed` cannot be

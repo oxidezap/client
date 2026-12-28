@@ -712,6 +712,17 @@ pub(super) async fn handle_request(
             }
             acted(dispatch(hub, commands, Action::EnsureAvatars(request.items)).await)
         }
+        ClientRequest::ResolvePhones { jids } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::ResolvePhones {
+                    jids,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await,
+        ),
         ClientRequest::DiscoverChannels(request) => {
             let id = match addressed(id, "discovering channels needs an id to answer under") {
                 Ok(id) => id,

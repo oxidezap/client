@@ -3377,6 +3377,28 @@ impl WhatsAppClient {
         self.resolve_avatars.ensure(items);
     }
 
+    /// Resolve `@lid` JIDs to their raw phone-number strings using the local
+    /// LID/PN cache.
+    pub async fn resolve_phones(&self, jids: Vec<String>) -> Vec<(String, String)> {
+        let Some(live) = self.session.lock().await.clone() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for raw in jids {
+            let Ok(jid) = raw.parse::<Jid>() else {
+                continue;
+            };
+            let source = jid.to_non_ad();
+            if let Ok(Some(entry)) = live.client.get_lid_pn_entry(&source).await {
+                let pn = entry.phone_number.as_ref();
+                if !pn.is_empty() {
+                    out.push((raw, pn.to_owned()));
+                }
+            }
+        }
+        out
+    }
+
     /// Ask the avatar resolver about these chats specifically.
     ///
     /// The resolver deduplicates, so a chat it has already resolved costs nothing.

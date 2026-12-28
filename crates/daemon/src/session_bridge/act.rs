@@ -3570,6 +3570,18 @@ impl Bridge {
                 client.ensure_avatars(items);
                 CommandOutcome::Accepted
             }
+            Action::ResolvePhones { jids, answer_to } => {
+                let mappings = client.resolve_phones(jids).await;
+                if !mappings.is_empty()
+                    && let Ok(line) =
+                        serde_json::to_string(&oxidezap_ipc::DaemonMessage::PhonesResolved {
+                            mappings,
+                        })
+                {
+                    answer_now(&answer_to, line);
+                }
+                CommandOutcome::Accepted
+            }
             Action::RefreshVideo => {
                 // A window is drawing again — or for the first time. The gate
                 // opens before the keyframe is asked for, so the frame that

@@ -169,6 +169,8 @@ pub enum FromDaemon {
     AvatarLoaded,
     /// An avatar resolution, download, or materialization failed.
     AvatarFailed { jid: String, retryable: bool },
+    /// Resolved `@lid` -> phone number pairs from the daemon's LID/PN cache.
+    PhonesResolved { mappings: Vec<(String, String)> },
     /// Every plugin the daemon has loaded, and what each wants drawn.
     ///
     /// State, and whole every time: a plugin published its interface when it
@@ -2373,6 +2375,14 @@ impl SessionHandle {
         self.tell(ClientRequest::EnsureAvatars(oxidezap_ipc::EnsureAvatars {
             items,
         }));
+    }
+
+    /// Resolve `@lid` JIDs to their phone numbers from the daemon's LID/PN cache.
+    pub fn resolve_phones(&self, jids: Vec<String>) {
+        if jids.is_empty() {
+            return;
+        }
+        self.tell(ClientRequest::ResolvePhones { jids });
     }
 
     /// The account bound to this connection.
