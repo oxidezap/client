@@ -31,6 +31,24 @@ use crate::ui::{
     ResponsiveLayout, SpacingScale, SplitShell, SurfaceRole, TransitionKind, parts,
 };
 
+/// Whether an info or conversation-search page takes the
+/// stage instead of the timeline. Mirrors the `stage_el`
+/// branches in `render_connected_view` condition for
+/// condition, including the fall-throughs: group info
+/// without its chat, channel info on a non-channel, and
+/// search without a selected chat all leave the timeline
+/// drawn.
+fn info_or_search_page_showing(app: &WhatsAppApp, selected_jid: Option<&str>, cx: &App) -> bool {
+    let selected_chat = selected_jid.filter(|jid| app.has_chat(jid));
+    app.contact_info().is_some()
+        || app
+            .group_info()
+            .is_some_and(|info| app.chat_named(&info.jid).is_some())
+        || (app.is_channel_info_open()
+            && selected_chat.is_some_and(|jid| jid.ends_with("@newsletter")))
+        || (app.conversation_search(cx).is_some() && selected_chat.is_some())
+}
+
 pub fn render_connected_view(
     app: &mut WhatsAppApp,
     calls: &CallState,
@@ -75,11 +93,17 @@ pub fn render_connected_view(
         });
     }
 
+    // Visibility is whether the conversation stage itself
+    // is drawn: an info or search page replaces it below,
+    // and a message arriving behind one was never seen, so
+    // it must neither be marked read nor lose its
+    // notification.
     let visible = (app.destination().has_conversations()
         && layout.show_chat_area()
         && !app.paste_preview_showing()
         && app.forward_pick().is_none()
-        && app.media_viewer(cx).is_none())
+        && app.media_viewer(cx).is_none()
+        && !info_or_search_page_showing(app, selected_jid.as_deref(), cx))
     .then(|| selected_jid.clone())
     .flatten();
     app.note_visible_conversation(visible, window, cx);
@@ -1949,4 +1973,39 @@ fn render_calls_empty_stage(
                 )
                 .child("Your personal calls are end-to-end encrypted"),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, TestAppContext};
+
+    /// Info pages replace the timeline on the stage, so the
+    /// conversation behind one is not visible; a page whose
+    /// stage branch falls through leaves it drawn.
+    #[gpui::test]
+    fn an_info_page_hides_the_conversation_behind_it(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx: &mut Context<WhatsAppApp>| {
+            let jid = "5511999@s.whatsapp.net";
+            assert!(!info_or_search_page_showing(app, Some(jid), cx));
+            app.open_contact_info(jid.to_string(), "Ana".to_string(), cx);
+            assert!(info_or_search_page_showing(app, Some(jid), cx));
+            app.close_contact_info(cx);
+            assert!(!info_or_search_page_showing(app, Some(jid), cx));
+            // Group info without its chat loaded falls
+            // through to the timeline in the stage.
+            app.open_group_info("123@g.us".to_string(), cx);
+            assert!(!info_or_search_page_showing(app, Some(jid), cx));
+            app.close_group_info(cx);
+            // Channel info on a non-channel selection too.
+            app.open_channel_info(cx);
+            assert!(!info_or_search_page_showing(app, Some(jid), cx));
+            assert!(!info_or_search_page_showing(app, None, cx));
+        });
+    }
 }
