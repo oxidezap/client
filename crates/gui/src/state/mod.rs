@@ -3830,38 +3830,129 @@ impl WhatsAppApp {
         let bare = bare_jid(&chat_jid);
         self.starred_generation = self.starred_generation.wrapping_add(1);
         let generation = self.starred_generation;
-        let Some(client) = &self.client else {
-            self.starred_view = Some(StarredView {
-                chat_jid: bare,
-                chat_name,
-                messages: None,
-                error: Some("Not connected to the daemon.".to_string()),
-            });
-            cx.notify();
-            return;
-        };
-        let reply = client.load_starred_messages(bare.clone());
         self.starred_view = Some(StarredView {
-            chat_jid: bare,
+            chat_jid: bare.clone(),
             chat_name,
             messages: None,
             error: None,
+            next: None,
+            loading_older: false,
+            older_error: None,
         });
+        self.fetch_starred_page(generation, bare, None, cx);
+    }
+
+    /// The starred list's next older page, when the daemon said
+    /// there is one. The cursor stays held while the page loads and
+    /// after it fails, so retrying asks for that page again rather
+    /// than silently returning to page one.
+    pub fn load_more_starred_messages(&mut self, cx: &mut Context<Self>) {
+        let generation = self.starred_generation;
+        let Some(view) = self.starred_view.as_mut() else {
+            return;
+        };
+        if view.messages.is_none() || view.loading_older {
+            return;
+        }
+        let Some(before) = view.next.clone() else {
+            return;
+        };
+        view.loading_older = true;
+        view.older_error = None;
+        let chat_jid = view.chat_jid.clone();
+        self.fetch_starred_page(generation, chat_jid, Some(before), cx);
+    }
+
+    /// Ask again for the starred page that failed: page one when
+    /// nothing is held yet, otherwise the older page whose cursor
+    /// is still held.
+    pub fn retry_starred_messages(&mut self, cx: &mut Context<Self>) {
+        match self.starred_view.as_ref() {
+            Some(view) if view.messages.is_none() && view.error.is_some() => {
+                let generation = self.starred_generation;
+                let chat_jid = view.chat_jid.clone();
+                if let Some(view) = self.starred_view.as_mut() {
+                    view.error = None;
+                }
+                self.fetch_starred_page(generation, chat_jid, None, cx);
+            }
+            Some(view) if view.older_error.is_some() => self.load_more_starred_messages(cx),
+            _ => {}
+        }
+    }
+
+    fn fetch_starred_page(
+        &mut self,
+        generation: u64,
+        chat_jid: String,
+        before: Option<oxidezap_ipc::PageCursor>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = &self.client else {
+            if let Some(view) = self
+                .starred_view
+                .as_mut()
+                .filter(|view| view.chat_jid == chat_jid)
+            {
+                view.loading_older = false;
+                if before.is_some() {
+                    view.older_error = Some("Not connected to the daemon.".to_string());
+                } else {
+                    view.error = Some("Not connected to the daemon.".to_string());
+                }
+            }
+            cx.notify();
+            return;
+        };
+        let reply = client.load_starred_messages(chat_jid.clone(), before.clone());
         cx.notify();
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
+                // Only the list this request was made for may take
+                // its answer: closing, reopening, switching chat,
+                // or clearing the account bumps the generation, and
+                // a page from before that must not land on the new
+                // list — nor recreate the one that was closed.
                 if app.starred_generation != generation {
                     return;
                 }
-                let Some(view) = app.starred_view.as_mut() else {
+                let Some(view) = app
+                    .starred_view
+                    .as_mut()
+                    .filter(|view| view.chat_jid == chat_jid)
+                else {
                     return;
                 };
+                view.loading_older = false;
                 match res {
-                    Ok(Ok(messages)) => view.messages = Some(messages),
-                    Ok(Err(err)) => view.error = Some(err.detail),
+                    Ok(Ok(result)) => {
+                        view.error = None;
+                        view.older_error = None;
+                        view.next = result.next;
+                        match view.messages.as_mut() {
+                            Some(held) => merge_starred_page(held, result.messages),
+                            None => {
+                                let mut held = Vec::new();
+                                merge_starred_page(&mut held, result.messages);
+                                view.messages = Some(held);
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if before.is_some() {
+                            view.older_error = Some(err.detail);
+                        } else {
+                            view.error = Some(err.detail);
+                        }
+                    }
                     Err(_) => {
-                        view.error = Some("The daemon did not respond.".to_string());
+                        let detail = "The daemon did not respond.".to_string();
+                        if before.is_some() {
+                            view.older_error = Some(detail);
+                        } else {
+                            view.error = Some(detail);
+                        }
                     }
                 }
                 cx.notify();
@@ -6407,8 +6498,6 @@ pub struct GroupInfoState {
     pub loading: bool,
 }
 
-/// The starred-messages modal for one chat: `messages` is `None` while
-/// the daemon's answer is in flight, `error` when it refused.
 /// Where a shared-media page continues: `(timestamp_ms, seq, id)`
 /// of its oldest held item.
 pub type SharedMediaCursor = (i64, Option<i64>, String);
@@ -6481,11 +6570,34 @@ fn shared_item_message(item: &oxidezap_core::SharedMediaItem) -> ChatMessage {
     message
 }
 
+/// The starred-messages modal for one chat: `messages` is `None`
+/// while the first page is in flight, `error` when it was refused.
+/// `next` is where the held pages stop — `None` at the end of the
+/// list — and it is kept while an older page loads or after it
+/// fails (`older_error`), so retry asks for that page again.
 pub struct StarredView {
     pub chat_jid: String,
     pub chat_name: String,
     pub messages: Option<Vec<oxidezap_ipc::StarredMessage>>,
     pub error: Option<String>,
+    pub next: Option<oxidezap_ipc::PageCursor>,
+    pub loading_older: bool,
+    pub older_error: Option<String>,
+}
+
+/// Append one starred page to the rows already held, skipping any
+/// message already listed: a page asked for twice — a retry after
+/// a refusal the daemon had in fact answered, say — must not draw
+/// its rows twice.
+fn merge_starred_page(
+    held: &mut Vec<oxidezap_ipc::StarredMessage>,
+    page: Vec<oxidezap_ipc::StarredMessage>,
+) {
+    for starred in page {
+        if !held.iter().any(|row| row.message.id == starred.message.id) {
+            held.push(starred);
+        }
+    }
 }
 
 /// All star records this window holds, the sequence that orders
@@ -6870,6 +6982,21 @@ mod tests {
         };
         assert!(shared_reply_lands(&page, 9));
         assert!(!shared_reply_lands(&page, 8));
+    }
+
+    /// Paging older appends past the held rows, and a page that
+    /// overlaps them — or repeats a row within itself — lists
+    /// each starred message once.
+    #[test]
+    fn an_older_starred_page_appends_without_duplicating_rows() {
+        let row = |id: &str| oxidezap_ipc::StarredMessage {
+            chat_jid: "peer@example.invalid".into(),
+            message: fixtures::message(id, fixtures::PEER, "starred"),
+        };
+        let mut held = vec![row("m3"), row("m2")];
+        merge_starred_page(&mut held, vec![row("m2"), row("m1"), row("m1")]);
+        let ids: Vec<&str> = held.iter().map(|row| row.message.id.as_str()).collect();
+        assert_eq!(ids, ["m3", "m2", "m1"]);
     }
 
     /// The daemon canonicalizes the alias a drawer asked under, so

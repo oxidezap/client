@@ -478,7 +478,7 @@ impl<'a> Frames<'a> {
                                 .map(|starred| &mut starred.message.media),
                             self.media,
                         );
-                        let _ = tx.send(Ok(result.messages));
+                        let _ = tx.send(Ok(*result));
                     }
                     Some(waiting) => {
                         self.fail(waiting, &Failure::permanent("unexpected starred answer"))
@@ -1390,14 +1390,27 @@ mod tests {
                             chat_jid: "peer@example.invalid".into(),
                             message,
                         }],
+                        next: Some(oxidezap_ipc::PageCursor::new("m2:1000:7")),
                     }
                 )))
                 .is_continue()
         );
-        let messages = rx.try_recv().unwrap().unwrap();
+        let result = rx.try_recv().unwrap().unwrap();
         assert_eq!(
-            messages[0].message.media.as_ref().unwrap().data.as_slice(),
+            result.messages[0]
+                .message
+                .media
+                .as_ref()
+                .unwrap()
+                .data
+                .as_slice(),
             [4, 5]
+        );
+        // The page cursor rides through with the rows: dropping it
+        // here is what would strand the modal on page one.
+        assert_eq!(
+            result.next,
+            Some(oxidezap_ipc::PageCursor::new("m2:1000:7"))
         );
     }
 

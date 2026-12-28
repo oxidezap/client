@@ -137,8 +137,7 @@ pub struct Attachment {
 /// one transport uses.
 pub use oxidezap_core::Fault;
 
-/// How many starred messages one request asks for; also the daemon's
-/// clamp, so reaching it means older ones may exist unlisted.
+/// How many starred messages one page asks for.
 pub const STARRED_MESSAGE_LIMIT: u32 = 200;
 
 pub enum FromDaemon {
@@ -349,7 +348,7 @@ enum Awaiting {
     Channels(oneshot::Sender<Result<Vec<Chat>, Failure>>),
     ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
     ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
-    Starred(oneshot::Sender<Result<Vec<oxidezap_ipc::StarredMessage>, Failure>>),
+    Starred(oneshot::Sender<Result<oxidezap_ipc::StarredMessagesResult, Failure>>),
     SharedMedia(oneshot::Sender<Result<oxidezap_ipc::SharedMediaResult, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
@@ -1372,18 +1371,19 @@ impl SessionHandle {
         rx
     }
 
-    /// Starred messages in one chat, newest first as the daemon orders them.
-    /// The daemon clamps the limit to this and the request carries no
-    /// cursor, so a full page may hide older starred messages; the
-    /// modal says so instead of pretending the list is complete.
+    /// One page of a chat's starred messages, newest first as the
+    /// daemon orders them, continuing before `before` — the `next`
+    /// cursor the previous page handed back — when paging older.
     pub fn load_starred_messages(
         &self,
         chat_jid: String,
-    ) -> oneshot::Receiver<Result<Vec<oxidezap_ipc::StarredMessage>, Failure>> {
+        before: Option<PageCursor>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StarredMessagesResult, Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
             ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
                 chat_jid: Some(chat_jid),
+                before,
                 limit: STARRED_MESSAGE_LIMIT,
             })),
             Awaiting::Starred(tx),

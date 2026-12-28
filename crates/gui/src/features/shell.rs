@@ -806,6 +806,94 @@ fn render_new_list_modal(
         .into_any_element()
 }
 
+/// Under the starred rows: the next older page's button, or its
+/// loading / refused state, mirroring the shared-media gallery.
+/// Nothing once the daemon said the list ends.
+fn starred_footer(
+    view: &crate::state::StarredView,
+    entity: &Entity<WhatsAppApp>,
+    metrics: Metrics,
+    cx: &App,
+) -> Option<AnyElement> {
+    let theme = cx.theme();
+    if view.loading_older {
+        return Some(
+            div()
+                .w_full()
+                .py(metrics.space_lg())
+                .flex()
+                .justify_center()
+                .text_size(metrics.text_small())
+                .text_color(parts::subtle(cx))
+                .child("Loading older starred messages…")
+                .into_any_element(),
+        );
+    }
+    if let Some(error) = &view.older_error {
+        let retry_entity = entity.clone();
+        return Some(
+            div()
+                .w_full()
+                .py(metrics.space_lg())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(metrics.space_sm())
+                .child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(theme.danger)
+                        .child(format!("Could not load older starred messages: {error}")),
+                )
+                .child(
+                    div()
+                        .id("starred-retry-older")
+                        .px(metrics.space_lg())
+                        .py(metrics.space_xs())
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .hover(|style| style.bg(theme.list_hover))
+                        .on_click(move |_, _, cx| {
+                            retry_entity.update(cx, |app, cx| app.retry_starred_messages(cx));
+                        })
+                        .child("Retry"),
+                )
+                .into_any_element(),
+        );
+    }
+    if view.next.is_some() {
+        let more_entity = entity.clone();
+        return Some(
+            div()
+                .w_full()
+                .py(metrics.space_lg())
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("starred-load-older")
+                        .px(metrics.space_lg())
+                        .py(metrics.space_xs())
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_size(metrics.text_small())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .hover(|style| style.bg(theme.list_hover))
+                        .on_click(move |_, _, cx| {
+                            more_entity.update(cx, |app, cx| app.load_more_starred_messages(cx));
+                        })
+                        .child("Load older starred messages"),
+                )
+                .into_any_element(),
+        );
+    }
+    None
+}
+
 fn render_starred_modal(
     view: &crate::state::StarredView,
     entity: Entity<WhatsAppApp>,
@@ -823,15 +911,46 @@ fn render_starred_modal(
         .max(metrics.modal_min_height());
 
     let body: AnyElement = if let Some(error) = &view.error {
+        let retry_entity = entity.clone();
         div()
             .px(metrics.space_xl())
             .py(metrics.space_lg())
-            .text_size(metrics.text_small())
-            .text_color(theme.danger)
-            .child(error.clone())
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(metrics.space_sm())
+            .child(
+                div()
+                    .text_size(metrics.text_small())
+                    .text_color(theme.danger)
+                    .child(error.clone()),
+            )
+            .child(
+                div()
+                    .id("starred-retry")
+                    .px(metrics.space_lg())
+                    .py(metrics.space_xs())
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(metrics.text_small())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.foreground)
+                    .hover(|style| style.bg(theme.list_hover))
+                    .on_click(move |_, _, cx| {
+                        retry_entity.update(cx, |app, cx| app.retry_starred_messages(cx));
+                    })
+                    .child("Retry"),
+            )
             .into_any_element()
     } else if let Some(messages) = &view.messages {
-        if messages.is_empty() {
+        // Held rows can all be unstarred away while older pages
+        // remain: the list is only empty when nothing is held and
+        // the daemon said there is no next page.
+        if messages.is_empty()
+            && view.next.is_none()
+            && !view.loading_older
+            && view.older_error.is_none()
+        {
             div()
                 .px(metrics.space_xl())
                 .py(metrics.space_lg())
@@ -915,21 +1034,9 @@ fn render_starred_modal(
                                 .child(preview),
                         )
                 }))
-                .when(
-                    messages.len() >= crate::session::STARRED_MESSAGE_LIMIT as usize,
-                    |pane| {
-                        pane.child(
-                            div()
-                                .px(metrics.space_xl())
-                                .py(metrics.space_md())
-                                .text_size(metrics.text_small())
-                                .text_color(parts::subtle(cx))
-                                .child(format!(
-                                    "Showing the newest {} starred messages. Older ones are still starred, but cannot be listed yet.",
-                                    crate::session::STARRED_MESSAGE_LIMIT
-                                )),
-                        )
-                    },
+                .when_some(
+                    starred_footer(view, &entity, metrics, cx),
+                    |pane, footer| pane.child(footer),
                 )
                 .into_any_element()
         }
