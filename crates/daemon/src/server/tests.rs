@@ -729,6 +729,44 @@ fn a_daemon_before_manual_whatsapp_retry_is_rejected() {
     ));
 }
 
+/// The wire counterpart of the legacy v52 refusal: a v1 wire peer
+/// predates the starred `before` cursor and would ignore it, answering
+/// every page with the newest one. The hello refuses the pair instead,
+/// whichever side is the older one — an upgraded CLI against a daemon
+/// still running from before the cursor, or the reverse.
+#[test]
+fn a_wire_peer_before_starred_paging_is_rejected() {
+    use oxidezap_wire::envelope::{CURRENT_PROTOCOL_VERSION, RequestEnvelope};
+    use oxidezap_wire::request::ClientRequest as WireRequest;
+
+    let wire_hello = |protocol: u32| {
+        serde_json::to_string(&RequestEnvelope {
+            id: 1,
+            request: WireRequest::Hello {
+                protocol,
+                client_name: "test".into(),
+                local_account: None,
+                account_selection: false,
+                read_only: false,
+                session_events: false,
+            },
+        })
+        .unwrap()
+    };
+
+    assert_eq!(
+        check_hello(&wire_hello(CURRENT_PROTOCOL_VERSION)),
+        Ok(Attached::wire(false, false, Some(1), None, false))
+    );
+    let rejection = check_hello(&wire_hello(1)).expect_err("v1 cannot carry the starred cursor");
+    assert!(
+        rejection.unwrap().contains(&format!(
+            "protocol version mismatch: client 1, daemon {CURRENT_PROTOCOL_VERSION}"
+        )),
+        "the refusal names both wire versions"
+    );
+}
+
 #[tokio::test]
 async fn manual_whatsapp_retry_reaches_the_session_while_offline() {
     let hub = connected_hub();

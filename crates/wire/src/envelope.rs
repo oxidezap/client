@@ -9,7 +9,21 @@ use crate::request::ClientRequest;
 use crate::response::DaemonResponse;
 
 /// Current wire protocol version.
-pub const CURRENT_PROTOCOL_VERSION: u32 = 1;
+///
+/// Bumped whenever a frame changes shape in a way an older peer would
+/// misread or silently ignore. The daemon refuses a mismatch at the
+/// hello rather than guessing, and the daemon is the half that
+/// deliberately outlives an upgrade.
+///
+/// 2: `ListStarredMessages` carries a `before` cursor and its result
+/// hands back `next_cursor`, so a list longer than one page is
+/// reachable instead of truncated at the page size. Both fields are
+/// optional and an older frame parses as the newest page — but a v1
+/// daemon would ignore `before` and answer every page with the first
+/// one, so the pair is refused at the hello instead of paging in a
+/// circle. The legacy IPC protocol was bumped to 52 for the same
+/// cursor; this is its wire counterpart.
+pub const CURRENT_PROTOCOL_VERSION: u32 = 2;
 
 /// Request correlation identifier.
 pub type RequestId = u64;
