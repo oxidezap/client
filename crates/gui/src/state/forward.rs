@@ -50,6 +50,12 @@ impl ForwardProgress {
         *entry = (*entry).max(sent.min(total));
     }
 
+    /// Whether any target has received anything yet: progress
+    /// worth keeping when the picker closes without sending.
+    fn any_sent(&self) -> bool {
+        self.sent.values().any(|sent| *sent > 0)
+    }
+
     fn target_done(&self, target: &str, groups: &[ForwardGroup]) -> bool {
         groups
             .iter()
@@ -135,6 +141,65 @@ fn chunk_groups(groups: Vec<ForwardGroup>) -> Vec<ForwardGroup> {
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+/// One request of a confirmed forward: what one target has
+/// not yet received of one group. A job is only a plan —
+/// building one sends nothing, so a later chunk cannot reach
+/// the daemon before the chunk before it has been answered.
+struct ForwardJob {
+    target: String,
+    group: usize,
+    total: usize,
+    sent_before: usize,
+    source: String,
+    ids: Vec<String>,
+}
+
+type ForwardOutcome = (
+    String,
+    usize,
+    usize,
+    usize,
+    Result<(), crate::session::Failure>,
+);
+
+/// Send each job only after the previous one is answered.
+/// Calling `forward_messages` queues the request with the
+/// daemon immediately, so starting every chunk up front let
+/// message 101 arrive before the first hundred — or arrive
+/// at all when that first chunk failed. A target whose chunk
+/// fails receives no later chunk in this attempt: the rest
+/// stays owed to the retry, in order, instead of landing
+/// past a gap. Other targets are unaffected.
+async fn run_forward_jobs<F, Fut>(jobs: Vec<ForwardJob>, mut send: F) -> Vec<ForwardOutcome>
+where
+    F: FnMut(&ForwardJob) -> Fut,
+    Fut: std::future::Future<Output = Result<(), crate::session::Failure>>,
+{
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    let mut results = Vec::new();
+    for job in jobs {
+        if blocked.contains(&job.target) {
+            continue;
+        }
+        let result = send(&job).await;
+        if result.is_err() {
+            blocked.insert(job.target.clone());
+        }
+        results.push((job.target, job.group, job.total, job.sent_before, result));
+    }
+    results
+}
+
+/// The checkpoint a picker closing without sending hands
+/// back: its progress, when anything was already delivered,
+/// and nothing when it sent nothing — that pick must not
+/// overwrite another selection's checkpoint.
+fn resume_on_cancel(groups: Vec<ForwardGroup>, progress: ForwardProgress) -> Option<ForwardResume> {
+    progress
+        .any_sent()
+        .then_some(ForwardResume { groups, progress })
 }
 
 /// The picker for where a forward goes, open over the conversation.
@@ -373,7 +438,17 @@ impl WhatsAppApp {
 
     pub fn cancel_forward(&mut self, cx: &mut Context<Self>) {
         if self.forward_pick.as_ref().is_some_and(|pick| !pick.pending) {
-            self.forward_pick = None;
+            // Reopening the picker consumed the saved checkpoint
+            // into this pick; closing it without sending must
+            // hand the checkpoint back, or the next retry of
+            // the same selection resends what already landed.
+            // A pick that sent nothing leaves any checkpoint
+            // for another selection untouched.
+            if let Some(pick) = self.forward_pick.take()
+                && let Some(resume) = resume_on_cancel(pick.groups, pick.progress)
+            {
+                self.forward_resume = Some(resume);
+            }
             cx.notify();
         }
     }
@@ -446,7 +521,7 @@ impl WhatsAppApp {
         if !self.can_send() {
             return;
         }
-        let Some(client) = self.client.as_ref() else {
+        let Some(client) = self.client.as_ref().map(|client| client.handle()) else {
             return;
         };
         let Some(pick) = &mut self.forward_pick else {
@@ -455,10 +530,14 @@ impl WhatsAppApp {
         if pick.pending || pick.selected_targets.is_empty() {
             return;
         }
-        // One request per (target, source group), carrying only
+        // One job per (target, source group), carrying only
         // what that target has not already received from that
         // group. A retry therefore never duplicates a finished
-        // target or a partially delivered prefix.
+        // target or a partially delivered prefix. Jobs are
+        // plans, not requests: each one is sent only after
+        // the job before it is answered (see
+        // `run_forward_jobs`), so chunks of one destination
+        // arrive in the order they were written.
         let mut jobs = Vec::new();
         for target in &pick.selected_targets {
             for (group, held) in pick.groups.iter().enumerate() {
@@ -466,17 +545,14 @@ impl WhatsAppApp {
                 if remaining.is_empty() {
                     continue;
                 }
-                jobs.push((
-                    target.clone(),
+                jobs.push(ForwardJob {
+                    target: target.clone(),
                     group,
-                    held.ids.len(),
-                    held.ids.len() - remaining.len(),
-                    client.forward_messages(
-                        held.source.clone(),
-                        remaining.to_vec(),
-                        target.clone(),
-                    ),
-                ));
+                    total: held.ids.len(),
+                    sent_before: held.ids.len() - remaining.len(),
+                    source: held.source.clone(),
+                    ids: remaining.to_vec(),
+                });
             }
         }
         if jobs.is_empty() {
@@ -496,14 +572,20 @@ impl WhatsAppApp {
         pick.pending = true;
         let marker = pick.search.downgrade();
         cx.spawn(async move |app, cx| {
-            let mut results = Vec::new();
-            for (target, group, total, sent_before, reply) in jobs {
-                let result = reply
-                    .await
-                    .map_err(|error| crate::session::Failure::worth_retrying(error.to_string()))
-                    .and_then(|inner| inner);
-                results.push((target, group, total, sent_before, result));
-            }
+            let results = run_forward_jobs(jobs, |job| {
+                let client = client.clone();
+                let source = job.source.clone();
+                let ids = job.ids.clone();
+                let target = job.target.clone();
+                async move {
+                    client
+                        .forward_messages(source, ids, target)
+                        .await
+                        .map_err(|error| crate::session::Failure::worth_retrying(error.to_string()))
+                        .and_then(|inner| inner)
+                }
+            })
+            .await;
             let _ = app.update(cx, |app, cx| {
                 let Some(pick) = &mut app.forward_pick else {
                     return;
@@ -570,7 +652,10 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForwardGroup, ForwardProgress, ForwardResume, chunk_groups, expand_album_ids};
+    use super::{
+        ForwardGroup, ForwardJob, ForwardProgress, ForwardResume, chunk_groups, expand_album_ids,
+        resume_on_cancel, run_forward_jobs,
+    };
 
     fn groups() -> Vec<ForwardGroup> {
         vec![
@@ -710,5 +795,84 @@ mod tests {
             ids: vec!["a1".into()],
         }];
         assert!(resume.progress_for(&other).is_none());
+    }
+
+    /// Reopening a partially delivered selection and closing
+    /// the picker without sending hands the checkpoint back,
+    /// so the retry after that still resumes; a picker that
+    /// sent nothing hands back nothing and cannot overwrite
+    /// another selection's checkpoint.
+    #[test]
+    fn cancelling_a_reopened_picker_keeps_its_checkpoint() {
+        let groups = groups();
+        let mut progress = ForwardProgress::default();
+        progress.record("x@s.whatsapp.net", 0, 3, 3);
+        let resume = resume_on_cancel(groups.clone(), progress).expect("progress kept");
+        let resumed = resume.progress_for(&groups).expect("same selection");
+        assert!(
+            resumed
+                .remaining("x@s.whatsapp.net", 0, &groups[0].ids)
+                .is_empty()
+        );
+        assert!(resume_on_cancel(groups, ForwardProgress::default()).is_none());
+    }
+
+    /// Chunks are sent one at a time, in order: a destination
+    /// whose first chunk fails is not sent its second chunk
+    /// past the gap, while another destination still receives
+    /// everything. Starting every request up front — the old
+    /// shape — sent the second chunk regardless.
+    #[test]
+    fn forward_chunks_send_in_order_and_stop_at_a_failure() {
+        let job = |target: &str, group: usize, ids: &[&str]| ForwardJob {
+            target: target.into(),
+            group,
+            total: ids.len(),
+            sent_before: 0,
+            source: "a@g.us".into(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+        };
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = sent.clone();
+        let results = futures_lite::future::block_on(run_forward_jobs(
+            vec![
+                job("x@s.whatsapp.net", 0, &["m1", "m2"]),
+                job("x@s.whatsapp.net", 1, &["m3"]),
+                job("y@s.whatsapp.net", 0, &["m1", "m2"]),
+                job("y@s.whatsapp.net", 1, &["m3"]),
+            ],
+            move |job| {
+                recorder
+                    .borrow_mut()
+                    .push((job.target.clone(), job.ids.clone()));
+                let fails = job.target.starts_with('x') && job.group == 0;
+                async move {
+                    if fails {
+                        Err(crate::session::Failure::worth_retrying("refused"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+        ));
+        assert_eq!(
+            sent.borrow().as_slice(),
+            [
+                (
+                    "x@s.whatsapp.net".to_string(),
+                    vec!["m1".into(), "m2".into()]
+                ),
+                (
+                    "y@s.whatsapp.net".to_string(),
+                    vec!["m1".into(), "m2".into()]
+                ),
+                ("y@s.whatsapp.net".to_string(), vec!["m3".into()]),
+            ]
+        );
+        // The skipped chunk reports no outcome, so its
+        // progress stays owed to the retry.
+        assert_eq!(results.len(), 3);
+        assert!(results[0].4.is_err());
+        assert!(results[1..].iter().all(|result| result.4.is_ok()));
     }
 }
