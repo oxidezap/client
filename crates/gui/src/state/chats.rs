@@ -6,11 +6,9 @@ use std::sync::Arc;
 use gpui::{App, Context};
 use oxidezap_core::Chat;
 
+use super::WhatsAppApp;
 use super::chat_row::ChatRow;
-use super::{WhatsAppApp, newest_shared_message};
 use crate::utils::contains_ignore_case;
-use log::info;
-use wacore_binary::jid::observe_str;
 
 /// Which conversations the sidebar is showing.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -136,8 +134,11 @@ impl WhatsAppApp {
             .enumerate()
             .map(|(at, chat)| (chat.jid.clone(), at))
             .collect();
-        for chat in chats {
-            self.pending_unread.remove(&chat.jid);
+        for mut chat in chats {
+            if let Some(pending) = self.pending_unread.get_mut(&chat.jid) {
+                pending.confirmed |= chat.manually_unread;
+                chat.manually_unread = true;
+            }
             match index.get(&chat.jid).copied() {
                 Some(at) => {
                     let jid = chat.jid.clone();
@@ -146,23 +147,10 @@ impl WhatsAppApp {
                         && crate::platform::application_is_active()
                         && self.visible_chat.as_deref() == Some(jid.as_str())
                     {
+                        self.pending_unread.remove(&jid);
                         Arc::make_mut(&mut self.chats[at]).mark_as_read();
                     }
-                    if self.window_focused
-                        && crate::platform::application_is_active()
-                        && self.visible_chat.as_deref() == Some(jid.as_str())
-                        && self.owed_reads.contains(&jid)
-                        && let Some(newest) = newest_shared_message(&self.chats[at])
-                    {
-                        self.owed_reads.remove(&jid);
-                        if let Some(client) = &self.client {
-                            info!(
-                                "Marking {} read, now that it has messages",
-                                observe_str(&jid)
-                            );
-                            client.mark_chat_read(&jid, Some(newest));
-                        }
-                    }
+                    self.finish_deferred_read(&jid);
                     self.invalidate_message_cache(&jid, cx);
                 }
                 None => {

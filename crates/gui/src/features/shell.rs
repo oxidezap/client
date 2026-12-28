@@ -172,6 +172,8 @@ pub fn render_connected_view(
             render_media_viewer(
                 viewer,
                 ViewerProps {
+                    in_selected_chat: app.can_send()
+                        && selected_jid.as_deref() == Some(viewer.jid.as_str()),
                     message,
                     image,
                     frame,

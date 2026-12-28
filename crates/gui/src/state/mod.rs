@@ -448,7 +448,7 @@ impl PendingMedia {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum ActiveMedia {
     #[default]
     None,
@@ -741,7 +741,7 @@ pub struct WhatsAppApp {
     root_focus: FocusHandle,
     keyboard_owner: Option<KeyboardOwner>,
     window_focused: bool,
-    pending_unread: HashMap<String, gpui::Task<()>>,
+    pending_unread: HashMap<String, status::PendingUnread>,
     window_activation: Option<gpui::Subscription>,
     notified_messages: IndexMap<(String, String, String), ()>,
     notification_window: Option<gpui::AnyWindowHandle>,
@@ -763,7 +763,7 @@ pub struct WhatsAppApp {
     retained_chat: Option<String>,
     departed_chats: HashSet<String>,
     archived_scan: HashSet<String>,
-    owed_reads: HashSet<String>,
+    owed_reads: HashMap<String, DeferredRead>,
     attempted_poll_votes: HashMap<(String, String), u32>,
     pages: Entity<paging::Pages>,
     watched_status: HashSet<String>,
@@ -1652,7 +1652,7 @@ impl WhatsAppApp {
             retained_chat: None,
             departed_chats: HashSet::new(),
             archived_scan: HashSet::new(),
-            owed_reads: HashSet::new(),
+            owed_reads: HashMap::new(),
             attempted_poll_votes: HashMap::new(),
             pages: cx.new(|_| paging::Pages::new()),
             watched_status: HashSet::new(),
@@ -5334,6 +5334,23 @@ impl WhatsAppApp {
         }));
     }
 
+    fn finish_deferred_read(&mut self, jid: &str) {
+        let Some(intent) = self.owed_reads.get(jid) else {
+            return;
+        };
+        let Some(client) = &self.client else { return };
+        let visible = self.visible_chat.as_deref() == Some(jid)
+            && self.window_focused
+            && crate::platform::application_is_active();
+        if let Some(id) = self
+            .find_chat(jid)
+            .and_then(|chat| intent.boundary(chat, visible))
+        {
+            client.mark_chat_read(jid, Some(id));
+            self.owed_reads.remove(jid);
+        }
+    }
+
     fn resume_visible_read(&mut self, cx: &mut Context<Self>) {
         if !chat_read_can_be_committed(
             self.window_focused,
@@ -5348,7 +5365,7 @@ impl WhatsAppApp {
         let Some(jid) = self.visible_chat.clone() else {
             return;
         };
-        let owed = self.owed_reads.contains(&jid);
+        let owed = self.owed_reads.contains_key(&jid);
         let Some(chat) = self
             .find_chat(&jid)
             .filter(|chat| chat_read_needs_resume(chat, owed))
@@ -5356,11 +5373,12 @@ impl WhatsAppApp {
             return;
         };
         let ReadBound::Now(newest) = read_bound(chat) else {
-            self.owed_reads.insert(jid);
+            self.owed_reads.entry(jid).or_insert(DeferredRead::Visible);
             return;
         };
         client.mark_chat_read(&jid, newest);
         self.owed_reads.remove(&jid);
+        self.pending_unread.remove(&jid);
         if let Some(chat) = self.find_chat_mut(&jid) {
             chat.mark_as_read();
         }
@@ -5951,7 +5969,7 @@ impl WhatsAppApp {
         }
 
         let mut mark_locally = false;
-        let owed = self.owed_reads.contains(&jid);
+        let owed = self.owed_reads.contains_key(&jid);
         if open != ChatOpen::Restore
             && chat_read_can_be_committed(
                 self.window_focused,
@@ -5976,7 +5994,9 @@ impl WhatsAppApp {
                         "holding the read for {} until its messages arrive",
                         observe_str(&jid)
                     );
-                    self.owed_reads.insert(jid.clone());
+                    self.owed_reads
+                        .entry(jid.clone())
+                        .or_insert(DeferredRead::Visible);
                     mark_locally = true;
                 }
             }
@@ -5999,6 +6019,9 @@ impl WhatsAppApp {
                 .map(|m| m.id.clone())
         });
 
+        if mark_locally {
+            self.pending_unread.remove(&jid);
+        }
         if mark_locally && let Some(chat) = self.find_chat_mut(&jid) {
             chat.mark_as_read();
             self.invalidate_chat_cache();
@@ -6887,6 +6910,31 @@ fn advance_authorless_self_play(chat: &mut Chat, chat_jid: &str, ids: &[String])
         }
     }
     changed
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeferredRead {
+    Visible,
+    Explicit(Option<chrono::DateTime<chrono::Utc>>),
+}
+
+impl DeferredRead {
+    fn boundary(&self, chat: &Chat, visible: bool) -> Option<String> {
+        match self {
+            Self::Visible if !visible => None,
+            Self::Explicit(Some(through)) => chat
+                .messages
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.timestamp <= *through
+                        && message.system.is_none()
+                        && !is_local_id(&message.id)
+                })
+                .map(|message| message.id.clone()),
+            _ => newest_shared_message(chat),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8327,6 +8375,22 @@ mod tests {
             assert!(app.chats.is_empty());
             assert!(!app.is_following_channel("111@newsletter"));
         });
+    }
+
+    #[test]
+    fn sidebar_read_waits_for_its_page_without_consuming_new_arrivals() {
+        let mut chat = fixtures::chat(fixtures::PEER, 1);
+        chat.last_message_time = Some(fixtures::at(10));
+        let explicit = DeferredRead::Explicit(chat.last_message_time);
+        let mut earlier = fixtures::message("seen", fixtures::PEER, "earlier");
+        earlier.timestamp = fixtures::at(10);
+        chat.insert_history_message(earlier);
+        assert_eq!(explicit.boundary(&chat, false).as_deref(), Some("seen"));
+        assert!(DeferredRead::Visible.boundary(&chat, false).is_none());
+        let mut new = fixtures::message("new", fixtures::PEER, "new");
+        new.timestamp = fixtures::at(20);
+        chat.add_message(new);
+        assert_eq!(explicit.boundary(&chat, false).as_deref(), Some("seen"));
     }
 
     #[test]

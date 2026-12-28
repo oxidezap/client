@@ -9,6 +9,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::FocusTrapElement as _;
+use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::{Icon, IconName, Sizable as _};
 use oxidezap_core::{ChatMessage, MediaType};
@@ -29,10 +30,26 @@ pub(crate) const CAPTION_LINES: f32 = 9.0;
 /// What the viewer needs that only the app can resolve.
 pub struct ViewerProps {
     pub message: ChatMessage,
+    pub in_selected_chat: bool,
     pub image: Option<RetainedImage>,
     pub frame: Option<Arc<RenderImage>>,
     pub is_loading: bool,
     pub author: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteOptions {
+    Local,
+    Both,
+}
+
+fn album_delete_options(message: &ChatMessage, now: i64) -> Option<DeleteOptions> {
+    message.album.as_ref()?.parent_album_id.as_ref()?;
+    if crate::state::can_delete_sent(message, true, now) {
+        Some(DeleteOptions::Both)
+    } else {
+        crate::state::can_delete_sent(message, false, now).then_some(DeleteOptions::Local)
+    }
 }
 
 pub fn render_media_viewer(
@@ -106,6 +123,11 @@ pub fn render_media_viewer(
                         .media
                         .as_ref()
                         .is_some_and(|media| !media.data.is_empty() && !media.data_is_preview),
+                    if props.in_selected_chat {
+                        album_delete_options(&props.message, wacore::time::now_millis())
+                    } else {
+                        None
+                    },
                     close_entity,
                     save_entity,
                     viewer.jid.clone(),
@@ -208,6 +230,7 @@ fn render_bar(
     when: SharedString,
     position: Option<SharedString>,
     can_save: bool,
+    deletion: Option<DeleteOptions>,
     close_entity: Entity<WhatsAppApp>,
     save_entity: Entity<WhatsAppApp>,
     chat_jid: String,
@@ -259,6 +282,45 @@ fn render_bar(
                 .text_size(metrics.text_meta())
                 .text_color(theme.muted_foreground)
                 .child(position)
+        }))
+        .children(deletion.map(|scopes| {
+            let entity = close_entity.clone();
+            let jid = chat_jid.clone();
+            let id = message_id.clone();
+            parts::icon_button(
+                "viewer-delete",
+                Icon::new(IconName::Delete),
+                crate::tr!(More),
+                metrics.icon_button(),
+            )
+            .rounded_full()
+            .cursor_pointer()
+            .dropdown_menu(move |mut menu, _, _| {
+                for everyone in [true, false] {
+                    if everyone && scopes == DeleteOptions::Local {
+                        continue;
+                    }
+                    let entity = entity.clone();
+                    let jid = jid.clone();
+                    let id = id.clone();
+                    let label = if everyone {
+                        crate::tr!(DeleteForEveryone)
+                    } else {
+                        crate::tr!(DeleteForMe)
+                    };
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        entity.update(cx, |app, cx| {
+                            if app.media_viewer(cx).is_some_and(|viewer| {
+                                viewer.jid == jid && viewer.current_id() == Some(id.as_str())
+                            }) {
+                                app.close_media_viewer(cx);
+                                app.begin_message_delete(&jid, &id, everyone, cx);
+                            }
+                        });
+                    }));
+                }
+                menu
+            })
         }))
         .child(
             ActionButton::new("viewer-save")
@@ -439,4 +501,33 @@ fn step_button<F: Fn(&mut App) + 'static>(
                 .disabled(!enabled)
                 .on_click(move |_, _window, cx| on_click(cx)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidezap_core::{AlbumContent, MessageStatus, fixtures};
+
+    #[test]
+    fn album_viewer_offers_both_scopes_only_for_eligible_children() {
+        let mut child = fixtures::outgoing("item", "photo");
+        let now = child.timestamp.timestamp_millis();
+        child.album = Some(AlbumContent {
+            parent_album_id: Some("album".into()),
+            expected_image_count: 0,
+            expected_video_count: 0,
+        });
+        assert_eq!(album_delete_options(&child, now), None);
+        child.status = MessageStatus::Sent;
+        assert_eq!(album_delete_options(&child, now), Some(DeleteOptions::Both));
+        assert_eq!(
+            album_delete_options(&child, now + 3 * 86_400_000),
+            Some(DeleteOptions::Local)
+        );
+        child.album.as_mut().unwrap().parent_album_id = None;
+        assert_eq!(album_delete_options(&child, now), None);
+        child.is_from_me = false;
+        child.album.as_mut().unwrap().parent_album_id = Some("album".into());
+        assert_eq!(album_delete_options(&child, now), None);
+    }
 }

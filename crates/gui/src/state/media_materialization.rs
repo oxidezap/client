@@ -347,7 +347,8 @@ pub(super) struct Materialization {
     /// what cannot fit and flicker. Cleared when the viewport
     /// or the surface changes.
     evicted_visible: HashMap<MediaKey, usize>,
-    pub(super) reserved_offscreen: usize,
+    reserved_offscreen: usize,
+    reserved_playback: Option<(ActiveMedia, Option<PendingMedia>)>,
     desired: Vec<Target>,
     failed: Vec<Target>,
     running: Option<Running>,
@@ -363,6 +364,24 @@ impl Drop for Materialization {
 }
 
 impl Materialization {
+    pub(super) fn record_reservation(
+        &mut self,
+        bytes: usize,
+        active: &ActiveMedia,
+        pending: Option<&PendingMedia>,
+    ) {
+        self.reserved_offscreen = bytes;
+        self.reserved_playback = (bytes > 0
+            && (!matches!(active, ActiveMedia::None) || pending.is_some()))
+        .then(|| (active.clone(), pending.cloned()));
+    }
+
+    fn playback_changed(&self, active: &ActiveMedia, pending: Option<&PendingMedia>) -> bool {
+        self.reserved_playback
+            .as_ref()
+            .is_some_and(|(playing, loading)| playing != active || loading.as_ref() != pending)
+    }
+
     fn visible_charge(&self, visible: usize) -> usize {
         visible.saturating_add(self.reserved_offscreen)
     }
@@ -373,6 +392,7 @@ impl Materialization {
         }
         self.owner = owner;
         self.reserved_offscreen = 0;
+        self.reserved_playback = None;
         self.gallery_visible.clear();
         self.conversation_visible.clear();
         self.evicted_visible.clear();
@@ -656,7 +676,12 @@ impl WhatsAppApp {
         // Leaving a gallery or the viewer releases what that
         // surface was holding beyond the retained budget, instead
         // of waiting for some unrelated event to sweep.
-        if previous != owner && matches!(previous, Some(Owner::Gallery(_) | Owner::Viewer(..))) {
+        if self
+            .media_materialization
+            .playback_changed(&self.active_media, self.pending_media_request.as_ref())
+            || (previous != owner
+                && matches!(previous, Some(Owner::Gallery(_) | Owner::Viewer(..))))
+        {
             self.sweep_retained_media(cx);
         }
     }
@@ -1229,6 +1254,20 @@ mod tests {
         photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
         photo.media.as_mut().unwrap().data_is_preview = false;
         assert!(Target::gallery_reference(&photo).is_empty());
+    }
+
+    #[test]
+    fn finished_playback_releases_the_reservation_without_scrolling() {
+        use super::ActiveMedia;
+        let playing = ActiveMedia::Audio {
+            message_id: "voice".into(),
+        };
+        let mut state = Materialization::default();
+        state.record_reservation(6, &playing, None);
+        assert!(!state.playback_changed(&playing, None));
+        assert!(state.playback_changed(&ActiveMedia::None, None));
+        state.record_reservation(0, &ActiveMedia::None, None);
+        assert_eq!(state.visible_charge(0), 0);
     }
 
     #[test]

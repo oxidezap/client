@@ -1366,6 +1366,12 @@ fn render_bubble_tail(
         )
 }
 
+fn preview_height(width: f32, max_height: f32, aspect: f32, metrics: Metrics) -> f32 {
+    (width * aspect)
+        .max(metrics.rem_size() * 8.75)
+        .min(max_height.max(0.0))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_link_preview_card(
     preview: &oxidezap_core::LinkPreview,
@@ -1479,7 +1485,7 @@ fn render_link_preview_card(
         let hero_img = preview_bytes
             .and_then(crate::retained_image::blurred_preview_image)
             .map(|blurred| {
-                let h = (max_media_w * 0.525).clamp(140.0, max_media_h.max(180.0));
+                let h = preview_height(max_media_w, max_media_h, 0.525, metrics);
                 div()
                     .relative()
                     .w_full()
@@ -1505,8 +1511,12 @@ fn render_link_preview_card(
 
     if is_hero {
         let (nat_w, nat_h) = dims.unwrap_or((1200, 630));
-        let h = (max_media_w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
-            .clamp(140.0, max_media_h.max(180.0));
+        let h = preview_height(
+            max_media_w,
+            max_media_h,
+            nat_h.max(1) as f32 / nat_w.max(1) as f32,
+            metrics,
+        );
         let hero_img = if let Some(cached) = decoded_image {
             Some(
                 gpui::img(cached.source(false))
@@ -1827,6 +1837,19 @@ mod tests {
     /// the deletion ack landing before the store refresh —
     /// draws neither card, so the deletion text is what
     /// shows instead of the original URL and pack.
+    #[test]
+    fn preview_height_respects_small_viewports_for_loaded_and_pending_images() {
+        for rem in [10.0, 16.0, 24.0] {
+            let metrics = super::Metrics::new(rem, Default::default());
+            for max in [0.0, 55.0, 130.0, 300.0] {
+                for aspect in [0.525, 0.1, 1.5] {
+                    let height = super::preview_height(200.0, max, aspect, metrics);
+                    assert!(height <= max && height >= 0.0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn album_fits_small_bubbles_and_scales_with_rem() {
         for rem in [10.0, 16.0, 20.0] {

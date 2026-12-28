@@ -391,10 +391,15 @@ impl WhatsAppApp {
             group.evictable = group.evictable && copy.recoverable && tier != 0;
         }
         let groups: Vec<RetainedGroup> = groups.into_values().collect();
-        self.media_materialization.reserved_offscreen = groups
+        let reserved = groups
             .iter()
             .filter(|group| !group.evictable && group.visible_index == usize::MAX)
             .fold(0usize, |bytes, group| bytes.saturating_add(group.weight));
+        self.media_materialization.record_reservation(
+            reserved,
+            &self.active_media,
+            self.pending_media_request.as_ref(),
+        );
         let evicted: std::collections::HashSet<usize> =
             retained_evictions(&groups, budget).into_iter().collect();
 
