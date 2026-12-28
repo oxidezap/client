@@ -154,6 +154,19 @@ impl Viewer {
         }
     }
 
+    pub fn fallback_media(&self) -> Vec<(String, usize, usize, i64, bool)> {
+        self.showing
+            .as_ref()
+            .map(MediaViewer::fallback_media)
+            .unwrap_or_default()
+    }
+
+    pub fn release_fallback(&mut self, ids: &std::collections::HashSet<String>) {
+        if let Some(viewer) = &mut self.showing {
+            viewer.release_fallback(ids);
+        }
+    }
+
     /// Close a viewer whose conversation has gone.
     pub fn close_if_about_any(&mut self, jids: &[String], cx: &mut Context<Self>) {
         if self
@@ -217,6 +230,40 @@ impl MediaViewer {
 
     pub fn fallback_message(&self, message_id: &str) -> Option<&ChatMessage> {
         self.fallback.get(message_id)
+    }
+
+    /// Every fallback copy holding bytes: id, payload identity,
+    /// weight, timestamp. The retained-media sweep counts these
+    /// with every other holder — a fallback clone shares the
+    /// shared page's `Arc`, so releasing the page alone freed
+    /// nothing while the viewer kept the handle.
+    pub fn fallback_media(&self) -> Vec<(String, usize, usize, i64, bool)> {
+        self.fallback
+            .values()
+            .filter_map(|message| {
+                let media = message.media.as_ref()?;
+                (!media.data.is_empty()).then(|| {
+                    (
+                        message.id.clone(),
+                        std::sync::Arc::as_ptr(&media.data) as usize,
+                        media.data.len(),
+                        message.timestamp.timestamp_millis(),
+                        super::media_ctl::media_recoverable(media),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Let go of fallback bytes the sweep released elsewhere.
+    pub fn release_fallback(&mut self, ids: &std::collections::HashSet<String>) {
+        for (id, message) in &mut self.fallback {
+            if ids.contains(id)
+                && let Some(media) = message.media.as_mut()
+            {
+                media.data = std::sync::Arc::new(Vec::new());
+            }
+        }
     }
 
     pub fn current_id(&self) -> Option<&str> {

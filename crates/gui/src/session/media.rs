@@ -59,6 +59,12 @@ pub trait MediaCache: Send + Sync {
     /// whatever it needs onto. Without this, a web gallery's pages
     /// held their media forever: releasing it was irreversible, so
     /// nothing ever released it.
+    ///
+    /// Called on the UI thread, always: the page implementation
+    /// spawns onto the browser event loop and fetches through
+    /// `window`, neither of which a background worker has, so
+    /// asking from one never answers. Implementations that need
+    /// a thread spawn their own inside the call.
     fn read_deferred(
         &self,
         _key: &str,

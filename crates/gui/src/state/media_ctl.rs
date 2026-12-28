@@ -108,28 +108,95 @@ fn media_identity(data: &Arc<Vec<u8>>) -> usize {
     Arc::as_ptr(data) as usize
 }
 
-/// Bytes this window can get back without the network or with
-/// it: a downloadable beside them, or the cache key they were
-/// materialized from. Cache-only media has no downloadable, and
-/// treating it as irreplaceable is how gallery photos piled up
-/// beyond every budget.
-fn media_recoverable(media: &MediaContent) -> bool {
-    !media.data.is_empty()
-        && (media.is_releasable() || media.cache_key.is_some() || media.preview_cache_key.is_some())
+/// Bytes this window can get back after letting them go, from
+/// a source that is actually a source: a downloadable or a
+/// server-preview descriptor the network can answer again, or
+/// — for full bytes — the daemon cache key they were
+/// materialized from, whose refill is the designed path back.
+///
+/// An inline preview is the exception. Its only cache entry is
+/// the same thumbnail, evictable like any other, and with no
+/// downloadable or server preview behind it there is nothing
+/// else to show: releasing it because a key exists turned a
+/// daemon eviction into a permanently blank bubble. Such a
+/// preview is irreplaceable and stays, counted against the
+/// budget like everything else resident.
+pub(super) fn media_recoverable(media: &MediaContent) -> bool {
+    if media.data.is_empty() {
+        return false;
+    }
+    if media.is_releasable() {
+        return true;
+    }
+    if media.data_is_preview && !media.data_is_server_preview {
+        return media.preview_cache_key.is_some()
+            && (media.downloadable.is_some() || media.preview_downloadable.is_some());
+    }
+    if media.data_is_preview {
+        // A server preview whose descriptor can fetch it again,
+        // even without the original's downloadable beside it.
+        return media.preview_downloadable.is_some();
+    }
+    media.cache_key.is_some()
 }
 
-/// Let go of recoverable bytes, keeping the key that brings
-/// them back. Answers how many bytes went.
+/// Let go of recoverable bytes, keeping the key or descriptor
+/// that brings them back. Answers how many bytes went.
 fn release_recoverable(media: &mut MediaContent) -> usize {
+    if !media_recoverable(media) {
+        return 0;
+    }
     if media.is_releasable() {
         return media.release();
-    }
-    if media.cache_key.is_none() && media.preview_cache_key.is_none() {
-        return 0;
     }
     let released = media.data.len();
     media.data = Arc::new(Vec::new());
     released
+}
+
+/// One resident payload, however many holders name it: the
+/// timeline row, the shared page, and the viewer's fallback
+/// clone share one `Arc`, so the budget counts it once and
+/// eviction releases every copy or frees nothing.
+struct RetainedGroup {
+    payload: usize,
+    weight: usize,
+    /// 0 pinned (playing, pending, shown, just landed),
+    /// 1 in the viewport, 2 on the current surface's chat,
+    /// 3 everywhere else.
+    tier: u8,
+    visible_index: usize,
+    timestamp_ms: i64,
+    evictable: bool,
+}
+
+/// Which payloads the one retained-media budget lets go of.
+/// Keep in priority order — pinned, then the viewport in
+/// display order, then the surface's newest, then the rest
+/// newest first — while the budget lasts. The viewport is
+/// first, not exempt: exempting it let a screen of originals
+/// hold multiples of the allowance, and giving each chat and
+/// page its own allowance let the total do the same. What
+/// cannot be got back is kept and counted, so the allowance
+/// is about the heap that exists.
+fn retained_evictions(groups: &[RetainedGroup], budget: usize) -> Vec<usize> {
+    let mut order: Vec<&RetainedGroup> = groups.iter().collect();
+    order.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then(a.visible_index.cmp(&b.visible_index))
+            .then(b.timestamp_ms.cmp(&a.timestamp_ms))
+    });
+    let mut held = 0usize;
+    let mut evicted = Vec::new();
+    for group in order {
+        if !group.evictable || held.saturating_add(group.weight) <= budget {
+            held = held.saturating_add(group.weight);
+        } else {
+            evicted.push(group.payload);
+        }
+    }
+    evicted
 }
 
 impl WhatsAppApp {
@@ -137,151 +204,282 @@ impl WhatsAppApp {
         self.sweep_retained_media_keeping(None, cx);
     }
 
-    pub(super) fn sweep_retained_media_keeping(&mut self, also: Option<&str>, cx: &mut App) {
-        if self.viewer.read(cx).showing().is_some() {
-            return;
-        }
-
+    /// The one retained-media budget, across every holder:
+    /// timeline rows, shared pages of every tab, the starred
+    /// list, and the viewer's fallback copies. Each used to
+    /// keep its own allowance — or none — so the total resident
+    /// was the sum of surfaces nobody was looking at.
+    pub(super) fn sweep_retained_media_keeping(&mut self, also: Option<MediaKey>, cx: &mut App) {
         let budget = oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize;
-        let retained = self.retained_chat.clone();
-        let mut open: Vec<String> = [
+
+        // Pinned by full identity: message ids repeat across
+        // chats, and a bare id here retained unrelated chats'
+        // files — a channel's `ch-1` tile kept every channel's.
+        let mut pinned: Vec<MediaKey> = Vec::new();
+        if let Some(key) = self.active_media.video_key() {
+            pinned.push(key.clone());
+        }
+        if let Some(PendingMedia::Video(key)) = &self.pending_media_request {
+            pinned.push(key.clone());
+        }
+        if let Some(id) = self.status_pane.shown() {
+            pinned.push(MediaKey::new(
+                oxidezap_core::STATUS_BROADCAST_JID,
+                id.to_string(),
+            ));
+        }
+        {
+            let viewer = self.viewer.read(cx);
+            if let (Some(jid), Some(id)) = (viewer.jid(), viewer.current_id()) {
+                pinned.push(self.resolve_media_key(jid, id));
+            }
+        }
+        if let Some(key) = also {
+            pinned.push(key);
+        }
+        // Audio holders name no chat; pin only audio rows, so a
+        // voice note cannot retain a same-id photo elsewhere.
+        let audio_ids: Vec<String> = [
             self.active_media.message_id().map(str::to_string),
             self.pending_media_request
                 .as_ref()
-                .map(|pending| pending.message_id().to_string()),
-            self.status_pane.shown().map(str::to_string),
-            also.map(str::to_string),
+                .and_then(|pending| match pending {
+                    PendingMedia::Audio(id) => Some(id.clone()),
+                    PendingMedia::Video(_) => None,
+                }),
         ]
         .into_iter()
         .flatten()
         .collect();
-        // The gallery tiles on screen are held open like a
-        // playing video: eviction spends the budget on what is
-        // being looked at, not on the newest tiles, so an
-        // older viewport's previews survive the sweep that
-        // makes room for them.
-        open.extend(self.gallery_visible_ids().iter().cloned());
+
+        let mut visible_index: HashMap<MediaKey, usize> = HashMap::new();
+        for key in self
+            .gallery_visible_keys()
+            .iter()
+            .chain(self.conversation_visible_keys())
+        {
+            let index = visible_index.len();
+            visible_index.entry(key.clone()).or_insert(index);
+        }
+
+        // The current surface's chats: the retained conversation
+        // and the gallery's scope under either spelling. The
+        // global hub draws every chat, so all of them are its
+        // surface and recency decides.
+        let gallery = self.gallery_scope();
+        let mut surface_chats: Vec<String> = Vec::new();
+        // A gallery up over the conversation is the surface
+        // being looked at; the retained chat behind it yields.
+        if gallery.is_none()
+            && let Some(chat) = &self.retained_chat
+        {
+            surface_chats.push(chat.clone());
+        }
+        if let Some(Some(jid)) = &gallery {
+            surface_chats.push(jid.clone());
+            if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
+                for item in &page.items {
+                    if !surface_chats.contains(&item.chat_jid) {
+                        surface_chats.push(item.chat_jid.clone());
+                    }
+                }
+            }
+        }
+        let global_hub = matches!(gallery, Some(None));
+
+        struct Copy {
+            key: MediaKey,
+            payload: usize,
+            weight: usize,
+            timestamp_ms: i64,
+            recoverable: bool,
+            audio: bool,
+        }
+        let mut copies: Vec<Copy> = Vec::new();
+        let mut note = |key: MediaKey, timestamp_ms: i64, media: &MediaContent| {
+            if !media.data.is_empty() {
+                copies.push(Copy {
+                    key,
+                    payload: media_identity(&media.data),
+                    weight: media.data.len(),
+                    timestamp_ms,
+                    recoverable: media_recoverable(media),
+                    audio: media.media_type == oxidezap_core::MediaType::Audio,
+                });
+            }
+        };
+        for chat in &self.chats {
+            for message in &chat.messages {
+                if let Some(media) = &message.media {
+                    note(
+                        MediaKey::new(chat.jid.clone(), message.id.clone()),
+                        message.timestamp.timestamp_millis(),
+                        media,
+                    );
+                }
+            }
+        }
+        for page in self.shared_media.values() {
+            for item in &page.items {
+                if let Some(media) = &item.media {
+                    note(
+                        MediaKey::new(item.chat_jid.clone(), item.message_id.clone()),
+                        item.timestamp_ms,
+                        media,
+                    );
+                }
+            }
+        }
+        // The viewer's fallback clones share the shared page's
+        // payloads; counted with them, released with them.
+        let viewer_jid = self.viewer.read(cx).jid().map(str::to_string);
+        let mut fallback_payloads: std::collections::HashSet<usize> = Default::default();
+        if let Some(jid) = &viewer_jid {
+            for (id, payload, weight, timestamp_ms, recoverable) in
+                self.viewer.read(cx).fallback_media()
+            {
+                fallback_payloads.insert(payload);
+                copies.push(Copy {
+                    key: self.resolve_media_key(jid, &id),
+                    payload,
+                    weight,
+                    timestamp_ms,
+                    recoverable,
+                    audio: false,
+                });
+            }
+        }
+
+        let mut groups: HashMap<usize, RetainedGroup> = HashMap::new();
+        for copy in &copies {
+            let tier = if pinned.contains(&copy.key)
+                || (copy.audio && audio_ids.iter().any(|id| id == copy.key.message_id()))
+            {
+                0
+            } else if visible_index.contains_key(&copy.key) {
+                1
+            } else if global_hub || surface_chats.iter().any(|chat| chat == copy.key.chat()) {
+                2
+            } else {
+                3
+            };
+            let group = groups.entry(copy.payload).or_insert(RetainedGroup {
+                payload: copy.payload,
+                weight: copy.weight,
+                tier,
+                visible_index: usize::MAX,
+                timestamp_ms: copy.timestamp_ms,
+                evictable: true,
+            });
+            group.tier = group.tier.min(tier);
+            if let Some(index) = visible_index.get(&copy.key) {
+                group.visible_index = group.visible_index.min(*index);
+            }
+            group.timestamp_ms = group.timestamp_ms.max(copy.timestamp_ms);
+            // One irreplaceable copy keeps the payload: releasing
+            // the recoverable copies would blank their surfaces
+            // and free nothing.
+            group.evictable = group.evictable && copy.recoverable && tier != 0;
+        }
+        let groups: Vec<RetainedGroup> = groups.into_values().collect();
+        let evicted: std::collections::HashSet<usize> =
+            retained_evictions(&groups, budget).into_iter().collect();
+
+        // A visible item evicted for exceeding the budget is
+        // remembered at its real weight, so admission does not
+        // ask for it again and flicker against its neighbours.
+        if !evicted.is_empty() {
+            let mut remembered: Vec<(MediaKey, usize)> = Vec::new();
+            for copy in &copies {
+                if evicted.contains(&copy.payload) && visible_index.contains_key(&copy.key) {
+                    remembered.push((copy.key.clone(), copy.weight));
+                }
+            }
+            for (key, weight) in remembered {
+                self.note_evicted_visible(key, weight);
+            }
+        }
 
         let mut released_rows: Vec<String> = Vec::new();
         let mut touched: Vec<String> = Vec::new();
-        for chat in &mut self.chats {
-            let allowance = if retained.as_deref() == Some(chat.jid.as_str()) {
-                budget
-            } else {
-                0
-            };
-
-            if allowance == 0 {
-                for message in &chat.messages {
-                    if message
-                        .media
-                        .as_ref()
-                        .is_some_and(|media| media.data.is_empty())
-                    {
-                        let key = (chat.jid.clone(), message.id.clone());
-                        if self.channel_preview_attempts.get(&key) == Some(&true) {
-                            self.channel_preview_attempts.remove(&key);
-                        }
-                    }
-                }
-            }
-
-            let mut held = 0usize;
-            let over = chat.messages.iter().rev().any(|message| {
-                let Some(media) = message.media.as_ref() else {
-                    return false;
-                };
-                held = held.saturating_add(media.data.len());
-                media_recoverable(media) && held > allowance && !open.contains(&message.id)
-            });
-            if !over {
-                continue;
-            }
-
-            let mut released = std::sync::Arc::make_mut(chat)
-                .release_media(allowance, |message| open.contains(&message.id));
-            // Cache-only bytes the core release cannot touch:
-            // same newest-first accounting, key kept for return.
-            {
-                let mut held = 0usize;
-                for message in std::sync::Arc::make_mut(chat).messages.iter_mut().rev() {
+        let mut released_bytes = 0usize;
+        if !evicted.is_empty() {
+            let mut channel_released: Vec<(String, String)> = Vec::new();
+            for chat in &mut self.chats {
+                let chat_jid = chat.jid.clone();
+                let mut chat_released = false;
+                for message in &mut Arc::make_mut(chat).messages {
                     let Some(media) = message.media.as_mut() else {
                         continue;
                     };
-                    let weight = media.data.len();
-                    if weight == 0 {
-                        continue;
-                    }
-                    if !open.contains(&message.id) && held.saturating_add(weight) > allowance {
+                    if evicted.contains(&media_identity(&media.data)) {
                         let let_go = release_recoverable(media);
                         if let_go > 0 {
-                            released.bytes = released.bytes.saturating_add(let_go);
-                            released.rows.push(message.id.clone());
-                            continue;
+                            released_bytes = released_bytes.saturating_add(let_go);
+                            released_rows.push(message.id.clone());
+                            chat_released = true;
+                            if chat_jid.ends_with("@newsletter") {
+                                channel_released.push((chat_jid.clone(), message.id.clone()));
+                            }
                         }
                     }
-                    held = held.saturating_add(weight);
+                }
+                if chat_released {
+                    touched.push(chat_jid);
                 }
             }
-            if released.is_empty() {
-                continue;
+            for key in channel_released {
+                if self.channel_preview_attempts.get(&key) == Some(&true) {
+                    self.channel_preview_attempts.remove(&key);
+                }
             }
-            debug!(
-                "released {} bytes of media across {} rows of {}",
-                released.bytes,
-                released.rows.len(),
-                chat.jid
-            );
-            if allowance == 0 {
-                for id in &released.rows {
-                    let key = (chat.jid.clone(), id.clone());
-                    if self.channel_preview_attempts.get(&key) == Some(&true) {
-                        self.channel_preview_attempts.remove(&key);
+            for page in self.shared_media.values_mut() {
+                for item in &mut page.items {
+                    let Some(media) = item.media.as_mut() else {
+                        continue;
+                    };
+                    if evicted.contains(&media_identity(&media.data)) {
+                        let let_go = release_recoverable(media);
+                        if let_go > 0 {
+                            released_bytes = released_bytes.saturating_add(let_go);
+                            released_rows.push(item.message_id.clone());
+                        }
                     }
                 }
             }
-            touched.push(chat.jid.clone());
-            released_rows.extend(released.rows);
+            let fallback_ids: std::collections::HashSet<String> = copies
+                .iter()
+                .filter(|copy| {
+                    evicted.contains(&copy.payload) && fallback_payloads.contains(&copy.payload)
+                })
+                .map(|copy| copy.key.message_id().to_string())
+                .collect();
+            self.viewer.update(cx, |viewer, _| {
+                viewer.release_fallback(&fallback_ids);
+            });
         }
 
-        // Shared gallery pages hold the same bytes under the same
-        // budget: the open gallery's chat may keep the budget,
-        // every other page lets recoverable bytes go, so closing
-        // a gallery does not keep its full photos resident.
-        // Items are newest first, as pages append older ones.
-        let gallery = self.gallery_surface_jid().map(str::to_string);
-        for ((chat, tab), page) in &mut self.shared_media {
-            if *tab != MediaHubTab::Media {
-                continue;
-            }
-            let allowance = if gallery.as_deref().is_some_and(|jid| {
-                jid == chat || page.items.iter().any(|item| item.chat_jid == jid)
-            }) {
-                budget
-            } else {
-                0
-            };
-            let mut held = 0usize;
-            for item in &mut page.items {
-                let Some(media) = item.media.as_mut() else {
-                    continue;
-                };
-                let weight = media.data.len();
-                if weight == 0 {
-                    continue;
+        // The starred modal draws text, never media: its rows
+        // hold no bytes at all, however they arrived. Stripping
+        // here as well as at merge keeps a future insert path
+        // from re-opening the pile.
+        if let Some(view) = self.starred_view.as_mut()
+            && let Some(messages) = view.messages.as_mut()
+        {
+            for starred in messages {
+                if let Some(media) = starred.message.media.as_mut()
+                    && !media.data.is_empty()
+                {
+                    media.data = Arc::new(Vec::new());
                 }
-                if !open.contains(&item.message_id) && held.saturating_add(weight) > allowance {
-                    let let_go = release_recoverable(media);
-                    if let_go > 0 {
-                        released_rows.push(item.message_id.clone());
-                        continue;
-                    }
-                }
-                held = held.saturating_add(weight);
             }
         }
 
         if !released_rows.is_empty() {
+            debug!(
+                "released {released_bytes} bytes of retained media across {} rows",
+                released_rows.len()
+            );
             let mut decoded = self.decoded_images.borrow_mut();
             for id in &released_rows {
                 decoded.shift_remove(id);
@@ -300,7 +498,8 @@ impl WhatsAppApp {
                 .iter()
                 .filter(|(key, player)| {
                     Some(*key) != playing.as_ref()
-                        && !open.contains(&key.message_id)
+                        && !pinned.contains(key)
+                        && !visible_index.contains_key(key)
                         && !matches!(
                             player.state(),
                             VideoPlayerState::Downloading | VideoPlayerState::Decoding
@@ -374,6 +573,11 @@ impl WhatsAppApp {
             chat_jid.is_none_or(|jid| chat.jid == jid)
                 && chat.messages.iter().any(|message| message.id == message_id)
         }) else {
+            // A shared-only landing still spends the budget.
+            if shared_touched {
+                let keeping = chat_jid.map(|jid| self.resolve_media_key(jid, message_id));
+                self.sweep_retained_media_keeping(keeping, cx);
+            }
             return;
         };
         let mut touched: Option<String> = None;
@@ -400,7 +604,7 @@ impl WhatsAppApp {
 
         if let Some(jid) = touched {
             self.invalidate_message_cache(&jid, cx);
-            self.sweep_retained_media_keeping(Some(message_id), cx);
+            self.sweep_retained_media_keeping(Some(MediaKey::new(jid.clone(), message_id)), cx);
         }
     }
 
@@ -629,7 +833,7 @@ impl WhatsAppApp {
     fn video_player(&self, chat: &str, message_id: &str) -> Option<&VideoPlayer> {
         self.video_players
             .iter()
-            .find(|(key, _)| key.is(chat, message_id))
+            .find(|(key, _)| key.chat() == chat && key.message_id() == message_id)
             .map(|(_, player)| player)
     }
 
@@ -1764,7 +1968,7 @@ async fn hand_to_user(
 
 #[cfg(test)]
 mod tests {
-    use super::{media_recoverable, release_recoverable};
+    use super::{RetainedGroup, media_recoverable, release_recoverable, retained_evictions};
     use oxidezap_core::{MediaType, fixtures};
     use std::sync::Arc;
 
@@ -1779,5 +1983,90 @@ mod tests {
         assert_eq!(release_recoverable(&mut photo), 3);
         assert!(photo.data.is_empty());
         assert_eq!(photo.cache_key.as_deref(), Some("full"));
+    }
+
+    /// An inline preview whose only source is its own evictable
+    /// cache entry is irreplaceable: releasing it turned a
+    /// daemon eviction into a permanently blank bubble. A
+    /// downloadable or server-preview descriptor behind it is
+    /// a real source and makes it releasable again.
+    #[test]
+    fn an_inline_preview_without_a_source_is_never_released() {
+        let mut photo = fixtures::media(MediaType::Image);
+        photo.data = Arc::new(vec![1, 2, 3]);
+        photo.data_is_preview = true;
+        photo.preview_cache_key = Some("thumb".into());
+        assert!(!media_recoverable(&photo));
+        assert_eq!(release_recoverable(&mut photo), 0);
+        assert_eq!(photo.data.as_slice(), [1, 2, 3]);
+
+        let downloadable: oxidezap_core::DownloadableMedia =
+            serde_json::from_value(serde_json::json!({
+                "direct_path":"/v/t62", "media_key":[1], "file_enc_sha256":[2],
+                "file_sha256":[], "file_length":3, "mime_type":"image/jpeg",
+                "duration_secs":null, "download_type":"image"
+            }))
+            .unwrap();
+        photo.downloadable = Some(downloadable);
+        assert!(media_recoverable(&photo));
+        assert_eq!(release_recoverable(&mut photo), 3);
+        assert!(photo.data.is_empty());
+        assert_eq!(photo.preview_cache_key.as_deref(), Some("thumb"));
+    }
+
+    fn group(
+        payload: usize,
+        weight: usize,
+        tier: u8,
+        visible_index: usize,
+        timestamp_ms: i64,
+    ) -> RetainedGroup {
+        RetainedGroup {
+            payload,
+            weight,
+            tier,
+            visible_index,
+            timestamp_ms,
+            evictable: true,
+        }
+    }
+
+    /// One budget across every holder, viewport first in
+    /// display order but not exempt, then the surface's newest,
+    /// then the rest: scrolling to older tiles evicts the newer
+    /// off-screen files instead of stacking on top of them, and
+    /// two visible album tiles are kept or let go together by
+    /// display order, never one evicting the other in a loop.
+    #[test]
+    fn one_budget_keeps_the_viewport_then_the_newest() {
+        // Budget 12. Visible older tiles o1, o2 (4 each), newer
+        // off-screen n1..n3 (4 each), an unrelated chat's file.
+        let groups = vec![
+            group(1, 4, 1, 0, 10),
+            group(2, 4, 1, 1, 20),
+            group(3, 4, 2, usize::MAX, 300),
+            group(4, 4, 2, usize::MAX, 200),
+            group(5, 4, 2, usize::MAX, 100),
+            group(6, 4, 3, usize::MAX, 400),
+        ];
+        assert_eq!(retained_evictions(&groups, 12), [4, 5, 6]);
+
+        // The viewport alone exceeds the budget: display order
+        // decides and the excess goes. A smaller off-screen
+        // file that fits the remaining room is still kept —
+        // the budget is a ceiling, not a reservation.
+        let groups = vec![
+            group(1, 8, 1, 0, 10),
+            group(2, 8, 1, 1, 20),
+            group(3, 4, 2, usize::MAX, 300),
+        ];
+        assert_eq!(retained_evictions(&groups, 12), [2]);
+
+        // Irreplaceable bytes are kept and counted: they spend
+        // the budget the evictable ones then cannot use.
+        let mut irreplaceable = group(1, 10, 1, 0, 10);
+        irreplaceable.evictable = false;
+        let groups = vec![irreplaceable, group(2, 4, 2, usize::MAX, 300)];
+        assert_eq!(retained_evictions(&groups, 12), [2]);
     }
 }

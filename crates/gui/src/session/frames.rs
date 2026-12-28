@@ -462,22 +462,17 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("chat info arrived for a cancelled request"),
             },
-            DaemonMessage::StarredMessages(mut result) => {
+            DaemonMessage::StarredMessages(result) => {
                 match take_pending(self.pending, result.id) {
                     Some(Awaiting::Starred(tx)) => {
-                        // Media-bearing like a page: IPC omits the bytes
-                        // and names cache keys, and nothing downstream
-                        // fills a starred row the timeline never loaded.
-                        // On the web the keys were fetched for this
-                        // frame; natively `fill_many` defers and the
-                        // surface that draws them hydrates instead.
-                        fill_many(
-                            result
-                                .messages
-                                .iter_mut()
-                                .map(|starred| &mut starred.message.media),
-                            self.media,
-                        );
+                        // Not filled: the starred modal draws text
+                        // and a sender, never the media, and the
+                        // rows are retained page after page.
+                        // Filling them fetched every starred photo
+                        // and video into memory until the modal
+                        // closed, outside every budget. The keys
+                        // stay on the rows; the surface that draws
+                        // the media owns its bytes.
                         let _ = tx.send(Ok(*result));
                     }
                     Some(waiting) => {
@@ -1089,7 +1084,7 @@ fn fill_many<'a>(
 
 fn fill_with(
     media: &mut Option<MediaContent>,
-    read: impl FnOnce(&str) -> Result<Arc<Vec<u8>>, String>,
+    mut read: impl FnMut(&str) -> Result<Arc<Vec<u8>>, String>,
 ) {
     let Some(media) = media else { return };
     // The key stays with the bytes: it is what makes releasing
@@ -1097,22 +1092,39 @@ fn fill_with(
     // key again when a surface returns. Taking it left web
     // gallery pages holding media nothing could release,
     // because nothing could bring it back.
-    let reference = media
-        .cache_key
-        .clone()
-        .map(|key| (key, false))
-        .or_else(|| media.preview_cache_key.clone().map(|key| (key, true)));
-    let Some((key, preview)) = reference else {
-        return;
-    };
-    match read(&key) {
-        // Inline fallback bytes have a separate reference. Only a full-media
-        // key may change the preview flag or restore the original MIME type.
-        Ok(bytes) if preview => media.data = bytes,
-        Ok(bytes) => media.adopt_full_bytes(bytes),
-        // The renderer falls back to offering the download, which is the same
-        // thing it does for media that was never cached.
-        Err(e) => debug!("media {key} is not available: {e}"),
+    //
+    // Both references are tried, full first: a preview entry
+    // can be evicted while the full file is still cached (and
+    // the reverse), and asking only one left the row blank
+    // beside bytes the cache was holding.
+    let mut references: Vec<(String, bool)> = Vec::new();
+    for reference in [
+        media.cache_key.clone().map(|key| (key, false)),
+        media.preview_cache_key.clone().map(|key| (key, true)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !references.iter().any(|(key, _)| key == &reference.0) {
+            references.push(reference);
+        }
+    }
+    for (key, preview) in references {
+        match read(&key) {
+            // Inline fallback bytes have a separate reference. Only a full-media
+            // key may change the preview flag or restore the original MIME type.
+            Ok(bytes) if preview => {
+                media.data = bytes;
+                return;
+            }
+            Ok(bytes) => {
+                media.adopt_full_bytes(bytes);
+                return;
+            }
+            // The renderer falls back to offering the download, which is the same
+            // thing it does for media that was never cached.
+            Err(e) => debug!("media {key} is not available: {e}"),
+        }
     }
 }
 
@@ -1321,7 +1333,7 @@ mod tests {
     /// older gallery photos as placeholders on the web, where the
     /// keys had been fetched for exactly this frame.
     #[test]
-    fn shared_and_starred_answers_fill_their_media() {
+    fn shared_answers_fill_and_starred_answers_do_not() {
         struct Cache;
         impl MediaCache for Cache {
             fn read(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
@@ -1416,16 +1428,13 @@ mod tests {
                 .is_continue()
         );
         let result = rx.try_recv().unwrap().unwrap();
-        assert_eq!(
-            result.messages[0]
-                .message
-                .media
-                .as_ref()
-                .unwrap()
-                .data
-                .as_slice(),
-            [4, 5]
-        );
+        // Starred rows are not filled: the modal draws text,
+        // and filling retained every starred photo and video
+        // until it closed. The key stays for the surface that
+        // actually draws the media.
+        let starred_media = result.messages[0].message.media.as_ref().unwrap();
+        assert!(starred_media.data.is_empty());
+        assert_eq!(starred_media.preview_cache_key.as_deref(), Some("poster"));
         // The page cursor rides through with the rows: dropping it
         // here is what would strand the modal on page one.
         assert_eq!(

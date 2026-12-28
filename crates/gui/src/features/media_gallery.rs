@@ -37,7 +37,7 @@ use crate::utils::{format_list_time, format_size, mime_to_image_format};
 /// visible rows. Hydration follows the viewport, so older
 /// tiles hydrate when scrolled to instead of staying blank
 /// behind a budget the newest tiles already spent.
-type TileHits = Rc<RefCell<Vec<(String, gpui::Bounds<Pixels>)>>>;
+type TileHits = Rc<RefCell<Vec<((String, String), gpui::Bounds<Pixels>)>>>;
 
 const MAX_MEDIA_ITEMS: usize = 200;
 const MAX_DOC_ITEMS: usize = 150;
@@ -495,27 +495,29 @@ pub fn render_media_hub_modal(
                     let entity = entity.clone();
                     let scoped_jid = app.media_hub_chat().map(str::to_string);
                     move |bounds, _, cx| {
-                        let Some(jid) = scoped_jid.clone() else {
-                            return;
-                        };
+                        // The global hub reports too, with no
+                        // scope: returning early here left its
+                        // tiles unhydrated and blank wherever
+                        // the sweep had cleared their bytes.
+                        let scope = scoped_jid.clone();
                         let Some(viewport) = bounds.first().copied() else {
                             return;
                         };
-                        let mut visible: Vec<String> = Vec::new();
-                        for (id, tile) in std::mem::take(&mut *tile_hits.borrow_mut()) {
+                        let mut visible: Vec<(String, String)> = Vec::new();
+                        for (key, tile) in std::mem::take(&mut *tile_hits.borrow_mut()) {
                             if tile.bottom() > viewport.top()
                                 && tile.top() < viewport.bottom()
                                 && tile.right() > viewport.left()
                                 && tile.left() < viewport.right()
-                                && !visible.contains(&id)
+                                && !visible.contains(&key)
                             {
-                                visible.push(id);
+                                visible.push(key);
                             }
                         }
                         let entity = entity.clone();
                         cx.defer(move |cx| {
                             entity.update(cx, |app, cx| {
-                                app.note_visible_gallery_tiles(jid, visible, cx)
+                                app.note_visible_gallery_tiles(scope, visible, cx)
                             })
                         });
                     }
@@ -975,10 +977,10 @@ fn render_media_tab(
                             div()
                                 .on_children_prepainted({
                                     let tile_hits = Rc::clone(&tile_hits);
-                                    let id = entry.message_id.clone();
+                                    let key = (entry.chat_jid.clone(), entry.message_id.clone());
                                     move |bounds, _, _| {
                                         if let Some(tile) = bounds.first() {
-                                            tile_hits.borrow_mut().push((id.clone(), *tile));
+                                            tile_hits.borrow_mut().push((key.clone(), *tile));
                                         }
                                     }
                                 })

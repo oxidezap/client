@@ -1,24 +1,59 @@
 //! Cache-only hydration owned by the surface that is actually drawn.
+//!
+//! One system with the retained-media sweep in `media_ctl`: the
+//! sweep decides what may stay resident under one byte budget,
+//! and hydration here decides what to ask for, in the same
+//! priority order — what is on screen first, in display order,
+//! then the newest of the rest — and only while the budget can
+//! hold it. Demand that ignored the budget and a sweep that
+//! ignored the viewport fought each other: visible tiles loaded
+//! past the allowance, the sweep evicted a visible neighbour to
+//! pay for each refill, and the viewport asked for it again.
 
 use super::*;
 use oxidezap_core::STATUS_BROADCAST_JID;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_DEMAND: usize = 64;
-const MAX_READ_BYTES: usize = oxidezap_core::WEB_MEDIA_BUDGET_BYTES as usize;
+const BUDGET: usize = oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize;
+const FULL_CAP: usize = oxidezap_core::WEB_MEDIA_BUDGET_BYTES as usize;
+/// What an inline thumbnail is assumed to weigh before it lands,
+/// for budget admission. The sweep records the real weight of
+/// anything it evicts from the viewport, and admission uses
+/// that instead, so an underestimate cannot loop.
+const PREVIEW_ESTIMATE: usize = 128 * 1024;
+const FULL_ESTIMATE: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Owner {
     Conversation(String),
     Status(String),
     Viewer(String, String),
-    /// A scoped media hub or an info drawer, by chat: its tiles
-    /// are shared items the timeline may never have loaded, and
-    /// nothing else hydrates those.
-    Gallery(String),
+    /// A media gallery: the hub scoped to one chat, the global
+    /// hub (`None`, tiles from every chat), or an info drawer's
+    /// strip. Its tiles are shared items the timeline may never
+    /// have loaded, and nothing else hydrates those.
+    Gallery(Option<String>),
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// One cache reference a target can be filled from, in asking
+/// order. A photo names two — its preview and its full file —
+/// and a miss on the first is not a miss on the photo: the
+/// preview entry can be evicted while the full file is still
+/// cached, and asking only the preview left that tile blank
+/// beside bytes the cache was holding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Reference {
+    key: String,
+    preview: bool,
+    /// The most this surface may read for one item: a tile never
+    /// needs more than the whole retained budget, and reading a
+    /// 48 MiB original into a thumbnail slot blew it alone.
+    cap: usize,
+    estimate: usize,
+}
+
+#[derive(Clone)]
 struct Target {
     owner: Owner,
     generation: u64,
@@ -26,77 +61,184 @@ struct Target {
     jid: String,
     id: String,
     expected: MediaContent,
-    key: String,
-    preview: bool,
+    references: Vec<Reference>,
+    attempt: usize,
+}
+
+/// Identity is the message and the media it was asked for, not
+/// which reference is being tried: regenerating demand while a
+/// fallback reference is in flight must not cancel it, and a
+/// target that exhausted every reference stays failed however
+/// demand is re-asked.
+impl PartialEq for Target {
+    fn eq(&self, other: &Self) -> bool {
+        self.owner == other.owner
+            && self.generation == other.generation
+            && self.account == other.account
+            && self.jid == other.jid
+            && self.id == other.id
+            && self.expected == other.expected
+    }
+}
+impl Eq for Target {}
+
+fn estimate(media: &MediaContent, preview: bool, cap: usize) -> usize {
+    let named = if preview {
+        media
+            .preview_downloadable
+            .as_ref()
+            .map(|downloadable| downloadable.file_length)
+    } else {
+        media
+            .downloadable
+            .as_ref()
+            .map(|downloadable| downloadable.file_length)
+    };
+    match named {
+        Some(length) if length > 0 => usize::try_from(length).unwrap_or(cap).min(cap),
+        _ if preview => PREVIEW_ESTIMATE.min(cap),
+        _ => FULL_ESTIMATE.min(cap),
+    }
+}
+
+fn references(
+    media: &MediaContent,
+    ordered: Vec<(Option<&String>, bool, usize)>,
+) -> Vec<Reference> {
+    let mut references: Vec<Reference> = Vec::new();
+    for (key, preview, cap) in ordered {
+        let Some(key) = key else { continue };
+        if references.iter().any(|held| held.key == *key) {
+            continue;
+        }
+        references.push(Reference {
+            estimate: estimate(media, preview, cap),
+            key: key.clone(),
+            preview,
+            cap,
+        });
+    }
+    references
 }
 
 impl Target {
-    fn reference(message: &ChatMessage) -> Option<(&String, bool)> {
-        let media = message.media.as_ref()?;
-        if message.revoked || (!media.data.is_empty() && !media.data_is_preview) {
-            return None;
-        }
-        media
-            .cache_key
-            .as_ref()
-            .map(|key| (key, false))
-            .or_else(|| {
-                media.data.is_empty().then_some(())?;
-                media.preview_cache_key.as_ref().map(|key| (key, true))
-            })
+    fn key(&self) -> &str {
+        &self.references[self.attempt].key
     }
 
-    /// What a gallery tile can show from cache: a photo's full
-    /// bytes, or a video's poster. A video's full-file key is
-    /// never a poster, and reading it for a tile would put the
-    /// whole film in `data` where a still is expected.
-    fn gallery_reference(message: &ChatMessage) -> Option<(&String, bool)> {
-        let media = message.media.as_ref()?;
+    fn preview(&self) -> bool {
+        self.references[self.attempt].preview
+    }
+
+    fn cap(&self) -> usize {
+        self.references[self.attempt].cap
+    }
+
+    fn estimate(&self) -> usize {
+        self.references[self.attempt].estimate
+    }
+
+    /// A timeline row: the full file, or the inline preview
+    /// behind it when the full entry is gone and nothing is in
+    /// hand yet.
+    fn reference(message: &ChatMessage) -> Vec<Reference> {
+        let Some(media) = message.media.as_ref() else {
+            return Vec::new();
+        };
         if message.revoked || (!media.data.is_empty() && !media.data_is_preview) {
-            return None;
+            return Vec::new();
+        }
+        references(
+            media,
+            vec![
+                (media.cache_key.as_ref(), false, FULL_CAP),
+                (
+                    media
+                        .data
+                        .is_empty()
+                        .then_some(media.preview_cache_key.as_ref())
+                        .flatten(),
+                    true,
+                    BUDGET,
+                ),
+            ],
+        )
+    }
+
+    /// What the viewer can show from cache: a photo's full
+    /// bytes, or a video's poster. A video's full-file key is
+    /// never a poster, and reading it here would put the whole
+    /// film in `data` where a still is expected.
+    fn gallery_reference(message: &ChatMessage) -> Vec<Reference> {
+        let Some(media) = message.media.as_ref() else {
+            return Vec::new();
+        };
+        if message.revoked || (!media.data.is_empty() && !media.data_is_preview) {
+            return Vec::new();
         }
         match media.media_type {
-            oxidezap_core::MediaType::Image => media
-                .cache_key
-                .as_ref()
-                .map(|key| (key, false))
-                .or_else(|| {
-                    media.data.is_empty().then_some(())?;
-                    media.preview_cache_key.as_ref().map(|key| (key, true))
-                }),
-            oxidezap_core::MediaType::Video => {
-                media.data.is_empty().then_some(())?;
-                media.preview_cache_key.as_ref().map(|key| (key, true))
-            }
-            _ => None,
+            oxidezap_core::MediaType::Image => references(
+                media,
+                vec![
+                    (media.cache_key.as_ref(), false, FULL_CAP),
+                    (
+                        media
+                            .data
+                            .is_empty()
+                            .then_some(media.preview_cache_key.as_ref())
+                            .flatten(),
+                        true,
+                        BUDGET,
+                    ),
+                ],
+            ),
+            oxidezap_core::MediaType::Video => references(
+                media,
+                vec![(
+                    media
+                        .data
+                        .is_empty()
+                        .then_some(media.preview_cache_key.as_ref())
+                        .flatten(),
+                    true,
+                    BUDGET,
+                )],
+            ),
+            _ => Vec::new(),
+        }
+    }
+
+    /// What a gallery tile can show: a preview already in hand
+    /// is enough for a tile, so it never upgrades itself to the
+    /// full photo; with nothing in hand the preview key wins,
+    /// and the full key is the fallback when the preview entry
+    /// is gone. Both reads are capped at the retained budget —
+    /// a tile is not the viewer.
+    fn tile_reference(message: &ChatMessage) -> Vec<Reference> {
+        let Some(media) = message.media.as_ref() else {
+            return Vec::new();
+        };
+        if message.revoked || !media.data.is_empty() {
+            return Vec::new();
+        }
+        match media.media_type {
+            oxidezap_core::MediaType::Image => references(
+                media,
+                vec![
+                    (media.preview_cache_key.as_ref(), true, BUDGET),
+                    (media.cache_key.as_ref(), false, BUDGET),
+                ],
+            ),
+            oxidezap_core::MediaType::Video => references(
+                media,
+                vec![(media.preview_cache_key.as_ref(), true, BUDGET)],
+            ),
+            _ => Vec::new(),
         }
     }
 
     fn new(app: &WhatsAppApp, owner: Owner, jid: &str, message: &ChatMessage) -> Option<Self> {
-        Self::with_reference(app, owner, jid, message, Self::reference(message)?)
-    }
-
-    /// What a gallery tile can show: a preview already in hand is
-    /// enough for a tile, so it never upgrades itself to the full
-    /// photo; with nothing in hand the preview key wins over the
-    /// full key. The viewer keeps `gallery_reference`, which asks
-    /// for the full photo.
-    fn tile_reference(message: &ChatMessage) -> Option<(&String, bool)> {
-        let media = message.media.as_ref()?;
-        if message.revoked || !media.data.is_empty() {
-            return None;
-        }
-        match media.media_type {
-            oxidezap_core::MediaType::Image => media
-                .preview_cache_key
-                .as_ref()
-                .map(|key| (key, true))
-                .or_else(|| media.cache_key.as_ref().map(|key| (key, false))),
-            oxidezap_core::MediaType::Video => {
-                media.preview_cache_key.as_ref().map(|key| (key, true))
-            }
-            _ => None,
-        }
+        Self::with_references(app, owner, jid, message, Self::reference(message))
     }
 
     fn new_gallery_tile(
@@ -105,7 +247,7 @@ impl Target {
         jid: &str,
         message: &ChatMessage,
     ) -> Option<Self> {
-        Self::with_reference(app, owner, jid, message, Self::tile_reference(message)?)
+        Self::with_references(app, owner, jid, message, Self::tile_reference(message))
     }
 
     fn new_gallery(
@@ -114,26 +256,33 @@ impl Target {
         jid: &str,
         message: &ChatMessage,
     ) -> Option<Self> {
-        Self::with_reference(app, owner, jid, message, Self::gallery_reference(message)?)
+        Self::with_references(app, owner, jid, message, Self::gallery_reference(message))
     }
 
-    fn with_reference(
+    fn with_references(
         app: &WhatsAppApp,
         owner: Owner,
         jid: &str,
         message: &ChatMessage,
-        (key, preview): (&String, bool),
+        references: Vec<Reference>,
     ) -> Option<Self> {
         let media = message.media.as_ref()?;
+        if references.is_empty() {
+            return None;
+        }
         Some(Self {
             owner,
             generation: app.document_state_generation,
             account: (app.account_jid.clone(), app.account_lid.clone()),
-            jid: jid.into(),
+            // The canonical spelling: a drawer-scoped gallery
+            // asks under the PN alias while the timeline and the
+            // shared items live under the LID, and adopting into
+            // the alias found neither copy.
+            jid: app.resolve_media_key(jid, &message.id).chat().to_string(),
             id: message.id.clone(),
             expected: media.clone(),
-            key: key.clone(),
-            preview,
+            references,
+            attempt: 0,
         })
     }
 
@@ -151,13 +300,22 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Materialization {
     owner: Option<Owner>,
-    /// The gallery tiles the last paint actually showed, in
-    /// display order. Demand and eviction follow these, not
-    /// the newest tiles: a gallery scrolled to its older end
-    /// hydrates what is on screen and lets the newest go,
-    /// instead of every older tile staying a placeholder once
-    /// the newest fill the byte budget.
-    gallery_visible: Vec<String>,
+    /// The tiles the last gallery paint actually showed, in
+    /// display order, each named by its chat as well as its id:
+    /// ids repeat across chats, and a bare id protected — and
+    /// hydrated — unrelated chats' files. Demand and eviction
+    /// follow these, not the newest tiles.
+    gallery_visible: Vec<MediaKey>,
+    /// The same for the open conversation's viewport, album
+    /// children included: without it each album refill protected
+    /// only itself and evicted the visible tile beside it, which
+    /// the next paint asked for again, forever.
+    conversation_visible: Vec<MediaKey>,
+    /// Real weights of visible items the sweep evicted for
+    /// exceeding the budget, so admission does not re-ask for
+    /// what cannot fit and flicker. Cleared when the viewport
+    /// or the surface changes.
+    evicted_visible: HashMap<MediaKey, usize>,
     desired: Vec<Target>,
     failed: Vec<Target>,
     running: Option<Running>,
@@ -179,6 +337,8 @@ impl Materialization {
         }
         self.owner = owner;
         self.gallery_visible.clear();
+        self.conversation_visible.clear();
+        self.evicted_visible.clear();
         // A cache miss is remembered for this surface's epoch
         // only: leaving and returning may find the bytes cached
         // by then, and the set cannot grow across surfaces.
@@ -186,12 +346,57 @@ impl Materialization {
         self.set_desired(Vec::new());
     }
 
+    fn set_gallery_visible(&mut self, visible: Vec<MediaKey>) -> bool {
+        if self.gallery_visible == visible {
+            return false;
+        }
+        self.gallery_visible = visible;
+        self.evicted_visible.clear();
+        true
+    }
+
+    fn set_conversation_visible(&mut self, visible: Vec<MediaKey>) {
+        if self.conversation_visible != visible {
+            self.conversation_visible = visible;
+            self.evicted_visible.clear();
+        }
+    }
+
+    pub(super) fn note_evicted_visible(&mut self, key: MediaKey, weight: usize) {
+        self.evicted_visible.insert(key, weight);
+    }
+
+    fn admission_estimate(&self, key: &MediaKey, estimate: usize) -> usize {
+        self.evicted_visible
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .max(estimate)
+    }
+
     fn set_desired(&mut self, desired: Vec<Target>) {
         // Misses never occupy demand slots: the next candidates
         // behind them are asked instead of the same miss forever.
+        // A target already advanced to its fallback reference
+        // keeps that attempt: regenerating demand from the
+        // message would restart at the reference that missed.
+        let advanced: Vec<Target> = self
+            .desired
+            .iter()
+            .chain(self.running.iter().map(|running| &running.target))
+            .filter(|target| target.attempt > 0)
+            .cloned()
+            .collect();
         self.desired = desired
             .into_iter()
             .filter(|target| !self.failed.contains(target))
+            .map(|target| {
+                advanced
+                    .iter()
+                    .find(|held| *held == &target)
+                    .cloned()
+                    .unwrap_or(target)
+            })
             .take(MAX_DEMAND)
             .collect();
         if let Some(running) = &self.running
@@ -220,57 +425,88 @@ impl Materialization {
         Some((self.ticket, target, cancelled))
     }
 
+    /// `None` when the answer is spent here: a miss with another
+    /// reference to try re-queues itself at the front, and the
+    /// caller's next pump asks that reference instead.
     fn finish(&mut self, ticket: u64, succeeded: bool) -> Option<Target> {
         if self.running.as_ref()?.ticket != ticket {
             return None;
         }
-        let running = self.running.take()?;
+        let mut running = self.running.take()?;
         let wanted =
             self.desired.contains(&running.target) && !running.cancelled.load(Ordering::Acquire);
-        if wanted {
-            // Only a miss is remembered. A success whose bytes are
-            // later released under memory pressure must be asked
-            // for again when its surface returns.
-            if !succeeded {
-                self.failed.push(running.target.clone());
-            }
-            Some(running.target)
-        } else {
-            None
+        if !wanted {
+            return None;
         }
+        if !succeeded && running.target.attempt + 1 < running.target.references.len() {
+            running.target.attempt += 1;
+            if let Some(at) = self
+                .desired
+                .iter()
+                .position(|target| target == &running.target)
+            {
+                self.desired[at] = running.target;
+            } else {
+                self.desired.insert(0, running.target);
+            }
+            return None;
+        }
+        // Only a miss is remembered. A success whose bytes are
+        // later released under memory pressure must be asked
+        // for again when its surface returns.
+        if !succeeded {
+            self.failed.push(running.target.clone());
+        } else {
+            let key = MediaKey::new(running.target.jid.clone(), running.target.id.clone());
+            self.evicted_visible.remove(&key);
+        }
+        Some(running.target)
     }
 }
 
-/// Which gallery tiles to hydrate, in asking order: the ones
-/// on screen first, in display order, then the newest of the
-/// rest. The byte budget only bounds the rest — visible tiles
-/// are asked for however much the newest already hold, and
-/// the sweep releases off-screen bytes to make room, so
-/// scrolling to older tiles replaces what is resident instead
-/// of finding the budget spent on tiles nobody is looking at.
+/// Which gallery tiles to hydrate, in asking order, under the
+/// budget the sweep will enforce: the ones on screen first, in
+/// display order, while they fit beside what the viewport
+/// already holds — visible tiles are not exempt from the
+/// allowance, or a screen of full-size originals held multiples
+/// of it — then the newest of the rest while the total held
+/// fits. A tile that does not fit is skipped, not fatal: a
+/// smaller neighbour behind it may still fit, and the sweep
+/// makes room for the visible ones by releasing off-screen
+/// bytes, which is why visible admission counts only the
+/// viewport's own weight.
 fn gallery_candidate_order(
-    candidates: &[(i64, &str)],
-    visible: &[String],
-    held_bytes: usize,
+    candidates: &[(i64, MediaKey, usize)],
+    visible: &[MediaKey],
+    held_visible: usize,
+    held_total: usize,
     budget_bytes: usize,
-) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    for id in visible {
-        if candidates.iter().any(|(_, candidate)| candidate == id) && !order.contains(id) {
-            order.push(id.clone());
+) -> Vec<MediaKey> {
+    let mut order: Vec<MediaKey> = Vec::new();
+    let mut visible_weight = held_visible;
+    for key in visible {
+        let Some((_, _, estimate)) = candidates.iter().find(|(_, candidate, _)| candidate == key)
+        else {
+            continue;
+        };
+        if !order.contains(key) && visible_weight.saturating_add(*estimate) <= budget_bytes {
+            visible_weight = visible_weight.saturating_add(*estimate);
+            order.push(key.clone());
         }
     }
-    if held_bytes < budget_bytes {
-        let mut rest: Vec<(i64, &str)> = candidates
-            .iter()
-            .copied()
-            .filter(|(_, id)| !order.iter().any(|seen| seen == id))
-            .collect();
-        rest.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
-        for (_, id) in rest {
-            if !order.iter().any(|seen| seen == id) {
-                order.push(id.to_string());
-            }
+    let mut total = held_total.max(visible_weight);
+    let mut rest: Vec<&(i64, MediaKey, usize)> = candidates
+        .iter()
+        .filter(|(_, key, _)| !order.contains(key) && !visible.contains(key))
+        .collect();
+    rest.sort_by_key(|(timestamp_ms, _, _)| std::cmp::Reverse(*timestamp_ms));
+    for (_, key, estimate) in rest {
+        if total.saturating_add(*estimate) > budget_bytes {
+            continue;
+        }
+        total = total.saturating_add(*estimate);
+        if !order.contains(key) {
+            order.push(key.clone());
         }
     }
     order
@@ -281,7 +517,7 @@ impl WhatsAppApp {
     /// a cache reference is held and a cache is attached to
     /// answer it, on every transport.
     pub fn has_media_reference(&self, message: &ChatMessage) -> bool {
-        Target::reference(message).is_some() && self.media_cache().is_some()
+        !Target::reference(message).is_empty() && self.media_cache().is_some()
     }
 
     /// Let cache-only hydration finish before automatic network improvements.
@@ -291,7 +527,7 @@ impl WhatsAppApp {
                 target.generation == self.document_state_generation
                     && target.account.0 == self.account_jid
                     && target.account.1 == self.account_lid
-                    && target.jid == jid
+                    && target.jid == self.resolve_media_key(jid, &message.id).chat()
                     && target.matches(message)
             })
     }
@@ -313,23 +549,28 @@ impl WhatsAppApp {
         if self.destination == Destination::Status {
             return self.status_pane.shown().map(|id| Owner::Status(id.into()));
         }
-        if let Some(jid) = self.gallery_surface_jid() {
-            return Some(Owner::Gallery(jid.to_string()));
+        if let Some(scope) = self.gallery_scope() {
+            return Some(Owner::Gallery(scope));
         }
         self.visible_chat.clone().map(Owner::Conversation)
     }
 
-    /// The chat whose gallery surface is up, if any: the media
-    /// hub's media tab or an info drawer's strip. One decision
-    /// for hydration demand and for retained-media allowance.
-    pub(super) fn gallery_surface_jid(&self) -> Option<&str> {
+    /// The gallery surface that is up, if any, and its scope:
+    /// `Some(None)` is the global hub, whose tiles come from
+    /// every chat; `Some(Some(jid))` a hub scoped to one chat
+    /// or an info drawer's strip. One decision for hydration
+    /// demand and for retained-media allowance. The global hub
+    /// used to answer `None` here, so its tiles were never
+    /// reported visible, never hydrated, and stayed blank
+    /// wherever the sweep had cleared their bytes.
+    pub(super) fn gallery_scope(&self) -> Option<Option<String>> {
         if self.media_hub_open && self.media_hub_tab == MediaHubTab::Media {
-            return self.media_hub_chat.as_deref();
+            return Some(self.media_hub_chat.clone());
         }
         if let Some(info) = &self.contact_info {
-            return Some(&info.jid);
+            return Some(Some(info.jid.clone()));
         }
-        self.group_info.as_ref().map(|info| info.jid.as_str())
+        self.group_info.as_ref().map(|info| Some(info.jid.clone()))
     }
 
     pub(super) fn reconcile_media_owner(&mut self, cx: &mut App) {
@@ -376,28 +617,29 @@ impl WhatsAppApp {
             _ => None,
         };
         if let Some((jid, id)) = row {
+            let canonical = self.resolve_media_key(&jid, &id).chat().to_string();
             let in_timeline = self
-                .chat_named(&jid)
+                .chat_named(&canonical)
                 .is_some_and(|chat| chat.messages.iter().any(|m| m.id == id));
             let targets = self
-                .held_message(&jid, &id, cx)
+                .held_message(&canonical, &id, cx)
                 .and_then(|message| {
                     let owner = owner.clone().expect("row has an owner");
                     // A shared item the timeline never loaded
                     // hydrates like a gallery tile; a timeline row
                     // keeps the timeline's own reference.
                     if in_timeline {
-                        Target::new(self, owner, &jid, &message)
+                        Target::new(self, owner, &canonical, &message)
                     } else {
-                        Target::new_gallery(self, owner, &jid, &message)
+                        Target::new_gallery(self, owner, &canonical, &message)
                     }
                 })
                 .into_iter()
                 .collect();
             self.media_materialization.set_desired(targets);
         }
-        if let Some(Owner::Gallery(jid)) = &owner {
-            let targets = self.gallery_targets(jid, owner.clone().expect("gallery owner"));
+        if let Some(Owner::Gallery(scope)) = &owner {
+            let targets = self.gallery_targets(scope.as_deref(), owner.clone().expect("gallery"));
             self.media_materialization.set_desired(targets);
         }
         if !matches!(owner, Some(Owner::Conversation(_))) {
@@ -405,110 +647,194 @@ impl WhatsAppApp {
         }
     }
 
-    /// The newest gallery tiles still missing their bytes, from
-    /// the shared page and the loaded timeline alike. Demand is
-    /// bounded and re-asked as tiles land, so older items hydrate
-    /// as the surface is scrolled and re-rendered.
-    fn gallery_targets(&self, jid: &str, owner: Owner) -> Vec<Target> {
-        // Demand is bounded by bytes as well as count: tiles
-        // already holding the retained budget ask for no more,
-        // so a long gallery cannot pile full photos into memory
-        // by re-asking on every render. The same bytes held by
-        // the timeline and the shared page count once.
-        let mut held_by_id: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        let mut candidates: Vec<(i64, std::borrow::Cow<'_, ChatMessage>)> = Vec::new();
-        if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
-            for item in &page.items {
-                if let Some(media) = &item.media
-                    && matches!(
-                        media.media_type,
-                        oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
-                    )
-                {
-                    let held = held_by_id.entry(item.message_id.as_str()).or_default();
-                    *held = (*held).max(media.data.len());
+    /// The gallery tiles still missing their bytes that the
+    /// budget admits, from the shared page and the loaded
+    /// timelines alike. Demand is bounded by bytes as well as
+    /// count, in the sweep's own priority order, so a long
+    /// gallery cannot pile full photos into memory by re-asking
+    /// on every render, and scrolling to older tiles replaces
+    /// what is resident instead of finding the budget spent.
+    fn gallery_targets(&self, scope: Option<&str>, owner: Owner) -> Vec<Target> {
+        // The chats whose tiles this gallery draws: the scoped
+        // chat under either spelling, or every chat for the
+        // global hub, mirroring what the hub renders.
+        let scoped_chats: Vec<String> = match scope {
+            Some(jid) => {
+                let mut chats = vec![jid.to_string()];
+                if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
+                    for item in &page.items {
+                        if !chats.contains(&item.chat_jid) {
+                            chats.push(item.chat_jid.clone());
+                        }
+                    }
                 }
-                let message = shared_item_message(item);
-                if Target::tile_reference(&message).is_some() {
-                    candidates.push((item.timestamp_ms, std::borrow::Cow::Owned(message)));
-                }
+                chats
             }
-        }
-        if let Some(chat) = self.chat_named(jid) {
+            None => Vec::new(),
+        };
+        // Payloads already resident, counted once however many
+        // holders name them, and the viewport's share of them.
+        let mut held_payloads: HashMap<usize, usize> = HashMap::new();
+        let mut held_visible_payloads: HashMap<usize, usize> = HashMap::new();
+        let visible = &self.media_materialization.gallery_visible;
+        // Admission counts what the sweep would keep ahead of
+        // these candidates: the viewport, this gallery's own
+        // chats, and irreplaceable bytes anywhere. Evictable
+        // bytes in other chats yield to the gallery and do not
+        // block its tiles — counting them left a drawer's
+        // thumbnails blank behind the conversation behind it.
+        let global = scope.is_none();
+        let mut note_held = |key: &MediaKey, media: &MediaContent| {
+            if media.data.is_empty() {
+                return;
+            }
+            let payload = Arc::as_ptr(&media.data) as usize;
+            if visible.contains(key) {
+                held_visible_payloads.insert(payload, media.data.len());
+            }
+            if global
+                || scoped_chats.iter().any(|chat| chat == key.chat())
+                || visible.contains(key)
+                || !super::media_ctl::media_recoverable(media)
+            {
+                held_payloads.insert(payload, media.data.len());
+            }
+        };
+        for chat in &self.chats {
             for message in &chat.messages {
-                if let Some(media) = &message.media
-                    && matches!(
-                        media.media_type,
-                        oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
-                    )
-                {
-                    let held = held_by_id.entry(message.id.as_str()).or_default();
-                    *held = (*held).max(media.data.len());
-                }
-                if Target::tile_reference(message).is_some() {
-                    candidates.push((
-                        message.timestamp.timestamp_millis(),
-                        std::borrow::Cow::Borrowed(message),
-                    ));
+                if let Some(media) = &message.media {
+                    note_held(&MediaKey::new(chat.jid.clone(), message.id.clone()), media);
                 }
             }
         }
-        let held: usize = held_by_id
-            .values()
-            .fold(0usize, |total, bytes| total.saturating_add(*bytes));
+        for page in self.shared_media.values() {
+            for item in &page.items {
+                if let Some(media) = &item.media {
+                    note_held(
+                        &MediaKey::new(item.chat_jid.clone(), item.message_id.clone()),
+                        media,
+                    );
+                }
+            }
+        }
+        let held_total: usize = held_payloads.values().sum();
+        let held_visible: usize = held_visible_payloads.values().sum();
+
+        let mut candidates: Vec<(i64, MediaKey, std::borrow::Cow<'_, ChatMessage>)> = Vec::new();
+        let mut seen: Vec<MediaKey> = Vec::new();
+        fn consider<'a>(
+            seen: &mut Vec<MediaKey>,
+            timestamp_ms: i64,
+            key: MediaKey,
+            message: std::borrow::Cow<'a, ChatMessage>,
+            candidates: &mut Vec<(i64, MediaKey, std::borrow::Cow<'a, ChatMessage>)>,
+        ) {
+            if !seen.contains(&key) && !Target::tile_reference(&message).is_empty() {
+                seen.push(key.clone());
+                candidates.push((timestamp_ms, key, message));
+            }
+        }
+        if let Some(jid) = scope
+            && let Some(page) = self.shared_media_page(jid, MediaHubTab::Media)
+        {
+            for item in &page.items {
+                let key = MediaKey::new(item.chat_jid.clone(), item.message_id.clone());
+                consider(
+                    &mut seen,
+                    item.timestamp_ms,
+                    key,
+                    std::borrow::Cow::Owned(shared_item_message(item)),
+                    &mut candidates,
+                );
+            }
+        }
+        for chat in &self.chats {
+            let drawn = match scope {
+                Some(_) => scoped_chats.contains(&chat.jid),
+                None => !chat.is_status && !chat.jid.ends_with("@newsletter"),
+            };
+            if !drawn {
+                continue;
+            }
+            for message in &chat.messages {
+                let key = MediaKey::new(chat.jid.clone(), message.id.clone());
+                consider(
+                    &mut seen,
+                    message.timestamp.timestamp_millis(),
+                    key,
+                    std::borrow::Cow::Borrowed(message),
+                    &mut candidates,
+                );
+            }
+        }
         let order = gallery_candidate_order(
             &candidates
                 .iter()
-                .map(|(timestamp_ms, message)| (*timestamp_ms, message.id.as_str()))
+                .map(|(timestamp_ms, key, message)| {
+                    let estimate = Target::tile_reference(message)
+                        .first()
+                        .map(|reference| reference.estimate)
+                        .unwrap_or(PREVIEW_ESTIMATE);
+                    (
+                        *timestamp_ms,
+                        key.clone(),
+                        self.media_materialization.admission_estimate(key, estimate),
+                    )
+                })
                 .collect::<Vec<_>>(),
-            &self.media_materialization.gallery_visible,
-            held,
-            oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize,
+            visible,
+            held_visible,
+            held_total,
+            BUDGET,
         );
-        let mut by_id: std::collections::HashMap<String, std::borrow::Cow<'_, ChatMessage>> =
-            std::collections::HashMap::new();
-        for (_, message) in candidates {
-            by_id.entry(message.id.clone()).or_insert(message);
+        let mut by_key: HashMap<MediaKey, std::borrow::Cow<'_, ChatMessage>> = HashMap::new();
+        for (_, key, message) in candidates {
+            by_key.entry(key).or_insert(message);
         }
         order
             .into_iter()
-            .filter_map(|id| by_id.remove(&id))
-            .filter_map(|message| Target::new_gallery_tile(self, owner.clone(), jid, &message))
+            .filter_map(|key| {
+                let message = by_key.remove(&key)?;
+                Target::new_gallery_tile(self, owner.clone(), key.chat(), &message)
+            })
             .filter(|target| !self.media_materialization.failed.contains(target))
             .take(MAX_DEMAND)
             .collect()
     }
 
-    /// The tiles a gallery paint showed. Scrolling reports the
-    /// new viewport here, and demand plus eviction re-aim at
-    /// it: off-screen bytes beyond the budget are released so
-    /// the tiles now on screen can hydrate, however old they
-    /// are and however full the newest end already was.
+    /// The tiles a gallery paint showed, each with its chat.
+    /// Scrolling reports the new viewport here, and demand plus
+    /// eviction re-aim at it: off-screen bytes beyond the budget
+    /// are released so the tiles now on screen can hydrate,
+    /// however old they are. The global hub reports too, with
+    /// no scope.
     pub fn note_visible_gallery_tiles(
         &mut self,
-        jid: String,
-        ids: Vec<String>,
+        scope: Option<String>,
+        tiles: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
         let owner = self.materialization_owner(cx);
-        if owner != Some(Owner::Gallery(jid.clone())) {
+        if owner != Some(Owner::Gallery(scope.clone())) {
             return;
         }
         self.media_materialization.surface(owner.clone());
-        if self.media_materialization.gallery_visible == ids {
+        let visible: Vec<MediaKey> = tiles
+            .iter()
+            .map(|(chat, id)| self.resolve_media_key(chat, id))
+            .collect();
+        if !self.media_materialization.set_gallery_visible(visible) {
             return;
         }
-        self.media_materialization.gallery_visible = ids;
         self.sweep_retained_media(cx);
-        let targets = self.gallery_targets(&jid, owner.expect("gallery owner checked"));
+        let targets = self.gallery_targets(scope.as_deref(), owner.expect("gallery owner"));
         self.media_materialization.set_desired(targets);
         self.pump_materialization(cx);
     }
 
-    /// Visible gallery tile ids, for the retained-media sweep
-    /// to keep while it releases everything off screen.
-    pub(super) fn gallery_visible_ids(&self) -> &[String] {
+    /// Visible gallery tiles, for the retained-media sweep to
+    /// keep while it releases everything off screen.
+    pub(super) fn gallery_visible_keys(&self) -> &[MediaKey] {
         if matches!(self.media_materialization.owner, Some(Owner::Gallery(_))) {
             &self.media_materialization.gallery_visible
         } else {
@@ -516,29 +842,71 @@ impl WhatsAppApp {
         }
     }
 
-    /// The list reports only rows intersecting its viewport, excluding overdraw.
+    pub(super) fn conversation_visible_keys(&self) -> &[MediaKey] {
+        if matches!(
+            self.media_materialization.owner,
+            Some(Owner::Conversation(_))
+        ) {
+            &self.media_materialization.conversation_visible
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn note_evicted_visible(&mut self, key: MediaKey, weight: usize) {
+        self.media_materialization.note_evicted_visible(key, weight);
+    }
+
+    /// The list reports only rows intersecting its viewport,
+    /// excluding overdraw. The reported set is also the sweep's
+    /// keep set, and admission follows the budget in display
+    /// order: an album whose tiles cannot all fit loads the
+    /// ones that can instead of each refill evicting its
+    /// visible neighbour.
     pub fn note_visible_media(&mut self, jid: String, ids: Vec<String>, cx: &mut Context<Self>) {
         let owner = self.materialization_owner(cx);
         if owner != Some(Owner::Conversation(jid.clone())) {
             return;
         }
         self.media_materialization.surface(owner.clone());
-        let targets = self
-            .chat_named(&jid)
-            .into_iter()
-            .flat_map(|chat| {
-                ids.iter()
-                    .filter_map(|id| chat.messages.iter().find(|m| &m.id == id))
-            })
-            .filter_map(|message| {
-                Target::new(
-                    self,
-                    owner.clone().expect("conversation owner checked"),
-                    &jid,
-                    message,
-                )
-            })
+        let visible: Vec<MediaKey> = ids
+            .iter()
+            .map(|id| MediaKey::new(jid.clone(), id.clone()))
             .collect();
+        self.media_materialization.set_conversation_visible(visible);
+        let Some(chat) = self.chat_named(&jid) else {
+            return;
+        };
+        let held_visible: usize = ids
+            .iter()
+            .filter_map(|id| chat.messages.iter().find(|m| &m.id == id))
+            .filter_map(|message| message.media.as_ref())
+            .map(|media| media.data.len())
+            .sum();
+        let mut weight = held_visible;
+        let mut targets = Vec::new();
+        for id in &ids {
+            let Some(message) = chat.messages.iter().find(|m| &m.id == id) else {
+                continue;
+            };
+            let Some(target) = Target::new(
+                self,
+                owner.clone().expect("conversation owner checked"),
+                &jid,
+                message,
+            ) else {
+                continue;
+            };
+            let key = MediaKey::new(jid.clone(), id.clone());
+            let estimate = self
+                .media_materialization
+                .admission_estimate(&key, target.estimate());
+            if weight.saturating_add(estimate) > BUDGET {
+                continue;
+            }
+            weight = weight.saturating_add(estimate);
+            targets.push(target);
+        }
         self.media_materialization.set_desired(targets);
         self.pump_materialization(cx);
     }
@@ -568,18 +936,25 @@ impl WhatsAppApp {
         let Some((ticket, target, cancelled)) = self.media_materialization.start() else {
             return;
         };
-        let key = target.key.clone();
-        let read = cx.background_spawn(async move {
-            if cancelled.load(Ordering::Acquire) {
-                return Err("materialization lost its owner".to_string());
-            }
-            cache
-                .read_deferred(&key, MAX_READ_BYTES)
-                .await
-                .map_err(|_| "the media cache stopped answering".to_string())?
-        });
+        // Asked here, on the UI thread, and only awaited in the
+        // spawn below: the web cache answers by `spawn_local`
+        // and a `window` fetch, neither of which exists on
+        // GPUI's background workers, where this call used to run
+        // and never answer — one stuck refill blocked every
+        // later read behind it. The native directory moves its
+        // disk read onto its own thread inside the call.
+        let read = if cancelled.load(Ordering::Acquire) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(Err("materialization lost its owner".to_string()));
+            rx
+        } else {
+            cache.read_deferred(target.key(), target.cap())
+        };
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let result = read.await;
+            let result = read
+                .await
+                .map_err(|_| "the media cache stopped answering".to_string())
+                .and_then(|answer| answer);
             let _ = entity.update(cx, |app, cx| {
                 app.reconcile_media_owner(cx);
                 if let Some(target) = app.media_materialization.finish(ticket, result.is_ok())
@@ -591,7 +966,7 @@ impl WhatsAppApp {
                             .desired
                             .iter()
                             .filter(|other| {
-                                other.key == target.key && app.target_is_current(other, cx)
+                                other.key() == target.key() && app.target_is_current(other, cx)
                             })
                             .cloned()
                             .collect();
@@ -601,13 +976,14 @@ impl WhatsAppApp {
                             // the viewer's fallback copy, so no
                             // surface keeps the placeholder another
                             // just filled. Only copies still matching
-                            // the target are touched.
+                            // the target are touched, and only this
+                            // chat's: ids repeat across chats.
                             // The cache key stays: it is what makes
                             // releasing these bytes under memory
                             // pressure reversible, by asking the
                             // cache again when the surface returns.
                             let adopt = |media: &mut MediaContent| {
-                                if recipient.preview {
+                                if recipient.preview() {
                                     media.data = Arc::clone(&bytes);
                                 } else {
                                     media.adopt_full_bytes(Arc::clone(&bytes));
@@ -624,16 +1000,11 @@ impl WhatsAppApp {
                                 adopt(media);
                             }
                             for ((chat, _), page) in app.shared_media.iter_mut() {
-                                if chat != &recipient.jid
-                                    && !page.items.iter().any(|item| item.chat_jid == recipient.jid)
-                                {
-                                    continue;
-                                }
-                                for item in page
-                                    .items
-                                    .iter_mut()
-                                    .filter(|item| item.message_id == recipient.id)
-                                {
+                                for item in page.items.iter_mut().filter(|item| {
+                                    item.message_id == recipient.id
+                                        && (item.chat_jid == recipient.jid
+                                            || chat == &recipient.jid)
+                                }) {
                                     if let Some(media) = item
                                         .media
                                         .as_mut()
@@ -648,7 +1019,7 @@ impl WhatsAppApp {
                                     &recipient.id,
                                     &recipient.expected,
                                     Arc::clone(&bytes),
-                                    recipient.preview,
+                                    recipient.preview(),
                                     cx,
                                 );
                             });
@@ -658,7 +1029,10 @@ impl WhatsAppApp {
                                 .shift_remove(&recipient.id);
                         }
                         app.invalidate_message_cache(&target.jid, cx);
-                        app.sweep_retained_media_keeping(Some(&target.id), cx);
+                        app.sweep_retained_media_keeping(
+                            Some(MediaKey::new(target.jid.clone(), target.id.clone())),
+                            cx,
+                        );
                     }
                     if matches!(target.owner, Owner::Status(_)) {
                         app.fetch_shown_status_after_cache(cx);
@@ -674,7 +1048,8 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Materialization, Owner, Target, gallery_candidate_order};
+    use super::{Materialization, Owner, Reference, Target, gallery_candidate_order};
+    use crate::state::MediaKey;
     use oxidezap_core::{MediaType, fixtures};
 
     fn message(media_type: MediaType) -> oxidezap_core::ChatMessage {
@@ -683,104 +1058,144 @@ mod tests {
         message
     }
 
+    fn keys(references: &[Reference]) -> Vec<(&str, bool)> {
+        references
+            .iter()
+            .map(|reference| (reference.key.as_str(), reference.preview))
+            .collect()
+    }
+
     #[test]
     fn a_gallery_tile_hydrates_a_photo_or_a_poster_never_a_film() {
-        // Cached photo: the tile takes the thumbnail, the viewer
-        // the full photo.
+        // Cached photo: the tile asks the thumbnail first and
+        // the full photo behind it, the viewer the reverse, so
+        // an evicted preview entry does not blank a tile whose
+        // full file is still cached.
         let mut photo = message(MediaType::Image);
         photo.media.as_mut().unwrap().cache_key = Some("full".into());
         photo.media.as_mut().unwrap().preview_cache_key = Some("thumb".into());
         assert_eq!(
-            Target::tile_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
-            Some(("thumb", true))
+            keys(&Target::tile_reference(&photo)),
+            [("thumb", true), ("full", false)]
         );
         assert_eq!(
-            Target::gallery_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
-            Some(("full", false))
+            keys(&Target::gallery_reference(&photo)),
+            [("full", false), ("thumb", true)]
+        );
+        // A tile's reads are capped at the retained budget.
+        assert!(
+            Target::tile_reference(&photo)
+                .iter()
+                .all(|reference| reference.cap == super::BUDGET)
         );
         // A preview in hand is enough for a tile: no upgrade.
         photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
         photo.media.as_mut().unwrap().data_is_preview = true;
-        assert_eq!(Target::tile_reference(&photo), None);
+        assert!(Target::tile_reference(&photo).is_empty());
         photo.media.as_mut().unwrap().data = std::sync::Arc::new(Vec::new());
         photo.media.as_mut().unwrap().data_is_preview = false;
         // Preview-only photo: the thumbnail.
         photo.media.as_mut().unwrap().cache_key = None;
-        assert_eq!(
-            Target::gallery_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
-            Some(("thumb", true))
-        );
+        assert_eq!(keys(&Target::gallery_reference(&photo)), [("thumb", true)]);
         // Video: the poster, even when the film itself is cached.
         let mut video = message(MediaType::Video);
         video.media.as_mut().unwrap().cache_key = Some("film".into());
         video.media.as_mut().unwrap().preview_cache_key = Some("poster".into());
-        assert_eq!(
-            Target::gallery_reference(&video).map(|(key, preview)| (key.as_str(), preview)),
-            Some(("poster", true))
-        );
+        assert_eq!(keys(&Target::gallery_reference(&video)), [("poster", true)]);
         // Film cached but no poster: nothing a tile can show.
         video.media.as_mut().unwrap().preview_cache_key = None;
-        assert_eq!(Target::gallery_reference(&video), None);
+        assert!(Target::gallery_reference(&video).is_empty());
         // Bytes already in hand need no hydration.
         photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
         photo.media.as_mut().unwrap().data_is_preview = false;
-        assert_eq!(Target::gallery_reference(&photo), None);
+        assert!(Target::gallery_reference(&photo).is_empty());
     }
+
     fn target(id: &str) -> Target {
+        target_with(id, vec![("key", false)])
+    }
+
+    fn target_with(id: &str, references: Vec<(&str, bool)>) -> Target {
         let message = message(MediaType::Image);
         Target {
-            owner: Owner::Gallery("chat".into()),
+            owner: Owner::Gallery(Some("chat".into())),
             generation: 0,
             account: (None, None),
             jid: "chat".into(),
             id: id.into(),
             expected: message.media.unwrap(),
-            key: format!("key-{id}"),
-            preview: false,
+            references: references
+                .into_iter()
+                .map(|(key, preview)| Reference {
+                    key: format!("{key}-{id}"),
+                    preview,
+                    cap: super::BUDGET,
+                    estimate: 1,
+                })
+                .collect(),
+            attempt: 0,
         }
     }
 
-    /// Once the newest tiles fill the budget, older tiles used
-    /// to stay placeholders however long they sat on screen:
-    /// demand stopped at the budget and never followed the
-    /// scroll. Visible tiles are asked first regardless, and
-    /// the budget only bounds what is asked off screen.
+    /// Visible tiles are admitted first, in display order, but
+    /// not past the allowance: a screen of originals used to
+    /// load multiples of the budget, and scrolling to older
+    /// tiles stacked them on top of the newest already held.
     #[test]
-    fn visible_gallery_tiles_hydrate_past_a_full_budget() {
+    fn visible_gallery_tiles_are_admitted_within_the_budget() {
+        let key = |id: &str| MediaKey::new("chat", id);
         // Newest first by timestamp: n3, n2, n1, then the
-        // older tiles a scroll brought into view.
-        let candidates = [
+        // older tiles a scroll brought into view. Each weighs 4
+        // against a budget of 12.
+        let candidates: Vec<(i64, MediaKey, usize)> = [
             (300, "n3"),
             (200, "n2"),
             (100, "n1"),
             (20, "o2"),
             (10, "o1"),
-        ];
-        let visible = vec!["o2".to_string(), "o1".to_string()];
-        // Budget spent by the newest: only the visible older
-        // tiles are asked, in display order.
+        ]
+        .into_iter()
+        .map(|(timestamp, id)| (timestamp, key(id), 4))
+        .collect();
+        let visible = vec![key("o2"), key("o1")];
+        // Budget spent off screen: the visible older tiles are
+        // still admitted (the sweep releases the newest to pay
+        // for them), and nothing off screen is.
         assert_eq!(
-            gallery_candidate_order(&candidates, &visible, 12, 12),
-            ["o2", "o1"]
+            gallery_candidate_order(&candidates, &visible, 0, 12, 12),
+            [key("o2"), key("o1")]
         );
-        // Room in the budget: visible first, then newest rest.
+        // The viewport already holds 8: only one more visible
+        // tile fits, in display order.
         assert_eq!(
-            gallery_candidate_order(&candidates, &visible, 0, 12),
-            ["o2", "o1", "n3", "n2", "n1"]
+            gallery_candidate_order(&candidates, &visible, 8, 8, 12),
+            [key("o2")]
         );
-        // Nothing reported visible yet: newest first, and a
-        // full budget asks for nothing off screen.
+        // Room in the budget: visible first, then newest rest
+        // while the total fits.
         assert_eq!(
-            gallery_candidate_order(&candidates, &[], 0, 12),
-            ["n3", "n2", "n1", "o2", "o1"]
+            gallery_candidate_order(&candidates, &visible, 0, 0, 12),
+            [key("o2"), key("o1"), key("n3")]
         );
-        assert!(gallery_candidate_order(&candidates, &[], 12, 12).is_empty());
+        // Nothing reported visible yet: newest first within the
+        // budget, and a full budget asks for nothing off screen.
+        assert_eq!(
+            gallery_candidate_order(&candidates, &[], 0, 0, 12),
+            [key("n3"), key("n2"), key("n1")]
+        );
+        assert!(gallery_candidate_order(&candidates, &[], 0, 12, 12).is_empty());
+        // The same id in another chat is not the visible tile.
+        let other = vec![MediaKey::new("other", "o2")];
+        assert_eq!(
+            gallery_candidate_order(&candidates, &other, 0, 12, 12),
+            Vec::<MediaKey>::new()
+        );
     }
 
     #[test]
     fn a_cache_miss_frees_its_demand_slot_and_a_success_is_not_a_miss() {
         let mut materialization = Materialization::default();
-        materialization.surface(Some(Owner::Gallery("chat".into())));
+        materialization.surface(Some(Owner::Gallery(Some("chat".into()))));
         materialization.set_desired(vec![target("a"), target("b")]);
         let (ticket, asked, _) = materialization.start().expect("first demand");
         assert_eq!(asked.id, "a");
@@ -800,5 +1215,27 @@ mod tests {
         materialization.surface(Some(Owner::Conversation("chat".into())));
         materialization.set_desired(vec![target("a")]);
         assert!(materialization.start().is_some());
+    }
+
+    /// A preview miss is not a photo miss: the full reference
+    /// behind it is asked next, and only exhausting every
+    /// reference records the failure.
+    #[test]
+    fn a_preview_miss_falls_back_to_the_full_file() {
+        let mut materialization = Materialization::default();
+        materialization.surface(Some(Owner::Gallery(Some("chat".into()))));
+        let photo = target_with("a", vec![("thumb", true), ("full", false)]);
+        materialization.set_desired(vec![photo.clone(), target("b")]);
+        let (ticket, asked, _) = materialization.start().expect("preview asked");
+        assert_eq!(asked.key(), "thumb-a");
+        assert!(materialization.finish(ticket, false).is_none());
+        // Regenerating demand mid-fallback does not cancel it.
+        materialization.set_desired(vec![photo, target("b")]);
+        let (ticket, asked, cancelled) = materialization.start().expect("full asked");
+        assert_eq!(asked.key(), "full-a");
+        assert!(!cancelled.load(super::Ordering::Acquire));
+        let landed = materialization.finish(ticket, true).expect("full landed");
+        assert_eq!(landed.key(), "full-a");
+        assert!(!landed.preview());
     }
 }

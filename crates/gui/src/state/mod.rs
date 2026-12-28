@@ -419,8 +419,12 @@ impl MediaKey {
         }
     }
 
-    fn is(&self, chat: &str, message_id: &str) -> bool {
-        self.chat == chat && self.message_id == message_id
+    pub(super) fn chat(&self) -> &str {
+        &self.chat
+    }
+
+    pub(super) fn message_id(&self) -> &str {
+        &self.message_id
     }
 }
 
@@ -435,13 +439,6 @@ enum PendingMedia {
 }
 
 impl PendingMedia {
-    fn message_id(&self) -> &str {
-        match self {
-            Self::Audio(message_id) => message_id,
-            Self::Video(key) => &key.message_id,
-        }
-    }
-
     fn is_audio(&self, message_id: &str) -> bool {
         matches!(self, Self::Audio(id) if id == message_id)
     }
@@ -3035,6 +3032,25 @@ impl WhatsAppApp {
             .flat_map(|(_, page)| page.items.iter())
             .find(|item| item.message_id == message_id)
             .map(shared_item_message)
+    }
+
+    /// The one identity a message's media is held under, however
+    /// the surface that asked spelled its chat: a shared page is
+    /// keyed by the alias it was fetched under while its items
+    /// carry the canonical JID, so a PN drawer and the LID
+    /// timeline naming the same video must resolve to the same
+    /// key or each starts its own player, download, and budget
+    /// entry. With no page naming the message, the caller's
+    /// spelling is the identity.
+    pub(super) fn resolve_media_key(&self, chat: &str, message_id: &str) -> MediaKey {
+        for ((page_chat, _), page) in &self.shared_media {
+            for item in &page.items {
+                if item.message_id == message_id && (page_chat == chat || item.chat_jid == chat) {
+                    return MediaKey::new(item.chat_jid.clone(), message_id.to_string());
+                }
+            }
+        }
+        MediaKey::new(chat.to_string(), message_id.to_string())
     }
 
     /// Every spelling this chat is known under for one message:
@@ -6965,8 +6981,18 @@ fn merge_starred_page(
     held: &mut Vec<oxidezap_ipc::StarredMessage>,
     page: Vec<oxidezap_ipc::StarredMessage>,
 ) {
-    for starred in page {
+    for mut starred in page {
         if !held.iter().any(|row| row.message.id == starred.message.id) {
+            // The modal draws text and a sender, never the media:
+            // retaining each page's bytes here kept every starred
+            // photo and video resident until the modal closed,
+            // outside every budget. The keys and descriptors stay,
+            // so the row still names where its media lives; the
+            // timeline or shared page that actually draws it owns
+            // the bytes and their budget.
+            if let Some(media) = starred.message.media.as_mut() {
+                media.data = std::sync::Arc::new(Vec::new());
+            }
             held.push(starred);
         }
     }
@@ -7513,6 +7539,29 @@ mod tests {
         assert_eq!(ids, ["m3", "m2", "m1"]);
     }
 
+    /// The starred modal draws text, never media: a merged page
+    /// retains no bytes, however many pages pile up, while the
+    /// key naming where the media lives stays on the row.
+    #[test]
+    fn a_starred_page_retains_no_media_bytes() {
+        let mut message = fixtures::message("m1", fixtures::PEER, "");
+        let mut photo = fixtures::media(oxidezap_core::MediaType::Image);
+        photo.data = std::sync::Arc::new(vec![1, 2, 3]);
+        photo.cache_key = Some("full".into());
+        message.media = Some(photo);
+        let mut held = Vec::new();
+        merge_starred_page(
+            &mut held,
+            vec![oxidezap_ipc::StarredMessage {
+                chat_jid: "peer@example.invalid".into(),
+                message,
+            }],
+        );
+        let media = held[0].message.media.as_ref().unwrap();
+        assert!(media.data.is_empty());
+        assert_eq!(media.cache_key.as_deref(), Some("full"));
+    }
+
     /// The daemon canonicalizes the alias a drawer asked under, so
     /// the page key and the items' `chat_jid` can differ. Both
     /// spellings must find the page and the item.
@@ -7563,6 +7612,23 @@ mod tests {
                 app.shared_page_key("123@lid", MediaHubTab::Media)
                     .as_deref(),
                 Some("5511999@s.whatsapp.net")
+            );
+            // One media identity under either spelling, so the
+            // PN drawer and the LID timeline share one video
+            // player and one budget entry instead of downloading
+            // the same video twice.
+            assert_eq!(
+                app.resolve_media_key("5511999@s.whatsapp.net", "m1"),
+                app.resolve_media_key("123@lid", "m1")
+            );
+            assert_eq!(
+                app.resolve_media_key("5511999@s.whatsapp.net", "m1").chat(),
+                "123@lid"
+            );
+            assert_eq!(
+                app.resolve_media_key("5511999@s.whatsapp.net", "other")
+                    .chat(),
+                "5511999@s.whatsapp.net"
             );
             // Save resolves a shared item's bytes even with no
             // chat selected to look in.
@@ -7618,7 +7684,14 @@ mod tests {
         });
         app.update(cx, |app, cx| {
             let mut photo = fixtures::media(oxidezap_core::MediaType::Image);
-            photo.data = std::sync::Arc::new(vec![1, 2, 3]);
+            // Past the one retained budget on its own: a closed
+            // gallery's page may keep what fits the budget like
+            // any holder, and no more.
+            photo.data =
+                std::sync::Arc::new(vec![
+                    1;
+                    oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize + 1
+                ]);
             photo.cache_key = Some("full".into());
             app.shared_media.insert(
                 ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
@@ -7638,8 +7711,9 @@ mod tests {
                     ..Default::default()
                 },
             );
-            // No gallery surface is up: the sweep releases the
-            // bytes and keeps the key that brings them back.
+            // No gallery surface is up and the photo alone
+            // exceeds the budget: the sweep releases the bytes
+            // and keeps the key that brings them back.
             app.sweep_retained_media(cx);
             let media = app
                 .shared_media
@@ -8062,8 +8136,8 @@ mod tests {
         let a = MediaKey::new("a@newsletter", "ch-1");
         let b = MediaKey::new("b@newsletter", "ch-1");
         assert_ne!(a, b);
-        assert!(a.is("a@newsletter", "ch-1"));
-        assert!(!a.is("b@newsletter", "ch-1"));
+        assert_eq!(a, MediaKey::new("a@newsletter", "ch-1"));
+        assert_ne!(a, MediaKey::new("b@newsletter", "ch-1"));
         let pending = PendingMedia::Video(a.clone());
         assert!(pending.is_video(&a));
         assert!(!pending.is_video(&b));
