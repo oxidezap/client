@@ -394,24 +394,25 @@ pub fn render_message_bubble(
                                         .gap(metrics.space_xs())
                                         .when(is_bare_sticker && is_from_me, |el| el.items_end())
                                         .when(is_bare_sticker && !is_from_me, |el| el.items_start())
-                                .when(is_bare_sticker, |el| {
-                                    // For bare stickers, only the top header/quote gets a card;
-                                    // unquoted stickers have no box or border at all, only the header.
-                                    let top_header = sender_name.clone().map(|name| {
-                                        let raw_name = name.to_string();
-                                        let display_name = if sender_phone.is_some()
-                                            && !raw_name.starts_with('+')
-                                            && !raw_name.starts_with('~')
-                                        {
-                                            format!("~ {raw_name}")
-                                        } else {
-                                            raw_name.clone()
-                                        };
-                                        let name_entity = entity.clone();
-                                        let name_jid = message.sender.clone();
-                                        let name_for_info = raw_name;
-                                        let phone_entity = entity.clone();
-                                        div()
+                                        .when(is_bare_sticker, |el| {
+                                            // For bare stickers, only the top header/quote gets a card;
+                                            // unquoted stickers have no box or border at all, only the header.
+                                            let top_header =
+                                                sender_name.clone().map(|name| {
+                                                    let raw_name = name.to_string();
+                                                    let display_name = if sender_phone.is_some()
+                                                        && !raw_name.starts_with('+')
+                                                        && !raw_name.starts_with('~')
+                                                    {
+                                                        format!("~ {raw_name}")
+                                                    } else {
+                                                        raw_name.clone()
+                                                    };
+                                                    let name_entity = entity.clone();
+                                                    let name_jid = message.sender.clone();
+                                                    let name_for_info = raw_name;
+                                                    let phone_entity = entity.clone();
+                                                    div()
                                             .w_full()
                                             .flex()
                                             .items_center()
@@ -475,362 +476,396 @@ pub fn render_message_bubble(
                                                         .child(num),
                                                 )
                                             })
-                                    });
-                                    if is_quoted_sticker {
-                                        let quote_el = message.quoted.as_ref().map(|quoted| {
-                                            render_quote(
-                                                quoted,
-                                                props.quoted_media.clone(),
-                                                props.quoted_sender_is_self,
-                                                props.quoted_sender_phone.clone(),
+                                                });
+                                            if is_quoted_sticker {
+                                                let quote_el =
+                                                    message.quoted.as_ref().map(|quoted| {
+                                                        render_quote(
+                                                            quoted,
+                                                            props.quoted_media.clone(),
+                                                            props.quoted_sender_is_self,
+                                                            props.quoted_sender_phone.clone(),
+                                                            is_from_me,
+                                                            entity.clone(),
+                                                            metrics,
+                                                            cx,
+                                                        )
+                                                    });
+                                                el.child(
+                                                    div()
+                                                        .relative()
+                                                        .child(
+                                                            v_flex()
+                                                                .gap(metrics.space_xs())
+                                                                .max_w(bubble_max_w)
+                                                                .overflow_hidden()
+                                                                .px(metrics.bubble_padding_x()
+                                                                    * 0.72)
+                                                                .py(metrics.bubble_padding_y()
+                                                                    * 0.60)
+                                                                .rounded(metrics.radius_md())
+                                                                .when(props.starts_run, |el| {
+                                                                    if is_from_me {
+                                                                        el.rounded_tr(Pixels::ZERO)
+                                                                    } else {
+                                                                        el.rounded_tl(Pixels::ZERO)
+                                                                    }
+                                                                })
+                                                                .bg(bubble_bg)
+                                                                .when(
+                                                                    !failed && !is_from_me,
+                                                                    |el| {
+                                                                        el.border_1().border_color(
+                                                                            parts::border_subtle(
+                                                                                cx,
+                                                                            ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .when(failed, |el| {
+                                                                    el.border_1().border_color(
+                                                                        cx.theme().danger,
+                                                                    )
+                                                                })
+                                                                .children(top_header)
+                                                                .children(quote_el),
+                                                        )
+                                                        .when(props.starts_run, |el| {
+                                                            let tail_border = if failed {
+                                                                Some(cx.theme().danger)
+                                                            } else if !is_from_me {
+                                                                Some(parts::border_subtle(cx))
+                                                            } else {
+                                                                None
+                                                            };
+                                                            el.child(render_bubble_tail(
+                                                                is_from_me,
+                                                                bubble_bg,
+                                                                tail_border,
+                                                                metrics,
+                                                            ))
+                                                        }),
+                                                )
+                                            } else {
+                                                el.children(top_header)
+                                            }
+                                        })
+                                        .when(!is_bare_sticker, |el| {
+                                            el.children(sender_name.map(|name| {
+                                                let raw_name = name.to_string();
+                                                let display_name = if sender_phone.is_some()
+                                                    && !raw_name.starts_with('+')
+                                                    && !raw_name.starts_with('~')
+                                                {
+                                                    format!("~ {raw_name}")
+                                                } else {
+                                                    raw_name.clone()
+                                                };
+                                                let name_entity = entity.clone();
+                                                let name_jid = message.sender.clone();
+                                                let name_for_info = raw_name;
+                                                let phone_entity = entity.clone();
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(metrics.space_md())
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "bubble-sender-{message_id}"
+                                                            )))
+                                                            .min_w(Pixels::ZERO)
+                                                            .overflow_hidden()
+                                                            .cursor_pointer()
+                                                            .text_size(metrics.text_small())
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(sender_hue)
+                                                            .hover(|s| s.underline())
+                                                            .on_click(move |_, _window, cx| {
+                                                                cx.stop_propagation();
+                                                                name_entity.update(
+                                                                    cx,
+                                                                    |app, cx| {
+                                                                        app.open_contact_info(
+                                                                            name_jid.clone(),
+                                                                            name_for_info.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            })
+                                                            .child(
+                                                                crate::emoji::render_inline_text(
+                                                                    display_name,
+                                                                    metrics.text_small() * 1.32,
+                                                                ),
+                                                            ),
+                                                    )
+                                                    .when_some(sender_phone.clone(), |el, num| {
+                                                        let copy_num = num.clone();
+                                                        el.child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "bubble-phone-{message_id}"
+                                                                )))
+                                                                .flex_shrink_0()
+                                                                .whitespace_nowrap()
+                                                                .cursor_pointer()
+                                                                .text_size(metrics.text_micro())
+                                                                .text_color(parts::subtle(cx))
+                                                                .hover(|s| s.underline())
+                                                                .tooltip(|window, cx| {
+                                                                    parts::smart_tooltip(
+                                                                        "Click to copy number",
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .on_click(move |_, _window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    phone_entity.update(
+                                                                        cx,
+                                                                        |app, cx| {
+                                                                            app.copy_phone_number(
+                                                                                &copy_num, cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                })
+                                                                .child(num),
+                                                        )
+                                                    })
+                                            }))
+                                        })
+                                        .when(!is_bare_sticker, |el| {
+                                            el.children(message.quoted.as_ref().map(|quoted| {
+                                                render_quote(
+                                                    quoted,
+                                                    props.quoted_media.clone(),
+                                                    props.quoted_sender_is_self,
+                                                    props.quoted_sender_phone.clone(),
+                                                    is_from_me,
+                                                    entity.clone(),
+                                                    metrics,
+                                                    cx,
+                                                )
+                                            }))
+                                        })
+                                        .children(message.link_preview.as_ref().map(|preview| {
+                                            render_link_preview_card(
+                                                preview,
+                                                props.decoded_image.as_ref(),
+                                                message.media.as_ref(),
+                                                is_channel,
+                                                props.is_downloading,
+                                                max_media_w,
+                                                max_media_h,
+                                                &message_id,
+                                                metrics,
+                                                cx,
+                                            )
+                                        }))
+                                        .children(message.business.as_ref().map(|_| {
+                                            business::render_header(
+                                                content.business(),
+                                                props.selection_order,
                                                 is_from_me,
+                                                metrics,
+                                                cx,
+                                            )
+                                        }))
+                                        .children(message.poll.as_ref().map(|poll| {
+                                            render_poll(
+                                                poll,
+                                                props.chat_jid.clone(),
+                                                &message_id,
+                                                is_from_me,
+                                                props.attempted_vote,
+                                                None,
                                                 entity.clone(),
                                                 metrics,
                                                 cx,
                                             )
-                                        });
-                                        el.child(
-                                            div()
-                                                .relative()
-                                                .child(
-                                                    v_flex()
-                                                        .gap(metrics.space_xs())
-                                                        .max_w(bubble_max_w)
-                                                        .overflow_hidden()
-                                                        .px(metrics.bubble_padding_x() * 0.72)
-                                                        .py(metrics.bubble_padding_y() * 0.60)
-                                                        .rounded(metrics.radius_md())
-                                                        .when(props.starts_run, |el| {
-                                                            if is_from_me {
-                                                                el.rounded_tr(Pixels::ZERO)
-                                                            } else {
-                                                                el.rounded_tl(Pixels::ZERO)
-                                                            }
-                                                        })
-                                                        .bg(bubble_bg)
-                                                        .when(!failed && !is_from_me, |el| {
-                                                            el.border_1().border_color(
-                                                                parts::border_subtle(cx),
-                                                            )
-                                                        })
-                                                        .when(failed, |el| {
-                                                            el.border_1()
-                                                                .border_color(cx.theme().danger)
-                                                        })
-                                                        .children(top_header)
-                                                        .children(quote_el),
-                                                )
-                                                .when(props.starts_run, |el| {
-                                                    let tail_border = if failed {
-                                                        Some(cx.theme().danger)
-                                                    } else if !is_from_me {
-                                                        Some(parts::border_subtle(cx))
-                                                    } else {
-                                                        None
-                                                    };
-                                                    el.child(render_bubble_tail(
-                                                        is_from_me,
-                                                        bubble_bg,
-                                                        tail_border,
-                                                        metrics,
-                                                    ))
-                                                }),
-                                        )
-                                    } else {
-                                        el.children(top_header)
-                                    }
-                                })
-                                .when(!is_bare_sticker, |el| el.children(sender_name.map(|name| {
-                                    let raw_name = name.to_string();
-                                    let display_name = if sender_phone.is_some()
-                                        && !raw_name.starts_with('+')
-                                        && !raw_name.starts_with('~')
-                                    {
-                                        format!("~ {raw_name}")
-                                    } else {
-                                        raw_name.clone()
-                                    };
-                                    let name_entity = entity.clone();
-                                    let name_jid = message.sender.clone();
-                                    let name_for_info = raw_name;
-                                    let phone_entity = entity.clone();
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(metrics.space_md())
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "bubble-sender-{message_id}"
-                                                )))
-                                                .min_w(Pixels::ZERO)
-                                                .overflow_hidden()
-                                                .cursor_pointer()
-                                                .text_size(metrics.text_small())
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(sender_hue)
-                                                .hover(|s| s.underline())
-                                                .on_click(move |_, _window, cx| {
-                                                    cx.stop_propagation();
-                                                    name_entity.update(cx, |app, cx| {
-                                                        app.open_contact_info(
-                                                            name_jid.clone(),
-                                                            name_for_info.clone(),
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                                .child(crate::emoji::render_inline_text(
-                                                    display_name,
-                                                    metrics.text_small() * 1.32,
-                                                )),
-                                        )
-                                        .when_some(sender_phone.clone(), |el, num| {
-                                            let copy_num = num.clone();
-                                            el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "bubble-phone-{message_id}"
-                                                    )))
-                                                    .flex_shrink_0()
-                                                    .whitespace_nowrap()
-                                                    .cursor_pointer()
-                                                    .text_size(metrics.text_micro())
-                                                    .text_color(parts::subtle(cx))
-                                                    .hover(|s| s.underline())
-                                                    .tooltip(|window, cx| {
-                                                        parts::smart_tooltip(
-                                                            "Click to copy number",
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_click(move |_, _window, cx| {
-                                                        cx.stop_propagation();
-                                                        phone_entity.update(cx, |app, cx| {
-                                                            app.copy_phone_number(&copy_num, cx);
-                                                        });
-                                                    })
-                                                    .child(num),
-                                            )
+                                        }))
+                                        .when(has_album, |el| {
+                                            el.child(render_album_grid(
+                                                &props.album_items,
+                                                max_media_w,
+                                                entity.clone(),
+                                                metrics,
+                                                cx,
+                                            ))
                                         })
-                                })))
-                                .when(!is_bare_sticker, |el| el.children(message.quoted.as_ref().map(|quoted| {
-                                    render_quote(
-                                        quoted,
-                                        props.quoted_media.clone(),
-                                        props.quoted_sender_is_self,
-                                        props.quoted_sender_phone.clone(),
-                                        is_from_me,
-                                        entity.clone(),
-                                        metrics,
-                                        cx,
-                                    )
-                                })))
-                                .children(message.link_preview.as_ref().map(|preview| {
-                                    render_link_preview_card(
-                                        preview,
-                                        props.decoded_image.as_ref(),
-                                        message.media.as_ref(),
-                                        is_channel,
-                                        props.is_downloading,
-                                        max_media_w,
-                                        max_media_h,
-                                        &message_id,
-                                        metrics,
-                                        cx,
-                                    )
-                                }))
-                                .children(message.business.as_ref().map(|_| {
-                                    business::render_header(
-                                        content.business(),
-                                        props.selection_order,
-                                        is_from_me,
-                                        metrics,
-                                        cx,
-                                    )
-                                }))
-                                .children(message.poll.as_ref().map(|poll| {
-                                    render_poll(
-                                        poll,
-                                        props.chat_jid.clone(),
-                                        &message_id,
-                                        is_from_me,
-                                        props.attempted_vote,
-                                        None,
-                                        entity.clone(),
-                                        metrics,
-                                        cx,
-                                    )
-                                }))
-                                .when(has_album, |el| {
-                                    el.child(render_album_grid(
-                                        &props.album_items,
-                                        max_media_w,
-                                        entity.clone(),
-                                        metrics,
-                                        cx,
-                                    ))
-                                })
-                                .when_some(message.sticker_pack.as_ref(), |el, pack| {
-                                    el.child(render_sticker_pack_card(
-                                        pack,
-                                        props.chat_jid.to_string(),
-                                        message_id.clone(),
-                                        props.decoded_image.clone(),
-                                        is_from_me,
-                                        entity.clone(),
-                                        metrics,
-                                        cx,
-                                    ))
-                                })
-                                .when_some(
-                                    message.media.clone().filter(|_| {
-                                        message.link_preview.is_none()
-                                            && !has_album
-                                            && !has_sticker_pack
-                                    }),
-                                    |el, media_content| {
-                                        render_media_content(
-                                            el,
-                                            media_content,
-                                            message_id.clone(),
-                                            is_from_me,
-                                            is_playing,
-                                            entity.clone(),
-                                            MediaProps {
-                                                chat_jid: props.chat_jid.clone(),
-                                                video_player_state: props.video_player_state,
-                                                video_frame: props.video_frame.clone(),
-                                                decoded_image: props.decoded_image.clone(),
-                                                media_settled: props.media_settled,
-                                                audio: props.audio,
-                                                playback_speed: props.playback_speed,
-                                                listened: audio::played_label(
-                                                    message.is_from_me,
-                                                    message.status,
-                                                ),
-                                                is_downloading: props.is_downloading,
-                                                is_preparing: props.is_preparing,
-                                                saved_document_path: props
-                                                    .saved_document_path
-                                                    .clone(),
-                                                max_media_size: max_media_w,
-                                                max_media_height: max_media_h,
-                                                sticker_size: layout.sticker_size(),
-                                                fill_width: is_channel,
-                                            },
-                                            cx,
-                                        )
-                                    },
-                                )
-                                .child({
-                                    let show_body = message.poll.is_none()
-                                        && !has_sticker_pack
-                                        && !content.is_empty();
-                                    let big_emojis = (show_body
-                                        && message.media.is_none()
-                                        && !has_album
-                                        && content.link_targets().is_empty())
-                                    .then(|| crate::emoji::emoji_only_clusters(content.text()))
-                                    .flatten();
-                                    let use_inline_meta = show_body && big_emojis.is_none();
-                                    let body_el = show_body.then(|| {
-                                        if let Some(clusters) = big_emojis {
-                                            let size = if clusters.len() == 1 {
-                                                metrics.text_body() * 3.0
-                                            } else {
-                                                metrics.text_body() * 2.2
-                                            };
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(metrics.space_xs())
-                                                .py(metrics.space_sm())
-                                                .children(clusters.into_iter().map(|cluster| {
-                                                    crate::emoji::Artwork::new(cluster, size)
-                                                }))
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .when(use_inline_meta, |el| el.flex_1())
-                                                .when(!use_inline_meta, |el| el.w_full())
-                                                .min_w(Pixels::ZERO)
-                                                .text_size(metrics.text_body())
-                                                .line_height(metrics.line_height_body())
-                                                .text_color(bubble_fg)
-                                                .child(
-                                                    RichTextNode::new(
-                                                        content.clone(),
-                                                        ids.selection_key.clone(),
-                                                        props
-                                                            .selection_order
-                                                            .saturating_mul(3)
-                                                            .saturating_add(1),
-                                                    )
-                                                    .from_me(is_from_me),
+                                        .when_some(message.sticker_pack.as_ref(), |el, pack| {
+                                            el.child(render_sticker_pack_card(
+                                                pack,
+                                                props.chat_jid.to_string(),
+                                                message_id.clone(),
+                                                props.decoded_image.clone(),
+                                                is_from_me,
+                                                entity.clone(),
+                                                metrics,
+                                                cx,
+                                            ))
+                                        })
+                                        .when_some(
+                                            message.media.clone().filter(|_| {
+                                                message.link_preview.is_none()
+                                                    && !has_album
+                                                    && !has_sticker_pack
+                                            }),
+                                            |el, media_content| {
+                                                render_media_content(
+                                                    el,
+                                                    media_content,
+                                                    message_id.clone(),
+                                                    is_from_me,
+                                                    is_playing,
+                                                    entity.clone(),
+                                                    MediaProps {
+                                                        chat_jid: props.chat_jid.clone(),
+                                                        video_player_state: props
+                                                            .video_player_state,
+                                                        video_frame: props.video_frame.clone(),
+                                                        decoded_image: props.decoded_image.clone(),
+                                                        media_settled: props.media_settled,
+                                                        audio: props.audio,
+                                                        playback_speed: props.playback_speed,
+                                                        listened: audio::played_label(
+                                                            message.is_from_me,
+                                                            message.status,
+                                                        ),
+                                                        is_downloading: props.is_downloading,
+                                                        is_preparing: props.is_preparing,
+                                                        saved_document_path: props
+                                                            .saved_document_path
+                                                            .clone(),
+                                                        max_media_size: max_media_w,
+                                                        max_media_height: max_media_h,
+                                                        sticker_size: layout.sticker_size(),
+                                                        fill_width: is_channel,
+                                                    },
+                                                    cx,
                                                 )
-                                                .into_any_element()
-                                        }
-                                    });
-                                    let meta_el = render_meta(
-                                        time,
-                                        status,
-                                        is_from_me,
-                                        edited,
-                                        ids.edited.clone(),
-                                        metrics,
-                                        cx,
-                                    );
-                                    if is_bare_sticker {
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .justify_end()
-                                            .child(
+                                            },
+                                        )
+                                        .child({
+                                            let show_body = message.poll.is_none()
+                                                && !has_sticker_pack
+                                                && !content.is_empty();
+                                            let big_emojis = (show_body
+                                                && message.media.is_none()
+                                                && !has_album
+                                                && content.link_targets().is_empty())
+                                            .then(|| {
+                                                crate::emoji::emoji_only_clusters(content.text())
+                                            })
+                                            .flatten();
+                                            let use_inline_meta = show_body && big_emojis.is_none();
+                                            let body_el = show_body.then(|| {
+                                                if let Some(clusters) = big_emojis {
+                                                    let size = if clusters.len() == 1 {
+                                                        metrics.text_body() * 3.0
+                                                    } else {
+                                                        metrics.text_body() * 2.2
+                                                    };
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .gap(metrics.space_xs())
+                                                        .py(metrics.space_sm())
+                                                        .children(clusters.into_iter().map(
+                                                            |cluster| {
+                                                                crate::emoji::Artwork::new(
+                                                                    cluster, size,
+                                                                )
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                } else {
+                                                    div()
+                                                        .when(use_inline_meta, |el| el.flex_1())
+                                                        .when(!use_inline_meta, |el| el.w_full())
+                                                        .min_w(Pixels::ZERO)
+                                                        .text_size(metrics.text_body())
+                                                        .line_height(metrics.line_height_body())
+                                                        .text_color(bubble_fg)
+                                                        .child(
+                                                            RichTextNode::new(
+                                                                content.clone(),
+                                                                ids.selection_key.clone(),
+                                                                props
+                                                                    .selection_order
+                                                                    .saturating_mul(3)
+                                                                    .saturating_add(1),
+                                                            )
+                                                            .from_me(is_from_me),
+                                                        )
+                                                        .into_any_element()
+                                                }
+                                            });
+                                            let meta_el = render_meta(
+                                                time,
+                                                status,
+                                                is_from_me,
+                                                edited,
+                                                ids.edited.clone(),
+                                                metrics,
+                                                cx,
+                                            );
+                                            if is_bare_sticker {
                                                 div()
-                                                    .px(metrics.space_xs())
-                                                    .py(Pixels::from(1.0))
-                                                    .rounded_full()
-                                                    .bg(cx.theme().popover.opacity(0.75))
-                                                    .child(meta_el),
+                                                    .w_full()
+                                                    .flex()
+                                                    .justify_end()
+                                                    .child(
+                                                        div()
+                                                            .px(metrics.space_xs())
+                                                            .py(Pixels::from(1.0))
+                                                            .rounded_full()
+                                                            .bg(cx.theme().popover.opacity(0.75))
+                                                            .child(meta_el),
+                                                    )
+                                                    .into_any_element()
+                                            } else if use_inline_meta {
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_end()
+                                                    .gap(metrics.space_sm())
+                                                    .children(body_el)
+                                                    .child(meta_el)
+                                                    .into_any_element()
+                                            } else {
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap(metrics.space_xs())
+                                                    .children(body_el)
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .flex()
+                                                            .justify_end()
+                                                            .child(meta_el),
+                                                    )
+                                                    .into_any_element()
+                                            }
+                                        })
+                                        .children(message.business.as_ref().map(|business| {
+                                            business::render_footer(
+                                                business,
+                                                content.business(),
+                                                props.selection_order,
+                                                is_from_me,
+                                                metrics,
+                                                cx,
                                             )
-                                            .into_any_element()
-                                    } else if use_inline_meta {
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .items_end()
-                                            .gap(metrics.space_sm())
-                                            .children(body_el)
-                                            .child(meta_el)
-                                            .into_any_element()
-                                    } else {
-                                        v_flex()
-                                            .w_full()
-                                            .gap(metrics.space_xs())
-                                            .children(body_el)
-                                            .child(
-                                                div().w_full().flex().justify_end().child(meta_el),
-                                            )
-                                            .into_any_element()
-                                    }
-                                })
-                                .children(message.business.as_ref().map(|business| {
-                                    business::render_footer(
-                                        business,
-                                        content.business(),
-                                        props.selection_order,
-                                        is_from_me,
-                                        metrics,
-                                        cx,
-                                    )
-                                })),
-                        ),
+                                        })),
+                                ),
                         )
                         .when(props.starts_run && !is_channel && !is_bare_sticker, |el| {
                             let tail_border = if failed {
@@ -1171,7 +1206,8 @@ fn render_bubble_tail(
                 move |bounds, _, window, _| {
                     let mut builder = gpui::PathBuilder::fill();
                     let top_left = bounds.origin;
-                    let top_right = gpui::point(bounds.origin.x + bounds.size.width, bounds.origin.y);
+                    let top_right =
+                        gpui::point(bounds.origin.x + bounds.size.width, bounds.origin.y);
                     let bottom_inner = if is_from_me {
                         gpui::point(bounds.origin.x, bounds.origin.y + bounds.size.height)
                     } else {

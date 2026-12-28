@@ -22,6 +22,7 @@ pub struct QuotedMediaPreview {
     pub duration_secs: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_quote(
     quoted: &QuotedMessage,
     media_preview: Option<QuotedMediaPreview>,
