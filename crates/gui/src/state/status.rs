@@ -461,6 +461,11 @@ impl WhatsAppApp {
             return;
         }
         let is_shared = self.shared_message(jid, message_id).is_some();
+        // A shared item the timeline never loaded has no flag of
+        // its own; the recorded state is what the menu offered, so
+        // it is what toggles. Recording the new state is what lets
+        // the menu offer "Unstar" next time.
+        let recorded = self.shared_starred(jid, message_id);
         let (previous, new_starred) = {
             match self
                 .find_chat_mut(jid)
@@ -472,13 +477,12 @@ impl WhatsAppApp {
                     msg.starred = new_starred;
                     (previous, new_starred)
                 }
-                // A shared item the timeline never loaded: its starred
-                // state is unknown here, and the gallery menu offered
-                // "Star", so star it rather than doing nothing.
-                None if is_shared => (false, true),
+                None if is_shared => (recorded, !recorded),
                 None => return,
             }
         };
+        self.shared_starred
+            .insert((jid.to_string(), message_id.to_string()), new_starred);
         self.invalidate_message_cache(jid, cx);
         cx.notify();
         if let Some(client) = &self.client {
@@ -505,6 +509,8 @@ impl WhatsAppApp {
                             msg.starred = previous;
                             app.invalidate_message_cache(&jid_owned, cx);
                         }
+                        app.shared_starred
+                            .insert((jid_owned.clone(), id_owned.clone()), previous);
                         app.notify_user(
                             super::notices::what_went_wrong("Could not update star", &err),
                             super::notices::Tone::Problem,
@@ -520,6 +526,8 @@ impl WhatsAppApp {
                             msg.starred = previous;
                             app.invalidate_message_cache(&jid_owned, cx);
                         }
+                        app.shared_starred
+                            .insert((jid_owned.clone(), id_owned.clone()), previous);
                         app.notify_user(
                             "Could not update star: the daemon did not respond.",
                             super::notices::Tone::Problem,

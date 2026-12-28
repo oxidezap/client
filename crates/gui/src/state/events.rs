@@ -475,6 +475,8 @@ impl WhatsAppApp {
                 message_id,
                 starred,
             } => {
+                self.shared_starred
+                    .insert((chat_jid.clone(), message_id.clone()), starred);
                 if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == chat_jid)
                     && let Some(msg) = std::sync::Arc::make_mut(chat)
                         .messages

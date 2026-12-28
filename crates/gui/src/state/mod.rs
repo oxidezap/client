@@ -843,6 +843,11 @@ pub struct WhatsAppApp {
     /// cleared (or a newer request replaced it) is dropped instead
     /// of recreating the page with rows from before the clear.
     shared_media_generation: u64,
+    /// Star state this window has set or heard for messages the
+    /// timeline may not hold. Shared items carry no starred flag,
+    /// so without this record a gallery item could be starred but
+    /// never unstarred: the menu kept offering "Star".
+    shared_starred: HashMap<(String, String), bool>,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -1601,6 +1606,7 @@ impl WhatsAppApp {
             media_hub_scroll: gpui::ScrollHandle::new(),
             shared_media: HashMap::new(),
             shared_media_generation: 0,
+            shared_starred: HashMap::new(),
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -2679,6 +2685,40 @@ impl WhatsAppApp {
             .map(shared_item_message)
     }
 
+    /// The recorded star state of a shared item, for its menu.
+    pub fn shared_starred(&self, jid: &str, message_id: &str) -> bool {
+        self.shared_starred
+            .get(&(jid.to_string(), message_id.to_string()))
+            .or_else(|| {
+                // The daemon may report the canonical spelling of
+                // the alias this window recorded under.
+                self.shared_starred
+                    .iter()
+                    .find(|((_, id), _)| id == message_id)
+                    .map(|(_, starred)| starred)
+            })
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Drop a chat's shared pages and star records together, so a
+    /// clear or delete cannot leave either behind to resurface.
+    fn forget_shared_chat(&mut self, jid: &str) {
+        let ids: std::collections::HashSet<String> = self
+            .shared_media
+            .iter()
+            .filter(|((chat, _), page)| {
+                chat == jid || page.items.iter().any(|item| item.chat_jid == jid)
+            })
+            .flat_map(|(_, page)| page.items.iter().map(|item| item.message_id.clone()))
+            .collect();
+        self.shared_media.retain(|(chat, _), page| {
+            chat != jid && !page.items.iter().any(|item| item.chat_jid == jid)
+        });
+        self.shared_starred
+            .retain(|(chat, id), _| chat != jid && !ids.contains(id));
+    }
+
     /// The drawer's four media thumbnails: loaded timeline first,
     /// then the fetched shared page, newest first either way, so a
     /// chat whose media is older than the loaded window still shows
@@ -3558,7 +3598,7 @@ impl WhatsAppApp {
                             if let Some(chat) = app.find_chat_mut(&jid) {
                                 clear_chat_messages(chat);
                             }
-                            app.shared_media.retain(|(chat, _), _| chat != &jid);
+                            app.forget_shared_chat(&jid);
                             app.viewer.update(cx, |viewer, cx| {
                                 viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
                             });
@@ -3571,7 +3611,7 @@ impl WhatsAppApp {
                             );
                         }
                         ChatConfirmationKind::DeleteChat => {
-                            app.shared_media.retain(|(chat, _), _| chat != &jid);
+                            app.forget_shared_chat(&jid);
                             if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
                                 app.group_info = None;
                             }
@@ -4186,6 +4226,7 @@ impl WhatsAppApp {
         self.media_hub_open = false;
         self.media_hub_chat = None;
         self.shared_media.clear();
+        self.shared_starred.clear();
         self.collapsed_communities.clear();
         self.selected_chat = None;
         self.visible_chat = None;
@@ -6203,6 +6244,12 @@ mod tests {
                 app.shared_media_page("123@lid", MediaHubTab::Docs)
                     .is_none()
             );
+            // A star recorded under the canonical spelling is the
+            // state the alias-scoped gallery menu offers to undo.
+            assert!(!app.shared_starred("5511999@s.whatsapp.net", "m1"));
+            app.shared_starred
+                .insert(("123@lid".into(), "m1".into()), true);
+            assert!(app.shared_starred("5511999@s.whatsapp.net", "m1"));
         });
     }
 

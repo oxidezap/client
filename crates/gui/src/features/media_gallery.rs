@@ -1155,7 +1155,7 @@ fn render_docs_tab(
                 .iter()
                 .any(|chat| chat.jid == item.chat_jid && chat.is_group)
                 && !from_me,
-            starred: false,
+            starred: app.shared_starred(scoped_jid, &item.message_id),
             downloadable: media.downloadable.clone(),
         });
     }
@@ -1580,7 +1580,7 @@ fn render_links_tab(
                         .iter()
                         .any(|chat| chat.jid == item.chat_jid && chat.is_group)
                         && !from_me,
-                    starred: false,
+                    starred: app.shared_starred(scoped_jid, &item.message_id),
                 });
             }
         }
