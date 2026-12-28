@@ -17,6 +17,10 @@ pub fn can_delete_sent(message: &ChatMessage, for_everyone: bool, now_ms: i64) -
     message.is_from_me
         && !message.revoked
         && message.system.is_none()
+        && !message
+            .album
+            .as_ref()
+            .is_some_and(|album| album.parent_album_id.is_none())
         && message.status.has_left_this_device()
         && (!for_everyone
             || now_ms.saturating_sub(message.timestamp.timestamp_millis())
@@ -226,6 +230,27 @@ mod tests {
     use super::revoke_locally;
     use oxidezap_core::fixtures;
 
+    #[test]
+    fn album_parent_cannot_be_deleted_as_a_single_message() {
+        let mut message = fixtures::message("m1", fixtures::PEER, "album");
+        message.is_from_me = true;
+        message.status = oxidezap_core::MessageStatus::Sent;
+        message.album = Some(oxidezap_core::AlbumContent {
+            expected_image_count: 2,
+            expected_video_count: 0,
+            parent_album_id: None,
+        });
+        for everyone in [true, false] {
+            assert!(!super::can_delete_sent(
+                &message,
+                everyone,
+                message.timestamp.timestamp_millis()
+            ));
+        }
+        message.album.as_mut().unwrap().parent_album_id = Some("parent".into());
+        assert!(super::can_delete_sent(&message, false, 0));
+    }
+
     /// The deletion ack tombstones the row in hand, rich
     /// cards included, without waiting for a store refresh
     /// to replace it.
@@ -246,7 +271,9 @@ mod tests {
             caption: None,
             sticker_count: 1,
         });
+        message.is_forwarded = true;
         revoke_locally(&mut message);
+        assert!(!message.is_forwarded);
         assert!(message.revoked);
         assert!(message.link_preview.is_none());
         assert!(message.sticker_pack.is_none());

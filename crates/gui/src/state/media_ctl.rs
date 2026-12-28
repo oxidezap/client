@@ -391,6 +391,10 @@ impl WhatsAppApp {
             group.evictable = group.evictable && copy.recoverable && tier != 0;
         }
         let groups: Vec<RetainedGroup> = groups.into_values().collect();
+        self.media_materialization.reserved_offscreen = groups
+            .iter()
+            .filter(|group| !group.evictable && group.visible_index == usize::MAX)
+            .fold(0usize, |bytes, group| bytes.saturating_add(group.weight));
         let evicted: std::collections::HashSet<usize> =
             retained_evictions(&groups, budget).into_iter().collect();
 
@@ -405,6 +409,7 @@ impl WhatsAppApp {
                 }
             }
             for (key, weight) in remembered {
+                let key = self.resolve_media_key(key.chat(), key.message_id());
                 self.note_evicted_visible(key, weight);
             }
         }
@@ -1136,14 +1141,6 @@ impl WhatsAppApp {
             client.download_downloadable_media(downloadable)
         };
 
-        info!(
-            target: "gpui_diag",
-            "fetch_image start: jid={} msg_id={} preview={} user_initiated={}",
-            chat_jid.as_deref().unwrap_or(""),
-            message_id,
-            preview,
-            user_initiated,
-        );
         self.image_downloads_in_flight.insert(message_id.clone());
         let account = MediaAccount::capture(self);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
@@ -1164,14 +1161,6 @@ impl WhatsAppApp {
                 }
                 match result {
                     Ok(data) => {
-                        info!(
-                            target: "gpui_diag",
-                            "fetch_image done: jid={} msg_id={} bytes={} preview={}",
-                            chat_jid.as_deref().unwrap_or(""),
-                            message_id,
-                            data.len(),
-                            preview,
-                        );
                         info!("Image downloaded: {} bytes", data.len());
                         app.update_chat_media_data(
                             chat_jid.as_deref(),

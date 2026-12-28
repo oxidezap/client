@@ -417,7 +417,7 @@ pub fn render_message_bubble(
                                 .child(
                                     v_flex()
                                         .gap(metrics.space_xs())
-                                        .when(message.is_forwarded && !is_bare_sticker, |el| {
+                                        .when(live && message.is_forwarded, |el| {
                                             el.child(
                                                 div()
                                                     .flex()
@@ -441,7 +441,7 @@ pub fn render_message_bubble(
                                                             parts::subtle(cx)
                                                         }),
                                                     )
-                                                    .child("Forwarded"),
+                                                    .child(crate::tr!(Forwarded)),
                                             )
                                         })
                                         .when(is_bare_sticker && is_from_me, |el| el.items_end())
@@ -1563,6 +1563,18 @@ fn render_link_preview_card(
     }
 }
 
+fn album_dimensions(max_width: f32, total: usize, metrics: Metrics) -> (f32, f32, f32, f32) {
+    let width = max_width.min(metrics.rem_size() * 20.0).max(0.0);
+    let gap = f32::from(metrics.space_xxs()).min(width);
+    let cell = if total == 1 {
+        width
+    } else {
+        (width - gap) * 0.5
+    };
+    let height = cell * if total <= 2 { 0.92 } else { 0.85 };
+    (width, gap, cell, height)
+}
+
 fn render_album_grid(
     items: &[(Arc<ChatMessage>, Option<RetainedImage>)],
     max_media_w: f32,
@@ -1571,21 +1583,10 @@ fn render_album_grid(
     cx: &App,
 ) -> impl IntoElement + use<> {
     use gpui::StyledImage as _;
-    let w = max_media_w.clamp(220.0, 320.0);
-    let gap = 2.0_f32;
     let total = items.len();
     let shown = total.min(4);
     let extra = total.saturating_sub(4);
-    let cell_w = if shown == 1 {
-        w
-    } else {
-        ((w - gap) / 2.0).floor()
-    };
-    let cell_h = if total <= 2 {
-        (cell_w * 0.92).max(120.0)
-    } else {
-        (cell_w * 0.85).max(100.0)
-    };
+    let (w, gap, cell_w, cell_h) = album_dimensions(max_media_w, total, metrics);
     let scrim = parts::scrim(cx);
     let on_scrim = parts::on_scrim(cx);
     let fallback_bg = cx.theme().secondary;
@@ -1826,6 +1827,17 @@ mod tests {
     /// the deletion ack landing before the store refresh —
     /// draws neither card, so the deletion text is what
     /// shows instead of the original URL and pack.
+    #[test]
+    fn album_fits_small_bubbles_and_scales_with_rem() {
+        for rem in [10.0, 16.0, 20.0] {
+            let metrics = super::Metrics::new(rem, Default::default());
+            for width in [0.0, 1.0, 120.0, 200.0, 500.0] {
+                let (w, gap, cell, height) = super::album_dimensions(width, 4, metrics);
+                assert!(w <= width && cell * 2.0 + gap <= width && height <= cell);
+            }
+        }
+    }
+
     #[test]
     fn a_revoked_message_draws_no_rich_cards() {
         let mut message = fixtures::message("m1", fixtures::PEER, "https://example.invalid");

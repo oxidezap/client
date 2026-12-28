@@ -122,6 +122,13 @@ fn references(
 }
 
 impl Target {
+    fn timeline_jid(&self) -> &str {
+        match &self.owner {
+            Owner::Conversation(jid) => jid,
+            _ => &self.jid,
+        }
+    }
+
     fn key(&self) -> &str {
         &self.references[self.attempt].key
     }
@@ -340,6 +347,7 @@ pub(super) struct Materialization {
     /// what cannot fit and flicker. Cleared when the viewport
     /// or the surface changes.
     evicted_visible: HashMap<MediaKey, usize>,
+    pub(super) reserved_offscreen: usize,
     desired: Vec<Target>,
     failed: Vec<Target>,
     running: Option<Running>,
@@ -355,11 +363,16 @@ impl Drop for Materialization {
 }
 
 impl Materialization {
+    fn visible_charge(&self, visible: usize) -> usize {
+        visible.saturating_add(self.reserved_offscreen)
+    }
+
     fn surface(&mut self, owner: Option<Owner>) {
         if self.owner == owner {
             return;
         }
         self.owner = owner;
+        self.reserved_offscreen = 0;
         self.gallery_visible.clear();
         self.conversation_visible.clear();
         self.evicted_visible.clear();
@@ -379,28 +392,23 @@ impl Materialization {
         true
     }
 
-    fn set_conversation_visible(&mut self, visible: Vec<MediaKey>) {
-        if self.conversation_visible != visible {
-            self.conversation_visible = visible;
-            self.evicted_visible.clear();
+    fn set_conversation_visible(&mut self, visible: Vec<MediaKey>) -> bool {
+        if self.conversation_visible == visible {
+            return false;
         }
+        self.conversation_visible = visible;
+        self.evicted_visible.clear();
+        true
     }
 
     pub(super) fn note_evicted_visible(&mut self, key: MediaKey, weight: usize) {
         self.evicted_visible.insert(key, weight);
     }
 
-    /// The message's identity changed spelling (a shared page
-    /// taught the canonical chat): demand, failures, the
-    /// running read, the visible sets, and the evicted-weight
-    /// record move with it, or admission and the sweep would
-    /// keep answering for a key no lookup returns any more.
+    /// The canonical key follows the gallery. Conversation visibility and
+    /// the owner still identify the timeline that requested the bytes.
     pub(super) fn rekey(&mut self, alias: &MediaKey, canonical: &MediaKey) {
-        for key in self
-            .gallery_visible
-            .iter_mut()
-            .chain(self.conversation_visible.iter_mut())
-        {
+        for key in &mut self.gallery_visible {
             if key == alias {
                 *key = canonical.clone();
             }
@@ -409,15 +417,12 @@ impl Materialization {
             let held = self.evicted_visible.entry(canonical.clone()).or_default();
             *held = (*held).max(weight);
         }
-        let mut targets = self
+        for target in self
             .desired
             .iter_mut()
             .chain(self.failed.iter_mut())
-            .collect::<Vec<_>>();
-        if let Some(running) = &mut self.running {
-            targets.push(&mut running.target);
-        }
-        for target in targets {
+            .chain(self.running.iter_mut().map(|read| &mut read.target))
+        {
             if target.jid == alias.chat() && target.id == alias.message_id() {
                 target.jid = canonical.chat().to_string();
             }
@@ -540,8 +545,7 @@ impl Materialization {
 /// fits. A tile that does not fit is skipped, not fatal: a
 /// smaller neighbour behind it may still fit, and the sweep
 /// makes room for the visible ones by releasing off-screen
-/// bytes, which is why visible admission counts only the
-/// viewport's own weight.
+/// bytes except those pinned or unavailable for reload.
 fn gallery_candidate_order(
     candidates: &[(i64, MediaKey, usize)],
     visible: &[MediaKey],
@@ -862,7 +866,7 @@ impl WhatsAppApp {
                 })
                 .collect::<Vec<_>>(),
             visible,
-            held_visible,
+            self.media_materialization.visible_charge(held_visible),
             held_total,
             BUDGET,
         );
@@ -952,7 +956,9 @@ impl WhatsAppApp {
             .iter()
             .map(|id| MediaKey::new(jid.clone(), id.clone()))
             .collect();
-        self.media_materialization.set_conversation_visible(visible);
+        if self.media_materialization.set_conversation_visible(visible) {
+            self.sweep_retained_media(cx);
+        }
         let Some(chat) = self.chat_named(&jid) else {
             return;
         };
@@ -962,7 +968,7 @@ impl WhatsAppApp {
             .filter_map(|message| message.media.as_ref())
             .map(|media| media.data.len())
             .sum();
-        let mut weight = held_visible;
+        let mut weight = self.media_materialization.visible_charge(held_visible);
         let mut targets = Vec::new();
         let mut unadmittable = Vec::new();
         for id in &ids {
@@ -983,7 +989,7 @@ impl WhatsAppApp {
             if self.media_materialization.failed.contains(&target) {
                 continue;
             }
-            let key = MediaKey::new(jid.clone(), id.clone());
+            let key = self.resolve_media_key(&jid, id);
             let evicted = self.media_materialization.admission_estimate(&key, 0);
             let remaining = BUDGET.saturating_sub(weight);
             // The earliest reference whose reserve fits what
@@ -1021,7 +1027,7 @@ impl WhatsAppApp {
             && target.account == (self.account_jid.clone(), self.account_lid.clone())
             && self.materialization_owner(cx).as_ref() == Some(&target.owner)
             && self
-                .held_message(&target.jid, &target.id, cx)
+                .held_message(target.timeline_jid(), &target.id, cx)
                 .is_some_and(|message| target.matches(&message))
     }
 
@@ -1094,15 +1100,22 @@ impl WhatsAppApp {
                                     media.adopt_full_bytes(Arc::clone(&bytes));
                                 }
                             };
-                            if let Some(media) = app
-                                .find_chat_mut(&recipient.jid)
-                                .and_then(|chat| {
-                                    chat.messages.iter_mut().find(|m| m.id == recipient.id)
-                                })
-                                .and_then(|message| message.media.as_mut())
-                                .filter(|media| **media == recipient.expected)
+                            let source = recipient.timeline_jid();
+                            for jid in std::iter::once(source)
+                                .chain((source != recipient.jid).then_some(recipient.jid.as_str()))
                             {
-                                adopt(media);
+                                if let Some(message) = app
+                                    .find_chat_mut(jid)
+                                    .and_then(|chat| {
+                                        chat.messages.iter_mut().find(|m| m.id == recipient.id)
+                                    })
+                                    .filter(|message| recipient.matches(message))
+                                {
+                                    if let Some(media) = &mut message.media {
+                                        adopt(media);
+                                    }
+                                    app.invalidate_message_cache(jid, cx);
+                                }
                             }
                             for ((chat, _), page) in app.shared_media.iter_mut() {
                                 for item in page.items.iter_mut().filter(|item| {
@@ -1133,7 +1146,6 @@ impl WhatsAppApp {
                                 .borrow_mut()
                                 .shift_remove(&recipient.id);
                         }
-                        app.invalidate_message_cache(&target.jid, cx);
                         // No pin for the just-landed target: it
                         // already holds its priority tier, and
                         // pinning it let a later, lower-priority
@@ -1219,6 +1231,22 @@ mod tests {
         assert!(Target::gallery_reference(&photo).is_empty());
     }
 
+    #[test]
+    fn rekey_keeps_the_source_timeline_of_a_running_read() {
+        let mut state = Materialization::default();
+        let mut pending = target("m1");
+        pending.owner = Owner::Conversation("chat".into());
+        state.set_desired(vec![pending]);
+        let (ticket, _, _) = state.start().unwrap();
+        state.rekey(
+            &MediaKey::new("chat", "m1"),
+            &MediaKey::new("123@lid", "m1"),
+        );
+        let landed = state.finish(ticket, true).unwrap();
+        assert_eq!(landed.timeline_jid(), "chat");
+        assert_eq!(landed.jid, "123@lid");
+    }
+
     fn target(id: &str) -> Target {
         target_with(id, vec![("key", false)])
     }
@@ -1266,6 +1294,12 @@ mod tests {
         .map(|(timestamp, id)| (timestamp, key(id), 4))
         .collect();
         let visible = vec![key("o2"), key("o1")];
+        let mut state = Materialization::default();
+        state.surface(Some(Owner::Gallery(None)));
+        state.reserved_offscreen = 6;
+        let held = state.visible_charge(0);
+        assert!(gallery_candidate_order(&[(1, key("o2"), 8)], &visible, held, 6, 12).is_empty());
+        assert_eq!(12usize.saturating_sub(held), 6);
         // Budget spent off screen: the visible older tiles are
         // still admitted (the sweep releases the newest to pay
         // for them), and nothing off screen is.

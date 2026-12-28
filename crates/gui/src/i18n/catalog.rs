@@ -76,6 +76,10 @@ catalog! {
     ConnectingToWhatsapp => ("Connecting to WhatsApp", "Conectando ao WhatsApp", "Conectando con WhatsApp");
     SyncingRecentChats => ("Syncing recent chats", "Sincronizando conversas recentes", "Sincronizando chats recientes");
     StartingUp => ("Starting up", "Iniciando", "Iniciando");
+    MarkUnreadNoReply => ("Could not mark chat unread. The daemon did not respond.", "Não foi possível marcar como não lida. O serviço não respondeu.", "No se pudo marcar el chat como no leído. El servicio no respondió.");
+    TitleOnline => ("Online", "Online", "En línea");
+    TitleOffline => ("Offline", "Sem conexão", "Sin conexión");
+    TitlePair => ("Link device", "Vincular dispositivo", "Vincular dispositivo");
     Connecting => ("Connecting", "Conectando", "Conectando");
     AlmostThere => ("Almost there", "Quase pronto", "Casi listo");
     PickAConversation => ("Pick a conversation", "Selecione uma conversa", "Elige una conversación");

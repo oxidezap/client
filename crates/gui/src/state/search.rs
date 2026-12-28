@@ -243,7 +243,7 @@ impl Search {
     pub fn stale_for(&self, jid: &str) -> bool {
         self.conversation
             .as_ref()
-            .is_some_and(|search| search.jid == jid && !search.query.is_empty())
+            .is_some_and(|search| search.jid == jid && search.is_active())
     }
 
     pub fn refresh_open(&mut self, messages: &[ChatMessage], cx: &mut Context<Self>) {
@@ -448,6 +448,16 @@ pub(crate) fn calendar_day<Tz: chrono::TimeZone>(
 #[cfg(test)]
 mod tests {
     use super::calendar_day;
+
+    #[test]
+    fn date_only_search_refreshes_for_its_own_chat() {
+        let mut state = super::Search::new();
+        let mut search = super::ConversationSearch::new("chat".into());
+        search.selected_date = Some((2026, 12, 1));
+        state.conversation = Some(search);
+        assert!(state.stale_for("chat"));
+        assert!(!state.stale_for("other"));
+    }
 
     #[test]
     fn a_late_evening_message_belongs_to_its_local_day() {

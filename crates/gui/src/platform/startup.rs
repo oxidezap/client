@@ -14,15 +14,6 @@ pub fn logging() {
     imp::logging();
 }
 
-/// Append a diagnostic line to the GUI debug log file (native only).
-///
-/// Used to record chatlist snapshots, last-message summaries, and app-state
-/// flags (`pinned_at`, `archived`, `muted_until`, `is_favorite`, `label_ids`)
-/// without competing with `env_logger` or stderr.
-pub fn diag_log(event: &str, details: &str) {
-    imp::diag_log(event, details);
-}
-
 /// Tell the library what time it is, where nothing else will.
 ///
 /// `wacore` reads the wall clock through a provider it registers a default
@@ -65,58 +56,6 @@ mod imp {
         // this process and the daemon alike.
         oxidezap_logging::install(QUIET);
         oxidezap_logging::activate();
-        diag_log("startup", "GUI logging initialized");
-    }
-
-    pub(super) fn diag_log(event: &str, details: &str) {
-        use std::io::Write as _;
-        use std::sync::{Mutex, OnceLock};
-
-        static LOCK: Mutex<()> = Mutex::new(());
-        static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
-
-        let path = PATH.get_or_init(|| {
-            if let Ok(explicit) = std::env::var("OXIDEZAP_GUI_LOG")
-                && !explicit.trim().is_empty()
-            {
-                return Some(std::path::PathBuf::from(explicit));
-            }
-            #[cfg(windows)]
-            {
-                std::env::var_os("LOCALAPPDATA").map(|base| {
-                    std::path::PathBuf::from(base)
-                        .join("oxidezap")
-                        .join("gui-debug.log")
-                })
-            }
-            #[cfg(not(windows))]
-            {
-                std::env::var_os("XDG_DATA_HOME")
-                    .map(std::path::PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|h| std::path::PathBuf::from(h).join(".local").join("share"))
-                    })
-                    .map(|base| base.join("oxidezap").join("gui-debug.log"))
-            }
-        });
-        let Some(path) = path.as_ref() else {
-            return;
-        };
-        let _guard = LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-        {
-            let ts = oxidezap_core::time::now_utc().to_rfc3339();
-            let _ = writeln!(file, "[{ts}] [{event}] {details}");
-        }
     }
 
     /// Crates that narrate, held at `warn` however loud the rest is asked to
@@ -264,8 +203,6 @@ mod imp {
     pub(super) fn application() -> gpui::Application {
         gpui_platform::application_with_web_backend(requested_backend())
     }
-
-    pub(super) fn diag_log(_event: &str, _details: &str) {}
 
     /// WebGL by default, and WebGPU for anyone who asks.
     ///

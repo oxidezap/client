@@ -248,6 +248,7 @@ impl WhatsAppApp {
                 .detach();
                 input
             });
+        self.ensure_timeline_page(&jid, cx);
         self.search.update(cx, |search, cx| {
             search.open_conversation(jid, input, window, cx);
         });

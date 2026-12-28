@@ -189,20 +189,21 @@ where
     // One chain per target, in first-appearance order, each
     // keeping its jobs in the order they were planned.
     let mut chains: Vec<Vec<ForwardJob>> = Vec::new();
+    let mut by_target = std::collections::HashMap::new();
     for job in jobs {
-        match chains
-            .iter_mut()
-            .find(|chain| chain.first().is_some_and(|held| held.target == job.target))
-        {
-            Some(chain) => chain.push(job),
-            None => chains.push(vec![job]),
-        }
+        let index = *by_target.entry(job.target.clone()).or_insert_with(|| {
+            chains.push(Vec::new());
+            chains.len() - 1
+        });
+        chains[index].push(job);
     }
+    const MAX_ACTIVE_TARGETS: usize = 8;
+    let mut outcomes: Vec<Option<Vec<ForwardOutcome>>> = (0..chains.len()).map(|_| None).collect();
     let send = &send;
-    let mut running: Vec<Option<ForwardChain<'_>>> = chains
-        .into_iter()
-        .map(|chain| {
-            Some(Box::pin(async move {
+    let mut queued = chains.into_iter().enumerate().map(|(index, chain)| {
+        (
+            index,
+            Box::pin(async move {
                 let mut results = Vec::new();
                 for job in chain {
                     let result = send(&job).await;
@@ -213,24 +214,26 @@ where
                     }
                 }
                 results
-            }) as ForwardChain<'_>)
-        })
-        .collect();
-    let mut outcomes: Vec<Option<Vec<ForwardOutcome>>> = (0..running.len()).map(|_| None).collect();
+            }) as ForwardChain<'_>,
+        )
+    });
+    let mut running: Vec<_> = queued.by_ref().take(MAX_ACTIVE_TARGETS).collect();
     futures_lite::future::poll_fn(|cx| {
-        let mut done = true;
-        for (slot, outcome) in running.iter_mut().zip(outcomes.iter_mut()) {
-            if let Some(chain) = slot {
-                match chain.as_mut().poll(cx) {
-                    std::task::Poll::Ready(results) => {
-                        *outcome = Some(results);
-                        *slot = None;
-                    }
-                    std::task::Poll::Pending => done = false,
+        let mut slot = 0;
+        while slot < running.len() {
+            let (index, chain) = &mut running[slot];
+            if let std::task::Poll::Ready(results) = chain.as_mut().poll(cx) {
+                outcomes[*index] = Some(results);
+                if let Some(next) = queued.next() {
+                    running[slot] = next;
+                } else {
+                    drop(running.swap_remove(slot));
                 }
+            } else {
+                slot += 1;
             }
         }
-        if done {
+        if running.is_empty() {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
@@ -922,6 +925,32 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert!(results[0].4.is_err());
         assert!(results[1..].iter().all(|result| result.4.is_ok()));
+    }
+
+    #[test]
+    fn many_destinations_leave_room_for_other_daemon_requests() {
+        use std::cell::Cell;
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let jobs = (0..150)
+            .map(|i| ForwardJob {
+                target: format!("{i}@lid"),
+                group: 0,
+                total: 1,
+                sent_before: 0,
+                source: "a@g.us".into(),
+                ids: vec!["m".into()],
+            })
+            .collect();
+        let outcomes = futures_lite::future::block_on(run_forward_jobs(jobs, |_| async {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            futures_lite::future::yield_now().await;
+            active.set(active.get() - 1);
+            Ok(())
+        }));
+        assert_eq!(outcomes.len(), 150);
+        assert!((2..64).contains(&peak.get()));
     }
 
     /// Ordering is per destination, not global: a recipient

@@ -7,9 +7,8 @@
 //! desktop window chrome match native OS metrics rather than text zoom.
 
 use gpui::{
-    AnyElement, App, Bounds, BoxShadow, CursorStyle, Decorations, Hsla, MouseButton, PathBuilder,
-    Pixels, Point, ResizeEdge, SharedString, Window, WindowControlArea, canvas, div, point,
-    prelude::*, px,
+    AnyElement, App, Bounds, BoxShadow, CursorStyle, Decorations, MouseButton, PathBuilder, Pixels,
+    Point, ResizeEdge, SharedString, Window, WindowControlArea, canvas, div, point, prelude::*, px,
 };
 use gpui_component::ActiveTheme as _;
 
@@ -61,73 +60,30 @@ pub fn window_frame_radii(window: &Window) -> FrameRadii {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct TitleBarNetwork {
-    pub connected: bool,
-    pub logged_in: bool,
-    pub reconnecting: bool,
-    pub error: bool,
-    pub rtt_ms: Option<u32>,
+fn connection_label(state: &oxidezap_core::AppState) -> &'static str {
+    use oxidezap_core::AppState::*;
+    match state {
+        Connected => crate::tr!(TitleOnline),
+        Loading | Connecting | Syncing => crate::tr!(Connecting),
+        WaitingForPairing { .. } => crate::tr!(TitlePair),
+        Offline | OfflineLoggedOut { .. } | Error(_) | Refused { .. } | LoggedOut { .. } => {
+            crate::tr!(TitleOffline)
+        }
+    }
 }
 
-impl TitleBarNetwork {
-    fn signal_bars(&self) -> usize {
-        if !self.logged_in && !self.error {
-            return 2;
-        }
-        if !self.connected || self.error {
-            return 0;
-        }
-        if self.reconnecting {
-            return 1;
-        }
-        match self.rtt_ms {
-            Some(ms) if ms < 150 => 4,
-            Some(ms) if ms < 350 => 3,
-            Some(ms) if ms < 700 => 2,
-            Some(_) => 1,
-            None => 4,
-        }
-    }
-
-    fn quality_color(&self, cx: &App) -> Hsla {
-        let theme = cx.theme();
-        if !self.logged_in && !self.error {
-            return theme.primary;
-        }
-        if self.reconnecting {
-            return theme.warning;
-        }
-        if !self.connected || self.error {
-            return theme.danger;
-        }
-        match self.rtt_ms {
-            Some(ms) if ms >= 700 => theme.danger,
-            Some(ms) if ms >= 350 => theme.warning,
-            _ => parts::online(cx),
-        }
-    }
-
-    fn label(&self) -> String {
-        if !self.logged_in {
-            if self.error {
-                return "Error".to_string();
-            }
-            if !self.connected && !self.reconnecting {
-                return "Offline".to_string();
-            }
-            return "Link device".to_string();
-        }
-        if self.reconnecting {
-            return "Reconnecting".to_string();
-        }
-        if !self.connected {
-            return "Offline".to_string();
-        }
-        match self.rtt_ms {
-            Some(ms) => format!("Live {ms}ms"),
-            None => "Live".to_string(),
-        }
+#[test]
+fn local_history_never_claims_a_live_connection() {
+    use oxidezap_core::AppState::*;
+    for state in [
+        Offline,
+        OfflineLoggedOut {
+            message: String::new(),
+        },
+        Connecting,
+        Syncing,
+    ] {
+        assert_ne!(connection_label(&state), connection_label(&Connected));
     }
 }
 
@@ -251,22 +207,21 @@ pub fn window_frame(window: &mut Window, cx: &App, content: impl IntoElement) ->
         .into_any_element()
 }
 
-/// Custom title bar with app label, 4-bar signal meter, full drag/double-click
+/// Custom title bar with app label, connection state, full drag/double-click
 /// maximize strip, and Windows/Linux vector caption buttons.
-pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) -> AnyElement {
+pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &App) -> AnyElement {
     let is_macos = cfg!(target_os = "macos");
     let is_maximized = window.is_maximized();
     let radii = window_frame_radii(window);
     let metrics = cx.product().metrics;
     let left_inset = if is_macos { px(76.0) } else { px(6.0) };
 
-    let bars = network.signal_bars();
-    let dot_color = network.quality_color(cx);
-    let muted_bar = parts::faint(cx).opacity(0.3);
-    let label_color = if !network.logged_in || (network.connected && !network.reconnecting) {
-        parts::subtle(cx)
-    } else {
-        dot_color
+    let dot_color = match state {
+        oxidezap_core::AppState::Connected => parts::online(cx),
+        oxidezap_core::AppState::Connecting | oxidezap_core::AppState::Syncing => {
+            cx.theme().warning
+        }
+        _ => parts::faint(cx),
     };
 
     div()
@@ -313,25 +268,13 @@ pub fn window_title_bar(window: &Window, network: &TitleBarNetwork, cx: &App) ->
                         .flex()
                         .items_center()
                         .gap(metrics.space_xs())
-                        .child(
-                            div()
-                                .flex()
-                                .items_end()
-                                .gap(px(1.5))
-                                .children((1..=4).map(|b| {
-                                    div()
-                                        .w(px(2.2))
-                                        .h(px(3.0 + b as f32 * 2.2))
-                                        .rounded(px(1.0))
-                                        .bg(if b <= bars { dot_color } else { muted_bar })
-                                })),
-                        )
+                        .child(div().size(metrics.space_sm()).rounded_full().bg(dot_color))
                         .child(
                             div()
                                 .text_size(metrics.text_micro())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(label_color)
-                                .child(network.label()),
+                                .text_color(parts::subtle(cx))
+                                .child(connection_label(state)),
                         ),
                 )
                 .child({

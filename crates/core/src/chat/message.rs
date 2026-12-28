@@ -342,6 +342,7 @@ impl ChatMessage {
     /// Apply an accepted deletion without retaining displayable original content.
     pub fn mark_revoked(&mut self) {
         self.revoked = true;
+        self.is_forwarded = false;
         self.content = "[Message deleted]".into();
         self.media = None;
         self.quoted = None;

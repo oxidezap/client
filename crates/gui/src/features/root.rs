@@ -286,16 +286,7 @@ impl Render for WhatsAppApp {
                 });
 
         #[cfg(not(target_family = "wasm"))]
-        let titlebar = {
-            let network = crate::ui::window_chrome::TitleBarNetwork {
-                connected,
-                logged_in: connected,
-                reconnecting: matches!(self.app_state(), AppState::Connecting | AppState::Syncing),
-                error: matches!(self.app_state(), AppState::Error(_)),
-                rtt_ms: self.network_rtt_ms,
-            };
-            crate::ui::window_chrome::window_title_bar(window, &network, cx)
-        };
+        let titlebar = { crate::ui::window_chrome::window_title_bar(window, self.app_state(), cx) };
 
         let content = root
             .child(

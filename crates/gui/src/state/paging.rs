@@ -882,6 +882,14 @@ mod tests {
     use oxidezap_ipc::PageCursor;
 
     #[test]
+    fn search_then_timeline_share_the_first_request() {
+        let mut pages = super::Pages::new();
+        assert!(pages.open_timeline("1@lid"));
+        assert!(!pages.open_timeline("1@lid"));
+        assert!(page_materializes_row("1@lid", Some("1@lid")));
+    }
+
+    #[test]
     fn a_page_only_materializes_the_row_being_shown_or_jumped_to() {
         assert!(page_materializes_row("a@g.us", Some("a@g.us")));
         assert!(!page_materializes_row("a@g.us", Some("b@g.us")));

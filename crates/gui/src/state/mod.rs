@@ -741,8 +741,7 @@ pub struct WhatsAppApp {
     root_focus: FocusHandle,
     keyboard_owner: Option<KeyboardOwner>,
     window_focused: bool,
-    pub(crate) network_rtt_ms: Option<u32>,
-    network_ping_started: bool,
+    pending_unread: HashMap<String, gpui::Task<()>>,
     window_activation: Option<gpui::Subscription>,
     notified_messages: IndexMap<(String, String, String), ()>,
     notification_window: Option<gpui::AnyWindowHandle>,
@@ -1632,8 +1631,7 @@ impl WhatsAppApp {
             root_focus: cx.focus_handle(),
             keyboard_owner: None,
             window_focused: false,
-            network_rtt_ms: None,
-            network_ping_started: false,
+            pending_unread: HashMap::new(),
             window_activation: None,
             notified_messages: IndexMap::new(),
             notification_window: None,
@@ -2660,13 +2658,6 @@ impl WhatsAppApp {
                                         chat.add_message(msg);
                                     }
                                 }
-                                info!(
-                                    target: "gpui_diag",
-                                    "channel_fetch: jid={} before={:?} fetched={}",
-                                    jid,
-                                    before,
-                                    fetched,
-                                );
                                 this.invalidate_message_cache(&jid, cx);
                                 if scroll_to_end {
                                     this.scroll_to_last_message();
@@ -2674,12 +2665,7 @@ impl WhatsAppApp {
                             }
                         }
                     }
-                    Ok(Err(err)) => {
-                        warn!(target: "gpui_diag", "channel_fetch failed for {jid}: {err}");
-                        this.channel_page_failed(&jid, before, resume);
-                    }
-                    Err(_) => {
-                        warn!(target: "gpui_diag", "channel_fetch cancelled for {jid}");
+                    Ok(Err(_)) | Err(_) => {
                         this.channel_page_failed(&jid, before, resume);
                     }
                 }
@@ -3552,6 +3538,17 @@ impl WhatsAppApp {
         self.forget_shared_chat_except(jid, &HashSet::new());
     }
 
+    fn shared_chat_spellings(&self, jid: &str) -> HashSet<String> {
+        let mut spellings = HashSet::from([jid.to_owned()]);
+        for ((chat, _), page) in &self.shared_media {
+            if chat == jid || page.items.iter().any(|item| item.chat_jid == jid) {
+                spellings.insert(chat.clone());
+                spellings.extend(page.items.iter().map(|item| item.chat_jid.clone()));
+            }
+        }
+        spellings
+    }
+
     /// Drop one deleted message from every shared page
     /// holding it, under either alias spelling, and
     /// tombstone it so a page fetched before the deletion
@@ -3559,20 +3556,16 @@ impl WhatsAppApp {
     /// precisely the items absent from the timeline, so a
     /// deleted-for-me row left here reappears there.
     pub(super) fn forget_shared_message(&mut self, jid: &str, message_id: &str) {
-        let mut spellings: HashSet<String> = HashSet::from([jid.to_string()]);
+        let mut spellings = self.shared_chat_spellings(jid);
         for ((chat, _), page) in &mut self.shared_media {
-            let mut held = false;
-            page.items.retain(|item| {
-                let matches =
-                    item.message_id == message_id && (chat == jid || item.chat_jid == jid);
-                if matches {
-                    held = true;
-                    spellings.insert(item.chat_jid.clone());
-                }
-                !matches
-            });
-            if held {
+            if spellings.contains(chat)
+                || page
+                    .items
+                    .iter()
+                    .any(|item| spellings.contains(&item.chat_jid))
+            {
                 spellings.insert(chat.clone());
+                page.items.retain(|item| item.message_id != message_id);
             }
         }
         self.media_hub_selected
@@ -3597,11 +3590,11 @@ impl WhatsAppApp {
     /// survive: a message that arrived during a clear was
     /// never the clear's to unstar.
     fn forget_shared_chat_except(&mut self, jid: &str, keep: &HashSet<String>) {
-        let mut spellings: HashSet<String> = HashSet::from([jid.to_string()]);
+        let mut spellings = self.shared_chat_spellings(jid);
         let mut ids: HashSet<String> = HashSet::new();
         for ((chat, _), page) in &self.shared_media {
             for item in &page.items {
-                if chat == jid || item.chat_jid == jid {
+                if spellings.contains(chat) || spellings.contains(&item.chat_jid) {
                     spellings.insert(chat.clone());
                     spellings.insert(item.chat_jid.clone());
                     ids.insert(item.message_id.clone());
@@ -3609,7 +3602,11 @@ impl WhatsAppApp {
             }
         }
         self.shared_media.retain(|(chat, _), page| {
-            chat != jid && !page.items.iter().any(|item| item.chat_jid == jid)
+            !spellings.contains(chat)
+                && !page
+                    .items
+                    .iter()
+                    .any(|item| spellings.contains(&item.chat_jid))
         });
         self.stars.records.retain(|(chat, id), _| {
             keep.contains(id) && spellings.contains(chat)
@@ -4108,25 +4105,6 @@ impl WhatsAppApp {
             chats_len: self.chats.len(),
             rows,
         };
-
-        let with_status: Vec<String> = new_cache
-            .rows
-            .iter()
-            .filter(|r| r.status_count > 0)
-            .map(|r| {
-                format!(
-                    "{}({}:c={},u={})",
-                    r.name, r.jid, r.status_count, r.status_unseen
-                )
-            })
-            .collect();
-        info!(
-            target: "gpui_diag",
-            "chat_list_cache: dest={} rows={} with_status=[{}]",
-            self.destination.id(),
-            new_cache.rows.len(),
-            with_status.join(", "),
-        );
 
         *cache = Some(new_cache.clone());
         new_cache
@@ -5470,6 +5448,7 @@ impl WhatsAppApp {
         self.departed_chats.clear();
         self.archived_scan.clear();
         self.forget_paging(cx);
+        self.pending_unread.clear();
         self.owed_reads.clear();
         self.attempted_poll_votes.clear();
         self.status_pane.close();
@@ -5718,6 +5697,7 @@ impl WhatsAppApp {
         }
         self.forget_chat_paging(&gone, cx);
         for jid in &gone {
+            self.pending_unread.remove(jid);
             self.owed_reads.remove(jid);
             self.drafts.remove(jid);
         }
@@ -6026,57 +6006,6 @@ impl WhatsAppApp {
         }
 
         self.request_group_members(&jid);
-        if let Some(chat) = self.find_chat(&jid) {
-            let msgs = chat.messages.len();
-            let msgs_with_reactions = chat
-                .messages
-                .iter()
-                .filter(|m| !m.reactions.is_empty())
-                .count();
-            let total_reactions: u64 = chat
-                .messages
-                .iter()
-                .flat_map(|m| m.reactions.values())
-                .flat_map(|v| v.iter())
-                .map(|s| {
-                    s.strip_prefix("count:")
-                        .and_then(|rest| rest.split(':').next())
-                        .and_then(|d| d.parse::<u64>().ok())
-                        .unwrap_or(1)
-                })
-                .sum();
-            let media_full = chat
-                .messages
-                .iter()
-                .filter(|m| {
-                    m.media
-                        .as_ref()
-                        .is_some_and(|md| !md.data.is_empty() && !md.data_is_preview)
-                })
-                .count();
-            let media_preview = chat
-                .messages
-                .iter()
-                .filter(|m| m.media.as_ref().is_some_and(|md| md.data_is_preview))
-                .count();
-            let link_previews = chat
-                .messages
-                .iter()
-                .filter(|m| m.link_preview.is_some())
-                .count();
-            info!(
-                target: "gpui_diag",
-                "select_chat: jid={} msgs={} with_reactions={} total_reactions={} media_full={} media_preview={} link_previews={} status_count={}",
-                jid,
-                msgs,
-                msgs_with_reactions,
-                total_reactions,
-                media_full,
-                media_preview,
-                link_previews,
-                chat.status_count,
-            );
-        }
         if jid.ends_with("@newsletter") {
             self.fetch_channel_messages(jid.clone(), None, false, cx);
         }
@@ -8456,7 +8385,30 @@ mod tests {
             );
             app.media_hub_selected
                 .insert(("5511999@s.whatsapp.net".into(), "m1".into()));
-            app.forget_shared_message("123@lid", "m1");
+            let mut evidence = item("123@lid");
+            evidence.message_id = "other".into();
+            app.shared_media.insert(
+                ("5511999@s.whatsapp.net".into(), MediaHubTab::Docs),
+                SharedMediaPage {
+                    items: vec![evidence],
+                    ..Default::default()
+                },
+            );
+            app.shared_media.insert(
+                ("123@lid".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![item("123@lid")],
+                    ..Default::default()
+                },
+            );
+            app.forget_shared_message("5511999@s.whatsapp.net", "m1");
+            assert!(
+                app.shared_media_page("123@lid", MediaHubTab::Media)
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
+            assert!(app.shared_item_deleted("123@lid", &item("123@lid")));
             assert!(
                 app.shared_media_page("5511999@s.whatsapp.net", MediaHubTab::Media)
                     .is_some_and(|page| page.items.is_empty())

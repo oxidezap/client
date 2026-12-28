@@ -136,20 +136,8 @@ impl WhatsAppApp {
             .enumerate()
             .map(|(at, chat)| (chat.jid.clone(), at))
             .collect();
-        for mut chat in chats {
-            if matches!(chat.jid.as_str(), "867051314767696@bot" | "13135550002@bot")
-                && index.contains_key("13135550002@s.whatsapp.net")
-            {
-                crate::platform::diag_log(
-                    "bot_alias_merge",
-                    &format!(
-                        "remapping incoming {} (msgs={}) -> 13135550002@s.whatsapp.net",
-                        chat.jid,
-                        chat.messages.len()
-                    ),
-                );
-                chat.jid = "13135550002@s.whatsapp.net".to_string();
-            }
+        for chat in chats {
+            self.pending_unread.remove(&chat.jid);
             match index.get(&chat.jid).copied() {
                 Some(at) => {
                     let jid = chat.jid.clone();
@@ -193,7 +181,6 @@ impl WhatsAppApp {
         watched: &std::collections::HashSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let incoming = chats.len();
         self.pages
             .update(cx, |pages, _| pages.note_status_confirmations(watched));
         self.merge_chats(chats, cx);
@@ -202,91 +189,6 @@ impl WhatsAppApp {
         self.invalidate_chat_cache();
         self.flush_pending_notices(cx);
         self.ensure_status_tick(cx);
-        self.ensure_network_ping(cx);
-        self.log_chat_list_snapshot(&format!("install_chats(incoming={incoming})"));
-    }
-
-    /// Start a single periodic background probe measuring daemon IPC RTT in ms
-    /// so the titlebar network indicator shows real latency and bar quality.
-    pub(super) fn ensure_network_ping(&mut self, cx: &mut Context<Self>) {
-        if self.network_ping_started {
-            return;
-        }
-        self.network_ping_started = true;
-        cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
-            loop {
-                let maybe_rx = entity
-                    .update(cx, |app, _cx| app.client.as_ref().map(|c| c.status_mutes()))
-                    .ok()
-                    .flatten();
-                if let Some(rx) = maybe_rx {
-                    let start = wacore::time::Instant::now();
-                    let ok = rx.await.is_ok_and(|r| r.is_ok());
-                    let ms = start.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                    let _ = entity.update(cx, |app, cx| {
-                        let next = ok.then_some(ms);
-                        if app.network_rtt_ms != next {
-                            app.network_rtt_ms = next;
-                            crate::platform::diag_log(
-                                "network_rtt",
-                                &format!("ok={ok} rtt_ms={next:?}"),
-                            );
-                            cx.notify();
-                        }
-                    });
-                }
-                crate::platform::sleep(std::time::Duration::from_secs(5)).await;
-            }
-        })
-        .detach();
-    }
-
-    /// Write a structured snapshot of the current chatlist, each chat's last
-    /// message, and its app-state flags to the GUI debug log file.
-    pub(super) fn log_chat_list_snapshot(&self, reason: &str) {
-        let pinned_count = self.chats.iter().filter(|c| c.pinned_at.is_some()).count();
-        let archived_count = self.chats.iter().filter(|c| c.archived).count();
-        let mut lines = String::new();
-        lines.push_str(&format!(
-            "reason={reason} total={} pinned={pinned_count} archived={archived_count}",
-            self.chats.len()
-        ));
-        for chat in &self.chats {
-            let last_msg = chat
-                .last_message
-                .as_deref()
-                .map(|s| s.chars().take(60).collect::<String>().replace('\n', "\\n"))
-                .unwrap_or_default();
-            let last_ts = chat
-                .last_message_time
-                .map(|t| t.to_rfc3339())
-                .unwrap_or_else(|| "none".to_string());
-            let pinned_at = chat
-                .pinned_at
-                .map(|t| t.to_rfc3339())
-                .unwrap_or_else(|| "none".to_string());
-            let muted_until = chat
-                .muted_until
-                .map(|t| t.to_rfc3339())
-                .unwrap_or_else(|| "none".to_string());
-            lines.push_str(&format!(
-                "\n  jid={} name={:?} msgs={} last_ts={} last_msg={:?} pinned_at={} archived={} muted_until={} unread={} manual_unread={} fav={} labels={:?} pinned_msgs={}",
-                chat.jid,
-                chat.name,
-                chat.messages.len(),
-                last_ts,
-                last_msg,
-                pinned_at,
-                chat.archived,
-                muted_until,
-                chat.unread_count,
-                chat.manually_unread,
-                chat.is_favorite,
-                chat.label_ids,
-                chat.pinned_messages.len(),
-            ));
-        }
-        crate::platform::diag_log("chatlist", &lines);
     }
 }
 
@@ -417,6 +319,17 @@ mod tests {
     use crate::state::Destination;
     use gpui::{AppContext as _, TestAppContext};
     use oxidezap_core::{GroupHierarchy, SubgroupKind, fixtures};
+
+    #[test]
+    fn same_names_have_different_sidebar_labels() {
+        let mut rows = ["1@lid", "2@lid"].map(|id| {
+            let mut chat = fixtures::chat(id, 0);
+            chat.name = "Example".into();
+            ChatRow::new(&chat, None, None, false)
+        });
+        super::super::chat_row::disambiguate_names(&mut rows);
+        assert_ne!(rows[0].disambiguator, rows[1].disambiguator);
+    }
 
     #[test]
     fn chat_filter_matches_expected_predicates() {
