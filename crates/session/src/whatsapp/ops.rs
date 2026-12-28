@@ -4868,10 +4868,20 @@ impl WhatsAppClient {
         before: Option<String>,
         limit: i64,
     ) -> Result<super::paging::Page<(String, oxidezap_core::ChatMessage)>, String> {
+        // Every input is validated before the empty page below: a
+        // malformed cursor or chat is refused at any limit, zero
+        // included, instead of reading as an empty list.
         let before = before
             .map(|cursor| {
                 super::paging::parse_message_cursor(&cursor)
                     .ok_or_else(|| "unreadable cursor".to_string())
+            })
+            .transpose()?;
+        let chat = chat_jid
+            .map(|jid_str| {
+                jid_str
+                    .parse::<Jid>()
+                    .map_err(|_| "not a chat address".to_string())
             })
             .transpose()?;
         // Zero is a maximum like any other, not a request for one:
@@ -4884,11 +4894,8 @@ impl WhatsAppClient {
             });
         }
         let limit = limit.min(200);
-        let mut rows = match chat_jid {
-            Some(jid_str) => {
-                let chat: Jid = jid_str
-                    .parse()
-                    .map_err(|_| "not a chat address".to_string())?;
+        let mut rows = match chat {
+            Some(chat) => {
                 let canonical = names
                     .chat_key(client, &chat)
                     .await

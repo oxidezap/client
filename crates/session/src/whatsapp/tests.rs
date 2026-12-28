@@ -3786,6 +3786,30 @@ async fn starred_pages_reach_past_the_first_page() {
     )
     .await;
     assert!(refused.is_err());
+
+    // Validation precedes the zero-limit empty page: a malformed chat
+    // or cursor is refused at limit 0 exactly as at any other limit,
+    // instead of succeeding as an empty list.
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some("not-a-chat".into()),
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(refused.err().as_deref(), Some("not a chat address"));
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        None,
+        Some("not-a-cursor".into()),
+        0,
+    )
+    .await;
+    assert_eq!(refused.err().as_deref(), Some("unreadable cursor"));
 }
 
 /// Business mention contexts may be on the template or its interactive body.
