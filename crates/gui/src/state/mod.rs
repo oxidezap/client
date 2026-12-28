@@ -3049,6 +3049,11 @@ impl WhatsAppApp {
         self.group_info = None;
         self.channel_info_open = false;
         self.select_chat(chat_jid, ChatOpen::Restore, window, cx);
+        // Restore also skips the mobile navigation, and the hub
+        // can open over the sidebar: without this the jump lands
+        // on a timeline the sidebar still covers. Showing the
+        // chat is not focusing it or marking it read.
+        self.navigate_to_chat();
         self.jump_to_message(&message_id, cx);
     }
 

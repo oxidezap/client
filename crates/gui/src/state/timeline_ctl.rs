@@ -44,6 +44,14 @@ impl WhatsAppApp {
     /// or the chat's history runs out.
     pub fn jump_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
         let Some(chat) = self.selected_chat_data().cloned() else {
+            // The selected chat has no row yet — a group contact's
+            // direct chat the list never loaded. The jump is still
+            // owed: park it and chase the first page, whose arrival
+            // materializes the row (see `apply_message_page`).
+            if let Some(chat_jid) = self.selected_chat.clone() {
+                self.pending_jump = Some((chat_jid.clone(), message_id.to_string()));
+                self.chase_pending_jump(&chat_jid, cx);
+            }
             return;
         };
         let chat_jid = chat.jid.clone();

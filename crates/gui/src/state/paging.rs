@@ -505,6 +505,20 @@ impl WhatsAppApp {
             let status = Chat::from_store(jid.clone(), crate::tr!(Status).into(), 0);
             self.chats.push(std::sync::Arc::new(status));
         }
+        // A page for the chat on screen — or the one a jump is
+        // waiting on — materializes its row instead of being
+        // dropped: a group contact's direct chat may have no row
+        // until this page lands. Any other missing row is a chat
+        // that went away, and its page goes with it.
+        if self.find_chat(&jid).is_none()
+            && page_materializes_row(
+                &jid,
+                self.selected_chat.as_deref(),
+                self.pending_jump.as_ref().map(|(chat, _)| chat.as_str()),
+            )
+        {
+            self.ensure_chat_row(&jid);
+        }
         let Some(chat) = self.find_chat_mut(&jid) else {
             debug!("a page arrived for {}, which is gone", observe_str(&jid));
             self.chase_pending_jump(&jid, cx);
@@ -719,3 +733,23 @@ pub(super) fn timeline_nearing_start(visible_start: usize, rows: usize, can_scro
 }
 
 pub type TimelinePages = HashMap<String, Paging>;
+
+/// Whether a message page for a chat with no row creates the row:
+/// only for the chat being shown or jumped to, never for one that
+/// was deleted while its page was in flight.
+fn page_materializes_row(jid: &str, selected: Option<&str>, pending_jump: Option<&str>) -> bool {
+    selected == Some(jid) || pending_jump == Some(jid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page_materializes_row;
+
+    #[test]
+    fn a_page_only_materializes_the_row_being_shown_or_jumped_to() {
+        assert!(page_materializes_row("a@g.us", Some("a@g.us"), None));
+        assert!(page_materializes_row("a@g.us", None, Some("a@g.us")));
+        assert!(!page_materializes_row("a@g.us", Some("b@g.us"), None));
+        assert!(!page_materializes_row("a@g.us", None, None));
+    }
+}
