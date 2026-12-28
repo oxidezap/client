@@ -649,8 +649,8 @@ impl WhatsAppApp {
             );
             return;
         }
-        if messages.is_empty() {
-            self.request_sidebar_boundary(&jid, cx);
+        if messages.is_empty() && self.find_chat(&jid).is_none() {
+            self.fail_sidebar_read(&jid, cx);
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();
             }
@@ -968,6 +968,62 @@ mod tests {
                 app.notices.update(cx, |n, _| n.forget());
             }
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn empty_page_consumes_a_boundary_delivered_by_history(cx: &mut gpui::TestAppContext) {
+        use crate::state::{DeferredRead, WhatsAppApp};
+        use gpui::AppContext as _;
+        use oxidezap_core::fixtures;
+        use std::io::BufRead as _;
+        let path =
+            std::env::temp_dir().join(format!("oxidezap-sidebar-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = oxidezap_ipc::Endpoint::connect_at(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        let (_reader, writer) = endpoint.split().unwrap();
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let jid = fixtures::PEER;
+            app.client = Some(crate::session::Session::with_test_writer(writer));
+            app.chats.push(std::sync::Arc::new(fixtures::chat(jid, 1)));
+            app.owed_reads.insert(
+                jid.into(),
+                DeferredRead::Explicit {
+                    through: Some(fixtures::at(10)),
+                    unread: 1,
+                },
+            );
+            app.pages
+                .update(cx, |pages, _| assert!(pages.open_timeline(jid)));
+            let mut loaded = fixtures::chat(jid, 1);
+            loaded
+                .messages
+                .push(fixtures::message("boundary", jid, "loaded"));
+            app.merge_chats(vec![loaded], cx);
+            assert!(app.owed_reads.contains_key(jid));
+            app.apply_message_page(jid.into(), vec![], None, cx);
+            assert!(!app.owed_reads.contains_key(jid));
+            assert!(app.notices.read(cx).shown().is_empty());
+        });
+        peer.set_nonblocking(true).unwrap();
+        let line = std::io::BufReader::new(peer)
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap();
+        let request: oxidezap_ipc::Request = serde_json::from_str(&line).unwrap();
+        let oxidezap_ipc::ClientRequest::MarkRead(read) = request.request else {
+            panic!("expected read")
+        };
+        assert_eq!(read.through_message_id.as_deref(), Some("boundary"));
+        assert_eq!(read.expected_unread, Some(1));
     }
 
     #[test]

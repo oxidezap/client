@@ -1497,6 +1497,19 @@ mod tests {
 
     struct NoMedia;
 
+    #[cfg(unix)]
+    impl super::super::Session {
+        pub(crate) fn with_test_writer(writer: oxidezap_ipc::Writer) -> Self {
+            let (sink, _events) = super::super::sink::channel();
+            Self::new(
+                oxidezap_ipc::Link::over_stream(writer),
+                sink.ui(),
+                Arc::new(NoMedia),
+                oxidezap_core::AccountId::LEGACY,
+            )
+        }
+    }
+
     /// The typed refusal reaches the window with the accounts that remain,
     /// and ends this connection with that reason instead of the generic
     /// lost-connection one, because the daemon closes right after it.
