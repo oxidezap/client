@@ -160,6 +160,81 @@ struct Inner {
     /// [`StateStore::apply_unless_stale`].
     account_generation: usize,
     attention: Attention,
+    /// Chat deletions this daemon has asked the session for and not yet
+    /// heard back about, by chat. See [`DeleteFlight`].
+    delete_flights: std::collections::HashMap<String, Vec<DeleteFlight>>,
+    /// Names each flight, so two deletions of one chat are told apart.
+    next_delete_flight: u64,
+}
+
+/// One in-flight chat deletion, and what the chat looked like when it was
+/// asked for.
+///
+/// A delete is a ranged app-state action: it covers the messages the
+/// session anchored it at, and a message that arrives while it is in
+/// flight is outside that range, so the store keeps the chat with the
+/// survivor in it. The acknowledgement therefore does not say the chat is
+/// gone — it says the range was accepted. Removing the chat from the hub
+/// on the acknowledgement alone lost exactly the surviving chat, and its
+/// read state with it, whenever the store reload that carried the
+/// survivor landed before the acknowledgement did.
+///
+/// So the acknowledgement may only remove a chat nothing has touched
+/// since the delete was asked for. Any change to the chat in between — a
+/// live arrival, a store reload carrying a survivor, a removal the store
+/// already published — marks the flight, and a marked flight leaves the
+/// hub to the store reload that is the truth about the chat either way.
+/// A reload that republishes the chat exactly as it was is not a change:
+/// it is the state the delete was asked about, arriving again.
+struct DeleteFlight {
+    id: u64,
+    /// The summary held when the delete was asked for, if the hub held
+    /// the chat at all. A chat past the loaded window is in no summary,
+    /// and its first appearance during the flight is a change like any
+    /// other.
+    snapshot: Option<ChatSummary>,
+    changed: bool,
+}
+
+impl Inner {
+    /// Take a chat out of the active list, whichever route decided it.
+    fn remove_chat(&mut self, jid: &str) {
+        if let Some(entry) = self.chats.remove(jid) {
+            self.attention.remove(&entry.summary);
+        }
+        self.inactive_chats.insert(jid.to_string());
+    }
+
+    /// Note a published change against every deletion it overtakes. See
+    /// [`DeleteFlight`].
+    fn note_delete_flight_change(&mut self, event: &DaemonEvent) {
+        let (jid, summary) = match event {
+            DaemonEvent::ChatUpdated(summary) => (&summary.jid, Some(summary)),
+            DaemonEvent::ChatRemoved { jid } => (jid, None),
+            _ => return,
+        };
+        if let Some(flights) = self.delete_flights.get_mut(jid.as_str()) {
+            for flight in flights {
+                if flight.snapshot.as_ref() != summary {
+                    flight.changed = true;
+                }
+            }
+        }
+    }
+
+    /// Take one flight out, answering it and how many deletions of the
+    /// same chat are still in flight behind it. A flight the account's
+    /// departure already cleared answers `None`.
+    fn take_delete_flight(&mut self, jid: &str, id: u64) -> Option<(DeleteFlight, usize)> {
+        let flights = self.delete_flights.get_mut(jid)?;
+        let position = flights.iter().position(|flight| flight.id == id)?;
+        let flight = flights.remove(position);
+        let others = flights.len();
+        if others == 0 {
+            self.delete_flights.remove(jid);
+        }
+        Some((flight, others))
+    }
 }
 
 /// A change that has been recorded and is now owed to the readers.
@@ -213,6 +288,8 @@ impl StateStore {
                 inactive_chats: std::collections::HashSet::new(),
                 account_generation: 0,
                 attention: Attention::new(i64::MIN),
+                delete_flights: std::collections::HashMap::new(),
+                next_delete_flight: 0,
             }),
         }
     }
@@ -276,6 +353,10 @@ impl StateStore {
         inner.labels.clear();
         inner.attention = Attention::new(i64::MIN);
         inner.inactive_chats.clear();
+        // A deletion still in flight belongs to the account that left;
+        // its acknowledgement lands on a generation that no longer
+        // matches and removes nothing.
+        inner.delete_flights.clear();
         inner.account = None;
         inner.calls = oxidezap_core::CallState::new();
         inner.version = inner.version.next();
@@ -456,12 +537,7 @@ impl StateStore {
                     }
                 }
             }
-            DaemonEvent::ChatRemoved { jid } => {
-                if let Some(entry) = inner.chats.remove(jid.as_str()) {
-                    inner.attention.remove(&entry.summary);
-                }
-                inner.inactive_chats.insert(jid.clone());
-            }
+            DaemonEvent::ChatRemoved { jid } => inner.remove_chat(jid),
             // Not the usual route in — [`Self::change_calls`] is — but the
             // state it names is the state this holds, so applying it here
             // keeps one field with one writer.
@@ -489,10 +565,78 @@ impl StateStore {
                 }
             }
         }
+        // After the merge above, so the summary compared is the one held
+        // and published, not the partial one a live update arrived as.
+        inner.note_delete_flight_change(&event);
 
         Some(Published {
             version: inner.version,
             event,
+            tray: inner.tray_state(),
+            claim: claim(),
+        })
+    }
+
+    /// Record a chat deletion going out, and name it for its answer.
+    ///
+    /// Taken before the session is asked, so a change that lands while
+    /// the session is anchoring the delete's range is already a change
+    /// the acknowledgement cannot speak for. See [`DeleteFlight`].
+    pub(super) fn begin_delete_chat(&self, jid: &str) -> u64 {
+        let mut inner = self.lock();
+        inner.next_delete_flight += 1;
+        let id = inner.next_delete_flight;
+        let snapshot = inner.chats.get(jid).map(|entry| entry.summary.clone());
+        inner
+            .delete_flights
+            .entry(jid.to_string())
+            .or_default()
+            .push(DeleteFlight {
+                id,
+                snapshot,
+                changed: false,
+            });
+        id
+    }
+
+    /// A chat deletion was refused or never answered: forget the flight
+    /// and leave the chat exactly as it stands.
+    pub(super) fn abandon_delete_chat(&self, jid: &str, flight: u64) {
+        let mut inner = self.lock();
+        inner.take_delete_flight(jid, flight);
+    }
+
+    /// A chat deletion was acknowledged: remove the chat, but only if
+    /// the acknowledgement still describes it.
+    ///
+    /// The decision and the removal are one lock acquisition, claim
+    /// included: decided separately, a survivor's reload could land
+    /// between the decision and the removal and be removed by an answer
+    /// that predated it, with no further store change coming to put it
+    /// back. Answers the record to publish, or `None` when the chat
+    /// changed under the flight, another deletion of it is still in
+    /// flight and owns the decision, or the account that asked has
+    /// gone — each of which leaves the hub to the store reload.
+    pub(super) fn finish_delete_chat<C>(
+        &self,
+        jid: &str,
+        flight: u64,
+        only_for: usize,
+        claim: impl FnOnce() -> C,
+    ) -> Option<Published<C>> {
+        let mut inner = self.lock();
+        let (flight, others) = inner.take_delete_flight(jid, flight)?;
+        if only_for != inner.account_generation || flight.changed || others > 0 {
+            return None;
+        }
+        inner.advance_attention(wacore::time::now_millis());
+        inner.version = inner.version.next();
+        inner.remove_chat(jid);
+        Some(Published {
+            version: inner.version,
+            event: DaemonEvent::ChatRemoved {
+                jid: jid.to_string(),
+            },
             tray: inner.tray_state(),
             claim: claim(),
         })

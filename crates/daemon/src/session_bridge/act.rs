@@ -1222,6 +1222,14 @@ impl Bridge {
                     let _ = reply.send(too_busy());
                     return None;
                 };
+                // Recorded before the session is asked: the delete is
+                // ranged at the newest stored message, so a message
+                // arriving while it is in flight survives it in the
+                // store, and the acknowledgement alone must not take
+                // that surviving chat out of the hub or forget its read
+                // state. The hub decides on the answer, against
+                // everything the chat did in between.
+                let flight = self.hub.begin_delete_chat(&chat_jid);
                 let task = client.delete_chat(chat_jid.clone());
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
@@ -1229,20 +1237,21 @@ impl Bridge {
                 oxidezap_session::spawn(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
-                            if hub.apply_for(
-                                asked_as,
-                                Change::live(DaemonEvent::ChatRemoved {
-                                    jid: chat_jid.clone(),
-                                }),
-                            ) {
+                            if hub.finish_delete_chat(&chat_jid, flight, asked_as) {
                                 let mut reads =
                                     reads.lock().unwrap_or_else(|held| held.into_inner());
                                 reads.forget(&chat_jid);
                             }
                             CommandOutcome::Accepted
                         }
-                        Ok(Err(error)) => CommandOutcome::Refused(error),
-                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                        Ok(Err(error)) => {
+                            hub.abandon_delete_chat(&chat_jid, flight);
+                            CommandOutcome::Refused(error)
+                        }
+                        Err(error) => {
+                            hub.abandon_delete_chat(&chat_jid, flight);
+                            CommandOutcome::NoSession(error.to_string())
+                        }
                     };
                     let _ = reply.send(outcome);
                     drop(permit);
@@ -2278,9 +2287,39 @@ impl Bridge {
                 });
             }
             WireRequest::DeleteChat { chat_jid } => {
-                let task = client.delete_chat(chat_jid);
-                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
-                    DaemonResponse::Ack
+                // The same flight the addressed action takes: one ranged
+                // delete, one decision about the hub on its answer,
+                // whichever surface asked. This path used to leave the
+                // chat in the hub for a store reload to prune, which a
+                // reload that stops at the first page never does.
+                let flight = self.hub.begin_delete_chat(&chat_jid);
+                let task = client.delete_chat(chat_jid.clone());
+                let reads = Arc::clone(&self.reads);
+                let hub = Arc::clone(&self.hub);
+                let asked_as = hub.account_generation();
+                let answer_to = answer_to.clone();
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(())) => {
+                            if hub.finish_delete_chat(&chat_jid, flight, asked_as) {
+                                let mut reads =
+                                    reads.lock().unwrap_or_else(|held| held.into_inner());
+                                reads.forget(&chat_jid);
+                            }
+                            Ok(DaemonResponse::Ack)
+                        }
+                        Ok(Err(error)) => {
+                            hub.abandon_delete_chat(&chat_jid, flight);
+                            Err(ApiError::internal(error))
+                        }
+                        Err(error) => {
+                            hub.abandon_delete_chat(&chat_jid, flight);
+                            Err(ApiError::not_connected(error.to_string()))
+                        }
+                    };
+                    send_wire_result(&answer_to, id, result);
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
                 });
             }
             WireRequest::GetMessageReceipts {

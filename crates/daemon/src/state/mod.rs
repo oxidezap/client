@@ -350,6 +350,35 @@ impl StateHub {
         }
     }
 
+    /// Record a chat deletion going to the session, naming it for its
+    /// answer. See [`StateStore::begin_delete_chat`].
+    pub fn begin_delete_chat(&self, jid: &str) -> u64 {
+        self.state.begin_delete_chat(jid)
+    }
+
+    /// A chat deletion was refused or never answered. See
+    /// [`StateStore::abandon_delete_chat`].
+    pub fn abandon_delete_chat(&self, jid: &str, flight: u64) {
+        self.state.abandon_delete_chat(jid, flight);
+    }
+
+    /// A chat deletion was acknowledged by `generation`'s session:
+    /// remove the chat if nothing about it changed while the deletion
+    /// was in flight, and say whether it was removed. See
+    /// [`StateStore::finish_delete_chat`].
+    pub fn finish_delete_chat(&self, jid: &str, flight: u64, generation: usize) -> bool {
+        match self
+            .state
+            .finish_delete_chat(jid, flight, generation, || self.out.claim())
+        {
+            Some(published) => {
+                Self::deliver(published);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Hand one recorded change to the readers, under the claim it was
     /// recorded with.
     fn deliver(published: Published<Claim<'_>>) -> StateVersion {
@@ -453,6 +482,108 @@ mod tests {
             "and a page it asked for lands nowhere once it has gone"
         );
         assert!(hub.snapshot().chats.is_empty());
+    }
+
+    /// A delete is ranged at the newest stored message, so a message
+    /// arriving while it is in flight is outside the range and the store
+    /// keeps the chat with the survivor in it. The acknowledgement used
+    /// to remove the chat from the hub anyway — and forget its read
+    /// state — whenever the reload carrying the survivor landed first,
+    /// with no further store change coming to put it back.
+    #[test]
+    fn a_chat_that_gained_a_message_during_its_deletion_survives_the_ack() {
+        let hub = StateHub::new();
+        let jid = "1@s.whatsapp.net";
+        hub.apply(stored(chat(jid, 0, 10)));
+        let asked_as = hub.account_generation();
+        let flight = hub.begin_delete_chat(jid);
+
+        // The survivor, as the store reload after the ranged delete
+        // publishes it: newer preview, its badge still up.
+        hub.apply(stored(chat(jid, 1, 20)));
+
+        assert!(
+            !hub.finish_delete_chat(jid, flight, asked_as),
+            "the ack covers the range it was anchored at, not the survivor"
+        );
+        assert_eq!(hub.chat(jid).map(|summary| summary.unread), Some(1));
+        assert!(!hub.chat_is_inactive(jid));
+    }
+
+    /// The other half: nothing touched the chat while its deletion was
+    /// in flight, so the acknowledgement is the answer and the chat
+    /// leaves — including one the hub never held, whose removal is what
+    /// tells a front end holding it past the loaded window to drop it.
+    #[test]
+    fn a_quiet_chat_is_removed_by_its_delete_ack() {
+        let hub = StateHub::new();
+        let jid = "1@s.whatsapp.net";
+        hub.apply(stored(chat(jid, 0, 10)));
+        let asked_as = hub.account_generation();
+
+        let flight = hub.begin_delete_chat(jid);
+        // A reload republishing the chat exactly as it was is the state
+        // the delete was asked about, not a change under it.
+        hub.apply(stored(chat(jid, 0, 10)));
+        assert!(hub.finish_delete_chat(jid, flight, asked_as));
+        assert!(hub.chat(jid).is_none());
+        assert!(hub.chat_is_inactive(jid));
+
+        let flight = hub.begin_delete_chat("2@s.whatsapp.net");
+        assert!(hub.finish_delete_chat("2@s.whatsapp.net", flight, asked_as));
+        assert!(hub.chat_is_inactive("2@s.whatsapp.net"));
+    }
+
+    /// A chat the hub did not hold when its deletion was asked for, and
+    /// that arrives during the flight, is a survivor like any other:
+    /// its first appearance is the change.
+    #[test]
+    fn a_chat_that_arrives_during_its_deletion_survives_the_ack() {
+        let hub = StateHub::new();
+        let jid = "1@s.whatsapp.net";
+        let asked_as = hub.account_generation();
+        let flight = hub.begin_delete_chat(jid);
+        hub.apply(live(chat(jid, 1, 20)));
+        assert!(!hub.finish_delete_chat(jid, flight, asked_as));
+        assert!(hub.chat(jid).is_some());
+    }
+
+    /// The store got there first: a complete reload pruned the chat
+    /// while its deletion was in flight. The acknowledgement must not
+    /// remove it a second time — the caller forgets read state on a
+    /// removal, and a chat recreated since would lose its own.
+    #[test]
+    fn a_chat_the_store_already_pruned_is_not_removed_again_by_the_ack() {
+        let hub = StateHub::new();
+        let jid = "1@s.whatsapp.net";
+        hub.apply(stored(chat(jid, 0, 10)));
+        let asked_as = hub.account_generation();
+        let flight = hub.begin_delete_chat(jid);
+        hub.apply(removed(jid));
+        assert!(!hub.finish_delete_chat(jid, flight, asked_as));
+        assert!(hub.chat(jid).is_none());
+    }
+
+    /// Two deletions of one chat in flight at once: the first answer
+    /// defers to the second, whose range was anchored later and is the
+    /// one that covers whatever the first left behind. A refused
+    /// deletion leaves no flight behind to poison the next one.
+    #[test]
+    fn overlapping_deletions_defer_to_the_last_answer() {
+        let hub = StateHub::new();
+        let jid = "1@s.whatsapp.net";
+        hub.apply(stored(chat(jid, 0, 10)));
+        let asked_as = hub.account_generation();
+
+        let refused = hub.begin_delete_chat(jid);
+        hub.abandon_delete_chat(jid, refused);
+
+        let first = hub.begin_delete_chat(jid);
+        let second = hub.begin_delete_chat(jid);
+        assert!(!hub.finish_delete_chat(jid, first, asked_as));
+        assert!(hub.chat(jid).is_some(), "the second delete still owns it");
+        assert!(hub.finish_delete_chat(jid, second, asked_as));
+        assert!(hub.chat(jid).is_none());
     }
 
     /// A window can attach before there is an account to name: during
