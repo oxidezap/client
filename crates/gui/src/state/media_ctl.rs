@@ -144,7 +144,7 @@ impl WhatsAppApp {
 
         let budget = oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize;
         let retained = self.retained_chat.clone();
-        let open: Vec<String> = [
+        let mut open: Vec<String> = [
             self.active_media.message_id().map(str::to_string),
             self.pending_media_request
                 .as_ref()
@@ -155,6 +155,12 @@ impl WhatsAppApp {
         .into_iter()
         .flatten()
         .collect();
+        // The gallery tiles on screen are held open like a
+        // playing video: eviction spends the budget on what is
+        // being looked at, not on the newest tiles, so an
+        // older viewport's previews survive the sweep that
+        // makes room for them.
+        open.extend(self.gallery_visible_ids().iter().cloned());
 
         let mut released_rows: Vec<String> = Vec::new();
         let mut touched: Vec<String> = Vec::new();

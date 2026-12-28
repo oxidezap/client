@@ -5,7 +5,9 @@
 //! real media thumbnails, document download actions, link preview rows, and
 //! multi-select actions.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike as _, Local, Utc};
@@ -28,6 +30,14 @@ use crate::ui::{
     SearchField, SelectionCheckbox, SpacingScale, SurfaceRole, UnderlineTabBar, parts,
 };
 use crate::utils::{format_list_time, format_size, mime_to_image_format};
+
+/// Where each painted gallery tile landed, collected during
+/// prepaint so the scroll viewport can report which tiles it
+/// actually shows — the same mechanism the timeline uses for
+/// visible rows. Hydration follows the viewport, so older
+/// tiles hydrate when scrolled to instead of staying blank
+/// behind a budget the newest tiles already spent.
+type TileHits = Rc<RefCell<Vec<(String, gpui::Bounds<Pixels>)>>>;
 
 const MAX_MEDIA_ITEMS: usize = 200;
 const MAX_DOC_ITEMS: usize = 150;
@@ -123,10 +133,12 @@ pub fn render_media_hub_modal(
         (MediaHubTab::Links, false) => "Links from all chats",
     };
 
+    let tile_hits: TileHits = Rc::new(RefCell::new(Vec::new()));
     let body: AnyElement = match tab {
         MediaHubTab::Media => render_media_tab(
             app,
             entity.clone(),
+            Rc::clone(&tile_hits),
             modal_w_f32,
             sent_by,
             sort_by,
@@ -478,6 +490,36 @@ pub fn render_media_hub_modal(
                 .relative()
                 .flex_1()
                 .min_h(Pixels::ZERO)
+                .on_children_prepainted({
+                    let tile_hits = Rc::clone(&tile_hits);
+                    let entity = entity.clone();
+                    let scoped_jid = app.media_hub_chat().map(str::to_string);
+                    move |bounds, _, cx| {
+                        let Some(jid) = scoped_jid.clone() else {
+                            return;
+                        };
+                        let Some(viewport) = bounds.first().copied() else {
+                            return;
+                        };
+                        let mut visible: Vec<String> = Vec::new();
+                        for (id, tile) in std::mem::take(&mut *tile_hits.borrow_mut()) {
+                            if tile.bottom() > viewport.top()
+                                && tile.top() < viewport.bottom()
+                                && tile.right() > viewport.left()
+                                && tile.left() < viewport.right()
+                                && !visible.contains(&id)
+                            {
+                                visible.push(id);
+                            }
+                        }
+                        let entity = entity.clone();
+                        cx.defer(move |cx| {
+                            entity.update(cx, |app, cx| {
+                                app.note_visible_gallery_tiles(jid, visible, cx)
+                            })
+                        });
+                    }
+                })
                 .child(
                     div()
                         .id("media-hub-scroll")
@@ -722,6 +764,7 @@ struct MediaEntry {
 fn render_media_tab(
     app: &WhatsAppApp,
     entity: Entity<WhatsAppApp>,
+    tile_hits: TileHits,
     modal_w: f32,
     sent_by: MediaSentBy,
     sort_by: MediaSortBy,
@@ -856,7 +899,9 @@ fn render_media_tab(
         .pb(metrics.space_xl())
         .flex()
         .flex_col()
-        .children(groups.into_iter().map(|(label, sublabel, items)| {
+        .children(groups.into_iter().map(move |(label, sublabel, items)| {
+            let tile_hits = Rc::clone(&tile_hits);
+            let entity = entity.clone();
             let mut rows: Vec<Vec<MediaEntry>> = Vec::new();
             let mut iter = items.into_iter();
             loop {
@@ -872,11 +917,14 @@ fn render_media_tab(
                 .gap(metrics.space_xs())
                 .pt(metrics.space_lg())
                 .children(label.map(|title| render_bucket_header(title, sublabel, metrics, cx)))
-                .children(rows.into_iter().map(|row| {
+                .children(rows.into_iter().map(move |row| {
+                    let tile_hits = Rc::clone(&tile_hits);
+                    let entity = entity.clone();
                     div()
                         .flex()
                         .gap(metrics.space_xs())
-                        .children(row.into_iter().map(|entry| {
+                        .children(row.into_iter().map(move |entry| {
+                            let tile_hits = Rc::clone(&tile_hits);
                             let key = (entry.chat_jid.clone(), entry.message_id.clone());
                             let is_selected = selected.contains(&key);
                             let click_entity = entity.clone();
@@ -925,6 +973,15 @@ fn render_media_tab(
                             };
 
                             div()
+                                .on_children_prepainted({
+                                    let tile_hits = Rc::clone(&tile_hits);
+                                    let id = entry.message_id.clone();
+                                    move |bounds, _, _| {
+                                        if let Some(tile) = bounds.first() {
+                                            tile_hits.borrow_mut().push((id.clone(), *tile));
+                                        }
+                                    }
+                                })
                                 .id(SharedString::from(format!(
                                     "hub-media-{}-{}",
                                     entry.chat_jid, entry.message_id

@@ -151,6 +151,13 @@ struct Running {
 #[derive(Default)]
 pub(super) struct Materialization {
     owner: Option<Owner>,
+    /// The gallery tiles the last paint actually showed, in
+    /// display order. Demand and eviction follow these, not
+    /// the newest tiles: a gallery scrolled to its older end
+    /// hydrates what is on screen and lets the newest go,
+    /// instead of every older tile staying a placeholder once
+    /// the newest fill the byte budget.
+    gallery_visible: Vec<String>,
     desired: Vec<Target>,
     failed: Vec<Target>,
     running: Option<Running>,
@@ -171,6 +178,7 @@ impl Materialization {
             return;
         }
         self.owner = owner;
+        self.gallery_visible.clear();
         // A cache miss is remembered for this surface's epoch
         // only: leaving and returning may find the bytes cached
         // by then, and the set cannot grow across surfaces.
@@ -231,6 +239,41 @@ impl Materialization {
             None
         }
     }
+}
+
+/// Which gallery tiles to hydrate, in asking order: the ones
+/// on screen first, in display order, then the newest of the
+/// rest. The byte budget only bounds the rest — visible tiles
+/// are asked for however much the newest already hold, and
+/// the sweep releases off-screen bytes to make room, so
+/// scrolling to older tiles replaces what is resident instead
+/// of finding the budget spent on tiles nobody is looking at.
+fn gallery_candidate_order(
+    candidates: &[(i64, &str)],
+    visible: &[String],
+    held_bytes: usize,
+    budget_bytes: usize,
+) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for id in visible {
+        if candidates.iter().any(|(_, candidate)| candidate == id) && !order.contains(id) {
+            order.push(id.clone());
+        }
+    }
+    if held_bytes < budget_bytes {
+        let mut rest: Vec<(i64, &str)> = candidates
+            .iter()
+            .copied()
+            .filter(|(_, id)| !order.iter().any(|seen| seen == id))
+            .collect();
+        rest.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
+        for (_, id) in rest {
+            if !order.iter().any(|seen| seen == id) {
+                order.push(id.to_string());
+            }
+        }
+    }
+    order
 }
 
 impl WhatsAppApp {
@@ -412,18 +455,63 @@ impl WhatsAppApp {
         let held: usize = held_by_id
             .values()
             .fold(0usize, |total, bytes| total.saturating_add(*bytes));
-        if held >= oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize {
-            return Vec::new();
+        let order = gallery_candidate_order(
+            &candidates
+                .iter()
+                .map(|(timestamp_ms, message)| (*timestamp_ms, message.id.as_str()))
+                .collect::<Vec<_>>(),
+            &self.media_materialization.gallery_visible,
+            held,
+            oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize,
+        );
+        let mut by_id: std::collections::HashMap<String, std::borrow::Cow<'_, ChatMessage>> =
+            std::collections::HashMap::new();
+        for (_, message) in candidates {
+            by_id.entry(message.id.clone()).or_insert(message);
         }
-        candidates.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
-        let mut seen = std::collections::HashSet::new();
-        candidates
+        order
             .into_iter()
-            .filter(|(_, message)| seen.insert(message.id.clone()))
-            .filter_map(|(_, message)| Target::new_gallery_tile(self, owner.clone(), jid, &message))
+            .filter_map(|id| by_id.remove(&id))
+            .filter_map(|message| Target::new_gallery_tile(self, owner.clone(), jid, &message))
             .filter(|target| !self.media_materialization.failed.contains(target))
             .take(MAX_DEMAND)
             .collect()
+    }
+
+    /// The tiles a gallery paint showed. Scrolling reports the
+    /// new viewport here, and demand plus eviction re-aim at
+    /// it: off-screen bytes beyond the budget are released so
+    /// the tiles now on screen can hydrate, however old they
+    /// are and however full the newest end already was.
+    pub fn note_visible_gallery_tiles(
+        &mut self,
+        jid: String,
+        ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = self.materialization_owner(cx);
+        if owner != Some(Owner::Gallery(jid.clone())) {
+            return;
+        }
+        self.media_materialization.surface(owner.clone());
+        if self.media_materialization.gallery_visible == ids {
+            return;
+        }
+        self.media_materialization.gallery_visible = ids;
+        self.sweep_retained_media(cx);
+        let targets = self.gallery_targets(&jid, owner.expect("gallery owner checked"));
+        self.media_materialization.set_desired(targets);
+        self.pump_materialization(cx);
+    }
+
+    /// Visible gallery tile ids, for the retained-media sweep
+    /// to keep while it releases everything off screen.
+    pub(super) fn gallery_visible_ids(&self) -> &[String] {
+        if matches!(self.media_materialization.owner, Some(Owner::Gallery(_))) {
+            &self.media_materialization.gallery_visible
+        } else {
+            &[]
+        }
     }
 
     /// The list reports only rows intersecting its viewport, excluding overdraw.
@@ -584,7 +672,7 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Materialization, Owner, Target};
+    use super::{Materialization, Owner, Target, gallery_candidate_order};
     use oxidezap_core::{MediaType, fixtures};
 
     fn message(media_type: MediaType) -> oxidezap_core::ChatMessage {
@@ -648,6 +736,43 @@ mod tests {
             key: format!("key-{id}"),
             preview: false,
         }
+    }
+
+    /// Once the newest tiles fill the budget, older tiles used
+    /// to stay placeholders however long they sat on screen:
+    /// demand stopped at the budget and never followed the
+    /// scroll. Visible tiles are asked first regardless, and
+    /// the budget only bounds what is asked off screen.
+    #[test]
+    fn visible_gallery_tiles_hydrate_past_a_full_budget() {
+        // Newest first by timestamp: n3, n2, n1, then the
+        // older tiles a scroll brought into view.
+        let candidates = [
+            (300, "n3"),
+            (200, "n2"),
+            (100, "n1"),
+            (20, "o2"),
+            (10, "o1"),
+        ];
+        let visible = vec!["o2".to_string(), "o1".to_string()];
+        // Budget spent by the newest: only the visible older
+        // tiles are asked, in display order.
+        assert_eq!(
+            gallery_candidate_order(&candidates, &visible, 12, 12),
+            ["o2", "o1"]
+        );
+        // Room in the budget: visible first, then newest rest.
+        assert_eq!(
+            gallery_candidate_order(&candidates, &visible, 0, 12),
+            ["o2", "o1", "n3", "n2", "n1"]
+        );
+        // Nothing reported visible yet: newest first, and a
+        // full budget asks for nothing off screen.
+        assert_eq!(
+            gallery_candidate_order(&candidates, &[], 0, 12),
+            ["n3", "n2", "n1", "o2", "o1"]
+        );
+        assert!(gallery_candidate_order(&candidates, &[], 12, 12).is_empty());
     }
 
     #[test]
