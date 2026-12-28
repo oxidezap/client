@@ -33,6 +33,45 @@ const MAX_MEDIA_ITEMS: usize = 200;
 const MAX_DOC_ITEMS: usize = 150;
 const MAX_LINK_ITEMS: usize = 150;
 
+/// The scoped chat's fetched shared items for `tab` that the loaded
+/// timeline does not already hold, with whether the sender is us.
+/// The daemon page is what keeps older shared items from hiding
+/// behind the loaded window.
+fn shared_items(
+    app: &WhatsAppApp,
+    tab: MediaHubTab,
+) -> Vec<(&oxidezap_core::SharedMediaItem, bool)> {
+    let Some(jid) = app.media_hub_chat() else {
+        return Vec::new();
+    };
+    let Some(page) = app.shared_media_page(jid, tab) else {
+        return Vec::new();
+    };
+    let loaded: std::collections::HashSet<&str> = app
+        .all_chats()
+        .iter()
+        .filter(|chat| chat.jid == jid)
+        .flat_map(|chat| chat.messages.iter().map(|m| m.id.as_str()))
+        .collect();
+    page.items
+        .iter()
+        .filter(|item| !loaded.contains(item.message_id.as_str()))
+        .map(|item| (item, item.sender_name.as_deref() == Some("You")))
+        .collect()
+}
+
+fn matches_sent_by_flag(is_from_me: bool, filter: MediaSentBy) -> bool {
+    match filter {
+        MediaSentBy::All => true,
+        MediaSentBy::You => is_from_me,
+        MediaSentBy::Others => !is_from_me,
+    }
+}
+
+fn item_timestamp(item: &oxidezap_core::SharedMediaItem) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(item.timestamp_ms).unwrap_or_default()
+}
+
 pub fn render_media_hub_modal(
     app: &WhatsAppApp,
     entity: Entity<WhatsAppApp>,
@@ -267,6 +306,91 @@ pub fn render_media_hub_modal(
     let filter_popover = filter_open
         .then(|| render_filter_popover(sent_by, sort_by, entity.clone(), header_h, metrics, cx));
 
+    // A scoped hub pages older shared items from the daemon; the
+    // button (or its loading/error state) sits under the entries.
+    let shared_footer: Option<AnyElement> = app.media_hub_chat().and_then(|jid| {
+        let page = app.shared_media_page(jid, tab)?;
+        if page.loading {
+            return Some(
+                div()
+                    .w_full()
+                    .py(metrics.space_lg())
+                    .flex()
+                    .justify_center()
+                    .text_size(metrics.text_small())
+                    .text_color(parts::subtle(cx))
+                    .child("Loading shared items…")
+                    .into_any_element(),
+            );
+        }
+        if let Some(error) = &page.error {
+            let retry_entity = entity.clone();
+            let retry_jid = jid.to_string();
+            return Some(
+                div()
+                    .w_full()
+                    .py(metrics.space_lg())
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(metrics.space_sm())
+                    .child(
+                        div()
+                            .text_size(metrics.text_small())
+                            .text_color(theme.danger)
+                            .child(format!("Could not load shared items: {error}")),
+                    )
+                    .child(
+                        div()
+                            .id("media-hub-shared-retry")
+                            .px(metrics.space_lg())
+                            .py(metrics.space_xs())
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(metrics.text_small())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(move |_, _, cx| {
+                                retry_entity.update(cx, |app, cx| {
+                                    app.ensure_shared_media(&retry_jid, tab, cx)
+                                });
+                            })
+                            .child("Retry"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if page.has_more {
+            let more_entity = entity.clone();
+            return Some(
+                div()
+                    .w_full()
+                    .py(metrics.space_lg())
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("media-hub-shared-more")
+                            .px(metrics.space_lg())
+                            .py(metrics.space_xs())
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(metrics.text_small())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(move |_, _, cx| {
+                                more_entity.update(cx, |app, cx| app.load_more_shared_media(cx));
+                            })
+                            .child("Load older items"),
+                    )
+                    .into_any_element(),
+            );
+        }
+        None
+    });
+
     let footer = selecting.then(|| {
         let star_entity = entity.clone();
         let fwd_entity = entity.clone();
@@ -356,7 +480,7 @@ pub fn render_media_hub_modal(
                         .size_full()
                         .overflow_y_scroll()
                         .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .child(body),
+                        .child(div().flex().flex_col().child(body).children(shared_footer)),
                 )
                 .child(
                     div()
@@ -653,8 +777,49 @@ fn render_media_tab(
         }
     }
 
+    for (item, from_me) in shared_items(app, MediaHubTab::Media) {
+        let Some(media) = item.media.as_ref() else {
+            continue;
+        };
+        if !matches!(media.media_type, MediaType::Image | MediaType::Video)
+            || !matches_sent_by_flag(from_me, sent_by)
+        {
+            continue;
+        }
+        let sender = item
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string());
+        if !query.is_empty()
+            && !item.text.to_lowercase().contains(query)
+            && !sender.to_lowercase().contains(query)
+        {
+            continue;
+        }
+        let is_video = media.media_type == MediaType::Video;
+        entries.push(MediaEntry {
+            chat_jid: item.chat_jid.clone(),
+            message_id: item.message_id.clone(),
+            timestamp: item_timestamp(item),
+            sender_name: sender,
+            is_video,
+            is_gif: media.mime_type.eq_ignore_ascii_case("image/gif"),
+            duration_secs: media.duration_secs,
+            image: (!media.data.is_empty())
+                .then(|| app.get_decoded_image(&item.message_id, media, cx))
+                .flatten(),
+            frame: if is_video {
+                app.video_current_frame(&item.message_id)
+            } else {
+                None
+            },
+        });
+    }
+
     sort_entries(&mut entries, sort_by, |e| e.timestamp);
-    entries.truncate(MAX_MEDIA_ITEMS);
+    if app.media_hub_chat().is_none() {
+        entries.truncate(MAX_MEDIA_ITEMS);
+    }
 
     if entries.is_empty() {
         return render_hub_empty(
@@ -933,8 +1098,67 @@ fn render_docs_tab(
         }
     }
 
+    for (item, from_me) in shared_items(app, MediaHubTab::Docs) {
+        let Some(media) = item.media.as_ref() else {
+            continue;
+        };
+        if media.media_type != MediaType::Document || !matches_sent_by_flag(from_me, sent_by) {
+            continue;
+        }
+        let file_name = media
+            .file_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "document-{}",
+                    &item.message_id[..item.message_id.len().min(8)]
+                )
+            });
+        let caption = (!item.text.trim().is_empty() && item.text.trim() != file_name)
+            .then(|| item.text.trim().to_string());
+        let sender = item
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string());
+        if !query.is_empty()
+            && !file_name.to_lowercase().contains(query)
+            && !caption
+                .as_deref()
+                .is_some_and(|c| c.to_lowercase().contains(query))
+            && !sender.to_lowercase().contains(query)
+        {
+            continue;
+        }
+        entries.push(DocEntry {
+            chat_jid: item.chat_jid.clone(),
+            message_id: item.message_id.clone(),
+            timestamp: item_timestamp(item),
+            ext: doc_extension(&file_name, &media.mime_type),
+            file_name,
+            size_bytes: media
+                .downloadable
+                .as_ref()
+                .map(|d| d.file_length)
+                .filter(|&len| len > 0)
+                .or_else(|| (!media.data.is_empty()).then_some(media.data.len() as u64)),
+            caption,
+            sender_name: sender,
+            sender_avatar: None,
+            sender_is_group: app
+                .all_chats()
+                .iter()
+                .any(|chat| chat.jid == item.chat_jid && chat.is_group)
+                && !from_me,
+            starred: false,
+            downloadable: media.downloadable.clone(),
+        });
+    }
+
     sort_entries(&mut entries, sort_by, |e| e.timestamp);
-    entries.truncate(MAX_DOC_ITEMS);
+    if app.media_hub_chat().is_none() {
+        entries.truncate(MAX_DOC_ITEMS);
+    }
 
     if entries.is_empty() {
         return render_hub_empty(
@@ -1313,8 +1537,54 @@ fn render_links_tab(
         }
     }
 
+    for (item, from_me) in shared_items(app, MediaHubTab::Links) {
+        if !matches_sent_by_flag(from_me, sent_by) {
+            continue;
+        }
+        let sender = item
+            .sender_name
+            .clone()
+            .unwrap_or_else(|| "Unknown".to_string());
+        for url in &item.links {
+            let host = url_host(url);
+            let snippet = {
+                let trimmed = item.text.trim();
+                (!trimmed.is_empty() && trimmed != url).then(|| trimmed.to_string())
+            };
+            if query.is_empty()
+                || url.to_lowercase().contains(query)
+                || host.to_lowercase().contains(query)
+                || snippet
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(query))
+                || sender.to_lowercase().contains(query)
+            {
+                entries.push(LinkEntry {
+                    chat_jid: item.chat_jid.clone(),
+                    message_id: item.message_id.clone(),
+                    timestamp: item_timestamp(item),
+                    title: url.clone(),
+                    url: url.clone(),
+                    host,
+                    snippet,
+                    thumbnail: None,
+                    sender_name: sender.clone(),
+                    sender_avatar: None,
+                    sender_is_group: app
+                        .all_chats()
+                        .iter()
+                        .any(|chat| chat.jid == item.chat_jid && chat.is_group)
+                        && !from_me,
+                    starred: false,
+                });
+            }
+        }
+    }
+
     sort_entries(&mut entries, sort_by, |e| e.timestamp);
-    entries.truncate(MAX_LINK_ITEMS);
+    if app.media_hub_chat().is_none() {
+        entries.truncate(MAX_LINK_ITEMS);
+    }
 
     if entries.is_empty() {
         return render_hub_empty(

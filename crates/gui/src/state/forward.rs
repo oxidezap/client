@@ -160,19 +160,17 @@ impl WhatsAppApp {
         if !self.can_send() || self.forward_pick.is_some() {
             return;
         }
-        let ids: Vec<String> = self
-            .find_chat(&source)
-            .map(|chat| {
-                ids.into_iter()
-                    .filter(|id| {
-                        chat.messages
-                            .iter()
-                            .find(|m| &m.id == id)
-                            .is_some_and(Self::can_forward)
-                    })
-                    .collect()
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| {
+                self.find_chat(&source)
+                    .and_then(|chat| chat.messages.iter().find(|m| &m.id == id))
+                    .is_some_and(Self::can_forward)
+                    || self
+                        .shared_message(&source, id)
+                        .is_some_and(|message| Self::can_forward(&message))
             })
-            .unwrap_or_default();
+            .collect();
         if ids.is_empty() {
             return;
         }

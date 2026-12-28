@@ -834,6 +834,10 @@ pub struct WhatsAppApp {
     media_hub_selecting: bool,
     media_hub_selected: std::collections::BTreeSet<(String, String)>,
     media_hub_scroll: gpui::ScrollHandle,
+    /// Shared media/docs/links pages fetched from the daemon, per
+    /// (chat, tab): the gallery's older items, which the loaded
+    /// timeline window does not contain.
+    shared_media: HashMap<(String, MediaHubTab), SharedMediaPage>,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -1590,6 +1594,7 @@ impl WhatsAppApp {
             media_hub_selecting: false,
             media_hub_selected: std::collections::BTreeSet::new(),
             media_hub_scroll: gpui::ScrollHandle::new(),
+            shared_media: HashMap::new(),
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -2549,6 +2554,160 @@ impl WhatsAppApp {
         self.media_hub_chat.as_deref()
     }
 
+    pub fn shared_media_page(&self, jid: &str, tab: MediaHubTab) -> Option<&SharedMediaPage> {
+        self.shared_media.get(&(jid.to_string(), tab))
+    }
+
+    /// Fetch a chat's first shared-media page for `tab` unless one
+    /// is already held or in flight. A failed page retries on the
+    /// next explicit open, never from render.
+    pub fn ensure_shared_media(&mut self, jid: &str, tab: MediaHubTab, cx: &mut Context<Self>) {
+        match self.shared_media.get(&(jid.to_string(), tab)) {
+            Some(page) if page.loading || page.error.is_none() => return,
+            _ => {}
+        }
+        self.fetch_shared_media(jid.to_string(), tab, None, cx);
+    }
+
+    /// The scoped hub's next older page, when the daemon said there
+    /// is one.
+    pub fn load_more_shared_media(&mut self, cx: &mut Context<Self>) {
+        let Some(jid) = self.media_hub_chat.clone() else {
+            return;
+        };
+        let tab = self.media_hub_tab;
+        let cursor = match self.shared_media.get(&(jid.clone(), tab)) {
+            Some(page) if page.has_more && !page.loading => page
+                .items
+                .last()
+                .map(|item| (item.timestamp_ms, item.seq, item.message_id.clone())),
+            _ => return,
+        };
+        self.fetch_shared_media(jid, tab, cursor, cx);
+    }
+
+    fn fetch_shared_media(
+        &mut self,
+        jid: String,
+        tab: MediaHubTab,
+        cursor: Option<(i64, Option<i64>, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(client) = &self.client else {
+            return;
+        };
+        let reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor);
+        let page = self.shared_media.entry((jid.clone(), tab)).or_default();
+        page.loading = true;
+        page.error = None;
+        cx.notify();
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                let page = app.shared_media.entry((jid, tab)).or_default();
+                page.loading = false;
+                match res {
+                    Ok(Ok(result)) => {
+                        page.has_more = result.has_more;
+                        for item in result.items {
+                            if !page
+                                .items
+                                .iter()
+                                .any(|held| held.message_id == item.message_id)
+                            {
+                                page.items.push(item);
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => page.error = Some(err.detail),
+                    Err(_) => {
+                        page.error = Some("The daemon did not respond.".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A shared item as a message, when any fetched page holds it.
+    pub fn shared_message(&self, jid: &str, message_id: &str) -> Option<ChatMessage> {
+        self.shared_media
+            .iter()
+            .filter(|((chat, _), _)| chat == jid)
+            .flat_map(|(_, page)| page.items.iter())
+            .find(|item| item.message_id == message_id)
+            .map(shared_item_message)
+    }
+
+    /// The drawer's four media thumbnails: loaded timeline first,
+    /// then the fetched shared page, newest first either way, so a
+    /// chat whose media is older than the loaded window still shows
+    /// its gallery strip.
+    pub fn shared_media_thumbs(
+        &self,
+        jid: &str,
+        chat: Option<&Chat>,
+    ) -> Vec<(String, Option<gpui::Image>)> {
+        // Both sources are newest-last / newest-first respectively,
+        // so merge from their ends and stop at four: no full scan
+        // or sort on every drawer render.
+        let mut loaded = chat
+            .map(|chat| {
+                chat.messages.iter().rev().filter_map(|message| {
+                    message.media.as_ref().map(|media| {
+                        (
+                            message.timestamp.timestamp_millis(),
+                            message.id.as_str(),
+                            media,
+                        )
+                    })
+                })
+            })
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut shared = self
+            .shared_media_page(jid, MediaHubTab::Media)
+            .map(|page| {
+                page.items.iter().filter_map(|item| {
+                    item.media
+                        .as_ref()
+                        .map(|media| (item.timestamp_ms, item.message_id.as_str(), media))
+                })
+            })
+            .into_iter()
+            .flatten()
+            .peekable();
+        let mut thumbs: Vec<(String, Option<gpui::Image>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while thumbs.len() < 4 {
+            let next = match (loaded.peek(), shared.peek()) {
+                (Some(left), Some(right)) if right.0 > left.0 => shared.next(),
+                (Some(_), _) => loaded.next(),
+                (None, Some(_)) => shared.next(),
+                (None, None) => break,
+            };
+            let Some(next) = next else { break };
+            let (_, id, media) = next;
+            if !matches!(
+                media.media_type,
+                oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
+            ) || !seen.insert(id.to_string())
+            {
+                continue;
+            }
+            // Only image bytes: a full video in `media.data` is not a
+            // preview and copying it per render is pure waste. Video
+            // previews arrive as image-mime data.
+            let image = crate::utils::mime_to_image_format(&media.mime_type)
+                .filter(|_| !media.data.is_empty())
+                .map(|format| gpui::Image::from_bytes(format, media.data.as_ref().clone()));
+            thumbs.push((id.to_string(), image));
+        }
+        thumbs
+    }
+
     pub fn open_media_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_media_hub_scoped(None, window, cx);
     }
@@ -2571,6 +2730,13 @@ impl WhatsAppApp {
     ) {
         self.media_hub_chat = scope;
         self.media_hub_open = true;
+        // A scoped hub asks the daemon for the chat's shared items:
+        // the loaded timeline window alone can look empty when the
+        // media is older than it.
+        if let Some(jid) = self.media_hub_chat.clone() {
+            let tab = self.media_hub_tab;
+            self.ensure_shared_media(&jid, tab, cx);
+        }
         self.media_hub_filter_open = false;
         if self.media_hub_search_input.is_none() {
             let input =
@@ -2626,6 +2792,9 @@ impl WhatsAppApp {
     pub fn set_media_hub_tab(&mut self, tab: MediaHubTab, cx: &mut Context<Self>) {
         if self.media_hub_tab != tab {
             self.media_hub_tab = tab;
+            if let Some(jid) = self.media_hub_chat.clone() {
+                self.ensure_shared_media(&jid, tab, cx);
+            }
             self.media_hub_filter_open = false;
             self.media_hub_selected.clear();
             self.media_hub_scroll
@@ -3026,6 +3195,7 @@ impl WhatsAppApp {
         let bare = bare_jid(&jid);
         self.channel_info_open = false;
         self.contact_info = None;
+        self.ensure_shared_media(&bare, MediaHubTab::Media, cx);
         self.group_info = Some(GroupInfoState {
             jid: bare.clone(),
             desc_expanded: false,
@@ -3091,6 +3261,7 @@ impl WhatsAppApp {
         let phone = format_jid_phone(&bare);
         self.channel_info_open = false;
         self.group_info = None;
+        self.ensure_shared_media(&bare, MediaHubTab::Media, cx);
         self.contact_info = Some(ContactInfoState {
             jid: bare.clone(),
             name,
@@ -3150,8 +3321,7 @@ impl WhatsAppApp {
                 // with no expiration metadata would otherwise hide
                 // the known setting the moment mute/favourite
                 // materialises this row.
-                chat.ephemeral_expiration =
-                    info.info.as_ref().and_then(|i| i.ephemeral_expiration);
+                chat.ephemeral_expiration = info.info.as_ref().and_then(|i| i.ephemeral_expiration);
             }
             self.chats.push(Arc::new(chat));
             self.chats.sort_by(|a, b| chats::chat_list_order(a, b));
@@ -3349,6 +3519,7 @@ impl WhatsAppApp {
                             if let Some(chat) = app.find_chat_mut(&jid) {
                                 clear_chat_messages(chat);
                             }
+                            app.shared_media.retain(|(chat, _), _| chat != &jid);
                             app.viewer.update(cx, |viewer, cx| {
                                 viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
                             });
@@ -3361,6 +3532,7 @@ impl WhatsAppApp {
                             );
                         }
                         ChatConfirmationKind::DeleteChat => {
+                            app.shared_media.retain(|(chat, _), _| chat != &jid);
                             if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
                                 app.group_info = None;
                             }
@@ -3974,6 +4146,7 @@ impl WhatsAppApp {
         self.leave_group_confirmation = None;
         self.media_hub_open = false;
         self.media_hub_chat = None;
+        self.shared_media.clear();
         self.collapsed_communities.clear();
         self.selected_chat = None;
         self.visible_chat = None;
@@ -5633,7 +5806,7 @@ pub struct Cached {
 
 type StickerValidation = (Cached, bool, Arc<Vec<u8>>);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum MediaHubTab {
     #[default]
     Media,
@@ -5677,6 +5850,48 @@ pub struct GroupInfoState {
 
 /// The starred-messages modal for one chat: `messages` is `None` while
 /// the daemon's answer is in flight, `error` when it refused.
+/// One chat's shared-media page for one hub tab, as fetched from
+/// the daemon's `LoadSharedMedia`, newest first.
+#[derive(Default)]
+pub struct SharedMediaPage {
+    pub items: Vec<oxidezap_core::SharedMediaItem>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl MediaHubTab {
+    fn shared_tab(self) -> oxidezap_core::SharedMediaTab {
+        match self {
+            MediaHubTab::Media => oxidezap_core::SharedMediaTab::Media,
+            MediaHubTab::Docs => oxidezap_core::SharedMediaTab::Docs,
+            MediaHubTab::Links => oxidezap_core::SharedMediaTab::Links,
+        }
+    }
+}
+
+/// A shared-media item as a message, for the surfaces that act on
+/// one (viewer, forward, star) when the timeline never loaded it.
+fn shared_item_message(item: &oxidezap_core::SharedMediaItem) -> ChatMessage {
+    let from_me = item.sender_name.as_deref() == Some("You");
+    let mut message = if from_me {
+        ChatMessage::new_outgoing(item.message_id.clone(), item.text.clone())
+    } else {
+        ChatMessage::new_incoming(
+            item.message_id.clone(),
+            item.chat_jid.clone(),
+            item.text.clone(),
+        )
+    };
+    message.sender_name = item.sender_name.clone().filter(|name| name != "You");
+    message.timestamp =
+        chrono::DateTime::from_timestamp_millis(item.timestamp_ms).unwrap_or_default();
+    message.is_text = item.media.is_none();
+    message.media = item.media.clone();
+    message.is_read = true;
+    message
+}
+
 pub struct StarredView {
     pub chat_jid: String,
     pub chat_name: String,
@@ -5853,10 +6068,7 @@ mod tests {
         let mut chat = Chat::new(fixtures::PEER.to_string());
         let mut starred = fixtures::message("m1", fixtures::PEER, "kept");
         starred.starred = true;
-        chat.messages = vec![
-            starred,
-            fixtures::message("m2", fixtures::PEER, "gone"),
-        ];
+        chat.messages = vec![starred, fixtures::message("m2", fixtures::PEER, "gone")];
         chat.last_message = Some("gone".to_string());
         chat.unread_count = 2;
         clear_chat_messages(&mut chat);

@@ -246,6 +246,34 @@ impl WhatsAppApp {
         preview: bool,
         cx: &mut App,
     ) {
+        // A shared item the timeline never loaded holds its bytes in
+        // the shared page and the viewer's fallback instead.
+        let mut shared_touched = false;
+        for ((jid, _), page) in self.shared_media.iter_mut() {
+            if chat_jid.is_some_and(|wanted| wanted != jid) {
+                continue;
+            }
+            for item in page
+                .items
+                .iter_mut()
+                .filter(|item| item.message_id == message_id)
+            {
+                if let Some(media) = item.media.as_mut() {
+                    if preview {
+                        media.adopt_server_preview(data.clone());
+                    } else {
+                        media.adopt_full_bytes(data.clone());
+                    }
+                    shared_touched = true;
+                }
+            }
+        }
+        if shared_touched {
+            self.decoded_images.borrow_mut().shift_remove(message_id);
+            self.viewer.update(cx, |viewer, cx| {
+                viewer.adopt_fallback_media(message_id, data.clone(), preview, cx);
+            });
+        }
         let Some(chat_index) = self.chats.iter().position(|chat| {
             chat_jid.is_none_or(|jid| chat.jid == jid)
                 && chat.messages.iter().any(|message| message.id == message_id)

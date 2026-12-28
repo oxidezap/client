@@ -6,7 +6,7 @@ use gpui::{App, Entity, IntoElement, Pixels, SharedString, div, img};
 use gpui_component::ActiveTheme as _;
 use gpui_component::input::Input;
 use gpui_component::{Icon, IconName};
-use oxidezap_core::{Chat, GroupRoster, MediaType};
+use oxidezap_core::{Chat, GroupRoster};
 
 use crate::state::{GroupInfoState, WhatsAppApp, format_jid_phone};
 use crate::ui::{
@@ -58,27 +58,9 @@ pub fn render_group_info(
         .as_deref()
         .and_then(crate::session::get_avatar_image);
 
-    // Build only the four thumbnails shown, and only from image
-    // bytes: full-video `media.data` cannot
-    // render as a JPEG and copying it every render is pure waste.
-    let mut media_items: Vec<(String, Option<gpui::Image>)> = Vec::new();
-    for message in chat.messages.iter().rev() {
-        let Some(media) = message.media.as_ref() else {
-            continue;
-        };
-        if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
-            continue;
-        }
-        if media_items.len() < 4 {
-            let img = crate::utils::mime_to_image_format(&media.mime_type)
-                .filter(|_| !media.data.is_empty())
-                .map(|format| gpui::Image::from_bytes(format, media.data.as_ref().clone()));
-            media_items.push((message.id.clone(), img));
-            if media_items.len() == 4 {
-                break;
-            }
-        }
-    }
+    // The four thumbnails shown, from the loaded timeline and the
+    // fetched shared page alike.
+    let media_items = app.shared_media_thumbs(&jid, Some(chat));
 
     let close_entity = entity.clone();
     let header = PageHeader::new("Group info", metrics)

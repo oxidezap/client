@@ -350,6 +350,7 @@ enum Awaiting {
     ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
     ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
     Starred(oneshot::Sender<Result<Vec<oxidezap_ipc::StarredMessage>, Failure>>),
+    SharedMedia(oneshot::Sender<Result<oxidezap_ipc::SharedMediaResult, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
@@ -443,6 +444,7 @@ impl Awaiting {
             Self::ChannelMessages(tx) => tx.is_closed(),
             Self::ChatInfo(tx) => tx.is_closed(),
             Self::Starred(tx) => tx.is_closed(),
+            Self::SharedMedia(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
@@ -504,6 +506,9 @@ impl Awaiting {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Starred(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::SharedMedia(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Mutation(tx) => {
@@ -1382,6 +1387,34 @@ impl SessionHandle {
                 limit: STARRED_MESSAGE_LIMIT,
             })),
             Awaiting::Starred(tx),
+        );
+        rx
+    }
+
+    /// One page of a chat's shared media, docs, or links, newest
+    /// first, continuing before `cursor` (the last item's
+    /// `(timestamp_ms, seq, message_id)`) when paging older.
+    pub fn load_shared_media(
+        &self,
+        chat_jid: String,
+        tab: oxidezap_core::SharedMediaTab,
+        cursor: Option<(i64, Option<i64>, String)>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::SharedMediaResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let (before_ms, before_seq, before_id) = match cursor {
+            Some((ms, seq, id)) => (Some(ms), seq, Some(id)),
+            None => (None, None, None),
+        };
+        self.ask(
+            ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
+                chat_jid,
+                tab,
+                before_ms,
+                before_id,
+                before_seq,
+                limit: 200,
+            })),
+            Awaiting::SharedMedia(tx),
         );
         rx
     }

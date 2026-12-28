@@ -102,6 +102,30 @@ impl Viewer {
         }
     }
 
+    /// Adopt downloaded bytes into a fallback message, so a shared
+    /// photo sharpens in place when its full file arrives.
+    pub fn adopt_fallback_media(
+        &mut self,
+        message_id: &str,
+        data: std::sync::Arc<Vec<u8>>,
+        preview: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(media) = self
+            .showing
+            .as_mut()
+            .and_then(|viewer| viewer.fallback.get_mut(message_id))
+            .and_then(|message| message.media.as_mut())
+        {
+            if preview {
+                media.adopt_server_preview(data);
+            } else {
+                media.adopt_full_bytes(data);
+            }
+            cx.notify();
+        }
+    }
+
     /// Close a viewer whose conversation has gone.
     pub fn close_if_about_any(&mut self, jids: &[String], cx: &mut Context<Self>) {
         if self
@@ -124,22 +148,47 @@ pub struct MediaViewer {
     /// timeline puts them in, so left and right mean what they look like.
     pub items: Vec<String>,
     pub current: usize,
+    /// Messages the timeline never loaded (older shared items),
+    /// held so the viewer can show and step through them.
+    pub fallback: std::collections::HashMap<String, ChatMessage>,
 }
 
 impl MediaViewer {
-    /// Open at `message_id`, with the chat's other pictures either side.
-    pub fn open(jid: String, message_id: &str, messages: &[ChatMessage]) -> Option<Self> {
-        let items: Vec<String> = messages
+    /// Open at `message_id`, with the chat's other pictures either
+    /// side, plus shared items the timeline does not hold, oldest
+    /// first across both.
+    pub fn open_with_fallback(
+        jid: String,
+        message_id: &str,
+        messages: &[ChatMessage],
+        fallback: Vec<ChatMessage>,
+    ) -> Option<Self> {
+        let loaded: std::collections::HashSet<&str> =
+            messages.iter().map(|m| m.id.as_str()).collect();
+        let fallback: std::collections::HashMap<String, ChatMessage> = fallback
+            .into_iter()
+            .filter(|m| !loaded.contains(m.id.as_str()) && is_viewable(m))
+            .map(|m| (m.id.clone(), m))
+            .collect();
+        let mut dated: Vec<(chrono::DateTime<chrono::Utc>, String)> = messages
             .iter()
             .filter(|message| is_viewable(message))
-            .map(|message| message.id.clone())
+            .map(|m| (m.timestamp, m.id.clone()))
+            .chain(fallback.values().map(|m| (m.timestamp, m.id.clone())))
             .collect();
+        dated.sort();
+        let items: Vec<String> = dated.into_iter().map(|(_, id)| id).collect();
         let current = items.iter().position(|id| id == message_id)?;
         Some(Self {
             jid,
             items,
             current,
+            fallback,
         })
+    }
+
+    pub fn fallback_message(&self, message_id: &str) -> Option<&ChatMessage> {
+        self.fallback.get(message_id)
     }
 
     pub fn current_id(&self) -> Option<&str> {
@@ -174,14 +223,21 @@ impl MediaViewer {
         };
     }
 
-    /// Re-resolve against the chat's current messages.
+    /// Re-resolve against the chat's current messages, keeping any
+    /// shared-item fallback the timeline still does not hold.
     pub fn refresh(&mut self, messages: &[ChatMessage]) -> bool {
         let showing = self.current_id().map(str::to_string);
-        self.items = messages
+        let loaded: std::collections::HashSet<&str> =
+            messages.iter().map(|m| m.id.as_str()).collect();
+        self.fallback.retain(|id, _| !loaded.contains(id.as_str()));
+        let mut dated: Vec<(chrono::DateTime<chrono::Utc>, String)> = messages
             .iter()
             .filter(|message| is_viewable(message))
-            .map(|message| message.id.clone())
+            .map(|m| (m.timestamp, m.id.clone()))
+            .chain(self.fallback.values().map(|m| (m.timestamp, m.id.clone())))
             .collect();
+        dated.sort();
+        self.items = dated.into_iter().map(|(_, id)| id).collect();
         if self.items.is_empty() {
             return false;
         }
@@ -250,6 +306,24 @@ mod tests {
             "p0",
             fixtures::media(MediaType::Image)
         )));
+        // A shared item the timeline never loaded opens and steps
+        // with the loaded pictures, oldest first.
+        let mut older = with_media("old", fixtures::media(MediaType::Image));
+        older.media.as_mut().unwrap().cache_key = Some("k".to_string());
+        older.timestamp = fixtures::at(-60);
+        let mut loaded = with_media("new", fixtures::media(MediaType::Image));
+        loaded.media.as_mut().unwrap().cache_key = Some("k".to_string());
+        let viewer = MediaViewer::open_with_fallback(
+            fixtures::PEER.to_string(),
+            "old",
+            std::slice::from_ref(&loaded),
+            vec![older],
+        )
+        .expect("shared item opens");
+        assert_eq!(viewer.items, vec!["old".to_string(), "new".to_string()]);
+        assert_eq!(viewer.current_id(), Some("old"));
+        assert!(viewer.fallback_message("old").is_some());
+
         let mut revoked = with_media("p2", fixtures::media(MediaType::Image));
         revoked.revoked = true;
         revoked.media.as_mut().unwrap().cache_key = Some("k".to_string());

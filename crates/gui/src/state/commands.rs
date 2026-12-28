@@ -49,15 +49,19 @@ impl WhatsAppApp {
         self.viewer.read(cx).focus()
     }
 
-    /// The message the viewer is showing, resolved against the live chat.
-    pub fn media_viewer_message<'a>(&'a self, cx: &App) -> Option<&'a ChatMessage> {
+    /// The message the viewer is showing, resolved against the live
+    /// chat, or the shared-item fallback it was opened with.
+    pub fn media_viewer_message(&self, cx: &App) -> Option<ChatMessage> {
         let viewer = self.viewer.read(cx);
-        let jid = viewer.jid()?;
-        let id = viewer.current_id()?;
-        self.find_chat(jid)?
-            .messages
-            .iter()
-            .find(|message| message.id == id)
+        let jid = viewer.jid()?.to_string();
+        let id = viewer.current_id()?.to_string();
+        if let Some(message) = self
+            .find_chat(&jid)
+            .and_then(|chat| chat.messages.iter().find(|message| message.id == id))
+        {
+            return Some(message.clone());
+        }
+        viewer.showing()?.fallback_message(&id).cloned()
     }
 
     /// Open a picture full screen.
@@ -81,10 +85,24 @@ impl WhatsAppApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(chat) = self.find_chat(&jid) else {
-            return;
-        };
-        let Some(viewer) = MediaViewer::open(jid.clone(), message_id, &chat.messages) else {
+        let messages: Vec<ChatMessage> = self
+            .find_chat(&jid)
+            .map(|chat| chat.messages.clone())
+            .unwrap_or_default();
+        // Older shared items the timeline never loaded walk with the
+        // loaded pictures instead of refusing to open.
+        let fallback: Vec<ChatMessage> = self
+            .shared_media_page(&jid, MediaHubTab::Media)
+            .map(|page| {
+                page.items
+                    .iter()
+                    .filter_map(|item| self.shared_message(&jid, &item.message_id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(viewer) =
+            MediaViewer::open_with_fallback(jid.clone(), message_id, &messages, fallback)
+        else {
             return;
         };
         self.stop_user_media();
@@ -102,6 +120,10 @@ impl WhatsAppApp {
             .find_chat(jid)
             .and_then(|chat| chat.messages.iter().find(|m| m.id == message_id))
             .and_then(|message| message.media.clone())
+            .or_else(|| {
+                self.shared_message(jid, message_id)
+                    .and_then(|message| message.media)
+            })
         else {
             return;
         };
@@ -142,12 +164,7 @@ impl WhatsAppApp {
         let messages = self.find_chat(&jid).map(|chat| chat.messages.as_slice());
         self.viewer
             .update(cx, |state, cx| state.step(forward, messages, cx));
-        if let Some(id) = self
-            .viewer
-            .read(cx)
-            .current_id()
-            .map(str::to_string)
-        {
+        if let Some(id) = self.viewer.read(cx).current_id().map(str::to_string) {
             self.fetch_viewer_media(&jid, &id, cx);
         }
         cx.notify();

@@ -471,6 +471,16 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("starred messages arrived for a cancelled request"),
             },
+            DaemonMessage::SharedMedia(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::SharedMedia(tx)) => {
+                    let _ = tx.send(Ok(*result));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected shared media answer"),
+                ),
+                None => debug!("shared media arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));
@@ -737,6 +747,19 @@ pub(super) fn media_keys(message: &DaemonMessage, pending: &Pending) -> Vec<Stri
             }
         }
         DaemonMessage::AvatarReady { key, .. } => keys.push(key.clone()),
+        // Shared-media and starred answers carry message media the
+        // same way a page does; without their keys the gallery and
+        // the starred list draw placeholders on the web.
+        DaemonMessage::SharedMedia(result) => {
+            for item in &result.items {
+                key_of(&item.media, &mut keys);
+            }
+        }
+        DaemonMessage::StarredMessages(result) => {
+            for starred in &result.messages {
+                key_of(&starred.message.media, &mut keys);
+            }
+        }
         _ => {}
     }
     // A download key is the media's *content*, so one photo forwarded into

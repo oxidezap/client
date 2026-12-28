@@ -126,7 +126,7 @@ pub fn render_connected_view(
     let search_bar: Option<AnyElement> = None;
 
     let viewer = app.media_viewer(cx).and_then(|viewer| {
-        let message = app.media_viewer_message(cx)?.clone();
+        let message = app.media_viewer_message(cx)?;
         let media = message.media.as_ref()?;
         // Preview bytes stand in while the full photo downloads;
         // hiding them would blank a picture the drawer just showed.
@@ -521,6 +521,7 @@ pub fn render_connected_view(
             contact_info,
             app.chat_named(&contact_info.jid),
             app.sender_avatar_key_for(&contact_info.jid),
+            app,
             entity.clone(),
             layout,
             cx,

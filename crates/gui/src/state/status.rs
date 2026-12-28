@@ -460,17 +460,24 @@ impl WhatsAppApp {
         if !self.require_client(cx) {
             return;
         }
+        let is_shared = self.shared_message(jid, message_id).is_some();
         let (previous, new_starred) = {
-            let Some(chat) = self.find_chat_mut(jid) else {
-                return;
-            };
-            let Some(msg) = chat.messages.iter_mut().find(|m| m.id == message_id) else {
-                return;
-            };
-            let previous = msg.starred;
-            let new_starred = !msg.starred;
-            msg.starred = new_starred;
-            (previous, new_starred)
+            match self
+                .find_chat_mut(jid)
+                .and_then(|chat| chat.messages.iter_mut().find(|m| m.id == message_id))
+            {
+                Some(msg) => {
+                    let previous = msg.starred;
+                    let new_starred = !msg.starred;
+                    msg.starred = new_starred;
+                    (previous, new_starred)
+                }
+                // A shared item the timeline never loaded: its starred
+                // state is unknown here, and the gallery menu offered
+                // "Star", so star it rather than doing nothing.
+                None if is_shared => (false, true),
+                None => return,
+            }
         };
         self.invalidate_message_cache(jid, cx);
         cx.notify();

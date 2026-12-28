@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use gpui::{App, Entity, IntoElement, Pixels, SharedString, div, img};
 use gpui_component::ActiveTheme as _;
 use gpui_component::{Icon, IconName};
-use oxidezap_core::{Chat, MediaType};
+use oxidezap_core::Chat;
 
 use crate::state::{ChatOpen, ContactInfoState, WhatsAppApp};
 use crate::theme::Metrics;
@@ -67,6 +67,7 @@ pub fn render_contact_info(
     state: &ContactInfoState,
     chat: Option<&Chat>,
     avatar_key: Option<&str>,
+    app: &WhatsAppApp,
     entity: Entity<WhatsAppApp>,
     layout: ResponsiveLayout,
     cx: &App,
@@ -96,30 +97,9 @@ pub fn render_contact_info(
         Some(chat) => chat.ephemeral_expiration,
         None => state.info.as_ref().and_then(|i| i.ephemeral_expiration),
     };
-    // Build only the four thumbnails shown — and only from image
-    // bytes: a full video
-    // in `media.data` is not a preview and copying it per render is
-    // pure waste. Video previews arrive as image-mime data.
-    let mut media_items: Vec<(String, Option<gpui::Image>)> = Vec::new();
-    if let Some(chat) = chat {
-        for message in chat.messages.iter().rev() {
-            let Some(media) = message.media.as_ref() else {
-                continue;
-            };
-            if !matches!(media.media_type, MediaType::Image | MediaType::Video) {
-                continue;
-            }
-            if media_items.len() < 4 {
-                let img = crate::utils::mime_to_image_format(&media.mime_type)
-                    .filter(|_| !media.data.is_empty())
-                    .map(|format| gpui::Image::from_bytes(format, media.data.as_ref().clone()));
-                media_items.push((message.id.clone(), img));
-                if media_items.len() == 4 {
-                    break;
-                }
-            }
-        }
-    }
+    // The four thumbnails shown, from the loaded timeline and the
+    // fetched shared page alike.
+    let media_items = app.shared_media_thumbs(&jid, chat);
 
     let avatar_source = avatar_key.and_then(crate::session::get_avatar_image);
     let hero_avatar = AvatarNode::new(jid.clone(), &name, metrics.icon_button() * 3.1)
