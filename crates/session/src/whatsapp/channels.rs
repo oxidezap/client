@@ -42,6 +42,9 @@ pub(super) const BACKFILL_COUNT: u32 = 25;
 const MAX_BACKFILL_CONCURRENCY: usize = 2;
 /// Pause between backfill batches to avoid triggering WhatsApp IQ throttling.
 const BACKFILL_BATCH_DELAY: Duration = Duration::from_millis(600);
+/// Widest directory page any discovery branch asks for; a view search
+/// examines this many candidates however few matches it returns.
+const DIRECTORY_PAGE_MAX: u32 = 50;
 
 pub(super) fn role_of(role: Option<&NewsletterRole>) -> ChannelRole {
     match role {
@@ -126,6 +129,13 @@ pub(super) fn extract_invite_code(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Whether a discovery query names one channel by invite link or raw code
+/// rather than searching by text. A long spaceless token counts: it may be
+/// a code, and callers still text-search when resolution finds nothing.
+fn looks_like_invite(query: &str) -> bool {
+    query.contains("whatsapp.com/channel/") || (query.len() >= 16 && !query.contains(' '))
 }
 
 /// Seed every subscribed (followed + owned/admin) channel into the chat store
@@ -464,6 +474,37 @@ fn channel_matches_query(view: &ChannelView, query: &str) -> bool {
             .is_some_and(|d| d.to_lowercase().contains(&needle))
 }
 
+/// The matches a query makes inside one fetched view, capped at `limit`.
+/// The cap applies after filtering, so a match ranked below non-matches
+/// still fills it. An invite query matches the entry carrying its code or
+/// the entry direct resolution named — directory entries do not always
+/// carry a code — and that entry leads, as a pasted link names one channel
+/// while the text fallback may match many. An invite resolving outside
+/// the view matches nothing here: the view stays a filter, not a hint.
+fn select_view_matches(
+    views: Vec<ChannelView>,
+    query: &str,
+    invite_code: Option<&str>,
+    resolved_jid: Option<&str>,
+    limit: usize,
+) -> Vec<ChannelView> {
+    let mut invite_matches = Vec::new();
+    let mut text_matches = Vec::new();
+    for channel in views {
+        let is_invite_match = invite_code
+            .is_some_and(|code| channel.invite_code.as_deref() == Some(code))
+            || resolved_jid.is_some_and(|jid| channel.jid == jid);
+        if is_invite_match {
+            invite_matches.push(channel);
+        } else if channel_matches_query(&channel, query) {
+            text_matches.push(channel);
+        }
+    }
+    invite_matches.extend(text_matches);
+    invite_matches.truncate(limit);
+    invite_matches
+}
+
 /// One directory view's entries, confirmed or an error.
 async fn fetch_directory_view(
     client: &Client,
@@ -520,7 +561,7 @@ pub(super) async fn discover_channels(
 
     let mut out: Vec<ChannelView> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let fetch_limit = limit.unwrap_or(25).clamp(1, 50);
+    let fetch_limit = limit.unwrap_or(25).clamp(1, DIRECTORY_PAGE_MAX);
 
     let mut push_view = |mut v: ChannelView, category: &str| {
         if !seen.insert(v.jid.clone()) {
@@ -541,14 +582,45 @@ pub(super) async fn discover_channels(
     if let (Some(q), Some(v)) = (query, view) {
         // A query against a named view searches that view: the directory
         // search endpoint has no view input, so the view is fetched and
-        // filtered here rather than silently searching everything.
-        match fetch_directory_view(client, &v.to_uppercase(), v, fetch_limit, &followed).await {
+        // filtered here rather than silently searching everything. The
+        // widest page is fetched because `limit` caps matches returned,
+        // not candidates examined; the list request carries no cursor to
+        // page further, so a match below that page stays unfound.
+        match fetch_directory_view(client, &v.to_uppercase(), v, DIRECTORY_PAGE_MAX, &followed)
+            .await
+        {
             Ok(views) => {
                 any_succeeded = true;
-                for channel in views
-                    .into_iter()
-                    .filter(|channel| channel_matches_query(channel, q))
-                {
+                // An invite link keeps resolving with a view selected,
+                // but only into that view. Resolution is skipped when an
+                // entry already carries the code, and a failed one falls
+                // back to the text filter, as in the viewless branch.
+                let (invite_code, resolved_jid) = if looks_like_invite(q) {
+                    let code = extract_invite_code(q);
+                    let carried = views
+                        .iter()
+                        .any(|channel| channel.invite_code.as_deref() == Some(code.as_str()));
+                    let resolved = if carried {
+                        None
+                    } else {
+                        client
+                            .newsletter()
+                            .get_metadata_by_invite(&code)
+                            .await
+                            .ok()
+                            .map(|meta| meta.jid.to_string())
+                    };
+                    (Some(code), resolved)
+                } else {
+                    (None, None)
+                };
+                for channel in select_view_matches(
+                    views,
+                    q,
+                    invite_code.as_deref(),
+                    resolved_jid.as_deref(),
+                    fetch_limit as usize,
+                ) {
                     push_view(channel, v);
                 }
             }
@@ -556,9 +628,7 @@ pub(super) async fn discover_channels(
         }
     } else if let Some(q) = query {
         // 1. Direct invite URL/code resolution when query looks like one.
-        let looks_like_invite =
-            q.contains("whatsapp.com/channel/") || (q.len() >= 16 && !q.contains(' '));
-        if looks_like_invite {
+        if looks_like_invite(q) {
             let code = extract_invite_code(q);
             match client.newsletter().get_metadata_by_invite(&code).await {
                 Ok(meta) => {
@@ -788,5 +858,114 @@ mod tests {
         assert!(!channel_matches_query(&view, "sports"));
         view.description = None;
         assert!(!channel_matches_query(&view, "headlines"));
+    }
+
+    fn directory_entry(jid: &str, name: &str, invite_code: Option<&str>) -> ChannelView {
+        parse_mex_channel(
+            &json!({
+                "id": jid,
+                "thread_metadata": {
+                    "name": {"text": name},
+                    "invite": invite_code,
+                }
+            }),
+            &HashSet::new(),
+            "Trending",
+        )
+        .unwrap()
+    }
+
+    fn jids(views: &[ChannelView]) -> Vec<&str> {
+        views.iter().map(|view| view.jid.as_str()).collect()
+    }
+
+    /// The limit caps matches, not candidates: `--query news --view
+    /// trending --limit 1` finds the match ranked second, and a second
+    /// match does not push past the cap.
+    #[test]
+    fn a_view_search_limit_counts_matches_not_candidates() {
+        let views = vec![
+            directory_entry("1@newsletter", "Sports Daily", None),
+            directory_entry("2@newsletter", "Daily News", None),
+            directory_entry("3@newsletter", "News Tonight", None),
+        ];
+        let selected = select_view_matches(views, "news", None, None, 1);
+        assert_eq!(jids(&selected), ["2@newsletter"]);
+    }
+
+    /// An invite link selected against a view resolves into that view —
+    /// by the code an entry carries, or by the jid direct resolution
+    /// names when entries carry no code — leads text matches, and
+    /// matches nothing when it resolves outside the view.
+    #[test]
+    fn an_invite_link_resolves_only_into_the_selected_view() {
+        let link = "https://whatsapp.com/channel/AbCdEfGhIjKlMnOp";
+        assert!(looks_like_invite(link));
+        let code = extract_invite_code(link);
+
+        let by_code = select_view_matches(
+            vec![
+                directory_entry("1@newsletter", "Sports Daily", None),
+                directory_entry("2@newsletter", "Daily News", Some(&code)),
+            ],
+            link,
+            Some(&code),
+            None,
+            1,
+        );
+        assert_eq!(jids(&by_code), ["2@newsletter"]);
+
+        let by_resolution = select_view_matches(
+            vec![
+                directory_entry("1@newsletter", "Sports Daily", None),
+                directory_entry("2@newsletter", "Daily News", None),
+            ],
+            link,
+            Some(&code),
+            Some("2@newsletter"),
+            1,
+        );
+        assert_eq!(jids(&by_resolution), ["2@newsletter"]);
+
+        let leads_text = select_view_matches(
+            vec![
+                directory_entry("1@newsletter", &format!("{code} fans"), None),
+                directory_entry("2@newsletter", "Daily News", Some(&code)),
+            ],
+            &code,
+            Some(&code),
+            None,
+            1,
+        );
+        assert_eq!(jids(&leads_text), ["2@newsletter"]);
+
+        let outside = select_view_matches(
+            vec![directory_entry("1@newsletter", "Sports Daily", None)],
+            link,
+            Some(&code),
+            Some("9@newsletter"),
+            1,
+        );
+        assert!(outside.is_empty());
+    }
+
+    /// A long spaceless word only looks like a code; when resolution
+    /// finds nothing it still text-searches the view.
+    #[test]
+    fn an_unresolved_invite_lookalike_still_text_searches() {
+        let query = "internationalnews";
+        assert!(looks_like_invite(query));
+        assert!(!looks_like_invite("daily news headlines"));
+        let selected = select_view_matches(
+            vec![
+                directory_entry("1@newsletter", "Sports Daily", None),
+                directory_entry("2@newsletter", "InternationalNews", None),
+            ],
+            query,
+            Some(query),
+            None,
+            1,
+        );
+        assert_eq!(jids(&selected), ["2@newsletter"]);
     }
 }
