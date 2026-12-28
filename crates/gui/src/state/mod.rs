@@ -820,6 +820,13 @@ pub struct WhatsAppApp {
     sender_avatars: HashMap<String, String>,
     contact_info: Option<ContactInfoState>,
     group_info: Option<GroupInfoState>,
+    /// Identity source for chat-info drawers: each opening
+    /// gets its own generation, so a reply can tell its
+    /// drawer from a later opening of the same contact —
+    /// the shape an account switch recreates exactly, where
+    /// the JID alone matches the previous account's reply
+    /// into the replacement drawer's common-group list.
+    chat_info_generation: u64,
     new_list_modal_open: bool,
     new_list_input: Option<Entity<InputState>>,
     new_list_busy: bool,
@@ -1642,6 +1649,7 @@ impl WhatsAppApp {
             sender_avatars: HashMap::new(),
             contact_info: None,
             group_info: None,
+            chat_info_generation: 0,
             new_list_modal_open: false,
             new_list_input: None,
             new_list_busy: false,
@@ -3976,8 +3984,23 @@ impl WhatsAppApp {
         self.group_info.as_ref()
     }
 
+    /// The fence for a drawer opening now, and the fence a
+    /// reply must still match when it lands.
+    fn next_chat_info_fence(&mut self) -> ChatInfoFence {
+        self.chat_info_generation = self.chat_info_generation.wrapping_add(1);
+        self.chat_info_fence()
+    }
+
+    fn chat_info_fence(&self) -> ChatInfoFence {
+        ChatInfoFence {
+            epoch: self.account_epoch,
+            generation: self.chat_info_generation,
+        }
+    }
+
     pub fn open_group_info(&mut self, jid: String, cx: &mut Context<Self>) {
         let bare = bare_jid(&jid);
+        let fence = self.next_chat_info_fence();
         self.channel_info_open = false;
         self.contact_info = None;
         self.ensure_shared_media(&bare, MediaHubTab::Media, cx);
@@ -3996,8 +4019,9 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| {
+                    let current = app.chat_info_fence();
                     if let Some(state) = app.group_info.as_mut()
-                        && state.jid == bare
+                        && chat_info_reply_lands(fence, current, &state.jid, &bare)
                     {
                         state.loading = false;
                         if let Ok(Ok(info)) = res {
@@ -4043,6 +4067,7 @@ impl WhatsAppApp {
 
     pub fn open_contact_info(&mut self, jid: String, name: String, cx: &mut Context<Self>) {
         let bare = bare_jid(&jid);
+        let fence = self.next_chat_info_fence();
         let phone = format_jid_phone(&bare);
         self.channel_info_open = false;
         self.group_info = None;
@@ -4062,8 +4087,9 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| {
+                    let current = app.chat_info_fence();
                     if let Some(state) = app.contact_info.as_mut()
-                        && state.jid == bare
+                        && chat_info_reply_lands(fence, current, &state.jid, &bare)
                     {
                         state.loading = false;
                         if let Ok(Ok(info)) = res {
@@ -5142,6 +5168,7 @@ impl WhatsAppApp {
         self.chats.clear();
         self.contact_info = None;
         self.group_info = None;
+        self.chat_info_generation = self.chat_info_generation.wrapping_add(1);
         self.channel_info_open = false;
         self.new_community_open = false;
         self.new_list_modal_open = false;
@@ -6800,6 +6827,29 @@ pub enum MediaSortBy {
     Oldest,
 }
 
+/// Which account and which opening of a chat-info drawer a
+/// reply belongs to. The JID alone cannot tell: an account
+/// switch clears the drawer and increments the epoch, but
+/// reopening the same contact recreates the matching JID,
+/// and the daemon answers the captured session's request
+/// with no generation check of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatInfoFence {
+    epoch: u64,
+    generation: u64,
+}
+
+/// Whether a chat-info reply may land in the drawer now
+/// open: same account, same opening, same chat.
+fn chat_info_reply_lands(
+    captured: ChatInfoFence,
+    current: ChatInfoFence,
+    drawer_jid: &str,
+    asked_jid: &str,
+) -> bool {
+    captured == current && drawer_jid == asked_jid
+}
+
 #[derive(Clone)]
 pub struct ContactInfoState {
     pub jid: String,
@@ -7399,6 +7449,43 @@ mod tests {
         page.error = Some("refused".into());
         assert_eq!(shared_retry_cursor(Some(&page)), None);
         assert_eq!(shared_retry_cursor(None), Some(None));
+    }
+
+    /// Reopening the same contact under a replacement
+    /// account recreates the matching JID, so the fence —
+    /// account epoch and drawer generation — is what keeps
+    /// the previous account's info, common groups included,
+    /// out of the new drawer.
+    #[test]
+    fn a_chat_info_reply_lands_only_in_its_own_drawer() {
+        let asked = ChatInfoFence {
+            epoch: 1,
+            generation: 2,
+        };
+        let jid = "5511999@s.whatsapp.net";
+        assert!(chat_info_reply_lands(asked, asked, jid, jid));
+        // Same contact, replacement account.
+        assert!(!chat_info_reply_lands(
+            asked,
+            ChatInfoFence {
+                epoch: 2,
+                generation: 3,
+            },
+            jid,
+            jid
+        ));
+        // Same account, drawer closed and reopened.
+        assert!(!chat_info_reply_lands(
+            asked,
+            ChatInfoFence {
+                epoch: 1,
+                generation: 3,
+            },
+            jid,
+            jid
+        ));
+        // A different chat's drawer.
+        assert!(!chat_info_reply_lands(asked, asked, "123@lid", jid));
     }
 
     #[test]
