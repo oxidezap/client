@@ -761,6 +761,12 @@ pub struct WhatsAppApp {
     /// id, so a reply can tell its prompt from a later one for the
     /// same chat (Clear dismissed, Delete opened, same JID).
     confirmation_generation: u64,
+    /// Clears whose ack is still in flight, by chat: what each
+    /// may remove, plus the messages that arrived live while
+    /// it runs. Arrival, not timestamp, decides those — a
+    /// delayed message can carry an old sender timestamp and
+    /// still be one WhatsApp kept.
+    pending_clears: HashMap<String, PendingClear>,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
     /// A jump target outside the loaded window: (chat, message).
@@ -1555,6 +1561,7 @@ impl WhatsAppApp {
             starred_generation: 0,
             leave_group_confirmation: None,
             confirmation_generation: 0,
+            pending_clears: HashMap::new(),
             collapsed_communities: HashSet::new(),
             reply_to: None,
             pending_jump: None,
@@ -3048,6 +3055,13 @@ impl WhatsAppApp {
     /// ids repeat across chats (a channel's `ch-<server_id>`), so
     /// matching ids alone would unstar another chat's gallery.
     fn forget_shared_chat(&mut self, jid: &str) {
+        self.forget_shared_chat_except(jid, &HashSet::new());
+    }
+
+    /// As `forget_shared_chat`, but star records for `keep`
+    /// survive: a message that arrived during a clear was
+    /// never the clear's to unstar.
+    fn forget_shared_chat_except(&mut self, jid: &str, keep: &HashSet<String>) {
         let mut spellings: HashSet<String> = HashSet::from([jid.to_string()]);
         let mut ids: HashSet<String> = HashSet::new();
         for ((chat, _), page) in &self.shared_media {
@@ -3062,9 +3076,10 @@ impl WhatsAppApp {
         self.shared_media.retain(|(chat, _), page| {
             chat != jid && !page.items.iter().any(|item| item.chat_jid == jid)
         });
-        self.stars
-            .records
-            .retain(|(chat, id), _| chat != jid && !(spellings.contains(chat) && ids.contains(id)));
+        self.stars.records.retain(|(chat, id), _| {
+            keep.contains(id) && spellings.contains(chat)
+                || chat != jid && !(spellings.contains(chat) && ids.contains(id))
+        });
     }
 
     /// The drawer's four media thumbnails: loaded timeline first,
@@ -3906,6 +3921,32 @@ impl WhatsAppApp {
         }
     }
 
+    /// A message arriving live while a clear of its chat is
+    /// in flight is one the clear never covered. Redelivery
+    /// of a message the clear did cover protects nothing.
+    fn note_clear_arrival(&mut self, jid: &str, message_id: &str) {
+        if let Some(pending) = self.pending_clears.get_mut(jid)
+            && !pending.cutoff.ids.contains(message_id)
+        {
+            pending.arrived.insert(message_id.to_string());
+        }
+    }
+
+    fn take_clear_arrivals(&mut self, jid: &str, prompt_id: u64) -> HashSet<String> {
+        if self
+            .pending_clears
+            .get(jid)
+            .is_some_and(|pending| pending.prompt_id == prompt_id)
+        {
+            self.pending_clears
+                .remove(jid)
+                .map(|pending| pending.arrived)
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        }
+    }
+
     pub fn confirm_leave_group(&mut self, cx: &mut Context<Self>) {
         let Some(confirmation) = self.leave_group_confirmation.as_mut() else {
             return;
@@ -3940,6 +3981,25 @@ impl WhatsAppApp {
         // be kept here too.
         let clear_cutoff = (kind == ChatConfirmationKind::ClearChat)
             .then(|| ClearCutoff::capture(self.chat_named(&jid)));
+        if let Some(cutoff) = &clear_cutoff {
+            // A second clear confirmed while the first is
+            // still in flight inherits its arrivals: they were
+            // kept by the first clear either way.
+            let arrived = self
+                .pending_clears
+                .remove(&jid)
+                .map(|pending| pending.arrived)
+                .unwrap_or_default();
+            self.pending_clears.insert(
+                jid.clone(),
+                PendingClear {
+                    prompt_id,
+                    cutoff: cutoff.clone(),
+                    arrived,
+                },
+            );
+        }
+        let epoch = self.account_epoch;
         cx.notify();
         let reply = match kind {
             ChatConfirmationKind::LeaveGroup => client.leave_group(jid.clone()),
@@ -3949,6 +4009,12 @@ impl WhatsAppApp {
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
+                if app.account_epoch != epoch {
+                    // Confirmed under the previous account: its
+                    // chat, prompt and toast are not this
+                    // account's to touch.
+                    return;
+                }
                 // Only this request's own prompt is its to close: a
                 // later prompt for the same chat (Clear dismissed
                 // while running, Delete opened) is a different one.
@@ -3958,6 +4024,9 @@ impl WhatsAppApp {
                     .is_some_and(|c| c.id == prompt_id)
                 {
                     app.leave_group_confirmation = None;
+                }
+                if !matches!(res, Ok(Ok(()))) && kind == ChatConfirmationKind::ClearChat {
+                    app.take_clear_arrivals(&jid, prompt_id);
                 }
                 match res {
                     Ok(Ok(())) => match kind {
@@ -3976,16 +4045,28 @@ impl WhatsAppApp {
                             // the loaded rows must go too, or the
                             // timeline keeps showing them and a later
                             // history merge never removes them.
+                            // Messages that arrived live while the
+                            // ack was in flight stay, whatever
+                            // timestamp they carry.
+                            let arrived = app.take_clear_arrivals(&jid, prompt_id);
                             if let Some(chat) = app.find_chat_mut(&jid) {
-                                clear_chat_messages(chat, clear_cutoff.as_ref());
+                                clear_chat_messages(chat, clear_cutoff.as_ref(), &arrived);
                             }
-                            app.forget_shared_chat(&jid);
-                            if app.viewer.read(cx).jid() == Some(jid.as_str()) {
-                                app.stop_viewer_playback(cx);
+                            app.forget_shared_chat_except(&jid, &arrived);
+                            let viewer_kept = app.viewer.read(cx).jid() == Some(jid.as_str())
+                                && app
+                                    .viewer
+                                    .read(cx)
+                                    .current_id()
+                                    .is_some_and(|id| arrived.contains(id));
+                            if !viewer_kept {
+                                if app.viewer.read(cx).jid() == Some(jid.as_str()) {
+                                    app.stop_viewer_playback(cx);
+                                }
+                                app.viewer.update(cx, |viewer, cx| {
+                                    viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
+                                });
                             }
-                            app.viewer.update(cx, |viewer, cx| {
-                                viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
-                            });
                             app.invalidate_message_cache(&jid, cx);
                             app.invalidate_chat_cache();
                             app.notify_user(
@@ -4620,6 +4701,7 @@ impl WhatsAppApp {
         self.discover_searching = false;
         self.discover_search_debounce = None;
         self.preview_channel = None;
+        self.pending_clears.clear();
         self.channel_pages.clear();
         self.loading_channel_messages.clear();
         self.starred_view = None;
@@ -4827,6 +4909,7 @@ impl WhatsAppApp {
     }
 
     fn add_message_to_chat(&mut self, jid: &str, message: ChatMessage, cx: &mut App) -> bool {
+        self.note_clear_arrival(jid, &message.id);
         if let Some(index) = self.chats.iter().position(|c| c.jid == jid) {
             if Arc::make_mut(&mut self.chats[index]).add_message(message) {
                 self.reposition_chat(index);
@@ -5567,6 +5650,7 @@ impl WhatsAppApp {
         metadata: IncomingMessageMetadata,
         cx: &mut App,
     ) {
+        self.note_clear_arrival(&chat_jid, &message.id);
         let jid = chat_jid.parse::<Jid>().ok();
         let is_group = jid.as_ref().is_some_and(|j| j.is_group());
         let is_status = jid.as_ref().is_some_and(|j| j.is_status_broadcast());
@@ -6513,6 +6597,7 @@ fn channel_page_after(
 /// kept, so the local clear keeps them too. An older page loaded
 /// in the same window is still covered by the timestamp: the
 /// daemon deleted it whether this window had paged it in or not.
+#[derive(Clone)]
 struct ClearCutoff {
     ids: std::collections::HashSet<String>,
     cutoff_ms: i64,
@@ -6536,12 +6621,24 @@ impl ClearCutoff {
     }
 }
 
+/// One clear in flight: its prompt, what it may remove, and
+/// the messages that arrived live while it ran.
+struct PendingClear {
+    prompt_id: u64,
+    cutoff: ClearCutoff,
+    arrived: HashSet<String>,
+}
+
 /// Drop a cleared chat's loaded messages, keeping the starred ones
-/// the daemon kept and any the clear never covered, and re-derive
-/// the list preview from what remains.
-fn clear_chat_messages(chat: &mut Chat, cutoff: Option<&ClearCutoff>) {
-    chat.messages
-        .retain(|message| message.starred || cutoff.is_some_and(|cutoff| !cutoff.covers(message)));
+/// the daemon kept, any that arrived while the clear was in
+/// flight, and any the clear never covered; re-derive the list
+/// preview from what remains.
+fn clear_chat_messages(chat: &mut Chat, cutoff: Option<&ClearCutoff>, arrived: &HashSet<String>) {
+    chat.messages.retain(|message| {
+        message.starred
+            || arrived.contains(&message.id)
+            || cutoff.is_some_and(|cutoff| !cutoff.covers(message))
+    });
     let kept: std::collections::HashSet<&str> =
         chat.messages.iter().map(|m| m.id.as_str()).collect();
     chat.pinned_messages
@@ -6953,7 +7050,7 @@ mod tests {
         chat.last_message = Some("gone".to_string());
         chat.unread_count = 2;
         let cutoff = ClearCutoff::capture(Some(&chat));
-        clear_chat_messages(&mut chat, Some(&cutoff));
+        clear_chat_messages(&mut chat, Some(&cutoff), &HashSet::new());
         assert_eq!(chat.messages.len(), 1);
         assert_eq!(chat.messages[0].id, "m1");
         assert_eq!(chat.last_message.as_deref(), Some("kept"));
@@ -6961,7 +7058,7 @@ mod tests {
 
         chat.messages[0].starred = false;
         let cutoff = ClearCutoff::capture(Some(&chat));
-        clear_chat_messages(&mut chat, Some(&cutoff));
+        clear_chat_messages(&mut chat, Some(&cutoff), &HashSet::new());
         assert!(chat.messages.is_empty());
         assert_eq!(chat.last_message, None);
         assert_eq!(chat.last_message_time, None);
@@ -6986,7 +7083,7 @@ mod tests {
         paged_old.timestamp = fixtures::at(-60);
         chat.messages = vec![paged_old, chat.messages.remove(0), arrived];
         chat.unread_count = 2;
-        clear_chat_messages(&mut chat, Some(&cutoff));
+        clear_chat_messages(&mut chat, Some(&cutoff), &HashSet::new());
         assert_eq!(
             chat.messages
                 .iter()
@@ -6996,6 +7093,30 @@ mod tests {
         );
         assert_eq!(chat.unread_count, 1);
         assert_eq!(chat.last_message.as_deref(), Some("new"));
+
+        // A delayed arrival carries an old sender timestamp,
+        // inside the cutoff: arrival, not the timestamp, is
+        // what keeps it. The same message paged in from
+        // history instead would go with the rest.
+        let mut chat = Chat::new(fixtures::PEER.to_string());
+        let mut old = fixtures::message("m1", fixtures::PEER, "old");
+        old.timestamp = fixtures::at(0);
+        chat.messages = vec![old];
+        let cutoff = ClearCutoff::capture(Some(&chat));
+        let mut delayed = fixtures::message("m2", fixtures::PEER, "delayed");
+        delayed.timestamp = fixtures::at(-3600);
+        delayed.is_read = false;
+        chat.messages.push(delayed);
+        chat.unread_count = 1;
+        clear_chat_messages(&mut chat, Some(&cutoff), &HashSet::from(["m2".to_string()]));
+        assert_eq!(
+            chat.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m2"]
+        );
+        assert_eq!(chat.unread_count, 1);
     }
 
     #[test]
