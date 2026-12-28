@@ -768,17 +768,15 @@ pub(super) fn media_keys(message: &DaemonMessage, pending: &Pending) -> Vec<Stri
             }
         }
         DaemonMessage::AvatarReady { key, .. } => keys.push(key.clone()),
-        // Shared-media and starred answers carry message media the
-        // same way a page does; without their keys the gallery and
-        // the starred list draw placeholders on the web.
+        // A shared-media answer carries message media the same
+        // way a page does; without its keys the gallery draws
+        // placeholders on the web. A starred answer deliberately
+        // does not: `apply` never fills its rows, because the
+        // modal draws text, so gathering their keys here spent
+        // the frame budget downloading attachments nobody reads.
         DaemonMessage::SharedMedia(result) => {
             for item in &result.items {
                 key_of(&item.media, &mut keys);
-            }
-        }
-        DaemonMessage::StarredMessages(result) => {
-            for starred in &result.messages {
-                key_of(&starred.message.media, &mut keys);
             }
         }
         _ => {}
@@ -1444,6 +1442,57 @@ mod tests {
             result.next,
             Some(oxidezap_ipc::PageCursor::new("m2:1000:7"))
         );
+    }
+
+    /// Gathering a frame's media on the web must not fetch what
+    /// applying it will not read: a starred page's attachments
+    /// are never filled, so their keys are not gathered, while
+    /// a shared page's still are.
+    #[cfg(target_family = "wasm")]
+    #[test]
+    fn starred_answers_gather_no_media_keys() {
+        let media = |key: &str| {
+            let mut media = MediaContent::image(Arc::new(Vec::new()), "image/jpeg".into(), true);
+            media.cache_key = Some(key.into());
+            Some(media)
+        };
+        let pending = Pending::default();
+        let mut message = oxidezap_core::ChatMessage::new_incoming(
+            "m1".into(),
+            "peer@example.invalid".into(),
+            String::new(),
+        );
+        message.media = media("starred-photo");
+        let starred =
+            DaemonMessage::StarredMessages(Box::new(oxidezap_ipc::StarredMessagesResult {
+                id: 1,
+                messages: vec![oxidezap_ipc::StarredMessage {
+                    chat_jid: "peer@example.invalid".into(),
+                    message,
+                }],
+                next: None,
+            }));
+        assert!(super::media_keys(&starred, &pending).is_empty());
+
+        let shared = DaemonMessage::SharedMedia(Box::new(oxidezap_ipc::SharedMediaResult {
+            id: 2,
+            chat_jid: "peer@example.invalid".into(),
+            tab: oxidezap_core::SharedMediaTab::Media,
+            items: vec![oxidezap_core::SharedMediaItem {
+                message_id: "m1".into(),
+                seq: Some(1),
+                chat_jid: "peer@example.invalid".into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: media("shared-photo"),
+                starred: false,
+            }],
+            has_more: false,
+        }));
+        assert_eq!(super::media_keys(&shared, &pending), ["shared-photo"]);
     }
 
     struct NoMedia;
