@@ -114,9 +114,8 @@ fn apply_history_conversation(
     let stored_last_ts_ms = stored_row.map_or(0, |(_, _, last, _)| last);
     let stored_seed_ms = stored_row.map_or(0, |(_, _, _, seed)| seed);
 
-    let legacy_bot =
-        stored_row.is_some() && oxidezap_core::META_AI_ALIASES.contains(&conv.id.as_str());
-    if !legacy_bot {
+    let bot_snapshot = oxidezap_core::META_AI_ALIASES.contains(&conv.id.as_str());
+    {
         use schema::chats::dsl;
         let independent_name = conv
             .display_name
@@ -200,7 +199,11 @@ fn apply_history_conversation(
                 dsl::muted_until.eq(diesel::dsl::sql::<
                     diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
                 >(
-                    "CASE WHEN mute_appstate_seen THEN muted_until ELSE excluded.muted_until END",
+                    if bot_snapshot && conv.mute_end_time.is_none() {
+                        "muted_until"
+                    } else {
+                        "CASE WHEN mute_appstate_seen THEN muted_until ELSE excluded.muted_until END"
+                    },
                 )),
                 dsl::archived.eq(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     if conv.archived.is_some() {
@@ -227,9 +230,6 @@ fn apply_history_conversation(
     // Backfill the denormalized preview from the newest materialized row, so a
     // freshly-paired client's chat list isn't blank until live traffic.
     recompute_chat_preview(conn, device_id, chat)?;
-    if legacy_bot {
-        super::chat_rows::advance_chat_activity_to_newest(conn, device_id, chat)?;
-    }
     // The phone explicitly reports this chat read (`unreadCount: 0`): seed
     // the read watermark so a later recount does not resurrect every
     // incoming row as unread. An omitted count is not a read report — a
@@ -243,11 +243,7 @@ fn apply_history_conversation(
     // but leaves the count to the post-sync reconciliation rather than
     // erasing a seeded badge for rows it never saw. The advance itself is
     // monotonic, so a newer live read is never moved backwards.
-    if !legacy_bot
-        && unread_count == 0
-        && conv.unread_count == Some(0)
-        && stored_unread != Some(UNREAD_MARKER)
-    {
+    if unread_count == 0 && conv.unread_count == Some(0) && stored_unread != Some(UNREAD_MARKER) {
         // Wire timestamps can be corrupt (u64::MAX clamps to a far-future
         // cursor, and `bump_chat` consults this watermark before badging),
         // so the frontier never outruns the local clock: a past cursor may

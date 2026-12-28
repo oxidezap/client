@@ -23,7 +23,10 @@ pub(super) fn apply_receipt(
     // verbatim: the parser keeps the device on `chat` because the retry
     // pipeline and the receipt echo need the full JID, so a companion device
     // acking a DM arrives as `user:48@lid`. Rows are keyed bare.
-    let chat = receipt.source.chat.to_non_ad_string();
+    let mut chat = receipt.source.chat.to_non_ad_string();
+    if oxidezap_core::META_AI_ALIASES.contains(&chat.as_str()) {
+        chat = oxidezap_core::META_AI_CHAT.to_owned();
+    }
     let ts_ms = receipt.timestamp.as_millis();
     let message_ids: Vec<String> = receipt
         .message_ids

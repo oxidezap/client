@@ -66,7 +66,7 @@ fn refresh_preview(
 ) -> QueryResult<bool> {
     use schema::messages::dsl;
     let keys = crate::lid::chat_key_candidates(conn, device_id, chat)?;
-    let newest: Option<(i64, String)> = dsl::messages
+    let newest: Option<(i64, String, i64)> = dsl::messages
         .filter(dsl::rendition_parent_id.is_null())
         .filter(
             dsl::device_id
@@ -74,16 +74,24 @@ fn refresh_preview(
                 .and(dsl::chat_jid.eq_any(&keys)),
         )
         .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
-        .select((dsl::id, dsl::msg_id))
+        .select((dsl::id, dsl::msg_id, dsl::timestamp_ms))
         .first(conn)
         .optional()?;
-    let matches = newest.is_some_and(|(row_id, msg_id)| match target {
+    let Some((row_id, msg_id, ts)) = newest else {
+        return Ok(false);
+    };
+    let matches = match target {
         LatestTarget::MessageId(id) => msg_id == id,
         LatestTarget::RowId(id) => row_id == id,
-    });
+    };
     if !matches {
         return Ok(false);
     }
+    let reaction = super::reaction::latest_preview(conn, device_id, chat, ts)?;
+    let (preview, kind) = match reaction.as_deref() {
+        Some(text) => (Some(text), Some("reaction")),
+        None => (preview, kind),
+    };
     diesel::update(chat_row(device_id, chat))
         .set((
             schema::chats::last_message_preview.eq(preview),
@@ -93,13 +101,14 @@ fn refresh_preview(
     Ok(true)
 }
 
-pub(super) struct ChatHead {
-    pub(super) timestamp_ms: i64,
-    pub(super) preview: Option<String>,
-    pub(super) kind: Option<String>,
+struct ChatHead {
+    notice: bool,
+    timestamp_ms: i64,
+    preview: Option<String>,
+    kind: Option<String>,
 }
 
-pub(super) fn newest_chat_head(
+fn newest_chat_head(
     conn: &mut SqliteConnection,
     device_id: i32,
     chat: &str,
@@ -126,31 +135,36 @@ pub(super) fn newest_chat_head(
         ))
         .first(conn)
         .optional()?;
-    Ok(
-        newest.map(|(timestamp_ms, text, kind, revoked, membership)| {
-            // A tombstone previews as nothing at all — its pre-revoke kind must
-            // not leak back into the chat head.
-            let (preview, kind) = if revoked {
-                (None, None)
-            } else if kind == "group_membership" {
-                let preview = membership
-                    .as_deref()
-                    .and_then(|raw| {
-                        serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok()
-                    })
-                    .map(|event| event.summary())
-                    .unwrap_or_else(|| "Group membership changed".to_owned());
-                (Some(preview), Some(kind))
-            } else {
-                (text, Some(kind))
-            };
-            ChatHead {
-                timestamp_ms,
-                preview,
-                kind,
-            }
-        }),
-    )
+    let mut head = newest.map(|(timestamp_ms, text, kind, revoked, membership)| {
+        // A tombstone previews as nothing at all — its pre-revoke kind must
+        // not leak back into the chat head.
+        let (preview, kind) = if revoked {
+            (None, None)
+        } else if kind == "group_membership" {
+            let preview = membership
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok())
+                .map(|event| event.summary())
+                .unwrap_or_else(|| "Group membership changed".to_owned());
+            (Some(preview), Some(kind))
+        } else {
+            (text, Some(kind))
+        };
+        ChatHead {
+            notice: kind.as_deref().is_some_and(|kind| NOTICES.contains(&kind)),
+            timestamp_ms,
+            preview,
+            kind,
+        }
+    });
+    if let Some(head) = &mut head
+        && let Some(text) =
+            super::reaction::latest_preview(conn, device_id, chat, head.timestamp_ms)?
+    {
+        head.preview = Some(text);
+        head.kind = Some("reaction".into());
+    }
+    Ok(head)
 }
 
 /// Re-derive the chat-list preview from the newest remaining message (used
@@ -250,11 +264,7 @@ pub(super) fn reconcile_chat_head_after_timestamp_change(
             ))
             .execute(conn)?
     } else {
-        let activity = if head
-            .kind
-            .as_deref()
-            .is_some_and(|kind| NOTICES.contains(&kind))
-        {
+        let activity = if head.notice {
             newest_activity(conn, device_id, chat)?.unwrap_or(current_head)
         } else {
             head.timestamp_ms

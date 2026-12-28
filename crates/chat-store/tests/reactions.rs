@@ -381,21 +381,6 @@ async fn removing_older_reaction_keeps_newer_reaction_preview() {
     let alice = "559900000002@s.whatsapp.net";
     let bob = "559900000003@s.whatsapp.net";
 
-    feed(
-        &chat_store,
-        [
-            message_event(
-                wa::Message::text("first"),
-                incoming_info(GROUP, PEER, "MSG-A", 1_700_000_000),
-            ),
-            message_event(
-                wa::Message::text("second"),
-                incoming_info(GROUP, PEER, "MSG-B", 1_700_000_001),
-            ),
-        ],
-    )
-    .await;
-
     let react = |sender: &str, target: &str, emoji: &str, id: &str, ts: i64| {
         message_event(
             {
@@ -421,6 +406,31 @@ async fn removing_older_reaction_keeps_newer_reaction_preview() {
         [react(bob, "MSG-B", "🔥", "RB1", 1_700_000_020)],
     )
     .await;
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("first"),
+                incoming_info(GROUP, PEER, "MSG-A", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("second"),
+                incoming_info(GROUP, PEER, "MSG-B", 1_700_000_001),
+            ),
+        ],
+    )
+    .await;
+
+    let preview = chat_store
+        .chat(&chat)
+        .await
+        .unwrap()
+        .unwrap()
+        .last_message_preview;
+    assert_eq!(
+        preview.as_deref(),
+        Some("Someone reacted 🔥 to: \"second\"")
+    );
     feed(
         &chat_store,
         [react(alice, "MSG-A", "👍", "RA1", 1_700_000_010)],

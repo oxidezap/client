@@ -334,6 +334,10 @@ async fn reopening_merges_legacy_bot_history_without_importing_stale_preferences
         ],
     )
     .await;
+    chats
+        .record_mark_chat_read(&jid(PEER), true, ts(250))
+        .unwrap();
+    chats.flush().await.unwrap();
     drop(chats);
     store
         .shared()
@@ -353,6 +357,27 @@ async fn reopening_merges_legacy_bot_history_without_importing_stale_preferences
         .await
         .unwrap();
     let chats = ChatStore::new(&store).await.unwrap();
+    feed(
+        &chats,
+        [Event::OfflineSyncCompleted(
+            wacore::types::events::OfflineSyncCompleted::builder()
+                .count(1)
+                .build(),
+        )],
+    )
+    .await;
+    assert!(
+        chats
+            .message_is_read(&jid(phone), "BOT", ts(200))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !chats
+            .message_is_read(&jid(phone), "PN", ts(100))
+            .await
+            .unwrap()
+    );
     let row = chats.chat(&jid(phone)).await.unwrap().unwrap();
     assert!(!row.archived);
     assert!(row.pinned_at.is_none());
@@ -379,6 +404,75 @@ async fn delayed_bot_snapshot_cannot_replace_phone_preferences() {
         ],
     )
     .await;
+    feed(
+        &chats,
+        [
+            Event::MuteUpdate(
+                wacore::types::events::MuteUpdate::builder()
+                    .jid(jid(phone))
+                    .timestamp(sdk_timestamp(ts(1_700_000_100)))
+                    .action(Box::new({
+                        let mut constructed: wa::sync_action_value::MuteAction = Default::default();
+                        constructed.muted = Some(false);
+                        constructed
+                    }))
+                    .from_full_sync(false)
+                    .build(),
+            ),
+            Event::ArchiveUpdate(
+                wacore::types::events::ArchiveUpdate::builder()
+                    .jid(jid(phone))
+                    .timestamp(sdk_timestamp(ts(1_700_000_100)))
+                    .action(Box::new({
+                        let mut constructed: wa::sync_action_value::ArchiveChatAction =
+                            Default::default();
+                        constructed.archived = Some(false);
+                        constructed
+                    }))
+                    .from_full_sync(false)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    let mut conversation = wa::Conversation::default();
+    conversation.id = "867051314767696@bot".into();
+    conversation.conversation_timestamp = Some(90);
+    conversation.archived = Some(true);
+    conversation.unread_count = Some(0);
+    conversation.mute_end_time = Some(1_900_000_000);
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    history.conversations.push(conversation);
+    feed(&chats, [history_sync_event(history)]).await;
+    let row = chats.chat(&jid(phone)).await.unwrap().unwrap();
+    assert!(!row.archived);
+    assert!(
+        chats
+            .message_is_read(&jid(phone), "older", ts(80))
+            .await
+            .unwrap()
+    );
+    assert_eq!(row.unread_count, 1);
+    assert_eq!(row.pinned_at, Some(ts(200)));
+    assert!(row.muted_until.is_none());
+}
+
+#[tokio::test]
+async fn first_bot_snapshot_fills_preferences_after_live_delivery() {
+    let (_db, chats) = test_store().await;
+    let phone = oxidezap_core::META_AI_CHAT;
+    feed(
+        &chats,
+        [
+            message_event(
+                wa::Message::text("current"),
+                incoming_info("13135550002@bot", "13135550002@bot", "PN", 100),
+            ),
+            pin_event(phone, true, 200),
+        ],
+    )
+    .await;
     let mut conversation = wa::Conversation::default();
     conversation.id = "867051314767696@bot".into();
     conversation.conversation_timestamp = Some(300);
@@ -390,8 +484,14 @@ async fn delayed_bot_snapshot_cannot_replace_phone_preferences() {
     history.conversations.push(conversation);
     feed(&chats, [history_sync_event(history)]).await;
     let row = chats.chat(&jid(phone)).await.unwrap().unwrap();
-    assert!(!row.archived);
-    assert_eq!(row.unread_count, 1);
+    assert!(row.archived);
+    assert_eq!(row.unread_count, 0);
+    assert!(
+        chats
+            .message_is_read(&jid(phone), "PN", ts(100))
+            .await
+            .unwrap()
+    );
     assert_eq!(row.pinned_at, Some(ts(200)));
-    assert!(row.muted_until.is_none());
+    assert!(row.muted_until.is_some());
 }

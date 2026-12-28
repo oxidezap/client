@@ -94,7 +94,7 @@ pub(super) fn apply(
     chat: &str,
     changes: &mut ChangeSet,
 ) -> QueryResult<()> {
-    let keys = crate::lid::chat_key_candidates(conn, device, chat)?;
+    let keys = receipt_keys(conn, device, chat)?;
     let rows = pending::table
         .filter(pending::device_id.eq(device))
         .filter(pending::chat_jid.eq_any(&keys))
@@ -170,7 +170,7 @@ pub(super) fn forget_unowned(
     device: i32,
     chat: &str,
 ) -> QueryResult<()> {
-    let keys = crate::lid::chat_key_candidates(conn, device, chat)?;
+    let keys = receipt_keys(conn, device, chat)?;
     let surviving = messages::table
         .filter(messages::device_id.eq(device))
         .filter(messages::chat_jid.eq_any(&keys))
@@ -184,4 +184,13 @@ pub(super) fn forget_unowned(
     )
     .execute(conn)?;
     Ok(())
+}
+
+// Older stores kept unowned receipts under the original delivery address.
+fn receipt_keys(conn: &mut SqliteConnection, device: i32, chat: &str) -> QueryResult<Vec<String>> {
+    let mut keys = crate::lid::chat_key_candidates(conn, device, chat)?;
+    if keys.iter().any(|key| key == oxidezap_core::META_AI_CHAT) {
+        keys.extend(oxidezap_core::META_AI_ALIASES.map(str::to_owned));
+    }
+    Ok(keys)
 }

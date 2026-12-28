@@ -506,6 +506,10 @@ pub(crate) fn merge_split_chat(
         return Ok(dest.to_string());
     }
 
+    if oxidezap_core::META_AI_ALIASES.contains(&src) {
+        crate::store::read_state::copy_bot_reads(conn, device_id, src, dest)?;
+    }
+
     // Fold only copies with the same proven author. A stanza id reused by a
     // different participant is a separate message and must survive the chat
     // merge as a separate row.
