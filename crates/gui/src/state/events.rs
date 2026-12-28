@@ -228,6 +228,7 @@ impl WhatsAppApp {
             UiEvent::Connected => {
                 self.recovery.update(cx, |recovering, _| recovering.stop());
                 self.app_state = AppState::Connected;
+                self.forget_sender_phone_requests();
                 self.retry_failed_channel_pages(cx);
                 self.avatar_manager.reset_connection();
                 self.last_avatar_window_fingerprint = None;
@@ -249,6 +250,7 @@ impl WhatsAppApp {
                 self.leave_connected_view(None, cx);
                 self.recovery.update(cx, |recovering, _| recovering.stop());
                 self.app_state = AppState::Offline;
+                self.forget_sender_phone_requests();
                 let mut calls = self.calls.read(cx).state().clone();
                 calls.end_all();
                 self.adopt_calls(calls, cx);

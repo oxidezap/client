@@ -818,8 +818,11 @@ pub struct WhatsAppApp {
     /// Resolved raw phone numbers for `@lid` JIDs, filled by the daemon's
     /// local LID/PN cache.
     sender_phones: HashMap<String, String>,
-    /// `@lid` JIDs we have already asked the daemon to resolve.
-    requested_sender_phones: HashSet<String>,
+    /// `@lid` JIDs asked about, and when. The daemon only
+    /// answers hits, so a miss is indistinguishable from a
+    /// request still in flight: the entry expires instead of
+    /// hiding a number sync learns later for good.
+    requested_sender_phones: HashMap<String, wacore::time::Instant>,
     contact_info: Option<ContactInfoState>,
     group_info: Option<GroupInfoState>,
     /// Identity source for chat-info drawers: each opening
@@ -994,6 +997,29 @@ struct IncomingMessageMetadata {
     title: Option<String>,
     archived: Option<bool>,
     chat_name: Option<String>,
+}
+
+/// How long a phone lookup that heard nothing back stays
+/// unasked. Long enough that a redraw cannot spam the
+/// daemon, short enough that a number sync learns after an
+/// early miss shows on a later redraw.
+const SENDER_PHONE_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether a sender-phone lookup may go out in this state.
+/// The lookup reads the daemon's local LID/PN store, so it
+/// needs the daemon attached, not WhatsApp reachable:
+/// saved history read offline still shows its numbers.
+fn sender_phone_lookup_allowed(state: &AppState) -> bool {
+    matches!(
+        state,
+        AppState::Connected | AppState::Offline | AppState::OfflineLoggedOut { .. }
+    )
+}
+
+/// Whether an earlier unanswered lookup is still fresh
+/// enough to suppress asking again.
+fn sender_phone_request_is_fresh(age: Option<std::time::Duration>) -> bool {
+    age.is_some_and(|age| age < SENDER_PHONE_RETRY_AFTER)
 }
 
 const NOTIFICATION_PAGE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
@@ -1485,6 +1511,7 @@ impl WhatsAppApp {
                         let mut changed = false;
                         for (raw_jid, phone) in mappings {
                             let bare = bare_jid(&raw_jid);
+                            app.requested_sender_phones.remove(&bare);
                             if app.sender_phones.get(&bare).map(String::as_str)
                                 != Some(phone.as_str())
                             {
@@ -1665,7 +1692,7 @@ impl WhatsAppApp {
             labels: Vec::new(),
             sender_avatars: HashMap::new(),
             sender_phones: HashMap::new(),
-            requested_sender_phones: HashSet::new(),
+            requested_sender_phones: HashMap::new(),
             contact_info: None,
             group_info: None,
             chat_info_generation: 0,
@@ -4702,19 +4729,37 @@ impl WhatsAppApp {
     }
 
     pub fn demand_sender_phone(&mut self, jid: &str) {
-        if !matches!(self.app_state, AppState::Connected) {
+        if !sender_phone_lookup_allowed(&self.app_state) {
             return;
         }
         let bare = bare_jid(jid);
+        let now = wacore::time::Instant::now();
+        let age = self
+            .requested_sender_phones
+            .get(&bare)
+            .map(|asked| now.saturating_duration_since(*asked));
         if !bare.ends_with("@lid")
             || self.sender_phones.contains_key(&bare)
-            || !self.requested_sender_phones.insert(bare.clone())
+            || sender_phone_request_is_fresh(age)
         {
             return;
         }
-        if let Some(session) = &self.client {
-            session.resolve_phones(vec![bare]);
-        }
+        // Record only a lookup that actually goes out: with
+        // no daemon attached nothing was asked, and marking
+        // it asked would suppress the real lookup later.
+        let Some(session) = &self.client else {
+            return;
+        };
+        self.requested_sender_phones.insert(bare.clone(), now);
+        session.resolve_phones(vec![bare]);
+    }
+
+    /// Forget unanswered phone lookups, so the next redraw
+    /// asks again: a reconnect (or dropping to offline
+    /// history) is exactly when the daemon's local store may
+    /// have learned numbers an earlier miss hid.
+    pub(super) fn forget_sender_phone_requests(&mut self) {
+        self.requested_sender_phones.clear();
     }
 
     pub fn demand_sender_avatar(&mut self, jid: &str) {
@@ -5304,6 +5349,11 @@ impl WhatsAppApp {
             input.swap_text("", window, cx);
         }
         self.name_cache.clear();
+        // Numbers one account's store knew are not the next
+        // account's to display or copy, and its unanswered
+        // lookups must not suppress the new account's own.
+        self.sender_phones.clear();
+        self.requested_sender_phones.clear();
         self.group_rosters.clear();
         self.rosters_in_flight.clear();
         self.watched_status.clear();
@@ -7522,6 +7572,44 @@ mod tests {
         page.error = Some("refused".into());
         assert_eq!(shared_retry_cursor(Some(&page)), None);
         assert_eq!(shared_retry_cursor(None), Some(None));
+    }
+
+    /// A phone lookup reads the daemon's local store: it
+    /// goes out offline, an unanswered one expires instead
+    /// of hiding a number sync learns later, and asking
+    /// with no daemon attached records nothing.
+    #[gpui::test]
+    fn a_sender_phone_lookup_is_local_and_expires(cx: &mut TestAppContext) {
+        assert!(sender_phone_lookup_allowed(&AppState::Connected));
+        assert!(sender_phone_lookup_allowed(&AppState::Offline));
+        assert!(sender_phone_lookup_allowed(&AppState::OfflineLoggedOut {
+            message: String::new()
+        }));
+        assert!(!sender_phone_lookup_allowed(&AppState::Loading));
+        assert!(!sender_phone_request_is_fresh(None));
+        assert!(sender_phone_request_is_fresh(Some(
+            SENDER_PHONE_RETRY_AFTER / 2
+        )));
+        assert!(!sender_phone_request_is_fresh(Some(
+            SENDER_PHONE_RETRY_AFTER
+        )));
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, _cx| {
+            app.app_state = AppState::Offline;
+            app.demand_sender_phone("123@lid");
+            assert!(
+                app.requested_sender_phones.is_empty(),
+                "no daemon attached: nothing was asked"
+            );
+            app.requested_sender_phones
+                .insert("123@lid".into(), wacore::time::Instant::now());
+            app.forget_sender_phone_requests();
+            assert!(app.requested_sender_phones.is_empty());
+        });
     }
 
     /// Reopening the same contact under a replacement
