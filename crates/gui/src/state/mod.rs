@@ -815,6 +815,11 @@ pub struct WhatsAppApp {
     chat_filter: ChatFilter,
     labels: Vec<oxidezap_core::ChatLabel>,
     sender_avatars: HashMap<String, String>,
+    /// Resolved raw phone numbers for `@lid` JIDs, filled by the daemon's
+    /// local LID/PN cache.
+    sender_phones: HashMap<String, String>,
+    /// `@lid` JIDs we have already asked the daemon to resolve.
+    requested_sender_phones: HashSet<String>,
     contact_info: Option<ContactInfoState>,
     group_info: Option<GroupInfoState>,
     /// Identity source for chat-info drawers: each opening
@@ -1476,6 +1481,21 @@ impl WhatsAppApp {
                         app.last_avatar_window_fingerprint = None;
                         app.avatar_manager.on_avatar_failed(&jid, retryable);
                     }),
+                    FromDaemon::PhonesResolved { mappings } => entity.update(cx, |app, cx| {
+                        let mut changed = false;
+                        for (raw_jid, phone) in mappings {
+                            let bare = bare_jid(&raw_jid);
+                            if app.sender_phones.get(&bare).map(String::as_str)
+                                != Some(phone.as_str())
+                            {
+                                app.sender_phones.insert(bare, phone);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    }),
                     FromDaemon::Messages {
                         jid,
                         messages,
@@ -1644,6 +1664,8 @@ impl WhatsAppApp {
             chat_filter: ChatFilter::default(),
             labels: Vec::new(),
             sender_avatars: HashMap::new(),
+            sender_phones: HashMap::new(),
+            requested_sender_phones: HashSet::new(),
             contact_info: None,
             group_info: None,
             chat_info_generation: 0,
@@ -4668,6 +4690,31 @@ impl WhatsAppApp {
             return Some(key);
         }
         self.sender_avatars.get(&bare).map(String::as_str)
+    }
+
+    pub fn phone_for_jid(&self, jid: &str) -> Option<String> {
+        if let Some(formatted) = format_jid_phone(jid) {
+            return Some(formatted);
+        }
+        let bare = bare_jid(jid);
+        let raw_pn = self.sender_phones.get(&bare)?;
+        format_jid_phone(raw_pn)
+    }
+
+    pub fn demand_sender_phone(&mut self, jid: &str) {
+        if !matches!(self.app_state, AppState::Connected) {
+            return;
+        }
+        let bare = bare_jid(jid);
+        if !bare.ends_with("@lid")
+            || self.sender_phones.contains_key(&bare)
+            || !self.requested_sender_phones.insert(bare.clone())
+        {
+            return;
+        }
+        if let Some(session) = &self.client {
+            session.resolve_phones(vec![bare]);
+        }
     }
 
     pub fn demand_sender_avatar(&mut self, jid: &str) {

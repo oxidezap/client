@@ -10,7 +10,7 @@ use gpui_component::Icon;
 use oxidezap_core::{QuotedKind, QuotedMessage, format_duration, plain_message_text};
 
 use crate::retained_image::RetainedImage;
-use crate::state::{WhatsAppApp, format_jid_phone};
+use crate::state::WhatsAppApp;
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{ProductIcon, parts, sticker};
 
@@ -22,10 +22,12 @@ pub struct QuotedMediaPreview {
     pub duration_secs: Option<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_quote(
     quoted: &QuotedMessage,
     media_preview: Option<QuotedMediaPreview>,
     sender_is_self: bool,
+    sender_phone: Option<String>,
     is_from_me: bool,
     entity: Entity<WhatsAppApp>,
     metrics: Metrics,
@@ -44,9 +46,7 @@ pub fn render_quote(
     let raw_name = crate::i18n::Language::current()
         .quote_author(quoted, sender_is_self)
         .to_owned();
-    let sender_phone = (!sender_is_self)
-        .then(|| format_jid_phone(&quoted.sender))
-        .flatten();
+    let sender_phone = (!sender_is_self).then_some(sender_phone).flatten();
     let author_label =
         if sender_phone.is_some() && !raw_name.starts_with('+') && !raw_name.starts_with('~') {
             format!("~ {raw_name}")
@@ -225,13 +225,14 @@ pub fn render_quote(
         .child(
             parts::detail_stack()
                 .px(metrics.space_sm())
-                .py(metrics.space_xs())
-                .gap(metrics.space_xxs())
+                .py(metrics.space_xxs())
+                .gap(Pixels::ZERO)
                 .child(
                     div()
                         .w_full()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(metrics.space_sm())
                         .child(
                             div()
@@ -246,12 +247,26 @@ pub fn render_quote(
                                 )),
                         )
                         .when_some(sender_phone, |el, phone| {
+                            let phone_entity = entity.clone();
+                            let copy_num = phone.clone();
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("quote-phone-{target}")))
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
+                                    .cursor_pointer()
                                     .text_size(metrics.text_micro())
                                     .text_color(summary_color)
+                                    .hover(|s| s.underline())
+                                    .tooltip(|window, cx| {
+                                        parts::smart_tooltip("Click to copy number", window, cx)
+                                    })
+                                    .on_click(move |_, _window, cx| {
+                                        cx.stop_propagation();
+                                        phone_entity.update(cx, |app, cx| {
+                                            app.copy_phone_number(&copy_num, cx);
+                                        });
+                                    })
                                     .child(phone),
                             )
                         }),

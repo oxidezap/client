@@ -530,10 +530,14 @@ fn render_row(
                         .map(str::to_owned)
                 })
                 .flatten();
+            let needs_sender_avatar = sender_avatar_key
+                .as_deref()
+                .and_then(crate::session::get_avatar_image)
+                .is_none();
             if is_group
                 && !msg.is_from_me
                 && *starts_run
-                && sender_avatar_key.is_none()
+                && needs_sender_avatar
                 && !msg.sender.is_empty()
             {
                 let demand_entity = entity.clone();
@@ -542,6 +546,39 @@ fn render_row(
                     demand_entity.update(cx, |app, _| app.demand_sender_avatar(&demand_jid));
                 });
             }
+
+            let sender_phone = (is_group && !msg.is_from_me && *starts_run)
+                .then(|| entity.read(cx).phone_for_jid(&msg.sender))
+                .flatten();
+            if is_group
+                && !msg.is_from_me
+                && *starts_run
+                && sender_phone.is_none()
+                && msg.sender.ends_with("@lid")
+            {
+                let demand_entity = entity.clone();
+                let demand_jid = msg.sender.clone();
+                cx.defer(move |cx| {
+                    demand_entity.update(cx, |app, _| app.demand_sender_phone(&demand_jid));
+                });
+            }
+
+            let quoted_sender_phone = msg.quoted.as_ref().and_then(|quote| {
+                let app = entity.read(cx);
+                let is_self = quote.sender == "Me" || app.is_own_number(&quote.sender);
+                if is_self {
+                    return None;
+                }
+                let phone = app.phone_for_jid(&quote.sender);
+                if phone.is_none() && quote.sender.ends_with("@lid") {
+                    let demand_entity = entity.clone();
+                    let demand_jid = quote.sender.clone();
+                    cx.defer(move |cx| {
+                        demand_entity.update(cx, |app, _| app.demand_sender_phone(&demand_jid));
+                    });
+                }
+                phone
+            });
 
             let app = entity.read(cx);
             let quoted_media = msg.quoted.as_ref().and_then(|quote| {
@@ -625,8 +662,10 @@ fn render_row(
                     .quoted
                     .as_ref()
                     .is_some_and(|quote| quote.sender == "Me" || app.is_own_number(&quote.sender)),
+                quoted_sender_phone,
                 quoted_media,
                 sender_avatar_key,
+                sender_phone,
                 starts_run: *starts_run,
                 video_player_state: app.video_player_state(chat_jid, message_id),
                 video_frame,

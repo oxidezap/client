@@ -670,6 +670,8 @@ pub enum DaemonMessage {
     AvatarReady { jid: String, key: String },
     /// An avatar resolution, download, or materialization failed.
     AvatarFailed { jid: String, retryable: bool },
+    /// Resolved `@lid` -> phone number pairs from the session's LID/PN cache.
+    PhonesResolved { mappings: Vec<(String, String)> },
     /// One encoded frame of a live call's video.
     ///
     /// The third kind of frame, beside state and news, and it obeys neither's
@@ -1593,6 +1595,10 @@ pub enum ClientRequest {
     ShutdownUnlessOtherWindows,
     /// Demand avatar profile pictures for visible rows and overscan.
     EnsureAvatars(EnsureAvatars),
+    /// Resolve `@lid` JIDs to their phone-number strings from the local cache.
+    ResolvePhones {
+        jids: Vec<String>,
+    },
     /// Discover WhatsApp channels from directory / search.
     DiscoverChannels(Box<DiscoverChannels>),
     /// Look up a channel by its invite code or invite URL.

@@ -5,6 +5,10 @@ use std::path::PathBuf;
 /// Bumped whenever a frame changes shape in a way an older peer would
 /// misread. The daemon refuses a mismatch rather than guessing.
 ///
+/// 53: `ClientRequest::ResolvePhones` and `DaemonMessage::PhonesResolved`,
+/// letting front ends resolve `@lid` group senders to their phone numbers
+/// from the session's local LID/PN cache.
+///
 /// 49: `ProtocolError::AccountUnavailable` refuses an attach to a local
 /// account that is absent from the daemon's store, naming the persisted
 /// accounts that do exist. A front end whose saved selection points at the
@@ -334,7 +338,7 @@ use std::path::PathBuf;
 /// v51 daemon would ignore `before` and answer every page with the
 /// first one, so the pair is refused at the hello instead of paging in
 /// a circle. The same case v34 was bumped for.
-pub const PROTOCOL_VERSION: u32 = 52;
+pub const PROTOCOL_VERSION: u32 = 53;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

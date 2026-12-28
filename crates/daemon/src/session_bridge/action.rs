@@ -138,6 +138,11 @@ pub enum Action {
     ForgetSession(AccountDisposition),
     /// Demand profile pictures for visible rows or overscan.
     EnsureAvatars(Vec<oxidezap_core::AvatarDemand>),
+    /// Resolve `@lid` JIDs to phone numbers from the local LID/PN cache.
+    ResolvePhones {
+        jids: Vec<String>,
+        answer_to: Outbox,
+    },
     /// Whether a phone number is on WhatsApp, answered on `answer_to`.
     ///
     /// The session's own `check_contact` under a legacy id: the wire
