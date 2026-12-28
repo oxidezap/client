@@ -1152,7 +1152,7 @@ impl ChatStore {
                 constructed.message_timestamp = Some(message_timestamp_ms);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::DeleteMessageForMeUpdate(
@@ -1524,7 +1524,7 @@ impl ChatStore {
                 action.starred = Some(starred);
                 action
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::StarUpdate(update))))
@@ -1552,7 +1552,7 @@ impl ChatStore {
                 action.pinned = Some(pinned);
                 action
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::PinUpdate(update))))
@@ -1588,7 +1588,7 @@ impl ChatStore {
                 action.mute_end_timestamp = mute_end_timestamp;
                 action
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::MuteUpdate(update))))
@@ -1616,7 +1616,7 @@ impl ChatStore {
                 action.archived = Some(archived);
                 action
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::ArchiveUpdate(update))))
@@ -1644,7 +1644,7 @@ impl ChatStore {
                 action.read = Some(read);
                 action
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::MarkChatAsReadUpdate(

@@ -119,7 +119,7 @@ async fn delete_for_me_targets_only_the_named_group_sender() {
                     .action(Box::new(
                         wa::sync_action_value::DeleteMessageForMeAction::default(),
                     ))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -486,7 +486,7 @@ async fn shared_media_pages_survive_deleted_boundary() {
                     .action(Box::new(
                         wa::sync_action_value::DeleteMessageForMeAction::default(),
                     ))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             )],
         )

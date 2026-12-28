@@ -22,7 +22,7 @@ fn pin_event(chat: &str, pinned: bool, ts_secs: i64) -> Event {
             .jid(jid(chat))
             .timestamp(sdk_timestamp(ts(ts_secs)))
             .action(Box::new(action))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
@@ -40,7 +40,7 @@ fn delete_chat_event(chat: &str, ts_secs: i64, range_ts_secs: Option<i64>) -> Ev
             .timestamp(sdk_timestamp(ts(ts_secs)))
             .action(Box::new(action))
             .delete_media(true)
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
@@ -126,7 +126,7 @@ async fn newer_delete_chat_removes_pinned_chat_and_cleans_msg_secrets() {
             &chat,
             &sender,
             "MSG-DEL",
-            [7u8; 32],
+            [7u8; 32].into(),
             0,
             1_700_000_010,
         )])
@@ -207,8 +207,8 @@ async fn newest_msg_secret_anchor_returns_latest_entry_when_messages_empty() {
 
     store
         .put_msg_secrets(vec![
-            MsgSecretEntry::new(&chat, &sender, "OLD-ID", [1u8; 32], 0, 1_700_000_010),
-            MsgSecretEntry::new(&chat, &sender, "NEW-ID", [2u8; 32], 0, 1_700_000_999),
+            MsgSecretEntry::new(&chat, &sender, "OLD-ID", [1u8; 32].into(), 0, 1_700_000_010),
+            MsgSecretEntry::new(&chat, &sender, "NEW-ID", [2u8; 32].into(), 0, 1_700_000_999),
         ])
         .await
         .unwrap();
@@ -244,7 +244,12 @@ async fn ranged_clear_after_newer_pin_removes_alias_anchor_and_keeps_newer_messa
     .await;
     store
         .put_msg_secrets(vec![MsgSecretEntry::new(
-            &peer, &peer, "OLD", [7; 32], 0, 100,
+            &peer,
+            &peer,
+            "OLD",
+            [7; 32].into(),
+            0,
+            100,
         )])
         .await
         .unwrap();
@@ -260,7 +265,7 @@ async fn ranged_clear_after_newer_pin_removes_alias_anchor_and_keeps_newer_messa
             .timestamp(sdk_timestamp(ts(150)))
             .delete_starred(true)
             .delete_media(false)
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     feed(&chats, [pin_event(PEER_LID, true, 250), clear]).await;
@@ -416,7 +421,7 @@ async fn delayed_bot_snapshot_cannot_replace_phone_preferences() {
                         constructed.muted = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -429,7 +434,7 @@ async fn delayed_bot_snapshot_cannot_replace_phone_preferences() {
                         constructed.archived = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],

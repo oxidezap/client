@@ -172,7 +172,7 @@ async fn clearing_a_chat_discards_unmatched_offline_evidence() {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(103)))
                 .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -365,7 +365,7 @@ fn clear(
             .delete_media(false)
             .timestamp(sdk_timestamp(ts(103)))
             .action(Box::new(action))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
@@ -380,7 +380,7 @@ async fn ranged_clear_and_delete_preserve_receipts_for_surviving_messages_in_the
             .delete_media(false)
             .timestamp(sdk_timestamp(ts(103)))
             .action(Box::new(delete))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     for removal in [clear(range_up_to(99), true), delete] {
@@ -422,7 +422,7 @@ async fn clear_preserving_starred_messages_keeps_their_pending_receipts() {
             .from_me(true)
             .timestamp(sdk_timestamp(ts(101)))
             .action(Box::new(action))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     feed(

@@ -16,7 +16,7 @@ fn contact_update(index: usize) -> Event {
                 action.full_name = Some(format!("Contact {index}"));
                 action
             }))
-            .from_full_sync(true)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
             .build(),
     )
 }

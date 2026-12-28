@@ -80,7 +80,7 @@ async fn history_prefills_live_row_without_overwriting_appstate() {
                         constructed.muted = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -93,7 +93,7 @@ async fn history_prefills_live_row_without_overwriting_appstate() {
                         constructed.archived = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -139,7 +139,7 @@ async fn missing_preference_options_do_not_unmute_or_unarchive() {
                     .jid(jid(PEER))
                     .timestamp(sdk_timestamp(ts(1_700_000_100)))
                     .action(Box::new(wa::sync_action_value::MuteAction::default()))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -147,7 +147,7 @@ async fn missing_preference_options_do_not_unmute_or_unarchive() {
                     .jid(jid(PEER))
                     .timestamp(sdk_timestamp(ts(1_700_000_100)))
                     .action(Box::new(wa::sync_action_value::ArchiveChatAction::default()))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],

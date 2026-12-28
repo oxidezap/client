@@ -343,7 +343,7 @@ mod tests {
                     .filehash(hash.clone())
                     .timestamp(whatsapp_rust::wacore::time::from_millis_or_now(timestamp))
                     .action(Box::new(action))
-                    .from_full_sync(true)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
                     .build(),
             ))
         };

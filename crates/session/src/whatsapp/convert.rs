@@ -447,6 +447,9 @@ pub(super) async fn hydrate_my_poll_votes(
                 _ => continue,
             },
         };
+        let Ok(secret) = wacore::types::message_secret::MessageSecret::try_from(secret) else {
+            continue;
+        };
         let vote_refs: Vec<(
             &whatsapp_rust::wacore_binary::jid::Jid,
             whatsapp_rust::features::PollVoteCiphertext<'_>,

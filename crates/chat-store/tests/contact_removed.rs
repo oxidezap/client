@@ -15,7 +15,7 @@ fn contact_update(jid: &str, full_name: &str, first_name: &str) -> Event {
                 constructed.first_name = Some(first_name.to_owned());
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
@@ -25,7 +25,7 @@ fn contact_removed(jid: &str) -> Event {
         ContactRemoved::builder()
             .jid(jid.parse().expect("test JID"))
             .timestamp(sdk_timestamp(ts(1_700_000_200)))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }

@@ -427,7 +427,7 @@ mod tests {
                     a.full_name = Some("Saved Peer A".into());
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
 
@@ -444,7 +444,7 @@ mod tests {
                     }];
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
 
@@ -461,7 +461,7 @@ mod tests {
                     a.deleted = Some(false);
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         handler.handle_event(Arc::new(Event::LabelEditUpdate(
@@ -474,7 +474,7 @@ mod tests {
                     a.deleted = Some(true);
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         handler.handle_event(Arc::new(Event::LabelAssociationUpdate(
@@ -487,7 +487,7 @@ mod tests {
                     a.labeled = Some(true);
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         handler.handle_event(Arc::new(Event::LabelAssociationUpdate(
@@ -500,7 +500,7 @@ mod tests {
                     a.labeled = Some(true);
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         store.flush().await.unwrap();
@@ -540,7 +540,7 @@ mod tests {
                     a.labeled = Some(false);
                     a
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         store.flush().await.unwrap();
@@ -808,7 +808,7 @@ mod tests {
                 .from_me(false)
                 .timestamp(ts)
                 .record(make_record(wa::call_log_record::CallResult::ONGOING, None))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         store.flush().await.unwrap();
@@ -837,7 +837,7 @@ mod tests {
                     wa::call_log_record::CallResult::CONNECTED,
                     Some(42),
                 ))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
         store.flush().await.unwrap();

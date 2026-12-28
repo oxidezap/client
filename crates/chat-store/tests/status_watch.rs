@@ -208,7 +208,7 @@ async fn a_redelivered_pin_buys_no_reload() {
                     constructed.pinned = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     };

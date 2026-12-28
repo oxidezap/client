@@ -47,7 +47,7 @@ async fn mark_chat_as_read_resets_unread_count() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -174,7 +174,7 @@ async fn forever_mute_is_not_reported_as_unmuted() {
                         constructed.mute_end_timestamp = Some(-1);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -214,7 +214,7 @@ async fn clear_chat_reflects_surviving_starred_messages() {
                         constructed.starred = Some(true);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ClearChatUpdate(
@@ -224,7 +224,7 @@ async fn clear_chat_reflects_surviving_starred_messages() {
                     .delete_media(false)
                     .timestamp(sdk_timestamp(ts(1_700_000_300)))
                     .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -279,7 +279,7 @@ async fn mark_read_range_preserves_newer_unread() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -318,7 +318,7 @@ async fn the_unread_tail_does_not_repeat_on_an_older_page() {
                     constructed.message_range = range_up_to(1_700_000_001);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -374,7 +374,7 @@ async fn ranged_clear_and_delete_keep_newer_messages() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -401,7 +401,7 @@ async fn ranged_clear_and_delete_keep_newer_messages() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -418,7 +418,7 @@ async fn ranged_clear_and_delete_keep_newer_messages() {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(1_700_000_070)))
                 .action(Box::new(wa::sync_action_value::DeleteChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -454,7 +454,7 @@ async fn range_boundary_covers_the_whole_wire_second() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -510,7 +510,7 @@ async fn keyed_range_spares_unlisted_same_second_siblings() {
                     constructed.message_range = range;
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -568,7 +568,7 @@ async fn ranged_clear_keeps_unread_survivors_counted() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -739,7 +739,7 @@ async fn stale_ranged_mark_read_respects_the_read_cursor() {
                     constructed.message_range = range_up_to(1_700_000_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -796,7 +796,7 @@ async fn keyed_mark_read_spares_unlisted_same_second_sibling() {
                     constructed.message_range = range;
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -822,7 +822,7 @@ async fn late_materialized_old_message_does_not_badge_after_read() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -959,7 +959,7 @@ async fn keyed_read_covers_a_message_that_materializes_later() {
                     constructed.message_range = range;
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1011,7 +1011,7 @@ async fn wire_indefinite_mute_value_reads_as_forever() {
                         constructed.mute_end_timestamp = Some(-1);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -1067,7 +1067,7 @@ async fn notification_policy_is_fail_closed_and_follows_mute_and_archive() {
                     constructed.mute_end_timestamp = Some(-1);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1092,7 +1092,7 @@ async fn notification_policy_is_fail_closed_and_follows_mute_and_archive() {
                     constructed.muted = Some(false);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1119,7 +1119,7 @@ async fn notification_policy_is_fail_closed_and_follows_mute_and_archive() {
                     constructed.mute_end_timestamp = Some(1_700_000_200_000);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1144,7 +1144,7 @@ async fn notification_policy_is_fail_closed_and_follows_mute_and_archive() {
                     constructed.archived = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1179,7 +1179,7 @@ async fn notification_policy_checks_both_unmerged_peer_aliases() {
                         constructed.mute_end_timestamp = Some(-1);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             message_event(
@@ -1303,7 +1303,7 @@ async fn notification_read_query_respects_aliases_and_keyed_boundary_seconds() {
                     });
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1501,7 +1501,7 @@ async fn ranged_clear_keeps_pins_and_votes_for_unloaded_newer_messages() {
                     constructed.message_range = range_up_to(1_700_000_100);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -1664,7 +1664,7 @@ async fn keyed_ranged_clear_keeps_starred_boundary_satellites() {
                     constructed.message_range = range;
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )

@@ -941,7 +941,8 @@ impl WhatsAppClient {
                     let mut correct_opt = wa::message::poll_creation_message::Option::default();
                     correct_opt.option_name = Some(correct_name.clone());
                     let hash = whatsapp_rust::wacore::poll::compute_option_hash(correct_name);
-                    let hash_hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+                    let hash_hex: String =
+                        hash.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
                     correct_opt.option_hash = Some(hash_hex);
 
                     let poll_options = options
@@ -1608,7 +1609,7 @@ impl WhatsAppClient {
                 let server_id = stored
                     .channel_server_id
                     .ok_or_else(|| "channel poll has no server_id".to_string())?;
-                let option_hashes: Vec<[u8; 32]> = names
+                let option_hashes: Vec<_> = names
                     .iter()
                     .map(|name| whatsapp_rust::wacore::poll::compute_option_hash(name))
                     .collect();
@@ -1641,6 +1642,8 @@ impl WhatsAppClient {
                     .map_err(|e| format!("database query failed: {e}"))?
                     .ok_or_else(|| "the poll's secret was not stored".to_string())?,
             };
+            let secret = wacore::types::message_secret::MessageSecret::try_from(secret)
+                .map_err(|error| error.to_string())?;
             let result = live
                 .client
                 .polls()
@@ -1976,6 +1979,8 @@ impl WhatsAppClient {
                     .map_err(|e| format!("database query failed: {e}"))?
                     .ok_or_else(|| "event message secret not found".to_string())?,
             };
+            let secret = wacore::types::message_secret::MessageSecret::try_from(secret)
+                .map_err(|error| error.to_string())?;
             let res = live
                 .client
                 .events()
@@ -3069,7 +3074,7 @@ impl WhatsAppClient {
             let data = crate::media::jpeg_picture_bytes(data)?;
             live.client
                 .profile()
-                .set_profile_picture(data)
+                .set_profile_picture(data.into())
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -5445,7 +5450,7 @@ async fn hydrate_poll_tallies(
                 anonymous: Some(0),
             })
             .collect();
-        let hashes: Vec<[u8; 32]> = view
+        let hashes: Vec<_> = view
             .options
             .iter()
             .map(|name| whatsapp_rust::wacore::poll::compute_option_hash(name))
@@ -5556,6 +5561,9 @@ async fn hydrate_poll_tallies(
             Ok(Some(secret)) => secret,
             _ => return,
         },
+    };
+    let Ok(secret) = wacore::types::message_secret::MessageSecret::try_from(secret) else {
+        return;
     };
     let vote_refs: Vec<(&Jid, whatsapp_rust::features::PollVoteCiphertext<'_>)> = votes
         .iter()

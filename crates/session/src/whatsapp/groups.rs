@@ -453,11 +453,11 @@ impl WhatsAppClient {
                 .into_iter()
                 .map(|s| CommunitySubgroupView {
                     jid: s.id.to_string(),
-                    subject: s.subject,
+                    is_announcement: s.is_default_sub_group(),
+                    is_general_chat: s.is_general_chat(),
+                    is_hidden: s.is_hidden_group(),
                     participant_count: s.participant_count.unwrap_or_default(),
-                    is_announcement: s.is_default_sub_group,
-                    is_general_chat: s.is_general_chat,
-                    is_hidden: s.is_hidden_group,
+                    subject: s.subject,
                 })
                 .collect())
         })
@@ -527,7 +527,7 @@ impl WhatsAppClient {
             };
             live.client
                 .groups()
-                .set_profile_picture(&group, bytes)
+                .set_profile_picture(&group, bytes.into())
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(())
@@ -855,7 +855,7 @@ impl WhatsAppClient {
                 .map_err(|e| e.to_string())?;
             let announce = subgroups
                 .into_iter()
-                .find(|s| s.is_default_sub_group)
+                .find(|s| s.is_default_sub_group())
                 .map(|s| s.id)
                 .ok_or_else(|| "community has no announcement group".to_string())?;
             let result = live
@@ -1293,7 +1293,7 @@ async fn announcement_subgroup(
         .map_err(|e| format!("could not list community subgroups: {e}"))?;
     subgroups
         .into_iter()
-        .find(|s| s.is_default_sub_group)
+        .find(|s| s.is_default_sub_group())
         .map(|s| s.id)
         .ok_or_else(|| "community has no announcement group".to_string())
 }

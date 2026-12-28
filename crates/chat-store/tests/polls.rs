@@ -69,7 +69,7 @@ async fn poll_secret_falls_back_to_the_library_secret_index() {
             &chat,
             &sender,
             "POLL-1",
-            [9u8; 32],
+            [9u8; 32].into(),
             0,
             1_700_000_000,
         )])
@@ -94,7 +94,7 @@ async fn outgoing_direct_poll_with_empty_sender_recovers_secret() {
             &peer,
             &mine,
             "MY-POLL",
-            [5u8; 32],
+            [5u8; 32].into(),
             0,
             1_700_000_000,
         )])
@@ -120,7 +120,7 @@ async fn poll_secret_resolves_the_other_chat_alias() {
             &peer,
             &peer,
             "POLL-ALIAS",
-            [4u8; 32],
+            [4u8; 32].into(),
             0,
             1_700_000_000,
         )])
@@ -158,7 +158,7 @@ async fn poll_secret_in_a_direct_chat_files_under_the_chat() {
             &peer,
             &peer,
             "POLL-DM",
-            [7u8; 32],
+            [7u8; 32].into(),
             0,
             1_700_000_000,
         )])
