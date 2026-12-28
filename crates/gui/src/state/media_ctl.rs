@@ -187,10 +187,21 @@ fn retained_evictions(groups: &[RetainedGroup], budget: usize) -> Vec<usize> {
             .then(a.visible_index.cmp(&b.visible_index))
             .then(b.timestamp_ms.cmp(&a.timestamp_ms))
     });
-    let mut held = 0usize;
+    // What cannot be freed is counted first, wherever it sits
+    // in priority order: counting it only when the sweep
+    // reached it kept recoverable bytes ahead of it and then
+    // held both, leaving the heap over budget sweep after
+    // sweep even though freeing the recoverable ones fit.
+    let mut held = groups
+        .iter()
+        .filter(|group| !group.evictable)
+        .fold(0usize, |total, group| total.saturating_add(group.weight));
     let mut evicted = Vec::new();
     for group in order {
-        if !group.evictable || held.saturating_add(group.weight) <= budget {
+        if !group.evictable {
+            continue;
+        }
+        if held.saturating_add(group.weight) <= budget {
             held = held.saturating_add(group.weight);
         } else {
             evicted.push(group.payload);
@@ -2072,5 +2083,20 @@ mod tests {
         irreplaceable.evictable = false;
         let groups = vec![irreplaceable, group(2, 4, 2, usize::MAX, 300)];
         assert_eq!(retained_evictions(&groups, 12), [2]);
+
+        // Counted first, wherever they sit in priority order:
+        // a visible recoverable photo ahead of an irreplaceable
+        // file used to be kept before the file was counted, so
+        // the sweep held 14 against a budget of 12 every time
+        // instead of freeing the photo. A smaller recoverable
+        // file that fits beside the irreplaceable one stays.
+        let mut irreplaceable = group(2, 6, 3, usize::MAX, 10);
+        irreplaceable.evictable = false;
+        let groups = vec![
+            group(1, 8, 1, 0, 20),
+            irreplaceable,
+            group(3, 4, 2, usize::MAX, 300),
+        ];
+        assert_eq!(retained_evictions(&groups, 12), [1]);
     }
 }
