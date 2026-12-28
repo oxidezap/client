@@ -15,7 +15,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use wacore_binary::jid::observe_str;
 
 use super::externalize::{externalize_messages, externalize_shared_media};
-use super::read_tracker::ReadRecord;
+use super::read_tracker::{ReadRecord, ReadTracker};
 use super::translate::chat_updated;
 use super::wire_events::{chat_message_to_dto, chat_to_dto};
 use super::{Action, Bridge, CommandOutcome, Outbox, SessionCommand};
@@ -700,13 +700,14 @@ impl Bridge {
                 oxidezap_session::spawn(async move {
                     let answer = match task.await {
                         Ok(Ok(view)) => {
-                            let chat = oxidezap_session::channel_view_to_chat(view);
+                            let existing = hub.chat(&view.jid);
                             let change = {
                                 let mut reads =
                                     reads.lock().unwrap_or_else(|held| held.into_inner());
-                                Change::live(chat_updated(&chat, &mut reads).event)
+                                channel_metadata_change(existing, &view, &mut reads)
                             };
                             hub.apply_for(asked_as, change);
+                            let chat = oxidezap_session::channel_view_to_chat(view);
                             Ok(DaemonMessage::Channel {
                                 id,
                                 channel: Box::new(chat),
@@ -762,11 +763,11 @@ impl Bridge {
                 oxidezap_session::spawn(async move {
                     let outcome = match task.await {
                         Ok(Ok(view)) => {
-                            let chat = oxidezap_session::channel_view_to_chat(view);
+                            let existing = hub.chat(&view.jid);
                             let change = {
                                 let mut reads =
                                     reads.lock().unwrap_or_else(|held| held.into_inner());
-                                Change::live(chat_updated(&chat, &mut reads).event)
+                                channel_metadata_change(existing, &view, &mut reads)
                             };
                             hub.apply_for(asked_as, change);
                             CommandOutcome::Accepted
@@ -855,43 +856,10 @@ impl Bridge {
                 oxidezap_session::spawn(async move {
                     if let Ok(Ok(view)) = meta_task.await
                         && let Some(mut summary) = meta_hub.chat(&meta_jid)
+                        && merge_channel_metadata(&mut summary, &view)
                     {
-                        let new_muted = view.muted.and_then(|m| m.then_some(i64::MAX));
-                        let mut changed = false;
-                        if let Some(muted) = view.muted {
-                            let target = muted.then_some(i64::MAX);
-                            if summary.muted_until_ms != target {
-                                summary.muted_until_ms = target;
-                                changed = true;
-                            }
-                        } else if summary.muted_until_ms != new_muted {
-                            summary.muted_until_ms = new_muted;
-                            changed = true;
-                        }
-                        if !view.name.is_empty() && summary.name != view.name {
-                            summary.name = view.name.clone();
-                            changed = true;
-                        }
-                        let new_info = oxidezap_core::ChannelInfo {
-                            description: view.description,
-                            subscriber_count: view.subscriber_count,
-                            role: view.role,
-                            verified: view.verified,
-                            invite_code: view.invite_code,
-                            picture_url: view.picture_url,
-                            following: view.following,
-                            category: view.category,
-                        };
-                        if summary.channel_info.as_ref() != Some(&new_info) {
-                            summary.channel_info = Some(new_info);
-                            changed = true;
-                        }
-                        if changed {
-                            meta_hub.apply_for(
-                                asked_as,
-                                Change::live(DaemonEvent::ChatUpdated(summary)),
-                            );
-                        }
+                        meta_hub
+                            .apply_for(asked_as, Change::live(DaemonEvent::ChatUpdated(summary)));
                     }
                 });
                 let task = client.fetch_channel_messages(
@@ -4260,6 +4228,66 @@ fn poll_view_to_dto(poll: oxidezap_session::PollView) -> PollDto {
     }
 }
 
+/// Merge one channel metadata response onto the summary already held.
+///
+/// The response is partial, so a field it does not carry must not erase
+/// state the daemon already knows: `muted` is tri-state — absent means
+/// unknown, not an explicit unmute, which is why the session only writes
+/// mute metadata when the field is present — and an empty name says
+/// nothing either. Everything else the summary holds (preview, unread,
+/// pin, archive, preferences) is not the response's to reset, so it is
+/// left untouched. The descriptive [`oxidezap_core::ChannelInfo`] fields
+/// are the response's own and replace wholesale, as they do in the store.
+/// Returns whether anything changed.
+fn merge_channel_metadata(summary: &mut ChatSummary, view: &oxidezap_session::ChannelView) -> bool {
+    let mut changed = false;
+    if let Some(muted) = view.muted {
+        let target = muted.then_some(i64::MAX);
+        if summary.muted_until_ms != target {
+            summary.muted_until_ms = target;
+            changed = true;
+        }
+    }
+    if !view.name.is_empty() && summary.name != view.name {
+        summary.name = view.name.clone();
+        changed = true;
+    }
+    let new_info = oxidezap_core::ChannelInfo {
+        description: view.description.clone(),
+        subscriber_count: view.subscriber_count,
+        role: view.role,
+        verified: view.verified,
+        invite_code: view.invite_code.clone(),
+        picture_url: view.picture_url.clone(),
+        following: view.following,
+        category: view.category.clone(),
+    };
+    if summary.channel_info.as_ref() != Some(&new_info) {
+        summary.channel_info = Some(new_info);
+        changed = true;
+    }
+    changed
+}
+
+/// The live change one channel metadata response publishes: merged onto
+/// the summary already held when there is one, so joining or creating a
+/// channel the hub already knows cannot reset its mute, pin, unread or
+/// preview to a fresh summary's defaults; a channel new to the hub is
+/// inserted as the response describes it.
+fn channel_metadata_change(
+    existing: Option<ChatSummary>,
+    view: &oxidezap_session::ChannelView,
+    reads: &mut ReadTracker,
+) -> Change {
+    match existing {
+        Some(mut summary) => {
+            merge_channel_metadata(&mut summary, view);
+            Change::live(DaemonEvent::ChatUpdated(summary))
+        }
+        None => Change::live(chat_updated(&view.clone().into_chat(), reads).event),
+    }
+}
+
 /// A subscribed channel as the protocol's channel.
 fn channel_view_to_dto(channel: oxidezap_session::ChannelView) -> ChannelDto {
     let role = match channel.role {
@@ -5028,5 +5056,123 @@ mod tests {
             r#"{"jid":"120363000000000002@newsletter","name":"Example","description":null,"subscriber_count":1,"picture_url":null}"#,
         ).unwrap();
         assert_eq!(older.is_muted, None);
+    }
+
+    fn channel_view(muted: Option<bool>, name: &str) -> oxidezap_session::ChannelView {
+        oxidezap_session::ChannelView {
+            jid: "120363000000000002@newsletter".into(),
+            name: name.into(),
+            muted,
+            description: Some("News".into()),
+            subscriber_count: 42,
+            picture_url: None,
+            role: oxidezap_core::ChannelRole::Subscriber,
+            verified: true,
+            invite_code: Some("abc".into()),
+            following: true,
+            category: Some("Tech".into()),
+            reaction_codes: None,
+        }
+    }
+
+    /// A muted, pinned channel with unread posts and no preview yet: the
+    /// summary a partial metadata response must not reset.
+    fn known_channel() -> ChatSummary {
+        ChatSummary {
+            jid: "120363000000000002@newsletter".into(),
+            name: "Known".into(),
+            unread: 3,
+            manually_unread: true,
+            last_message: None,
+            pinned_at_ms: Some(1_700_000_000_000),
+            muted_until_ms: Some(i64::MAX),
+            group_hierarchy: None,
+            archived: true,
+            is_saved_contact: false,
+            is_favorite: true,
+            label_ids: vec!["lbl-1".into()],
+            ephemeral_expiration: None,
+            channel_info: None,
+        }
+    }
+
+    #[test]
+    fn channel_metadata_without_a_mute_field_keeps_the_known_mute() {
+        let mut summary = known_channel();
+        assert!(merge_channel_metadata(
+            &mut summary,
+            &channel_view(None, "")
+        ));
+        assert_eq!(summary.muted_until_ms, Some(i64::MAX), "absent is unknown");
+        assert_eq!(summary.name, "Known", "an empty name says nothing");
+        assert_eq!(summary.unread, 3);
+        assert!(summary.manually_unread);
+        assert_eq!(summary.pinned_at_ms, Some(1_700_000_000_000));
+        assert!(summary.archived);
+        assert!(summary.is_favorite);
+        assert_eq!(summary.label_ids, vec!["lbl-1"]);
+        let info = summary
+            .channel_info
+            .as_ref()
+            .expect("descriptive fields land");
+        assert_eq!(info.subscriber_count, 42);
+        assert_eq!(info.description.as_deref(), Some("News"));
+
+        // The same response again changes nothing.
+        assert!(!merge_channel_metadata(
+            &mut summary,
+            &channel_view(None, "")
+        ));
+        assert_eq!(summary.muted_until_ms, Some(i64::MAX));
+    }
+
+    #[test]
+    fn channel_metadata_with_a_mute_field_applies_it() {
+        let mut summary = known_channel();
+        assert!(merge_channel_metadata(
+            &mut summary,
+            &channel_view(Some(false), "Renamed")
+        ));
+        assert_eq!(summary.muted_until_ms, None, "explicit unmute clears");
+        assert_eq!(summary.name, "Renamed");
+
+        assert!(merge_channel_metadata(
+            &mut summary,
+            &channel_view(Some(true), "Renamed")
+        ));
+        assert_eq!(summary.muted_until_ms, Some(i64::MAX));
+    }
+
+    #[test]
+    fn joining_a_known_channel_merges_instead_of_resetting_it() {
+        let mut reads = ReadTracker::default();
+        let change = channel_metadata_change(
+            Some(known_channel()),
+            &channel_view(None, "Known"),
+            &mut reads,
+        );
+        let DaemonEvent::ChatUpdated(summary) = change.event else {
+            panic!("a channel merge publishes a summary");
+        };
+        assert_eq!(summary.muted_until_ms, Some(i64::MAX));
+        assert_eq!(summary.unread, 3);
+        assert_eq!(summary.pinned_at_ms, Some(1_700_000_000_000));
+        assert!(summary.archived);
+
+        // A channel new to the hub is inserted as described, mute included
+        // only when the response actually carries it.
+        for (muted, expected) in [(Some(true), true), (None, false)] {
+            let change = channel_metadata_change(None, &channel_view(muted, "New"), &mut reads);
+            let DaemonEvent::ChatUpdated(summary) = change.event else {
+                panic!("a new channel publishes a summary");
+            };
+            assert_eq!(
+                summary
+                    .muted_until_ms
+                    .is_some_and(|until| until > 1_700_000_000_000),
+                expected
+            );
+            assert_eq!(summary.name, "New");
+        }
     }
 }
