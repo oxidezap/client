@@ -164,32 +164,80 @@ type ForwardOutcome = (
     Result<(), crate::session::Failure>,
 );
 
-/// Send each job only after the previous one is answered.
+/// One target's sequential chain of jobs, run concurrently
+/// with the other targets' chains.
+type ForwardChain<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Vec<ForwardOutcome>> + 'a>>;
+
+/// Send one target's jobs only after the previous one is
+/// answered, while independent targets run concurrently.
 /// Calling `forward_messages` queues the request with the
-/// daemon immediately, so starting every chunk up front let
-/// message 101 arrive before the first hundred — or arrive
-/// at all when that first chunk failed. A target whose chunk
-/// fails receives no later chunk in this attempt: the rest
-/// stays owed to the retry, in order, instead of landing
-/// past a gap. Other targets are unaffected.
-async fn run_forward_jobs<F, Fut>(jobs: Vec<ForwardJob>, mut send: F) -> Vec<ForwardOutcome>
+/// daemon immediately, so starting every chunk of one target
+/// up front let message 101 arrive before the first hundred —
+/// or arrive at all when that first chunk failed. A target
+/// whose chunk fails receives no later chunk in this attempt:
+/// the rest stays owed to the retry, in order, instead of
+/// landing past a gap. But ordering is per destination, not
+/// global: running every job one at a time let one slow or
+/// silent recipient hold every other recipient's sends — and
+/// the picker — hostage behind its reply.
+async fn run_forward_jobs<F, Fut>(jobs: Vec<ForwardJob>, send: F) -> Vec<ForwardOutcome>
 where
-    F: FnMut(&ForwardJob) -> Fut,
+    F: Fn(&ForwardJob) -> Fut,
     Fut: std::future::Future<Output = Result<(), crate::session::Failure>>,
 {
-    let mut blocked: BTreeSet<String> = BTreeSet::new();
-    let mut results = Vec::new();
+    // One chain per target, in first-appearance order, each
+    // keeping its jobs in the order they were planned.
+    let mut chains: Vec<Vec<ForwardJob>> = Vec::new();
     for job in jobs {
-        if blocked.contains(&job.target) {
-            continue;
+        match chains
+            .iter_mut()
+            .find(|chain| chain.first().is_some_and(|held| held.target == job.target))
+        {
+            Some(chain) => chain.push(job),
+            None => chains.push(vec![job]),
         }
-        let result = send(&job).await;
-        if result.is_err() {
-            blocked.insert(job.target.clone());
-        }
-        results.push((job.target, job.group, job.total, job.sent_before, result));
     }
-    results
+    let send = &send;
+    let mut running: Vec<Option<ForwardChain<'_>>> = chains
+        .into_iter()
+        .map(|chain| {
+            Some(Box::pin(async move {
+                let mut results = Vec::new();
+                for job in chain {
+                    let result = send(&job).await;
+                    let failed = result.is_err();
+                    results.push((job.target, job.group, job.total, job.sent_before, result));
+                    if failed {
+                        break;
+                    }
+                }
+                results
+            }) as ForwardChain<'_>)
+        })
+        .collect();
+    let mut outcomes: Vec<Option<Vec<ForwardOutcome>>> = (0..running.len()).map(|_| None).collect();
+    futures_lite::future::poll_fn(|cx| {
+        let mut done = true;
+        for (slot, outcome) in running.iter_mut().zip(outcomes.iter_mut()) {
+            if let Some(chain) = slot {
+                match chain.as_mut().poll(cx) {
+                    std::task::Poll::Ready(results) => {
+                        *outcome = Some(results);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    outcomes.into_iter().flatten().flatten().collect()
 }
 
 /// The checkpoint a picker closing without sending hands
@@ -534,10 +582,10 @@ impl WhatsAppApp {
         // what that target has not already received from that
         // group. A retry therefore never duplicates a finished
         // target or a partially delivered prefix. Jobs are
-        // plans, not requests: each one is sent only after
-        // the job before it is answered (see
-        // `run_forward_jobs`), so chunks of one destination
-        // arrive in the order they were written.
+        // plans, not requests: a destination's next chunk is
+        // sent only after its previous one is answered, while
+        // other destinations proceed independently (see
+        // `run_forward_jobs`).
         let mut jobs = Vec::new();
         for target in &pick.selected_targets {
             for (group, held) in pick.groups.iter().enumerate() {
@@ -874,5 +922,60 @@ mod tests {
         assert_eq!(results.len(), 3);
         assert!(results[0].4.is_err());
         assert!(results[1..].iter().all(|result| result.4.is_ok()));
+    }
+
+    /// Ordering is per destination, not global: a recipient
+    /// whose reply is still outstanding does not hold another
+    /// recipient's first chunk, while its own second chunk
+    /// still waits for its first. Running every job one at a
+    /// time — the old shape — submitted nothing to the second
+    /// recipient until the first answered.
+    #[test]
+    fn a_slow_recipient_does_not_block_other_forwards() {
+        let job = |target: &str, group: usize| ForwardJob {
+            target: target.into(),
+            group,
+            total: 1,
+            sent_before: 0,
+            source: "a@g.us".into(),
+            ids: vec![format!("m{group}")],
+        };
+        // Every send pends once before answering, so start and
+        // finish are distinguishable events.
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorder = events.clone();
+        let results = futures_lite::future::block_on(run_forward_jobs(
+            vec![
+                job("x@s.whatsapp.net", 0),
+                job("x@s.whatsapp.net", 1),
+                job("y@s.whatsapp.net", 0),
+                job("y@s.whatsapp.net", 1),
+            ],
+            move |job| {
+                let events = recorder.clone();
+                let name = format!("{}:{}", &job.target[..1], job.group);
+                let mut started = false;
+                futures_lite::future::poll_fn(move |cx| {
+                    if started {
+                        events.borrow_mut().push(format!("{name} done"));
+                        std::task::Poll::Ready(Ok(()))
+                    } else {
+                        started = true;
+                        events.borrow_mut().push(format!("{name} start"));
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+            },
+        ));
+        assert_eq!(results.len(), 4);
+        assert!(results.iter().all(|result| result.4.is_ok()));
+        let events = events.borrow();
+        let at = |event: &str| events.iter().position(|held| held == event).unwrap();
+        // y's first chunk is submitted while x's is still
+        // unanswered; each second chunk waits for its own first.
+        assert!(at("y:0 start") < at("x:0 done"), "{events:?}");
+        assert!(at("x:0 done") < at("x:1 start"), "{events:?}");
+        assert!(at("y:0 done") < at("y:1 start"), "{events:?}");
     }
 }
