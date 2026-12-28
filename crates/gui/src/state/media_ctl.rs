@@ -648,7 +648,7 @@ impl WhatsAppApp {
     /// closing the viewer, stepping to a photo — must not leave it
     /// playing, or let a download that finishes later start it.
     pub(super) fn stop_playback_of(&mut self, chat: &str, message_id: &str) {
-        let key = MediaKey::new(chat, message_id);
+        let key = self.resolve_media_key(chat, message_id);
         if self
             .pending_media_request
             .as_ref()
@@ -827,14 +827,14 @@ impl WhatsAppApp {
         self.active_media.video_key()
     }
 
-    /// The player for one chat's message, if one exists. At
-    /// most a handful of players are held, so this scans
-    /// rather than allocating a key for every render lookup.
+    /// The player for one chat's message, if one exists,
+    /// under whichever spelling of the chat the caller holds.
     fn video_player(&self, chat: &str, message_id: &str) -> Option<&VideoPlayer> {
-        self.video_players
-            .iter()
-            .find(|(key, _)| key.chat() == chat && key.message_id() == message_id)
-            .map(|(_, player)| player)
+        // The player lives under the canonical spelling; a
+        // surface naming the alias finds the same player, not
+        // an empty slot that would download the video again.
+        let key = self.resolve_media_key(chat, message_id);
+        self.video_players.get(&key)
     }
 
     fn begin_audio_preparation(
@@ -1619,7 +1619,11 @@ impl WhatsAppApp {
         downloadable: DownloadableMedia,
         cx: &mut Context<Self>,
     ) {
-        let key = MediaKey::new(chat, message_id);
+        // One player per video, however its chat was spelled:
+        // the PN drawer and the LID timeline naming the same
+        // message resolve to the same key, so the second open
+        // resumes the first download instead of starting one.
+        let key = self.resolve_media_key(&chat, &message_id);
         let player_state = self.video_players.get(&key).map(|p| p.state());
 
         self.audio_player.unlock();
