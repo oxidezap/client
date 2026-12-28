@@ -588,3 +588,34 @@ async fn filtered_group_status_survives_newer_crowd() {
         "filtered group status crowded out: {rows:?}"
     );
 }
+
+#[tokio::test]
+async fn outgoing_channel_posts_are_not_statuses() {
+    let (_db, store) = test_store().await;
+    let channel = jid("100000000002@newsletter");
+    store
+        .record_outgoing(&channel, "POST", &wa::Message::text("ordinary"), ts(100))
+        .unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.messages(&channel, None, 10).await.unwrap().len(), 1);
+    assert!(store.active_statuses(0, None).await.unwrap().is_empty());
+    let mut attribution = wa::StatusAttribution::default();
+    attribution.r#type = Some(wa::status_attribution::Type::NewsletterStatus);
+    let mut context = wa::ContextInfo::default();
+    context.status_attributions.push(attribution);
+    let mut text = wa::message::ExtendedTextMessage::default();
+    text.text = Some("channel update".into());
+    text.context_info = MessageField::some(context);
+    let mut status = wa::Message::default();
+    status.extended_text_message = MessageField::some(text);
+    store
+        .record_outgoing(&channel, "STATUS", &status, ts(110))
+        .unwrap();
+    store.flush().await.unwrap();
+    let statuses = store
+        .active_statuses(0, Some(channel.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].1.id, "STATUS");
+}

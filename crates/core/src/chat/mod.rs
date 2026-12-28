@@ -28,6 +28,17 @@ use wacore_binary::jid::{Jid, JidExt};
 
 use crate::quoted::QuotedMessage;
 
+pub const META_AI_CHAT: &str = "13135550002@s.whatsapp.net";
+pub const META_AI_ALIASES: [&str; 2] = ["867051314767696@bot", "13135550002@bot"];
+
+pub fn conversation_address(jid: &str) -> &str {
+    if META_AI_ALIASES.contains(&jid) {
+        META_AI_CHAT
+    } else {
+        jid
+    }
+}
+
 pub fn fallback_chat_name(jid: &Jid) -> String {
     if jid.is_status_broadcast() {
         "Status".to_string()

@@ -221,3 +221,23 @@ async fn incoming_message_with_notice_id_remains_a_history_anchor() {
     assert_eq!(anchor.timestamp, ts(1_700_000_001));
     assert_eq!(anchor.kind, MessageKind::Text);
 }
+
+#[tokio::test]
+async fn confirmation_keeps_notice_preview_without_promoting_the_chat() {
+    let (_store, chats) = test_store().await;
+    let chat = jid(GROUP);
+    chats
+        .record_outgoing(&chat, "OUT", &wa::Message::text("sent"), ts(1_699_999_900))
+        .unwrap();
+    feed(
+        &chats,
+        [
+            notice("NOTICE", 0),
+            ack_at("OUT", chat.clone(), ts(1_699_999_950)),
+        ],
+    )
+    .await;
+    let row = chats.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(row.last_message_at, Some(ts(1_699_999_950)));
+    assert_eq!(row.last_message_kind.unwrap().as_str(), "group_membership");
+}

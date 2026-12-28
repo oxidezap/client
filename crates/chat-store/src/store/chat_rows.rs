@@ -178,6 +178,26 @@ pub(super) fn recompute_chat_preview(
     Ok(())
 }
 
+const NOTICES: [&str; 2] = ["group_membership", "history_notice"];
+
+fn newest_activity(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<Option<i64>> {
+    use schema::messages::dsl;
+    let keys = crate::lid::chat_key_candidates(conn, device_id, chat)?;
+    dsl::messages
+        .filter(dsl::device_id.eq(device_id))
+        .filter(dsl::chat_jid.eq_any(keys))
+        .filter(dsl::rendition_parent_id.is_null())
+        .filter(dsl::kind.ne_all(NOTICES))
+        .order(dsl::timestamp_ms.desc())
+        .select(dsl::timestamp_ms)
+        .first(conn)
+        .optional()
+}
+
 /// Advance the activity timestamp to the newest stored message, never back.
 ///
 /// Backfill paths that insert rows without a live `bump_chat` (channel posts,
@@ -190,13 +210,13 @@ pub(super) fn advance_chat_activity_to_newest(
     device_id: i32,
     chat: &str,
 ) -> QueryResult<bool> {
-    let Some(head) = newest_chat_head(conn, device_id, chat)? else {
+    let Some(activity) = newest_activity(conn, device_id, chat)? else {
         return Ok(false);
     };
     let updated = diesel::update(
-        chat_row(device_id, chat).filter(schema::chats::last_message_ts.lt(head.timestamp_ms)),
+        chat_row(device_id, chat).filter(schema::chats::last_message_ts.lt(activity)),
     )
-    .set(schema::chats::last_message_ts.eq(head.timestamp_ms))
+    .set(schema::chats::last_message_ts.eq(activity))
     .execute(conn)?;
     Ok(updated > 0)
 }
@@ -230,9 +250,18 @@ pub(super) fn reconcile_chat_head_after_timestamp_change(
             ))
             .execute(conn)?
     } else {
+        let activity = if head
+            .kind
+            .as_deref()
+            .is_some_and(|kind| NOTICES.contains(&kind))
+        {
+            newest_activity(conn, device_id, chat)?.unwrap_or(current_head)
+        } else {
+            head.timestamp_ms
+        };
         diesel::update(chat_row(device_id, chat))
             .set((
-                chats::last_message_ts.eq(head.timestamp_ms),
+                chats::last_message_ts.eq(activity),
                 chats::last_message_preview.eq(head.preview),
                 chats::last_message_kind.eq(head.kind),
             ))
@@ -288,7 +317,7 @@ fn bump_chat_target(
     // Ordering timestamp is monotonic on its own, except stub/system notices
     // (`group_membership`, `history_notice`) must not lift a chat above other
     // conversations in the chat list.
-    let bumps_order = !matches!(bump.kind, Some("group_membership" | "history_notice"));
+    let bumps_order = !bump.kind.is_some_and(|kind| NOTICES.contains(&kind));
     if bumps_order {
         diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.le(bump.ts_ms)))
             .set(dsl::last_message_ts.eq(bump.ts_ms))
@@ -397,8 +426,14 @@ pub(crate) fn merge_chat_metadata(
     let Some(src_row) = prefs(conn, src)? else {
         return Ok(());
     };
-    let src_state = read_state(conn, device_id, src)?;
     let dest_before = prefs(conn, dest)?;
+    if dest_before.is_some() && oxidezap_core::META_AI_ALIASES.contains(&src) {
+        advance_chat_activity_to_newest(conn, device_id, dest)?;
+        recompute_chat_preview(conn, device_id, dest)?;
+        diesel::delete(chat_row(device_id, src)).execute(conn)?;
+        return Ok(());
+    }
+    let src_state = read_state(conn, device_id, src)?;
     ensure_chat(conn, device_id, dest)?;
     let dest_row = dest_before.unwrap_or((
         0, 0, None, None, false, None, None, false, false, false, None, 0, false,
@@ -664,7 +699,9 @@ fn delete_message_satellites(
             }
         }
     }
-    delete_msg_secrets(conn, device_id, chat, victim_ids, bound)?;
+    for alias in crate::lid::chat_key_candidates(conn, device_id, chat)? {
+        delete_msg_secrets(conn, device_id, &alias, chat, victim_ids, bound)?;
+    }
     Ok(())
 }
 
@@ -674,78 +711,42 @@ fn delete_message_satellites(
 fn delete_msg_secrets(
     conn: &mut SqliteConnection,
     device_id: i32,
+    alias: &str,
     chat: &str,
     victim_ids: &[String],
     bound: Option<&RangeBound>,
 ) -> QueryResult<()> {
     use diesel::sql_types::{BigInt, Integer, Text};
-    for chunk in victim_ids.chunks(500) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
-        let mut query = diesel::sql_query(format!(
-            "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? \
-             AND msg_id IN ({placeholders}) AND msg_id NOT IN \
-             (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
-        ))
-        .bind::<Integer, _>(device_id)
-        .bind::<Text, _>(chat)
-        .into_boxed();
-        for id in chunk {
-            query = query.bind::<Text, _>(id);
-        }
-        query
-            .bind::<Integer, _>(device_id)
-            .bind::<Text, _>(chat)
-            .execute(conn)?;
-    }
     let orphan = "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? AND msg_id NOT IN \
                   (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)";
-    match bound {
-        None => {
-            diesel::sql_query(orphan)
-                .bind::<Integer, _>(device_id)
-                .bind::<Text, _>(chat)
-                .bind::<Integer, _>(device_id)
-                .bind::<Text, _>(chat)
-                .execute(conn)?;
+    let query = |sql: String| {
+        diesel::sql_query(sql)
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(alias)
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(chat)
+    };
+    let Some(bound) = bound else {
+        query(orphan.to_owned()).execute(conn)?;
+        return Ok(());
+    };
+    let (op, timestamp) = if bound.keys.is_some() {
+        ("<", bound.second_start_ms)
+    } else {
+        ("<=", bound.second_end_ms)
+    };
+    query(format!("{orphan} AND message_ts {op} ?"))
+        .bind::<BigInt, _>(timestamp / 1000)
+        .execute(conn)?;
+    for ids in [victim_ids, bound.keys.as_deref().unwrap_or_default()] {
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut delete = query(format!("{orphan} AND msg_id IN ({placeholders})")).into_boxed();
+            for id in chunk {
+                delete = delete.bind::<Text, _>(id);
+            }
+            delete.execute(conn)?;
         }
-        Some(bound) => match &bound.keys {
-            None => {
-                diesel::sql_query(format!("{orphan} AND message_ts <= ?"))
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(chat)
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(chat)
-                    .bind::<BigInt, _>(bound.second_end_ms / 1000)
-                    .execute(conn)?;
-            }
-            Some(keys) => {
-                diesel::sql_query(format!("{orphan} AND message_ts < ?"))
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(chat)
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(chat)
-                    .bind::<BigInt, _>(bound.second_start_ms / 1000)
-                    .execute(conn)?;
-                for chunk in keys.chunks(500) {
-                    let placeholders = vec!["?"; chunk.len()].join(",");
-                    let mut query = diesel::sql_query(format!(
-                        "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? \
-                         AND msg_id IN ({placeholders}) AND msg_id NOT IN \
-                         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
-                    ))
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(chat)
-                    .into_boxed();
-                    for id in chunk {
-                        query = query.bind::<Text, _>(id);
-                    }
-                    query
-                        .bind::<Integer, _>(device_id)
-                        .bind::<Text, _>(chat)
-                        .execute(conn)?;
-                }
-            }
-        },
     }
     Ok(())
 }

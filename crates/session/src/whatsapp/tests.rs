@@ -3097,7 +3097,7 @@ async fn the_event_stream_is_handed_out_once() {
 #[tokio::test]
 async fn a_session_is_never_observed_half_open() {
     use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+    use std::task::Poll;
 
     let (ui_tx, _ui_rx) = super::ui_queue::channel(
         Arc::new(tokio::sync::Notify::new()),
@@ -3114,26 +3114,24 @@ async fn a_session_is_never_observed_half_open() {
         super::chat_names::ChatNameResolveSignal::new(),
     );
     let mut opening = std::pin::pin!(opening);
-    let mut cx = Context::from_waker(Waker::noop());
-
     let mut polls = 0_u32;
-    let opened = loop {
-        // Re-polled rather than woken: the waker is a no-op, so nothing here
-        // depends on a notification arriving, and the loop is bounded so a
-        // future that genuinely cannot finish fails the test instead of
-        // hanging it.
-        if let Poll::Ready(opened) = opening.as_mut().poll(&mut cx) {
-            break opened;
+    let observed = std::future::poll_fn(|cx| {
+        let result = opening.as_mut().poll(cx);
+        if result.is_pending() {
+            let Poll::Ready(seen) = std::pin::pin!(super::parts_visible(&session)).poll(cx) else {
+                panic!("opening yielded while holding the session lock");
+            };
+            assert!(
+                seen == [true; 3] || seen == [false; 3],
+                "half a session was visible after {polls} polls: {seen:?}"
+            );
+            polls += 1;
         }
-        let seen = super::parts_visible(&session).await;
-        assert!(
-            seen == [true; 3] || seen == [false; 3],
-            "half a session was visible after {polls} polls: {seen:?}"
-        );
-        polls += 1;
-        assert!(polls < 500_000, "the session never finished opening");
-        tokio::task::yield_now().await;
-    };
+        result
+    });
+    let opened = crate::exec::with_timeout(observed, std::time::Duration::from_secs(30))
+        .await
+        .expect("the session never finished opening");
 
     assert!(opened.is_some(), "the session opens offline");
     assert!(polls > 0, "the opening was observed while it ran");

@@ -22,6 +22,16 @@ use crate::exec::Task;
 /// enough that an unreachable one costs a wait and not a hung command.
 const HISTORY_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+fn status_viewers(receipts: Vec<oxidezap_chat_store::ReceiptEntry>) -> u32 {
+    use oxidezap_chat_store::MessageStatus::{Played, Read};
+    receipts
+        .into_iter()
+        .filter(|r| matches!(r.status, Read | Played))
+        .map(|r| r.user_jid.into_non_ad())
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u32
+}
+
 pub(super) fn history_sync_progressed(before: MessageCoverage, after: MessageCoverage) -> bool {
     after.stored_count > before.stored_count
         || after
@@ -2055,48 +2065,15 @@ impl WhatsAppClient {
             ext.background_argb = Some(0xFF1F_7A5C);
             ext.text_argb = Some(0xFFFF_FFFF);
             ext.font = Some(wa::message::extended_text_message::FontType::System);
-
+            let mut attribution = wa::StatusAttribution::default();
+            attribution.r#type = Some(wa::status_attribution::Type::NewsletterStatus);
+            let mut context = wa::ContextInfo::default();
+            context.status_attributions.push(attribution);
+            ext.context_info = whatsapp_rust::protobuf::MessageField::some(context);
             let mut message = wa::Message::default();
             message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(ext);
 
-            // Inject ContextInfo (field 17 of ExtendedTextMessage) carrying
-            // StatusAttribution_NEWSLETTER_STATUS (field 65 = 0x8A 0x04, len 2, 0x08 0x09).
-            let raw_msg = whatsapp_rust::waproto::codec::message_to_vec(&message);
-            let payload = if raw_msg.first() == Some(&0x32) {
-                let mut pos = 1usize;
-                let mut shift = 0u32;
-                let mut inner_len = 0usize;
-                while pos < raw_msg.len() {
-                    let b = raw_msg[pos];
-                    pos += 1;
-                    inner_len |= ((b & 0x7F) as usize) << shift;
-                    if b & 0x80 == 0 {
-                        break;
-                    }
-                    shift += 7;
-                }
-                let mut ext_bytes = raw_msg[pos..pos + inner_len].to_vec();
-                // field 17 (contextInfo), len 5: field 65 (statusAttributions), len 2: type=9
-                ext_bytes.extend_from_slice(&[0x8A, 0x01, 0x05, 0x8A, 0x04, 0x02, 0x08, 0x09]);
-                let mut out = Vec::with_capacity(1 + 5 + ext_bytes.len());
-                out.push(0x32);
-                let mut n = ext_bytes.len();
-                loop {
-                    let mut byte = (n & 0x7F) as u8;
-                    n >>= 7;
-                    if n != 0 {
-                        byte |= 0x80;
-                    }
-                    out.push(byte);
-                    if n == 0 {
-                        break;
-                    }
-                }
-                out.extend_from_slice(&ext_bytes);
-                out
-            } else {
-                raw_msg
-            };
+            let payload = whatsapp_rust::waproto::codec::message_to_vec(&message);
 
             let request_id = live.client.generate_message_id();
             let plaintext = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
@@ -2268,17 +2245,7 @@ impl WhatsAppClient {
                         .chat_store
                         .receipts(j, &stored.id)
                         .await
-                        .map(|v| {
-                            v.into_iter()
-                                .filter(|r| {
-                                    matches!(
-                                        r.status,
-                                        oxidezap_chat_store::MessageStatus::Read
-                                            | oxidezap_chat_store::MessageStatus::Played
-                                    )
-                                })
-                                .count() as u32
-                        })
+                        .map(status_viewers)
                         .unwrap_or(0),
                     None => 0,
                 };
@@ -5867,6 +5834,25 @@ fn build_vcard(display_name: &str, phone: &str, org: Option<&str>) -> String {
 #[cfg(test)]
 mod status_exclusion_tests {
     use super::*;
+
+    #[test]
+    fn status_counts_people_once_across_receipt_states() {
+        use oxidezap_chat_store::{MessageStatus::*, ReceiptEntry};
+        let receipt = |user: &str, status| ReceiptEntry {
+            user_jid: user.parse().unwrap(),
+            status,
+            timestamp: oxidezap_core::time::now_utc(),
+        };
+        assert_eq!(
+            status_viewers(vec![
+                receipt("1@lid", Read),
+                receipt("1:3@lid", Played),
+                receipt("2@lid", Played),
+                receipt("3@lid", Delivered),
+            ]),
+            2
+        );
+    }
 
     /// A persisted star survives the shared-media projection, so the
     /// gallery menu can offer Unstar for an item the timeline never

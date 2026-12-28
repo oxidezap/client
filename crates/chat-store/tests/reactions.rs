@@ -418,12 +418,12 @@ async fn removing_older_reaction_keeps_newer_reaction_preview() {
 
     feed(
         &chat_store,
-        [react(alice, "MSG-A", "👍", "RA1", 1_700_000_010)],
+        [react(bob, "MSG-B", "🔥", "RB1", 1_700_000_020)],
     )
     .await;
     feed(
         &chat_store,
-        [react(bob, "MSG-B", "🔥", "RB1", 1_700_000_020)],
+        [react(alice, "MSG-A", "👍", "RA1", 1_700_000_010)],
     )
     .await;
     let entry = chat_store.chat(&chat).await.unwrap().unwrap();

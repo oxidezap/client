@@ -56,7 +56,6 @@ pub use avatar::cache_key as avatar_cache_key;
 pub use call::{CallId, IncomingCall, OutgoingCall, OutgoingCallState};
 pub use call_devices::*;
 pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
-pub use chat::STATUS_BROADCAST_JID;
 pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
     DownloadableMedia, EventContent, GroupHierarchy, LinkPreview, MediaContent, MediaType,
@@ -64,6 +63,7 @@ pub use chat::{
     ScheduledContent, SharedContact, SharedMediaItem, SharedMediaTab, StickerPackContent,
     SubgroupKind,
 };
+pub use chat::{META_AI_ALIASES, META_AI_CHAT, STATUS_BROADCAST_JID, conversation_address};
 pub use chat::{fallback_chat_name, fallback_sender_name};
 pub use events::{AvatarOutcome, AvatarResolution, ReceiptType, UiEvent};
 pub use group::{GroupMember, GroupRoster};

@@ -2789,16 +2789,6 @@ impl WhatsAppClient {
         }
         let notification_allowed = notification_allowed && already_read == Some(false);
 
-        let chat_jid = if matches!(chat_jid.as_str(), "867051314767696@bot" | "13135550002@bot") {
-            log::info!(
-                "MessageReceived: remapping Meta AI bot JID {} -> 13135550002@s.whatsapp.net (msg_id={})",
-                chat_jid,
-                chat_message.id
-            );
-            "13135550002@s.whatsapp.net".to_string()
-        } else {
-            chat_jid
-        };
         let _ = ui_tx.send(UiEvent::MessageReceived {
             chat_jid,
             message: Box::new(chat_message),

@@ -134,6 +134,19 @@ fn update_chat_preview_for_reaction(
         return Ok(());
     }
 
+    use schema::reactions::dsl as reactions;
+    if diesel::select(diesel::dsl::exists(
+        reactions::reactions
+            .filter(reactions::device_id.eq(device_id))
+            .filter(reactions::chat_jid.eq(chat))
+            .filter(reactions::ts_ms.gt(ts_ms))
+            .filter(reactions::emoji.ne(""))
+            .filter(reactions::sender_jid.not_like("count:%")),
+    ))
+    .get_result::<bool>(conn)?
+    {
+        return Ok(());
+    }
     let preview = reaction_preview_text(conn, device_id, chat, target_id, sender, from_me, emoji)?;
     // Update preview/kind without advancing `last_message_ts`, so a reaction
     // does not lift a chat above another in the chat list.

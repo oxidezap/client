@@ -1801,12 +1801,13 @@ impl ChatStore {
                         let batch = nl_rows.len();
                         offset += batch as i64;
                         for row in nl_rows {
-                            // Include if from_me (our own channel status) or
-                            // carries NEWSLETTER_STATUS attribution bytes.
-                            let has_nl_attr = row.proto.as_deref().is_some_and(|b| {
-                                b.windows(5).any(|w| w == [0x8A, 0x04, 0x02, 0x08, 0x09])
-                            });
-                            if row.from_me || has_nl_attr {
+                            use wacore::proto_helpers::MessageExt as _;
+                            let attributed = row.proto.as_deref()
+                                .and_then(|bytes| crate::storage_proto::decode_storage_proto(bytes, row.proto_codec).ok())
+                                .is_some_and(|message| message.context_info().is_some_and(|ctx| {
+                                    ctx.status_attributions.iter().any(|a| a.r#type == Some(waproto::whatsapp::status_attribution::Type::NewsletterStatus))
+                                }));
+                            if attributed {
                                 let origin = row.chat_jid.clone();
                                 let stored: StoredMessage = row.into();
                                 if seen.insert((origin.clone(), stored.id.clone())) {

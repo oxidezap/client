@@ -161,56 +161,8 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
 
 /// Whether the wire message carries a forwarded flag or positive forwarding score.
 pub(super) fn is_forwarded_of(proto: &wa::Message) -> bool {
-    let base = oxidezap_chat_store::normalized_message(proto);
-    let ctx = base
-        .extended_text_message
-        .as_option()
-        .and_then(|m| m.context_info.as_option())
-        .or_else(|| {
-            base.image_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.video_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.ptv_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.audio_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.document_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.sticker_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.location_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.contact_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        })
-        .or_else(|| {
-            base.contacts_array_message
-                .as_option()
-                .and_then(|m| m.context_info.as_option())
-        });
+    use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+    let ctx = oxidezap_chat_store::normalized_message(proto).context_info();
     ctx.is_some_and(|c| c.is_forwarded == Some(true) || c.forwarding_score.unwrap_or(0) > 0)
 }
 
@@ -666,9 +618,11 @@ mod tests {
         pack.caption = Some("Example caption".into());
         let mut context = wa::ContextInfo::default();
         context.stanza_id = Some("ORIGINAL".into());
+        context.forwarding_score = Some(1);
         pack.context_info = MessageField::some(context);
         let mut proto = wa::Message::default();
         proto.sticker_pack_message = MessageField::some(pack);
+        assert!(is_forwarded_of(&proto));
         let expected = super::super::live_content_fallback(&proto, false);
         let mut row = stored_poll_creation();
         row.chat_jid = "120363000000000001@newsletter".parse().unwrap();
@@ -676,6 +630,7 @@ mod tests {
         row.text = None;
         row.message = Some(Box::new(proto));
         let rendered = stored_to_chat_message(row.clone());
+        assert!(rendered.is_forwarded);
         assert_eq!(rendered.content, expected);
         assert!(rendered.content.contains("Example caption"));
         assert_eq!(rendered.quoted.unwrap().message_id, "ORIGINAL");

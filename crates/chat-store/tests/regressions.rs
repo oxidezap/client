@@ -99,8 +99,9 @@ async fn stale_ranged_delete_chat_keeps_pinned_row_even_when_all_messages_delete
         .expect("pinned chat row survives ranged stale delete");
     assert_eq!(entry.pinned_at, Some(ts(1_700_000_200)));
     let msgs = chat_store.messages(&chat, None, 10).await.unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].id, "MSG-OLD");
+    assert!(msgs.is_empty());
+    assert_eq!(entry.unread_count, 0);
+    assert!(entry.last_message_preview.is_none());
 }
 
 #[tokio::test]
@@ -220,4 +221,177 @@ async fn newest_msg_secret_anchor_returns_latest_entry_when_messages_empty() {
     assert_eq!(anchor.0, "NEW-ID");
     assert_eq!(anchor.1, PEER);
     assert_eq!(anchor.2, 1_700_000_999_000);
+}
+
+#[tokio::test]
+async fn ranged_clear_after_newer_pin_removes_alias_anchor_and_keeps_newer_messages() {
+    let (store, chats) = test_store().await;
+    let peer = jid(PEER);
+    let lid = jid(PEER_LID);
+    feed(
+        &chats,
+        [
+            message_event(
+                wa::Message::text("old"),
+                incoming_info(PEER, PEER, "OLD", 100),
+            ),
+            message_event(
+                wa::Message::text("new"),
+                incoming_info(PEER_LID, PEER_LID, "NEW", 200),
+            ),
+        ],
+    )
+    .await;
+    store
+        .put_msg_secrets(vec![MsgSecretEntry::new(
+            &peer, &peer, "OLD", [7; 32], 0, 100,
+        )])
+        .await
+        .unwrap();
+    add_lid_mapping(&store).await;
+    let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+    range.last_message_timestamp = Some(120);
+    let mut action = wa::sync_action_value::ClearChatAction::default();
+    action.message_range = MessageField::some(range);
+    let clear = Event::ClearChatUpdate(
+        wacore::types::events::ClearChatUpdate::builder()
+            .jid(peer.clone())
+            .action(Box::new(action))
+            .timestamp(sdk_timestamp(ts(150)))
+            .delete_starred(true)
+            .delete_media(false)
+            .from_full_sync(false)
+            .build(),
+    );
+    feed(&chats, [pin_event(PEER_LID, true, 250), clear]).await;
+    let messages = chats.messages(&peer, None, 10).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].id, "NEW");
+    assert_eq!(
+        chats.chat(&lid).await.unwrap().unwrap().pinned_at,
+        Some(ts(250))
+    );
+    assert!(
+        chats
+            .newest_msg_secret_anchor(&lid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn bot_first_reply_history_and_alerts_share_the_phone_chat() {
+    let (_store, chats) = test_store().await;
+    let phone = jid("13135550002@s.whatsapp.net");
+    let bot = "867051314767696@bot";
+    feed(
+        &chats,
+        [message_event(
+            wa::Message::text("first"),
+            incoming_info(bot, bot, "FIRST", 100),
+        )],
+    )
+    .await;
+    assert_eq!(chats.messages(&phone, None, 10).await.unwrap().len(), 1);
+    chats.record_mark_chat_read(&phone, true, ts(110)).unwrap();
+    feed(&chats, [pin_event("13135550002@s.whatsapp.net", true, 120)]).await;
+    for key in [bot, "13135550002@bot"] {
+        assert!(
+            chats
+                .notification_metadata(&jid(key))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            chats
+                .message_is_read(&jid(key), "FIRST", ts(100))
+                .await
+                .unwrap()
+        );
+        assert_eq!(chats.messages(&jid(key), None, 10).await.unwrap().len(), 1);
+    }
+    assert_eq!(chats.chats(false, 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reopening_merges_legacy_bot_history_without_importing_stale_preferences() {
+    let (store, chats) = test_store().await;
+    let phone = oxidezap_core::META_AI_CHAT;
+    feed(
+        &chats,
+        [
+            message_event(
+                wa::Message::text("current"),
+                incoming_info(phone, phone, "PN", 100),
+            ),
+            message_event(
+                wa::Message::text("legacy"),
+                incoming_info(PEER, PEER, "BOT", 200),
+            ),
+            pin_event(PEER, true, 300),
+        ],
+    )
+    .await;
+    drop(chats);
+    store
+        .shared()
+        .run(move |conn| {
+            for statement in [
+                "UPDATE chats SET jid = ?, archived = 1 WHERE jid = ?",
+                "UPDATE messages SET chat_jid = ? WHERE chat_jid = ?",
+            ] {
+                diesel::sql_query(statement)
+                    .bind::<diesel::sql_types::Text, _>("867051314767696@bot")
+                    .bind::<diesel::sql_types::Text, _>(PEER)
+                    .execute(conn)
+                    .map_err(db_err)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let chats = ChatStore::new(&store).await.unwrap();
+    let row = chats.chat(&jid(phone)).await.unwrap().unwrap();
+    assert!(!row.archived);
+    assert!(row.pinned_at.is_none());
+    assert_eq!(row.unread_count, 1);
+    assert_eq!(
+        chats.messages(&jid(phone), None, 10).await.unwrap().len(),
+        2
+    );
+    assert_eq!(chats.chats(true, 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn delayed_bot_snapshot_cannot_replace_phone_preferences() {
+    let (_db, chats) = test_store().await;
+    let phone = oxidezap_core::META_AI_CHAT;
+    feed(
+        &chats,
+        [
+            message_event(
+                wa::Message::text("current"),
+                incoming_info(phone, phone, "PN", 100),
+            ),
+            pin_event(phone, true, 200),
+        ],
+    )
+    .await;
+    let mut conversation = wa::Conversation::default();
+    conversation.id = "867051314767696@bot".into();
+    conversation.conversation_timestamp = Some(300);
+    conversation.archived = Some(true);
+    conversation.unread_count = Some(0);
+    conversation.mute_end_time = Some(1_900_000_000);
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    history.conversations.push(conversation);
+    feed(&chats, [history_sync_event(history)]).await;
+    let row = chats.chat(&jid(phone)).await.unwrap().unwrap();
+    assert!(!row.archived);
+    assert_eq!(row.unread_count, 1);
+    assert_eq!(row.pinned_at, Some(ts(200)));
+    assert!(row.muted_until.is_none());
 }

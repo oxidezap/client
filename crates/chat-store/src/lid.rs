@@ -112,6 +112,7 @@ pub(crate) fn chat_key_candidates(
 ) -> QueryResult<Vec<String>> {
     use schema::lid_pn_mapping::dsl;
 
+    let chat = oxidezap_core::conversation_address(chat);
     let Some(jid) = user_chat(chat) else {
         return Ok(vec![chat.to_string()]);
     };
@@ -162,7 +163,12 @@ pub(crate) fn chat_key_candidates_batch(
 
     let parsed: Vec<(String, Option<Jid>)> = chats
         .iter()
-        .map(|chat| (chat.clone(), user_chat(chat)))
+        .map(|chat| {
+            (
+                chat.clone(),
+                user_chat(oxidezap_core::conversation_address(chat)),
+            )
+        })
         .collect();
     let mut users: Vec<String> = parsed
         .iter()
@@ -269,21 +275,7 @@ pub(crate) fn route_chat_key(
     wire_chat: &str,
     cs: &mut ChangeSet,
 ) -> QueryResult<String> {
-    // Route Meta AI `@bot` replies and receipts into the canonical
-    // `13135550002@s.whatsapp.net` thread when it exists so outgoing messages
-    // and bot responses stay in one conversation.
-    if matches!(wire_chat, "867051314767696@bot" | "13135550002@bot") {
-        use schema::chats::dsl;
-        let canonical = "13135550002@s.whatsapp.net";
-        let exists: Option<String> = dsl::chats
-            .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq(canonical)))
-            .select(dsl::jid)
-            .first(conn)
-            .optional()?;
-        if exists.is_some() {
-            return Ok(canonical.to_string());
-        }
-    }
+    let wire_chat = oxidezap_core::conversation_address(wire_chat);
     let Some(jid) = user_chat(wire_chat) else {
         return Ok(wire_chat.to_string());
     };
@@ -488,6 +480,8 @@ pub(crate) fn merge_split_chat(
     let ts_a = newest_message_ts(conn, device_id, a)?;
     let ts_b = newest_message_ts(conn, device_id, b)?;
     let (src, dest) = match (ts_a, ts_b) {
+        _ if oxidezap_core::META_AI_ALIASES.contains(&a) => (a, b),
+        _ if oxidezap_core::META_AI_ALIASES.contains(&b) => (b, a),
         (Some(ta), Some(tb)) if ta > tb => (b, a),
         (Some(ta), Some(tb)) if ta < tb => (a, b),
         (Some(_), None) => (b, a),

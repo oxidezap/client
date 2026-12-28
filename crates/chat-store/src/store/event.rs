@@ -367,14 +367,7 @@ pub(super) fn apply_event(
                 .optional()?
                 .flatten();
             let pinned_after_delete = stored_pinned.is_some_and(|p| p > update_ts_ms);
-            // A stale deleteChat replayed from app state after the chat was
-            // already pinned (ranged or unranged) must not wipe the pinned row
-            // or its messages.
-            if pinned_after_delete {
-                log::info!(
-                    "ignoring stale DeleteChatUpdate for {chat} (update_ts={update_ts_ms} < pinned_at={:?})",
-                    stored_pinned
-                );
+            if pinned_after_delete && bound.is_none() {
                 return Ok(());
             }
             delete_chat_rows(conn, device_id, &chat, true, bound.as_ref())?;
@@ -383,7 +376,7 @@ pub(super) fn apply_event(
             // with them instead of vanishing.
             let survivors = remaining_messages(conn, device_id, &chat)?;
             match &bound {
-                Some(bound) if survivors > 0 => {
+                Some(bound) if survivors > 0 || pinned_after_delete => {
                     recompute_chat_preview(conn, device_id, &chat)?;
                     let unread = count_uncovered_incoming(conn, device_id, &chat, bound)?;
                     diesel::update(chat_row(device_id, &chat))
@@ -410,11 +403,7 @@ pub(super) fn apply_event(
                 .first(conn)
                 .optional()?
                 .flatten();
-            if stored_pinned.is_some_and(|p| p > update_ts_ms) {
-                log::info!(
-                    "ignoring stale ClearChatUpdate for {chat} (update_ts={update_ts_ms} < pinned_at={:?})",
-                    stored_pinned
-                );
+            if bound.is_none() && stored_pinned.is_some_and(|p| p > update_ts_ms) {
                 return Ok(());
             }
             delete_chat_rows(
