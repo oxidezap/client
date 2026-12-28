@@ -161,9 +161,9 @@ impl Viewer {
             .unwrap_or_default()
     }
 
-    pub fn release_fallback(&mut self, ids: &std::collections::HashSet<String>) {
+    pub fn release_fallback(&mut self, payloads: &std::collections::HashSet<usize>) {
         if let Some(viewer) = &mut self.showing {
-            viewer.release_fallback(ids);
+            viewer.release_fallback(payloads);
         }
     }
 
@@ -255,11 +255,16 @@ impl MediaViewer {
             .collect()
     }
 
-    /// Let go of fallback bytes the sweep released elsewhere.
-    pub fn release_fallback(&mut self, ids: &std::collections::HashSet<String>) {
-        for (id, message) in &mut self.fallback {
-            if ids.contains(id)
-                && let Some(media) = message.media.as_mut()
+    /// Let go of fallback bytes the sweep evicted, named by
+    /// payload identity — the `Arc` the sweep counted — never
+    /// by message id: ids repeat across chats, and releasing
+    /// by id blanked an unrelated fallback item that merely
+    /// shared the id of a row holding the evicted payload,
+    /// even when its own bytes were pinned or irreplaceable.
+    pub fn release_fallback(&mut self, payloads: &std::collections::HashSet<usize>) {
+        for message in self.fallback.values_mut() {
+            if let Some(media) = message.media.as_mut()
+                && payloads.contains(&(std::sync::Arc::as_ptr(&media.data) as usize))
             {
                 media.data = std::sync::Arc::new(Vec::new());
             }
@@ -403,5 +408,52 @@ mod tests {
         revoked.revoked = true;
         revoked.media.as_mut().unwrap().cache_key = Some("k".to_string());
         assert!(!is_viewable(&revoked));
+    }
+
+    /// Eviction releases fallback bytes by payload, not by id:
+    /// another chat's row can share the evicted payload under
+    /// an id this viewer's fallback also holds, with different
+    /// bytes of its own — releasing by that id blanked it.
+    #[test]
+    fn eviction_releases_only_the_evicted_fallback_payload() {
+        let photo = |bytes: &[u8]| {
+            let mut media = fixtures::media(MediaType::Image);
+            media.data = std::sync::Arc::new(bytes.to_vec());
+            media.cache_key = Some("k".to_string());
+            media
+        };
+        let evicted = photo(&[1, 2, 3]);
+        let evicted_payload = std::sync::Arc::as_ptr(&evicted.data) as usize;
+        let mut viewer = MediaViewer {
+            jid: fixtures::PEER.to_string(),
+            items: vec!["m1".into(), "m2".into()],
+            current: 0,
+            fallback: [
+                ("m1".to_string(), with_media("m1", photo(&[9, 9]))),
+                ("m2".to_string(), with_media("m2", evicted)),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        viewer.release_fallback(&std::collections::HashSet::from([evicted_payload]));
+        // The item holding the evicted payload lets go; the
+        // same-id stranger keeps its bytes.
+        assert!(
+            viewer.fallback["m2"]
+                .media
+                .as_ref()
+                .unwrap()
+                .data
+                .is_empty()
+        );
+        assert_eq!(
+            viewer.fallback["m1"]
+                .media
+                .as_ref()
+                .unwrap()
+                .data
+                .as_slice(),
+            [9, 9]
+        );
     }
 }

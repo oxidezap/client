@@ -344,12 +344,10 @@ impl WhatsAppApp {
         // The viewer's fallback clones share the shared page's
         // payloads; counted with them, released with them.
         let viewer_jid = self.viewer.read(cx).jid().map(str::to_string);
-        let mut fallback_payloads: std::collections::HashSet<usize> = Default::default();
         if let Some(jid) = &viewer_jid {
             for (id, payload, weight, timestamp_ms, recoverable) in
                 self.viewer.read(cx).fallback_media()
             {
-                fallback_payloads.insert(payload);
                 copies.push(Copy {
                     key: self.resolve_media_key(jid, &id),
                     payload,
@@ -458,15 +456,12 @@ impl WhatsAppApp {
                     }
                 }
             }
-            let fallback_ids: std::collections::HashSet<String> = copies
-                .iter()
-                .filter(|copy| {
-                    evicted.contains(&copy.payload) && fallback_payloads.contains(&copy.payload)
-                })
-                .map(|copy| copy.key.message_id().to_string())
-                .collect();
+            // By payload, not by id: `copies` spans chats, so
+            // an evicted payload shared with another chat's row
+            // named that row's id, and an unrelated fallback
+            // item with the same id lost its bytes.
             self.viewer.update(cx, |viewer, _| {
-                viewer.release_fallback(&fallback_ids);
+                viewer.release_fallback(&evicted);
             });
         }
 
