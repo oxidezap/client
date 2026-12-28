@@ -757,6 +757,10 @@ pub struct WhatsAppApp {
     starred_view: Option<StarredView>,
     starred_generation: u64,
     leave_group_confirmation: Option<LeaveGroupConfirmation>,
+    /// Identity source for confirmations: each prompt gets its own
+    /// id, so a reply can tell its prompt from a later one for the
+    /// same chat (Clear dismissed, Delete opened, same JID).
+    confirmation_generation: u64,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
     edit_draft: Option<editing::EditDraft>,
@@ -1518,6 +1522,7 @@ impl WhatsAppApp {
             starred_view: None,
             starred_generation: 0,
             leave_group_confirmation: None,
+            confirmation_generation: 0,
             collapsed_communities: HashSet::new(),
             reply_to: None,
             edit_draft: None,
@@ -3218,13 +3223,7 @@ impl WhatsAppApp {
         chat_name: String,
         cx: &mut Context<Self>,
     ) {
-        self.leave_group_confirmation = Some(LeaveGroupConfirmation {
-            chat_jid: bare_jid(&chat_jid),
-            chat_name,
-            kind: ChatConfirmationKind::LeaveGroup,
-            busy: false,
-        });
-        cx.notify();
+        self.request_confirmation(ChatConfirmationKind::LeaveGroup, chat_jid, chat_name, cx);
     }
 
     pub fn request_clear_chat(
@@ -3233,13 +3232,7 @@ impl WhatsAppApp {
         chat_name: String,
         cx: &mut Context<Self>,
     ) {
-        self.leave_group_confirmation = Some(LeaveGroupConfirmation {
-            chat_jid: bare_jid(&chat_jid),
-            chat_name,
-            kind: ChatConfirmationKind::ClearChat,
-            busy: false,
-        });
-        cx.notify();
+        self.request_confirmation(ChatConfirmationKind::ClearChat, chat_jid, chat_name, cx);
     }
 
     pub fn request_delete_chat(
@@ -3248,10 +3241,22 @@ impl WhatsAppApp {
         chat_name: String,
         cx: &mut Context<Self>,
     ) {
+        self.request_confirmation(ChatConfirmationKind::DeleteChat, chat_jid, chat_name, cx);
+    }
+
+    fn request_confirmation(
+        &mut self,
+        kind: ChatConfirmationKind,
+        chat_jid: String,
+        chat_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirmation_generation = self.confirmation_generation.wrapping_add(1);
         self.leave_group_confirmation = Some(LeaveGroupConfirmation {
+            id: self.confirmation_generation,
             chat_jid: bare_jid(&chat_jid),
             chat_name,
-            kind: ChatConfirmationKind::DeleteChat,
+            kind,
             busy: false,
         });
         cx.notify();
@@ -3273,6 +3278,7 @@ impl WhatsAppApp {
         if confirmation.busy {
             return;
         }
+        let prompt_id = confirmation.id;
         let jid = confirmation.chat_jid.clone();
         let name = confirmation.chat_name.clone();
         let kind = confirmation.kind;
@@ -3301,12 +3307,13 @@ impl WhatsAppApp {
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
-                // A confirmation reopened for another group is not this
-                // request's to close.
+                // Only this request's own prompt is its to close: a
+                // later prompt for the same chat (Clear dismissed
+                // while running, Delete opened) is a different one.
                 if app
                     .leave_group_confirmation
                     .as_ref()
-                    .is_some_and(|c| c.chat_jid == jid)
+                    .is_some_and(|c| c.id == prompt_id)
                 {
                     app.leave_group_confirmation = None;
                 }
@@ -3323,7 +3330,18 @@ impl WhatsAppApp {
                             );
                         }
                         ChatConfirmationKind::ClearChat => {
+                            // The daemon deleted them (keeping starred);
+                            // the loaded rows must go too, or the
+                            // timeline keeps showing them and a later
+                            // history merge never removes them.
+                            if let Some(chat) = app.find_chat_mut(&jid) {
+                                clear_chat_messages(chat);
+                            }
+                            app.viewer.update(cx, |viewer, cx| {
+                                viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
+                            });
                             app.invalidate_message_cache(&jid, cx);
+                            app.invalidate_chat_cache();
                             app.notify_user(
                                 format!("Chat \"{name}\" cleared"),
                                 notices::Tone::Info,
@@ -5642,6 +5660,8 @@ pub enum ChatConfirmationKind {
 
 /// A pending destructive chat confirmation (exit group, clear, delete).
 pub struct LeaveGroupConfirmation {
+    /// Which prompt this is; a reply closes only its own.
+    pub id: u64,
     pub chat_jid: String,
     pub chat_name: String,
     pub kind: ChatConfirmationKind,
@@ -5654,6 +5674,28 @@ pub struct StickerPackInfoModal {
     pub message_id: String,
     pub pack: oxidezap_core::StickerPackContent,
     pub cover: Option<RetainedImage>,
+}
+
+/// Drop a cleared chat's loaded messages, keeping the starred ones
+/// the daemon kept, and re-derive the list preview from what remains.
+fn clear_chat_messages(chat: &mut Chat) {
+    chat.messages.retain(|message| message.starred);
+    let kept: std::collections::HashSet<&str> =
+        chat.messages.iter().map(|m| m.id.as_str()).collect();
+    chat.pinned_messages
+        .retain(|pin| kept.contains(pin.message_id.as_str()));
+    match chat.messages.last() {
+        Some(newest) => {
+            chat.last_message = Some(newest.preview_text());
+            chat.last_message_time = Some(newest.timestamp);
+        }
+        None => {
+            chat.last_message = None;
+            chat.last_message_time = None;
+        }
+    }
+    chat.unread_count = 0;
+    chat.manually_unread = false;
 }
 
 /// Format a WhatsApp PN JID (`"557197108211@s.whatsapp.net"`) or raw digits into
@@ -5771,6 +5813,30 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use oxidezap_core::fixtures;
+
+    #[test]
+    fn clearing_a_chat_keeps_only_starred_messages_and_their_preview() {
+        let mut chat = Chat::new(fixtures::PEER.to_string());
+        let mut starred = fixtures::message("m1", fixtures::PEER, "kept");
+        starred.starred = true;
+        chat.messages = vec![
+            starred,
+            fixtures::message("m2", fixtures::PEER, "gone"),
+        ];
+        chat.last_message = Some("gone".to_string());
+        chat.unread_count = 2;
+        clear_chat_messages(&mut chat);
+        assert_eq!(chat.messages.len(), 1);
+        assert_eq!(chat.messages[0].id, "m1");
+        assert_eq!(chat.last_message.as_deref(), Some("kept"));
+        assert_eq!(chat.unread_count, 0);
+
+        chat.messages[0].starred = false;
+        clear_chat_messages(&mut chat);
+        assert!(chat.messages.is_empty());
+        assert_eq!(chat.last_message, None);
+        assert_eq!(chat.last_message_time, None);
+    }
 
     #[test]
     fn timeline_sync_and_eviction_preserve_active_chat() {
