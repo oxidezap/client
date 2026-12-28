@@ -226,27 +226,6 @@ impl MessageStatus {
     }
 }
 
-#[cfg(test)]
-mod status_tests {
-    use super::MessageStatus;
-
-    #[test]
-    fn a_status_past_the_scale_does_not_read_as_sending() {
-        assert_eq!(MessageStatus::from_raw(5), MessageStatus::Played);
-        assert_eq!(MessageStatus::from_raw(6), MessageStatus::Played);
-        assert_eq!(MessageStatus::from_raw(99), MessageStatus::Played);
-        assert_eq!(MessageStatus::from_raw(1), MessageStatus::Pending);
-        assert_eq!(MessageStatus::from_raw(0), MessageStatus::Error);
-    }
-
-    #[test]
-    fn a_failure_outranks_a_send_in_flight() {
-        assert!(MessageStatus::Error.wins_over(MessageStatus::Pending));
-        assert!(!MessageStatus::Pending.wins_over(MessageStatus::Error));
-        assert!(MessageStatus::ServerAck.wins_over(MessageStatus::Error));
-    }
-}
-
 /// One row of the chat list, ordered for display (pinned first, then most
 /// recent activity).
 #[derive(Debug, Clone)]
@@ -662,3 +641,24 @@ pub enum StoreChange {
 /// Per-channel monotonic mute revision captured before a metadata request.
 /// Missing rows have revision zero, until their first observed mute decision.
 pub type ChannelMuteSnapshot = std::collections::BTreeMap<String, i64>;
+
+#[cfg(test)]
+mod status_tests {
+    use super::MessageStatus;
+
+    #[test]
+    fn a_status_past_the_scale_does_not_read_as_sending() {
+        assert_eq!(MessageStatus::from_raw(5), MessageStatus::Played);
+        assert_eq!(MessageStatus::from_raw(6), MessageStatus::Played);
+        assert_eq!(MessageStatus::from_raw(99), MessageStatus::Played);
+        assert_eq!(MessageStatus::from_raw(1), MessageStatus::Pending);
+        assert_eq!(MessageStatus::from_raw(0), MessageStatus::Error);
+    }
+
+    #[test]
+    fn a_failure_outranks_a_send_in_flight() {
+        assert!(MessageStatus::Error.wins_over(MessageStatus::Pending));
+        assert!(!MessageStatus::Pending.wins_over(MessageStatus::Error));
+        assert!(MessageStatus::ServerAck.wins_over(MessageStatus::Error));
+    }
+}

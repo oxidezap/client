@@ -32,7 +32,7 @@ async fn alias_reconcile_keeps_explicit_unmute_and_unarchive_over_history() {
                         constructed.muted = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -45,7 +45,7 @@ async fn alias_reconcile_keeps_explicit_unmute_and_unarchive_over_history() {
                         constructed.archived = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             message_event(
@@ -338,7 +338,7 @@ async fn reconcile_merges_split_pair() {
                         constructed.pinned = Some(true);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             message_event(

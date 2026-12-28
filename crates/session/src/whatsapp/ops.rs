@@ -402,6 +402,8 @@ impl WhatsAppClient {
                     .map_err(|e| format!("database query failed: {e}"))?
                     .ok_or_else(|| "the poll's secret was not stored".to_string())?,
             };
+            let secret = wacore::types::message_secret::MessageSecret::try_from(secret)
+                .map_err(|error| error.to_string())?;
             let result = live
                 .client
                 .polls()
@@ -738,7 +740,7 @@ impl WhatsAppClient {
             }
             live.client
                 .profile()
-                .set_profile_picture(data)
+                .set_profile_picture(data.into())
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())

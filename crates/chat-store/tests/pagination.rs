@@ -569,7 +569,7 @@ async fn chat_list_pages_across_the_pinned_boundary() {
                     constructed.pinned = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ));
     }

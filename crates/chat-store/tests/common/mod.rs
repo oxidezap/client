@@ -284,7 +284,7 @@ pub fn delete_for_me(chat: Jid, id: &str, from_me: bool, at: DateTime<Utc>) -> E
             .action(Box::new(
                 wa::sync_action_value::DeleteMessageForMeAction::default(),
             ))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
@@ -311,7 +311,7 @@ pub fn mark_read_event(chat: &str, read: bool, ts_secs: i64) -> Event {
                 constructed.read = Some(read);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )
 }
