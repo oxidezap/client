@@ -303,7 +303,10 @@ pub struct ConversationSearch {
 impl ConversationSearch {
     pub fn new(jid: String) -> Self {
         use chrono::Datelike as _;
-        let now = oxidezap_core::time::now_utc();
+        // The calendar is read in local days, like every date
+        // divider in the timeline: opening it near midnight
+        // must land on the local month, not the UTC one.
+        let now = oxidezap_core::time::now_utc().with_timezone(&chrono::Local);
         Self {
             jid,
             query: String::new(),
@@ -346,7 +349,6 @@ impl ConversationSearch {
     }
 
     pub fn refresh(&mut self, query: &str, messages: &[ChatMessage]) {
-        use chrono::Datelike as _;
         let previous = self.current_match().map(str::to_string);
         self.query = query.trim().to_lowercase();
         let selected_date = self.selected_date;
@@ -359,14 +361,14 @@ impl ConversationSearch {
         let mut matches_ids = Vec::new();
         let mut results = Vec::new();
         for message in messages {
-            let date_ok = match selected_date {
-                Some((y, m, d)) => {
-                    message.timestamp.year() == y
-                        && message.timestamp.month() == m
-                        && message.timestamp.day() == d
-                }
-                None => true,
-            };
+            // Timestamps are UTC; the picked day is a local
+            // day. Comparing UTC fields put late-evening
+            // messages on the next day's page (and hid them
+            // from their own), the opposite of the timeline's
+            // local date dividers.
+            let local = message.timestamp.with_timezone(&chrono::Local);
+            let date_ok = selected_date
+                .is_none_or(|picked| calendar_day(message.timestamp, &chrono::Local) == picked);
             let text_ok = self.query.is_empty() || matches(message, &self.query);
             if date_ok && text_ok {
                 let preview = if !message.content.is_empty() {
@@ -385,7 +387,7 @@ impl ConversationSearch {
                 results.push(SearchResultItem {
                     id: message.id.clone(),
                     timestamp_ms: message.timestamp.timestamp_millis(),
-                    time_label: message.timestamp.format("%d/%m/%Y %H:%M").to_string(),
+                    time_label: local.format("%d/%m/%Y %H:%M").to_string(),
                     preview,
                 });
             }
@@ -427,4 +429,35 @@ fn matches(message: &ChatMessage, query: &str) -> bool {
             .as_ref()
             .is_some_and(|name| name.to_lowercase().contains(query))
     })
+}
+
+/// The local calendar day a UTC timestamp falls on, in `tz`.
+/// Split out so the day-boundary rule is testable without
+/// depending on the host timezone.
+fn calendar_day<Tz: chrono::TimeZone>(
+    timestamp: chrono::DateTime<chrono::Utc>,
+    tz: &Tz,
+) -> (i32, u32, u32) {
+    use chrono::Datelike as _;
+    let local = timestamp.with_timezone(tz);
+    (local.year(), local.month(), local.day())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calendar_day;
+
+    #[test]
+    fn a_late_evening_message_belongs_to_its_local_day() {
+        // 01:30 UTC on 2026-12-28 is still the evening of the
+        // 27th at UTC-3: the calendar files it under the 27th,
+        // where the timeline's local divider puts it, and the
+        // morning after stays on the 28th.
+        let evening = chrono::DateTime::from_timestamp(1_798_421_400, 0).expect("valid");
+        let minus_three = chrono::FixedOffset::west_opt(3 * 3600).expect("valid offset");
+        assert_eq!(calendar_day(evening, &minus_three), (2026, 12, 27));
+        assert_eq!(calendar_day(evening, &chrono::Utc), (2026, 12, 28));
+        let morning = evening + chrono::Duration::hours(12);
+        assert_eq!(calendar_day(morning, &minus_three), (2026, 12, 28));
+    }
 }
