@@ -2788,6 +2788,13 @@ impl WhatsAppApp {
         self.media_hub_filter_open = false;
         self.media_hub_selecting = false;
         self.media_hub_selected.clear();
+        // The hub may have opened over a contact/group drawer, and
+        // Restore deliberately leaves drawers up: the jump would land
+        // hidden behind it. Close the drawer, keep Restore's other
+        // semantics (no composer focus, no read commit).
+        self.contact_info = None;
+        self.group_info = None;
+        self.channel_info_open = false;
         self.select_chat(chat_jid, ChatOpen::Restore, window, cx);
         self.jump_to_message(&message_id, cx);
     }
