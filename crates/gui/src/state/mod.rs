@@ -2457,7 +2457,7 @@ impl WhatsAppApp {
     /// reporting the failure — the session's stored follow
     /// state never moved. Mirrors unfollow, whose row goes
     /// only on the daemon's ack.
-    pub fn follow_channel(&mut self, mut chat: Chat, cx: &mut Context<Self>) {
+    pub fn follow_channel(&mut self, chat: Chat, cx: &mut Context<Self>) {
         let jid = chat.jid.clone();
         if self.following_channels.contains(&jid) {
             return;
@@ -2487,20 +2487,20 @@ impl WhatsAppApp {
                 app.following_channels.remove(&jid);
                 match res {
                     Ok(Ok(())) => {
-                        if let Some(info) = chat.channel_info.as_mut() {
-                            info.following = true;
-                        } else {
-                            chat.channel_info = Some(oxidezap_core::ChannelInfo {
-                                following: true,
-                                ..Default::default()
-                            });
-                        }
-                        if app.preview_channel.as_ref().is_some_and(|p| p.jid == jid) {
-                            app.preview_channel = None;
-                        }
+                        // The preview is where a page landing
+                        // while the join was pending put its
+                        // posts; installing the click-time
+                        // snapshot over it dropped that first
+                        // page while the paging cursor stayed
+                        // advanced past it.
+                        let preview = app
+                            .preview_channel
+                            .take_if(|preview| preview.jid == jid)
+                            .map(|preview| (*preview).clone());
                         app.recommended_channels.retain(|c| c.jid != jid);
                         app.discover_results.retain(|c| c.jid != jid);
-                        app.merge_chats(vec![chat], cx);
+                        app.merge_chats(vec![followed_chat(chat, preview)], cx);
+                        app.invalidate_message_cache(&jid, cx);
                         app.invalidate_chat_cache();
                     }
                     Ok(Err(err)) => {
@@ -2617,37 +2617,48 @@ impl WhatsAppApp {
                             },
                             (page, _) => page,
                         };
-                        this.channel_pages.insert(jid.clone(), page);
-                        if let Some(chat) = this.find_chat_mut(&jid) {
-                            for msg in messages {
-                                if let Some(existing) =
-                                    chat.messages.iter_mut().find(|m| m.id == msg.id)
-                                {
-                                    if !msg.reactions.is_empty() {
-                                        existing.reactions = msg.reactions;
-                                    }
-                                    if msg.views_count.is_some() {
-                                        existing.views_count = msg.views_count;
-                                    }
-                                    if existing.link_preview.is_none() && msg.link_preview.is_some()
+                        // A page that lands nowhere — the
+                        // preview was replaced while it was in
+                        // flight — must not advance the cursor
+                        // past posts nobody holds; it fails
+                        // like a fetch that never arrived, so
+                        // reopening asks for it again.
+                        if this.find_chat(&jid).is_none() {
+                            this.channel_page_failed(&jid, before, resume);
+                        } else {
+                            this.channel_pages.insert(jid.clone(), page);
+                            if let Some(chat) = this.find_chat_mut(&jid) {
+                                for msg in messages {
+                                    if let Some(existing) =
+                                        chat.messages.iter_mut().find(|m| m.id == msg.id)
                                     {
-                                        existing.link_preview = msg.link_preview;
+                                        if !msg.reactions.is_empty() {
+                                            existing.reactions = msg.reactions;
+                                        }
+                                        if msg.views_count.is_some() {
+                                            existing.views_count = msg.views_count;
+                                        }
+                                        if existing.link_preview.is_none()
+                                            && msg.link_preview.is_some()
+                                        {
+                                            existing.link_preview = msg.link_preview;
+                                        }
+                                        existing.edited |= msg.edited;
+                                    } else {
+                                        chat.add_message(msg);
                                     }
-                                    existing.edited |= msg.edited;
-                                } else {
-                                    chat.add_message(msg);
                                 }
-                            }
-                            info!(
-                                target: "gpui_diag",
-                                "channel_fetch: jid={} before={:?} fetched={}",
-                                jid,
-                                before,
-                                fetched,
-                            );
-                            this.invalidate_message_cache(&jid, cx);
-                            if scroll_to_end {
-                                this.scroll_to_last_message();
+                                info!(
+                                    target: "gpui_diag",
+                                    "channel_fetch: jid={} before={:?} fetched={}",
+                                    jid,
+                                    before,
+                                    fetched,
+                                );
+                                this.invalidate_message_cache(&jid, cx);
+                                if scroll_to_end {
+                                    this.scroll_to_last_message();
+                                }
                             }
                         }
                     }
@@ -7273,6 +7284,37 @@ enum ChannelPage {
 /// whose oldest server id actually advances the cursor
 /// promises another page; anything else is the beginning,
 /// so scrolling to the top cannot ask forever.
+/// The chat a confirmed follow installs: the preview the
+/// user was reading, posts and all, with the click-time
+/// snapshot folded in — never the snapshot alone, which
+/// predates any page that landed while the join was
+/// pending.
+fn followed_chat(mut snapshot: Chat, preview: Option<Chat>) -> Chat {
+    fn mark_following(chat: &mut Chat) {
+        if let Some(info) = chat.channel_info.as_mut() {
+            info.following = true;
+        } else {
+            chat.channel_info = Some(oxidezap_core::ChannelInfo {
+                following: true,
+                ..Default::default()
+            });
+        }
+    }
+    // Only a snapshot that carries channel info may replace
+    // the preview's; an empty one says nothing about the
+    // channel and must not blank its subscriber count.
+    if snapshot.channel_info.is_some() {
+        mark_following(&mut snapshot);
+    }
+    let Some(mut chat) = preview else {
+        mark_following(&mut snapshot);
+        return snapshot;
+    };
+    chat.merge_history(snapshot);
+    mark_following(&mut chat);
+    chat
+}
+
 fn channel_page_after(
     fetched: usize,
     requested: u32,
@@ -8204,6 +8246,29 @@ mod tests {
         assert_eq!(read_bound(&chat), ReadBound::WhenLoaded);
         chat.messages = vec![fixtures::message("m1", fixtures::PEER, "hi")];
         assert_eq!(read_bound(&chat), ReadBound::Now(Some("m1".to_string())));
+    }
+
+    #[test]
+    fn following_keeps_the_posts_the_preview_loaded() {
+        // The first page landed in the preview while the join
+        // was pending; the click-time snapshot has none of it.
+        let mut preview = Chat::new("111@newsletter".to_string());
+        preview.channel_info = Some(oxidezap_core::ChannelInfo {
+            following: false,
+            subscriber_count: 7,
+            ..Default::default()
+        });
+        preview.add_message(fixtures::message("ch-1", "111@newsletter", "post"));
+        let snapshot = Chat::new("111@newsletter".to_string());
+        let followed = followed_chat(snapshot, Some(preview));
+        assert_eq!(followed.messages.len(), 1);
+        assert_eq!(followed.messages[0].id, "ch-1");
+        let info = followed.channel_info.expect("channel info");
+        assert!(info.following);
+        assert_eq!(info.subscriber_count, 7);
+        // No preview: the snapshot installs as before.
+        let followed = followed_chat(Chat::new("111@newsletter".to_string()), None);
+        assert!(followed.channel_info.expect("channel info").following);
     }
 
     #[test]
