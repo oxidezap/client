@@ -4934,3 +4934,67 @@ async fn optimistic_local_commits_reconcile_idempotently_with_syncd_echo() {
     assert!(chat.messages[0].starred);
     assert_eq!(chat.messages[0].pinned_until_ms, Some(op_ms + 604_800_000));
 }
+
+#[tokio::test]
+async fn channel_media_statuses_survive_both_list_filters_and_reshare_lookup() {
+    let (store, _client) = test_session("channel-status-media").await;
+    let channel: whatsapp_rust::wacore_binary::Jid = "100000000001@newsletter".parse().unwrap();
+    for id in ["image", "video", "audio"] {
+        let mut message = wa::Message::default();
+        match id {
+            "image" => message.image_message = MessageField::some(Default::default()),
+            "audio" => message.audio_message = MessageField::some(Default::default()),
+            _ => message.video_message = MessageField::some(Default::default()),
+        }
+        super::ops::attribute_channel_status(&mut message).unwrap();
+        super::ops::cache_channel_status(
+            &store,
+            &channel,
+            id,
+            &message,
+            whatsapp_rust::wacore::time::now_utc(),
+        )
+        .await
+        .unwrap();
+    }
+    for filter in [None, Some(channel.to_string())] {
+        let rows = store.active_statuses(0, filter).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for id in ["image", "video", "audio"] {
+            let (origin, row) = rows.iter().find(|(_, row)| row.id == id).unwrap();
+            assert_eq!(origin, &channel.to_string());
+            assert!(row.message.is_some());
+        }
+    }
+    assert!(store.messages(&channel, None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn viewing_a_personal_status_commits_the_watch_before_returning() {
+    let (store, _client) = test_session("view-status-committed").await;
+    let chat = "status@broadcast";
+    feed(
+        &store,
+        from(
+            chat,
+            TEST_PEER,
+            None,
+            wa::Message::text("status"),
+            "VIEW",
+            1_700_000_000,
+        ),
+    )
+    .await;
+    let (origin, row) = store
+        .active_statuses(0, Some(TEST_PEER.into()))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_ne!(row.status, oxidezap_chat_store::MessageStatus::Read);
+    super::ops::persist_status_view(&store, &origin, &row)
+        .await
+        .unwrap();
+    let (_, row) = store.active_statuses(0, None).await.unwrap().pop().unwrap();
+    assert_eq!(row.status, oxidezap_chat_store::MessageStatus::Read);
+}

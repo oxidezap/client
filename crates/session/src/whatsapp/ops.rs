@@ -22,6 +22,123 @@ use crate::exec::Task;
 /// enough that an unreachable one costs a wait and not a hung command.
 const HISTORY_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+pub(super) fn attribute_channel_status(message: &mut wa::Message) -> Result<(), String> {
+    let context = if let Some(body) = message.extended_text_message.as_option_mut() {
+        &mut body.context_info
+    } else if let Some(body) = message.image_message.as_option_mut() {
+        &mut body.context_info
+    } else if let Some(body) = message.video_message.as_option_mut() {
+        &mut body.context_info
+    } else if let Some(body) = message.audio_message.as_option_mut() {
+        &mut body.context_info
+    } else {
+        return Err("unsupported channel status message".into());
+    };
+    let mut attribution = wa::StatusAttribution::default();
+    attribution.r#type = Some(wa::status_attribution::Type::NewsletterStatus);
+    context
+        .get_or_insert_default()
+        .status_attributions
+        .push(attribution);
+    Ok(())
+}
+
+pub(super) async fn cache_channel_status(
+    store: &oxidezap_chat_store::ChatStore,
+    channel: &Jid,
+    id: &str,
+    message: &wa::Message,
+    now: whatsapp_rust::wacore::Timestamp,
+) -> Result<(), String> {
+    let key = oxidezap_core::StatusPostKey {
+        origin: channel.to_string(),
+        sender: channel.to_string(),
+        from_me: true,
+        id: id.to_owned(),
+    };
+    store
+        .record_outgoing(
+            &Jid::status_broadcast(),
+            key.feed_id(),
+            message,
+            oxidezap_core::time::from_sdk(now),
+        )
+        .map_err(|e| e.to_string())?;
+    store.flush().await.map_err(|e| e.to_string())
+}
+
+async fn publish_channel_status(
+    live: &super::Session,
+    channel: Jid,
+    mut message: wa::Message,
+    media_type: Option<&str>,
+) -> Result<(String, i64), String> {
+    use whatsapp_rust::wacore_binary::builder::NodeBuilder;
+    attribute_channel_status(&mut message)?;
+    let request_id = live.client.generate_message_id();
+    let mut plaintext = NodeBuilder::new("plaintext");
+    if let Some(kind) = media_type {
+        plaintext = plaintext.attr("mediatype", kind.to_owned());
+    }
+    let stanza = NodeBuilder::new("status")
+        .attr("to", channel.clone())
+        .attr(
+            "type",
+            if media_type.is_some() {
+                "media"
+            } else {
+                "text"
+            },
+        )
+        .attr("id", request_id.as_str())
+        .children(vec![
+            plaintext
+                .bytes(whatsapp_rust::waproto::codec::message_to_vec(&message))
+                .build(),
+        ])
+        .build();
+    live.client
+        .send_node(stanza)
+        .await
+        .map_err(|e| e.to_string())?;
+    let now = whatsapp_rust::wacore::time::now_utc();
+    if let Err(error) = cache_channel_status(
+        &live.chat_store,
+        &channel,
+        request_id.as_str(),
+        &message,
+        now,
+    )
+    .await
+    {
+        log::warn!("published channel status could not be cached: {error}");
+    }
+    Ok((request_id.into_string(), now.as_millis()))
+}
+
+pub(super) async fn persist_status_view(
+    store: &oxidezap_chat_store::ChatStore,
+    origin: &str,
+    row: &oxidezap_chat_store::StoredMessage,
+) -> Result<(), String> {
+    let key = if row.chat_jid.is_status_broadcast() && origin != oxidezap_core::STATUS_BROADCAST_JID
+    {
+        oxidezap_core::StatusPostKey {
+            origin: origin.to_owned(),
+            sender: row.sender_jid.to_string(),
+            from_me: row.from_me,
+            id: row.id.clone(),
+        }
+        .feed_id()
+    } else {
+        row.id.clone()
+    };
+    store
+        .mark_status_watched(&row.chat_jid, vec![key])
+        .map_err(|e| e.to_string())?;
+    store.flush().await.map_err(|e| e.to_string())
+}
+
 fn status_viewers(receipts: Vec<oxidezap_chat_store::ReceiptEntry>) -> u32 {
     use oxidezap_chat_store::MessageStatus::{Played, Read};
     receipts
@@ -1347,18 +1464,23 @@ impl WhatsAppClient {
                 .active_statuses(since_ms, Some(origin_jid.clone()))
                 .await
                 .map_err(|e| e.to_string())?;
-            let (_, stored) = rows
+            let (origin, stored) = rows
                 .into_iter()
                 .find(|(_, s)| s.id == status_id)
                 .ok_or_else(|| format!("status {status_id} not found in {origin_jid}"))?;
             if !stored.from_me {
-                let chat: Jid = origin_jid
+                let chat: Jid = origin
                     .parse()
                     .map_err(|_| "invalid origin JID".to_string())?;
                 live.client
-                    .mark_as_read(&chat, Some(&stored.sender_jid), &[status_id.as_str()])
+                    .mark_as_read(
+                        &chat,
+                        Some(&stored.sender_jid),
+                        &[oxidezap_core::StatusPostKey::broadcast_wire_id(&status_id)],
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
+                persist_status_view(&live.chat_store, &origin, &stored).await?;
             }
             Ok(())
         })
@@ -2065,49 +2187,9 @@ impl WhatsAppClient {
             ext.background_argb = Some(0xFF1F_7A5C);
             ext.text_argb = Some(0xFFFF_FFFF);
             ext.font = Some(wa::message::extended_text_message::FontType::System);
-            let mut attribution = wa::StatusAttribution::default();
-            attribution.r#type = Some(wa::status_attribution::Type::NewsletterStatus);
-            let mut context = wa::ContextInfo::default();
-            context.status_attributions.push(attribution);
-            ext.context_info = whatsapp_rust::protobuf::MessageField::some(context);
             let mut message = wa::Message::default();
             message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(ext);
-
-            let payload = whatsapp_rust::waproto::codec::message_to_vec(&message);
-
-            let request_id = live.client.generate_message_id();
-            let plaintext = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
-                .bytes(payload)
-                .build();
-            let stanza = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("status")
-                .attr("to", channel.clone())
-                .attr("type", "text")
-                .attr("id", request_id.as_str())
-                .children(vec![plaintext])
-                .build();
-            live.client
-                .send_node(stanza)
-                .await
-                .map_err(|e| e.to_string())?;
-            let now = oxidezap_core::time::now_utc();
-            // Record channel statuses under `#status-posts` (via StatusPostKey) so the
-            // channel avatar gets its green status ring without polluting the `@newsletter`
-            // post timeline.
-            let feed_id = oxidezap_core::StatusPostKey {
-                origin: channel_jid.clone(),
-                sender: channel_jid.clone(),
-                from_me: true,
-                id: request_id.to_string(),
-            }
-            .feed_id();
-            let status_jid = Jid::status_broadcast();
-            if let Err(error) =
-                live.chat_store
-                    .record_outgoing(&status_jid, &feed_id, &message, now)
-            {
-                log::warn!("published channel status could not be cached: {error}");
-            }
-            Ok((request_id.into_string(), now.timestamp_millis()))
+            publish_channel_status(&live, channel, message, None).await
         })
     }
 
@@ -2577,32 +2659,7 @@ impl WhatsAppClient {
                     );
                     Ok((result.message_id.to_string(), now.timestamp_millis()))
                 }
-                StatusTarget::Channel(channel) => {
-                    let request_id = live.client.generate_message_id();
-                    let payload = whatsapp_rust::waproto::codec::message_to_vec(&message);
-                    let plaintext =
-                        whatsapp_rust::wacore_binary::builder::NodeBuilder::new("plaintext")
-                            .attr("mediatype", mediatype)
-                            .bytes(payload)
-                            .build();
-                    let stanza = whatsapp_rust::wacore_binary::builder::NodeBuilder::new("status")
-                        .attr("to", channel.clone())
-                        .attr("type", "media")
-                        .attr("id", request_id.as_str())
-                        .children(vec![plaintext])
-                        .build();
-                    live.client
-                        .send_node(stanza)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let _ = live.chat_store.record_outgoing(
-                        &channel,
-                        request_id.as_str(),
-                        &message,
-                        now,
-                    );
-                    Ok((request_id.into_string(), now.timestamp_millis()))
-                }
+                StatusTarget::Channel(channel) => publish_channel_status(&live,channel,message,Some(mediatype)).await,
                 StatusTarget::Personal => {
                     let (recipients, privacy) =
                         status_audience(&live.client, &live.chat_store, Vec::new()).await?;
