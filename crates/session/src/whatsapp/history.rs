@@ -523,7 +523,7 @@ impl WhatsAppClient {
             names.forget();
         }
         let chat_limit = chat_limit.max(1).min(Self::HISTORY_CHAT_LIMIT as usize) as i64;
-        let mut entries = chat_store.chats(true, chat_limit).await?;
+        let mut entries = chat_store.chats(false, chat_limit).await?;
         // A narrowed load says nothing about the chats it left out, so it is
         // never the whole display list and must never drive the UI's prune.
         let complete = only.is_none() && (entries.len() as i64) < chat_limit;
