@@ -92,8 +92,19 @@ impl ResponsiveLayout {
     }
 
     pub fn sidebar_width_bounds(&self) -> (f32, f32) {
-        let min = f32::from(self.metrics.sidebar_width_min()).max(260.0);
-        let max = (f32::from(self.viewport.width) * 0.48).clamp(min + 60.0, 520.0);
+        // Every term scales with the base font, so `min` stays below
+        // `max` at any zoom: with the ceiling fixed in device pixels a
+        // large base font scaled the minimum past it and this clamp —
+        // and the one on a dragged width below — panicked.
+        let min = f32::from(
+            self.metrics
+                .sidebar_width_min()
+                .max(self.metrics.sidebar_width_drag_min()),
+        );
+        let max = (f32::from(self.viewport.width) * 0.48).clamp(
+            min + f32::from(self.metrics.sidebar_width_drag_travel()),
+            f32::from(self.metrics.sidebar_width_drag_max()),
+        );
         (min, max)
     }
 
@@ -649,6 +660,21 @@ mod tests {
                 assert!(desktop.show_sidebar());
                 assert!(desktop.show_chat_area());
                 assert_eq!(desktop.sidebar_width(), metrics.sidebar_width());
+                // The drag bounds stay ordered at every zoom, and a
+                // dragged width outside them lands on the nearer end
+                // rather than panicking in the clamp.
+                let (drag_min, drag_max) = desktop.sidebar_width_bounds();
+                assert!(drag_min < drag_max, "{drag_min} !< {drag_max}");
+                assert_eq!(
+                    desktop.with_sidebar_width(Some(px(0.0))).sidebar_width(),
+                    px(drag_min)
+                );
+                assert_eq!(
+                    desktop
+                        .with_sidebar_width(Some(px(f32::MAX)))
+                        .sidebar_width(),
+                    px(drag_max)
+                );
                 assert!(desktop.sticker_size() >= 0.0);
                 assert!(desktop.max_bubble_width() >= tablet.max_bubble_width());
             }

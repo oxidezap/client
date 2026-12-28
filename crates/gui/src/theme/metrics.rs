@@ -544,6 +544,17 @@ tokens! {
     sidebar_width = scaled(340.0);
     sidebar_width_compact = scaled(280.0);
     sidebar_width_min = scaled(240.0);
+    /// How far the sidebar's drag handle may take it, either way. These
+    /// scale with the rest of the layout: stated in device pixels they
+    /// stopped agreeing with `sidebar_width_min` at a large base font,
+    /// where the scaled minimum passed the fixed ceiling and the clamp
+    /// between them panicked.
+    sidebar_width_drag_min = scaled(260.0);
+    sidebar_width_drag_max = scaled(520.0);
+    /// The least travel the drag handle keeps on a narrow window, where
+    /// the share of the viewport it may take would otherwise leave it
+    /// nowhere to go.
+    sidebar_width_drag_travel = scaled(60.0);
 
     /// How wide a bubble may get where there is a conversation pane to spare,
     /// and where the conversation is the whole window.
