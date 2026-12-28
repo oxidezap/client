@@ -1125,7 +1125,7 @@ fn render_docs_tab(
                 .file_name
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("document-{}", &msg.id[..msg.id.len().min(8)]));
+                .unwrap_or_else(|| format!("document-{}", truncate_chars(&msg.id, 8)));
             let ext = doc_extension(&file_name, &media.mime_type);
             let caption = (!msg.content.trim().is_empty() && msg.content.trim() != file_name)
                 .then(|| msg.content.trim().to_string());
@@ -1173,12 +1173,7 @@ fn render_docs_tab(
             .file_name
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                format!(
-                    "document-{}",
-                    &item.message_id[..item.message_id.len().min(8)]
-                )
-            });
+            .unwrap_or_else(|| format!("document-{}", truncate_chars(&item.message_id, 8)));
         let caption = (!item.text.trim().is_empty() && item.text.trim() != file_name)
             .then(|| item.text.trim().to_string());
         let sender = item
@@ -1350,11 +1345,7 @@ fn render_docs_tab(
                                                 .text_size(metrics.text_micro())
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(theme.popover)
-                                                .child(if entry.ext.len() > 4 {
-                                                    entry.ext[..4].to_string()
-                                                } else {
-                                                    entry.ext.clone()
-                                                }),
+                                                .child(truncate_chars(&entry.ext, 4)),
                                         ),
                                 )
                                 .child(
@@ -2248,6 +2239,14 @@ fn sender_avatar_key(app: &WhatsAppApp, chat: &Chat, msg: &ChatMessage) -> Optio
     }
 }
 
+/// The first `count` characters of `text`. Byte slicing a
+/// badge or an id prefix splits a UTF-8 character whenever
+/// the text is not ASCII — a document named with a Unicode
+/// extension panicked the gallery while rendering.
+fn truncate_chars(text: &str, count: usize) -> String {
+    text.chars().take(count).collect()
+}
+
 fn doc_extension(file_name: &str, mime: &str) -> String {
     if let Some((_, ext)) = file_name.rsplit_once('.')
         && !ext.is_empty()
@@ -2307,4 +2306,22 @@ fn extract_urls(text: &str) -> Vec<String> {
         }
     }
     urls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{doc_extension, truncate_chars};
+
+    /// A Unicode extension fits the byte budget
+    /// `doc_extension` accepts, so the badge truncation is
+    /// what must respect character boundaries.
+    #[test]
+    fn a_unicode_extension_truncates_without_panicking() {
+        let ext = doc_extension("relatório.文档", "application/octet-stream");
+        assert_eq!(ext, "文档");
+        assert_eq!(truncate_chars(&ext, 4), "文档");
+        assert_eq!(truncate_chars("文档文档文档", 4), "文档文档");
+        assert_eq!(truncate_chars("PDF", 4), "PDF");
+        assert_eq!(truncate_chars("ééééééééé", 8), "éééééééé");
+    }
 }
