@@ -838,6 +838,11 @@ pub struct WhatsAppApp {
     /// (chat, tab): the gallery's older items, which the loaded
     /// timeline window does not contain.
     shared_media: HashMap<(String, MediaHubTab), SharedMediaPage>,
+    /// Identity source for shared-media fetches: each request gets
+    /// its own generation, so a reply that lands after its page was
+    /// cleared (or a newer request replaced it) is dropped instead
+    /// of recreating the page with rows from before the clear.
+    shared_media_generation: u64,
     destination_selections: HashMap<&'static str, Option<String>>,
     status_pane: StatusPane,
     status_reply: Option<status::StatusReply>,
@@ -1595,6 +1600,7 @@ impl WhatsAppApp {
             media_hub_selected: std::collections::BTreeSet::new(),
             media_hub_scroll: gpui::ScrollHandle::new(),
             shared_media: HashMap::new(),
+            shared_media_generation: 0,
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
             status_reply: None,
@@ -2562,11 +2568,12 @@ impl WhatsAppApp {
     /// is already held or in flight. A failed page retries on the
     /// next explicit open, never from render.
     pub fn ensure_shared_media(&mut self, jid: &str, tab: MediaHubTab, cx: &mut Context<Self>) {
-        match self.shared_media.get(&(jid.to_string(), tab)) {
-            Some(page) if page.loading || page.error.is_none() => return,
-            _ => {}
-        }
-        self.fetch_shared_media(jid.to_string(), tab, None, cx);
+        let Some(retry_cursor) =
+            shared_retry_cursor(self.shared_media.get(&(jid.to_string(), tab)))
+        else {
+            return;
+        };
+        self.fetch_shared_media(jid.to_string(), tab, retry_cursor, cx);
     }
 
     /// The scoped hub's next older page, when the daemon said there
@@ -2590,25 +2597,40 @@ impl WhatsAppApp {
         &mut self,
         jid: String,
         tab: MediaHubTab,
-        cursor: Option<(i64, Option<i64>, String)>,
+        cursor: Option<SharedMediaCursor>,
         cx: &mut Context<Self>,
     ) {
         let Some(client) = &self.client else {
             return;
         };
-        let reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor);
+        let reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor.clone());
+        self.shared_media_generation = self.shared_media_generation.wrapping_add(1);
+        let generation = self.shared_media_generation;
         let page = self.shared_media.entry((jid.clone(), tab)).or_default();
+        page.generation = generation;
         page.loading = true;
         page.error = None;
         cx.notify();
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
-                let page = app.shared_media.entry((jid, tab)).or_default();
+                // Only the page this request was made for may take
+                // its answer. A clear, delete, or account reset
+                // removed that page, and a newer request replaced
+                // its generation; either way these rows predate the
+                // removal and must not recreate it.
+                let Some(page) = app
+                    .shared_media
+                    .get_mut(&(jid, tab))
+                    .filter(|page| shared_reply_lands(page, generation))
+                else {
+                    return;
+                };
                 page.loading = false;
                 match res {
                     Ok(Ok(result)) => {
                         page.has_more = result.has_more;
+                        page.failed_cursor = None;
                         for item in result.items {
                             if !page
                                 .items
@@ -2619,9 +2641,13 @@ impl WhatsAppApp {
                             }
                         }
                     }
-                    Ok(Err(err)) => page.error = Some(err.detail),
+                    Ok(Err(err)) => {
+                        page.error = Some(err.detail);
+                        page.failed_cursor = cursor;
+                    }
                     Err(_) => {
                         page.error = Some("The daemon did not respond.".to_string());
+                        page.failed_cursor = cursor;
                     }
                 }
                 cx.notify();
@@ -5852,12 +5878,42 @@ pub struct GroupInfoState {
 /// the daemon's answer is in flight, `error` when it refused.
 /// One chat's shared-media page for one hub tab, as fetched from
 /// the daemon's `LoadSharedMedia`, newest first.
+/// Where a shared-media page continues: `(timestamp_ms, seq, id)`
+/// of its oldest held item.
+pub type SharedMediaCursor = (i64, Option<i64>, String);
+
 #[derive(Default)]
 pub struct SharedMediaPage {
     pub items: Vec<oxidezap_core::SharedMediaItem>,
     pub has_more: bool,
     pub loading: bool,
     pub error: Option<String>,
+    /// The request currently allowed to land on this page.
+    generation: u64,
+    /// The cursor of the request that failed, when it was an older
+    /// page: retry asks for that page again. `None` with an error
+    /// means page one itself failed.
+    failed_cursor: Option<SharedMediaCursor>,
+}
+
+/// Whether `ensure_shared_media` should ask, and at which cursor:
+/// `None` while a page is held or loading, otherwise the failed
+/// request's own cursor (`None` inside for page one). Retry is the
+/// request that failed, not a silent return to page one.
+fn shared_retry_cursor(page: Option<&SharedMediaPage>) -> Option<Option<SharedMediaCursor>> {
+    match page {
+        Some(page) if page.loading || page.error.is_none() => None,
+        Some(page) => Some(page.failed_cursor.clone()),
+        None => Some(None),
+    }
+}
+
+/// Whether a shared-media reply may land on this page: only the
+/// request the page is currently waiting on. A page recreated after
+/// a clear carries a newer generation, so the pre-clear reply is
+/// refused rather than mixing its rows into the new page.
+fn shared_reply_lands(page: &SharedMediaPage, generation: u64) -> bool {
+    page.generation == generation
 }
 
 impl MediaHubTab {
@@ -6062,6 +6118,37 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use oxidezap_core::fixtures;
+
+    #[test]
+    fn a_shared_retry_asks_for_the_page_that_failed() {
+        let cursor = (42, Some(7), "m42".to_string());
+        let mut page = SharedMediaPage {
+            error: Some("refused".into()),
+            failed_cursor: Some(cursor.clone()),
+            ..Default::default()
+        };
+        assert_eq!(shared_retry_cursor(Some(&page)), Some(Some(cursor)));
+        // Page one failing retries page one.
+        page.failed_cursor = None;
+        assert_eq!(shared_retry_cursor(Some(&page)), Some(None));
+        // A held or loading page is not re-asked.
+        page.error = None;
+        assert_eq!(shared_retry_cursor(Some(&page)), None);
+        page.loading = true;
+        page.error = Some("refused".into());
+        assert_eq!(shared_retry_cursor(Some(&page)), None);
+        assert_eq!(shared_retry_cursor(None), Some(None));
+    }
+
+    #[test]
+    fn a_pre_clear_shared_reply_cannot_land_on_the_new_page() {
+        let page = SharedMediaPage {
+            generation: 9,
+            ..Default::default()
+        };
+        assert!(shared_reply_lands(&page, 9));
+        assert!(!shared_reply_lands(&page, 8));
+    }
 
     #[test]
     fn clearing_a_chat_keeps_only_starred_messages_and_their_preview() {
