@@ -763,6 +763,10 @@ pub struct WhatsAppApp {
     confirmation_generation: u64,
     collapsed_communities: HashSet<String>,
     reply_to: Option<ReplyDraft>,
+    /// A jump target outside the loaded window: (chat, message).
+    /// Older pages are chased until it lands or history runs out;
+    /// navigating to another chat abandons it.
+    pending_jump: Option<(String, String)>,
     edit_draft: Option<editing::EditDraft>,
     edit_revision: u64,
     edit_generation: u64,
@@ -1525,6 +1529,7 @@ impl WhatsAppApp {
             confirmation_generation: 0,
             collapsed_communities: HashSet::new(),
             reply_to: None,
+            pending_jump: None,
             edit_draft: None,
             edit_revision: 0,
             edit_generation: 0,
@@ -3716,6 +3721,20 @@ impl WhatsAppApp {
                 width: layout.message_list_width(),
             },
         );
+        // Land a jump whose target a page just delivered, now that
+        // the rows exist and the list knows their count.
+        if let Some((chat, message_id)) = self.pending_jump.clone()
+            && chat == chat_jid
+            && let Some(position) = self
+                .find_chat(chat_jid)
+                .and_then(|chat| chat.messages.iter().position(|m| m.id == message_id))
+            && let Some(item_ix) = rows.items.iter().position(
+                |item| matches!(item, TimelineItem::Message { ix, .. } if *ix == position),
+            )
+        {
+            self.pending_jump = None;
+            self.message_list.scroll_to_reveal_item(item_ix);
+        }
         rows
     }
 
@@ -3950,6 +3969,7 @@ impl WhatsAppApp {
         self.new_community_generation = self.new_community_generation.wrapping_add(1);
         self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.starred_view = None;
+        self.pending_jump = None;
         self.starred_generation = self.starred_generation.wrapping_add(1);
         self.leave_group_confirmation = None;
         self.media_hub_open = false;
@@ -4375,6 +4395,13 @@ impl WhatsAppApp {
             self.contact_info = None;
             self.group_info = None;
             self.channel_info_open = false;
+        }
+        if self
+            .pending_jump
+            .as_ref()
+            .is_some_and(|(chat, _)| chat != &jid)
+        {
+            self.pending_jump = None;
         }
         if self.selected_chat.as_deref() != Some(jid.as_str()) {
             self.cancel_message_delete(cx);

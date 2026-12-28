@@ -339,6 +339,56 @@ impl WhatsAppApp {
         }
     }
 
+    /// Drive a pending jump one step: land it if its message has
+    /// arrived, ask for the next older page if there is one, and
+    /// give up visibly when the history is exhausted. Called when
+    /// the jump is made and after every page for that chat.
+    pub(super) fn chase_pending_jump(&mut self, jid: &str, cx: &mut Context<Self>) {
+        let Some((chat, message_id)) = self.pending_jump.clone() else {
+            return;
+        };
+        if chat != jid {
+            return;
+        }
+        if self.selected_chat.as_deref() != Some(jid) {
+            self.pending_jump = None;
+            return;
+        }
+        if self
+            .find_chat(jid)
+            .is_some_and(|chat| chat.messages.iter().any(|m| m.id == message_id))
+        {
+            self.pending_jump = None;
+            self.jump_to_message(&message_id, cx);
+            return;
+        }
+        if self.client.is_none() {
+            self.pending_jump = None;
+            self.notify_user(
+                "That message is not loaded, and this window is offline.",
+                super::notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let state = self.pages.read(cx).timelines.get(jid).cloned();
+        match state {
+            None | Some(Paging::Unasked) => self.ensure_timeline_page(jid, cx),
+            Some(Paging::More(_)) => self.want_older_messages(jid, cx),
+            Some(Paging::Loading { .. }) => {}
+            Some(Paging::Done { .. } | Paging::Stalled { .. }) => {
+                self.pending_jump = None;
+                self.notify_user(
+                    "That message is no longer in this chat.",
+                    super::notices::Tone::Problem,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn want_older_messages(&mut self, jid: &str, cx: &mut App) {
         let Some(client) = &self.client else {
             return;
@@ -431,6 +481,7 @@ impl WhatsAppApp {
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();
             }
+            self.chase_pending_jump(&jid, cx);
             return;
         }
         if jid == oxidezap_core::STATUS_BROADCAST_JID {
@@ -456,6 +507,7 @@ impl WhatsAppApp {
         }
         let Some(chat) = self.find_chat_mut(&jid) else {
             debug!("a page arrived for {}, which is gone", observe_str(&jid));
+            self.chase_pending_jump(&jid, cx);
             return;
         };
         let mut moved = false;
@@ -466,11 +518,13 @@ impl WhatsAppApp {
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();
             }
+            self.chase_pending_jump(&jid, cx);
             return;
         }
         self.invalidate_message_cache(&jid, cx);
         self.invalidate_chat_cache();
         cx.notify();
+        self.chase_pending_jump(&jid, cx);
     }
 
     /// Fold one page of the chat list into it.
@@ -591,6 +645,22 @@ impl WhatsAppApp {
             .pages
             .update(cx, |pages, _| pages.lost(jid.as_deref(), archived))
         {
+            cx.notify();
+        }
+        // A jump waiting on that page gives up rather than re-asking
+        // in a loop against a daemon that just refused.
+        if let Some(jid) = jid
+            && self
+                .pending_jump
+                .as_ref()
+                .is_some_and(|(chat, _)| chat == &jid)
+        {
+            self.pending_jump = None;
+            self.notify_user(
+                "Could not load older messages to reach that message.",
+                super::notices::Tone::Problem,
+                cx,
+            );
             cx.notify();
         }
     }

@@ -34,13 +34,19 @@ impl WhatsAppApp {
         &self.call_focus
     }
 
-    /// Scroll the timeline to a message, for the jump out of a quote.
+    /// Scroll the timeline to a message, for the jump out of a quote,
+    /// a starred row, or the media hub. A target outside the loaded
+    /// window is not dropped: older pages are chased until it lands
+    /// or the chat's history runs out.
     pub fn jump_to_message(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        let Some(chat) = self.selected_chat_data() else {
+        let Some(chat) = self.selected_chat_data().cloned() else {
             return;
         };
+        let chat_jid = chat.jid.clone();
         let Some(position) = chat.messages.iter().position(|m| m.id == message_id) else {
-            debug!("quoted message {message_id} is outside the loaded window");
+            debug!("jump target {message_id} is outside the loaded window; paging older");
+            self.pending_jump = Some((chat_jid.clone(), message_id.to_string()));
+            self.chase_pending_jump(&chat_jid, cx);
             return;
         };
         let cache = self.message_list_cache.borrow();
@@ -51,10 +57,25 @@ impl WhatsAppApp {
         });
         drop(cache);
 
-        if let Some(item_ix) = item_ix {
-            self.message_list.scroll_to_reveal_item(item_ix);
-            cx.notify();
+        match item_ix {
+            Some(item_ix) => {
+                if self
+                    .pending_jump
+                    .as_ref()
+                    .is_some_and(|(chat, id)| chat == &chat_jid && id == message_id)
+                {
+                    self.pending_jump = None;
+                }
+                self.message_list.scroll_to_reveal_item(item_ix);
+            }
+            // The rows have not been built since the page landed;
+            // stay pending and let the render that builds them land
+            // the jump (see `get_message_list_cache`).
+            None => {
+                self.pending_jump = Some((chat_jid, message_id.to_string()));
+            }
         }
+        cx.notify();
     }
 
     /// Start composing a reply to `message_id`.
