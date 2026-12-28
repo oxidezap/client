@@ -241,9 +241,23 @@ impl ResponsiveLayout {
 
     pub fn channel_feed_max_width(&self) -> Pixels {
         let available =
-            (self.chat_area_width() - f32::from(self.conversation_padding() * 2.0)).max(220.0);
-        let cap = (f32::from(self.metrics.bubble_max_width()) * 1.8).max(available.min(340.0));
+            (self.chat_area_width() - f32::from(self.conversation_padding() * 2.0)).max(0.0);
+        let cap = f32::from(self.metrics.bubble_max_width()) * 1.8;
         Pixels::from((available * 0.94).min(cap))
+    }
+
+    pub fn channel_media_bounds(&self) -> (f32, f32) {
+        let w = f32::from(self.channel_feed_max_width() - self.metrics.bubble_padding_x() * 2.0);
+        let viewport = f32::from(self.viewport.height);
+        let reserved = self.header_height()
+            + self.input_area_height()
+            + self.metrics.bubble_padding_y() * 2.0
+            + self.metrics.line_height_body();
+        let available = (viewport - f32::from(reserved)).max(0.0);
+        let h = (viewport * 0.72)
+            .min(available)
+            .min(f32::from(self.metrics.media_max_size() * 2.0));
+        (w.max(0.0), h.max(0.0))
     }
 
     pub fn max_media_bounds(&self) -> (f32, f32) {
@@ -593,6 +607,24 @@ mod tests {
     use super::*;
     use crate::theme::metrics::Density;
     use gpui::{Render, TestAppContext, px, size};
+
+    #[test]
+    fn channel_media_fits_the_remaining_height_at_every_zoom() {
+        for rem in [10.0, 16.0, 24.0, 32.0] {
+            for height in [0.0, 120.0, 400.0, 720.0, 1440.0] {
+                let metrics = Metrics::new(rem, Density::Comfortable);
+                let layout =
+                    ResponsiveLayout::new(size(px(840.0), px(height)), MobilePanel::Chat, metrics);
+                let (w, h) = layout.channel_media_bounds();
+                assert!(w >= 0.0 && w <= f32::from(layout.channel_feed_max_width()));
+                assert!(h >= 0.0 && h <= height * 0.72);
+                assert!(
+                    h <= (height - f32::from(layout.header_height() + layout.input_area_height()))
+                        .max(0.0)
+                );
+            }
+        }
+    }
 
     #[test]
     fn breakpoint_and_layout_scale_across_zoom_and_density() {

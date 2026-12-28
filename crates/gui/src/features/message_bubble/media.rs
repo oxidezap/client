@@ -22,6 +22,28 @@ use crate::ui::{MediaFrame, ProductIcon, RadiusRole, SurfaceRole, parts, sticker
 use crate::utils::{mime_to_image_format, scale_media_dimensions_in_bounds};
 use crate::video::VideoPlayerState;
 
+fn channel_dimensions(
+    width: f32,
+    height_limit: f32,
+    natural: (u32, u32),
+    metrics: crate::theme::Metrics,
+) -> (f32, f32) {
+    let aspect = natural.1.max(1) as f32 / natural.0.max(1) as f32;
+    let height = (width * aspect)
+        .max(metrics.rem_size() * 7.5)
+        .min(height_limit);
+    (width, height)
+}
+
+#[test]
+fn channel_dimensions_never_expand_small_media_bounds() {
+    for natural in [(100, 240), (300, 100), (0, 0)] {
+        let (w, h) = channel_dimensions(75.0, 55.0, natural, crate::theme::Metrics::default());
+        assert_eq!(w, 75.0);
+        assert!(h <= 55.0);
+    }
+}
+
 pub(super) struct MediaProps {
     pub chat_jid: SharedString,
     pub video_player_state: Option<VideoPlayerState>,
@@ -157,10 +179,12 @@ pub(super) fn render_media_content(
             let (nat_w, nat_h) =
                 resolve_media_dimensions(&media_content, decoded_image.as_ref(), (300, 225));
             let (display_w, display_h) = if fill_width {
-                let w = max_media_size.max(120.0);
-                let h = (w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
-                    .clamp(120.0, max_media_height.max(160.0));
-                (w, h)
+                channel_dimensions(
+                    max_media_size,
+                    max_media_height,
+                    (nat_w, nat_h),
+                    cx.product().metrics,
+                )
             } else {
                 scale_media_dimensions_in_bounds(nat_w, nat_h, max_media_size, max_media_height)
             };
@@ -931,10 +955,12 @@ fn render_video_player(
     } = video;
     let (nat_w, nat_h) = resolve_media_dimensions(&media_content, poster.as_ref(), (300, 200));
     let (display_w, display_h) = if fill_width {
-        let w = max_media_size.max(120.0);
-        let h = (w * (nat_h.max(1) as f32 / nat_w.max(1) as f32))
-            .clamp(120.0, max_media_height.max(160.0));
-        (w, h)
+        channel_dimensions(
+            max_media_size,
+            max_media_height,
+            (nat_w, nat_h),
+            cx.product().metrics,
+        )
     } else {
         scale_media_dimensions_in_bounds(nat_w, nat_h, max_media_size, max_media_height)
     };

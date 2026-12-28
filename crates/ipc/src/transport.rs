@@ -341,7 +341,10 @@ use std::path::PathBuf;
 ///
 /// Version 54 checks the unread count captured by a deferred sidebar read.
 /// A v53 daemon would ignore that guard and clear a later arrival in the same second.
-pub const PROTOCOL_VERSION: u32 = 54;
+///
+/// Version 55 carries shared media ownership independently of the sender label
+/// and the original group author on live reaction events.
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

@@ -1364,6 +1364,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         pending.lock().unwrap().insert(7, Awaiting::SharedMedia(tx));
         let item = oxidezap_core::SharedMediaItem {
+            is_from_me: false,
             message_id: "m1".into(),
             seq: Some(1),
             chat_jid: "peer@example.invalid".into(),
@@ -1479,6 +1480,7 @@ mod tests {
             chat_jid: "peer@example.invalid".into(),
             tab: oxidezap_core::SharedMediaTab::Media,
             items: vec![oxidezap_core::SharedMediaItem {
+                is_from_me: false,
                 message_id: "m1".into(),
                 seq: Some(1),
                 chat_jid: "peer@example.invalid".into(),

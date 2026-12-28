@@ -3223,6 +3223,7 @@ mod tests {
                 chat_jid: "559900000001@s.whatsapp.net".into(),
                 tab: SharedMediaTab::Links,
                 items: vec![SharedMediaItem {
+                    is_from_me: false,
                     message_id: "3EB0LINK".into(),
                     seq: Some(42),
                     chat_jid: "559900000001@s.whatsapp.net".into(),

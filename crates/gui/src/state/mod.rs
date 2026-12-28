@@ -7205,8 +7205,7 @@ impl MediaHubTab {
 /// A shared-media item as a message, for the surfaces that act on
 /// one (viewer, forward, star) when the timeline never loaded it.
 fn shared_item_message(item: &oxidezap_core::SharedMediaItem) -> ChatMessage {
-    let from_me = item.sender_name.as_deref() == Some("You");
-    let mut message = if from_me {
+    let mut message = if item.is_from_me {
         ChatMessage::new_outgoing(item.message_id.clone(), item.text.clone())
     } else {
         ChatMessage::new_incoming(
@@ -7215,7 +7214,7 @@ fn shared_item_message(item: &oxidezap_core::SharedMediaItem) -> ChatMessage {
             item.text.clone(),
         )
     };
-    message.sender_name = item.sender_name.clone().filter(|name| name != "You");
+    message.sender_name.clone_from(&item.sender_name);
     message.timestamp =
         chrono::DateTime::from_timestamp_millis(item.timestamp_ms).unwrap_or_default();
     message.is_text = item.media.is_none();
@@ -7898,6 +7897,17 @@ mod tests {
         assert_eq!(media.cache_key.as_deref(), Some("full"));
     }
 
+    #[test]
+    fn shared_message_ownership_is_independent_of_display_name() {
+        let mut item:oxidezap_core::SharedMediaItem=serde_json::from_str(r#"{"message_id":"m","chat_jid":"1@lid","sender_name":"You","timestamp_ms":10,"kind":"image"}"#).unwrap();
+        let incoming = shared_item_message(&item);
+        assert!(!incoming.is_from_me);
+        assert_eq!(incoming.sender_name.as_deref(), Some("You"));
+        item.is_from_me = true;
+        item.sender_name = None;
+        assert!(shared_item_message(&item).is_from_me);
+    }
+
     /// The daemon canonicalizes the alias a drawer asked under, so
     /// the page key and the items' `chat_jid` can differ. Both
     /// spellings must find the page and the item.
@@ -7910,6 +7920,7 @@ mod tests {
         });
         app.update(cx, |app, _cx| {
             let item = oxidezap_core::SharedMediaItem {
+                is_from_me: false,
                 message_id: "m1".into(),
                 seq: Some(1),
                 chat_jid: "123@lid".into(),
@@ -8064,6 +8075,7 @@ mod tests {
                 ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
                 SharedMediaPage {
                     items: vec![oxidezap_core::SharedMediaItem {
+                        is_from_me: false,
                         message_id: "m1".into(),
                         seq: Some(1),
                         chat_jid: "5511999@s.whatsapp.net".into(),
@@ -8164,6 +8176,7 @@ mod tests {
                 (pn.into(), MediaHubTab::Media),
                 SharedMediaPage {
                     items: vec![oxidezap_core::SharedMediaItem {
+                        is_from_me: false,
                         message_id: "m1".into(),
                         seq: Some(1),
                         chat_jid: lid.into(),
@@ -8215,6 +8228,7 @@ mod tests {
                 ("111@newsletter".into(), MediaHubTab::Media),
                 SharedMediaPage {
                     items: vec![oxidezap_core::SharedMediaItem {
+                        is_from_me: false,
                         message_id: "ch-1".into(),
                         seq: Some(1),
                         chat_jid: "111@newsletter".into(),
@@ -8254,6 +8268,7 @@ mod tests {
             let pn = "5511999@s.whatsapp.net";
             let lid = "123@lid";
             let item = |id: &str, starred: bool| oxidezap_core::SharedMediaItem {
+                is_from_me: false,
                 message_id: id.into(),
                 seq: Some(1),
                 chat_jid: lid.into(),
@@ -8332,6 +8347,7 @@ mod tests {
             let pn = "5511999@s.whatsapp.net";
             let lid = "123@lid";
             let item = |id: &str, starred: bool| oxidezap_core::SharedMediaItem {
+                is_from_me: false,
                 message_id: id.into(),
                 seq: Some(1),
                 chat_jid: lid.into(),
@@ -8506,6 +8522,7 @@ mod tests {
         });
         app.update(cx, |app, _cx| {
             let item = |chat_jid: &str| oxidezap_core::SharedMediaItem {
+                is_from_me: false,
                 message_id: "m1".into(),
                 seq: Some(1),
                 chat_jid: chat_jid.into(),

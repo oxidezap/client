@@ -224,17 +224,10 @@ pub fn render_message_bubble(
             .as_ref()
             .is_some_and(|m| m.media_type == oxidezap_core::MediaType::Sticker);
     let is_quoted_sticker = is_bare_sticker && message.quoted.is_some();
-    let (layout_max_media_w, layout_max_media_h) = layout.max_media_bounds();
-    let max_media_w = if is_channel {
-        (f32::from(layout.channel_feed_max_width()) - f32::from(metrics.bubble_padding_x() * 2.0))
-            .max(120.0)
+    let (max_media_w, max_media_h) = if is_channel {
+        layout.channel_media_bounds()
     } else {
-        layout_max_media_w
-    };
-    let max_media_h = if is_channel {
-        (f32::from(layout.viewport().height) * 0.72).max(320.0)
-    } else {
-        layout_max_media_h
+        layout.max_media_bounds()
     };
     let bubble_max_w = if is_channel {
         layout.channel_feed_max_width()

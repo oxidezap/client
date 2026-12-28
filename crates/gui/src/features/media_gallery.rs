@@ -71,8 +71,18 @@ fn shared_items(
         // aliases, so `item.chat_jid` can name a different key
         // than the page, the drawer, and the chat row all use —
         // and every lookup by it missed the page it came from.
-        .map(|item| (item, item.sender_name.as_deref() == Some("You"), jid))
+        .map(|item| (item, item.is_from_me, jid))
         .collect()
+}
+
+fn shared_sender_name(item: &oxidezap_core::SharedMediaItem) -> String {
+    if item.is_from_me {
+        crate::tr!(You).to_owned()
+    } else {
+        item.sender_name
+            .clone()
+            .unwrap_or_else(|| crate::tr!(UnknownContact).to_owned())
+    }
 }
 
 fn matches_sent_by_flag(is_from_me: bool, filter: MediaSentBy) -> bool {
@@ -629,7 +639,7 @@ fn render_filter_popover(
         ))
         .child(render_radio_row(
             "media-filter-you",
-            "You",
+            crate::tr!(You),
             sent_by == MediaSentBy::You,
             metrics,
             cx,
@@ -836,10 +846,7 @@ fn render_media_tab(
         {
             continue;
         }
-        let sender = item
-            .sender_name
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string());
+        let sender = shared_sender_name(item);
         if !query.is_empty()
             && !item.text.to_lowercase().contains(query)
             && !sender.to_lowercase().contains(query)
@@ -1176,10 +1183,7 @@ fn render_docs_tab(
             .unwrap_or_else(|| format!("document-{}", truncate_chars(&item.message_id, 8)));
         let caption = (!item.text.trim().is_empty() && item.text.trim() != file_name)
             .then(|| item.text.trim().to_string());
-        let sender = item
-            .sender_name
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string());
+        let sender = shared_sender_name(item);
         if !query.is_empty()
             && !file_name.to_lowercase().contains(query)
             && !caption
@@ -1596,10 +1600,7 @@ fn render_links_tab(
         if !matches_sent_by_flag(from_me, sent_by) {
             continue;
         }
-        let sender = item
-            .sender_name
-            .clone()
-            .unwrap_or_else(|| "Unknown".to_string());
+        let sender = shared_sender_name(item);
         for url in &item.links {
             let host = url_host(url);
             let snippet = {
@@ -2215,7 +2216,7 @@ fn group_by_bucket<T>(
 
 fn resolve_sender_name(app: &WhatsAppApp, chat: &Chat, msg: &ChatMessage) -> String {
     if msg.is_from_me {
-        "You".to_string()
+        crate::tr!(You).to_string()
     } else if chat.is_group {
         chat.author_name(msg)
             .map(str::to_owned)

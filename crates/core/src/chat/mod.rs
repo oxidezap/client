@@ -168,6 +168,8 @@ pub enum SharedMediaTab {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedMediaItem {
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_from_me: bool,
     /// Arrival sequence of the boundary row, for exact `(timestamp, seq)`
     /// paging: naming the boundary by message id cannot recover it once
     /// that row is deleted. `None` from a daemon predating the field.
@@ -772,8 +774,10 @@ mod tests {
         )
         .expect("legacy shared item parses");
         assert!(!legacy.starred);
+        assert!(!legacy.is_from_me);
 
         let starred = SharedMediaItem {
+            is_from_me: true,
             starred: true,
             ..legacy
         };
@@ -782,6 +786,7 @@ mod tests {
         let decoded: SharedMediaItem =
             serde_json::from_str(&line).expect("starred shared item parses");
         assert!(decoded.starred);
+        assert!(decoded.is_from_me);
     }
 
     #[test]

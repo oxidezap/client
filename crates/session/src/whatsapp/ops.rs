@@ -870,16 +870,12 @@ fn shared_media_items(
                 .into_iter()
                 .map(|span| span.target)
                 .collect();
-            let sender_name = if msg.is_from_me {
-                Some("You".to_string())
-            } else {
-                msg.sender_name
-            };
             oxidezap_core::SharedMediaItem {
+                is_from_me: msg.is_from_me,
                 message_id: msg.id,
                 seq: Some(seq),
                 chat_jid: canonical.to_string(),
-                sender_name,
+                sender_name: msg.sender_name,
                 timestamp_ms: msg.timestamp.timestamp_millis(),
                 kind,
                 text: msg.content,
@@ -5954,11 +5950,8 @@ mod status_exclusion_tests {
             String::new(),
         );
         starred.starred = true;
-        let plain = oxidezap_core::ChatMessage::new_incoming(
-            "m2".into(),
-            "559900000001@s.whatsapp.net".into(),
-            String::new(),
-        );
+        starred.sender_name = Some("You".into());
+        let plain = oxidezap_core::ChatMessage::new_outgoing("m2".into(), String::new());
         let items = shared_media_items(
             vec![starred, plain],
             vec!["image".into(), "image".into()],
@@ -5967,6 +5960,9 @@ mod status_exclusion_tests {
         );
         assert!(items[0].starred);
         assert!(!items[1].starred);
+        assert!(!items[0].is_from_me);
+        assert_eq!(items[0].sender_name.as_deref(), Some("You"));
+        assert!(items[1].is_from_me);
     }
 
     #[test]
