@@ -1076,18 +1076,48 @@ impl WhatsAppApp {
         }
     }
 
+    /// The media this window holds for a message, wherever it is
+    /// held: the viewer's own copy first (it may show a photo from
+    /// another chat's gallery or an older shared item the selected
+    /// timeline never loaded), then any loaded chat, then the
+    /// shared pages. Full bytes win over a preview copy.
+    pub(super) fn held_message_media(&self, message_id: &str, cx: &App) -> Option<MediaContent> {
+        let mut candidates: Vec<MediaContent> = Vec::new();
+        if let Some(message) = self.media_viewer_message(cx)
+            && message.id == message_id
+            && let Some(media) = message.media
+        {
+            candidates.push(media);
+        }
+        for chat in &self.chats {
+            if let Some(media) = chat
+                .messages
+                .iter()
+                .find(|message| message.id == message_id)
+                .and_then(|message| message.media.clone())
+            {
+                candidates.push(media);
+            }
+        }
+        for page in self.shared_media.values() {
+            if let Some(media) = page
+                .items
+                .iter()
+                .find(|item| item.message_id == message_id)
+                .and_then(|item| item.media.clone())
+            {
+                candidates.push(media);
+            }
+        }
+        candidates
+            .iter()
+            .find(|media| !media.data.is_empty() && !media.data_is_preview)
+            .or_else(|| candidates.iter().find(|media| !media.data.is_empty()))
+            .cloned()
+    }
+
     pub fn save_media(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        let Some(media) = self
-            .selected_chat_data()
-            .and_then(|chat| {
-                chat.messages
-                    .iter()
-                    .find(|message| message.id == message_id)
-                    .cloned()
-            })
-            .and_then(|message| message.media)
-            .filter(|media| !media.data.is_empty())
-        else {
+        let Some(media) = self.held_message_media(message_id, cx) else {
             warn!("nothing to save for {message_id}");
             return;
         };

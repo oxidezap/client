@@ -6250,6 +6250,22 @@ mod tests {
             app.shared_starred
                 .insert(("123@lid".into(), "m1".into()), true);
             assert!(app.shared_starred("5511999@s.whatsapp.net", "m1"));
+            // Save resolves a shared item's bytes even with no
+            // chat selected to look in.
+            let mut photo = fixtures::media(oxidezap_core::MediaType::Image);
+            photo.data = std::sync::Arc::new(vec![1, 2, 3]);
+            app.shared_media
+                .values_mut()
+                .next()
+                .unwrap()
+                .items
+                .first_mut()
+                .unwrap()
+                .media = Some(photo);
+            let held = app
+                .held_message_media("m1", _cx)
+                .expect("shared photo held");
+            assert_eq!(held.data.as_slice(), [1, 2, 3]);
         });
     }
 
