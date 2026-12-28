@@ -37,7 +37,7 @@ pub fn render_group_info(
     let theme = cx.theme();
     let jid = chat.jid.clone();
     let name = chat.name.clone();
-    let is_muted = chat.muted_until.is_some();
+    let is_muted = crate::utils::mute_active(chat.muted_until, oxidezap_core::time::now_utc());
     let is_favorite = chat.is_favorite;
     let member_count = roster
         .map(GroupRoster::size)

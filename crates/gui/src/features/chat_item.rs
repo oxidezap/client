@@ -186,7 +186,7 @@ pub fn render_chat_item_with_reveal(
                 .map_or((false, false, false, false, Vec::new()), |c| {
                     (
                         c.archived,
-                        c.muted_until.is_some(),
+                        crate::utils::mute_active(c.muted_until, oxidezap_core::time::now_utc()),
                         c.pinned_at.is_some(),
                         c.is_favorite,
                         c.label_ids.clone(),
@@ -456,7 +456,8 @@ fn render_name_row(
         .children(
             row.muted_until
                 .filter(|until| {
-                    row.kind != ChatKind::Channel && *until > oxidezap_core::time::now_utc()
+                    row.kind != ChatKind::Channel
+                        && crate::utils::mute_active(Some(*until), oxidezap_core::time::now_utc())
                 })
                 .map(|_| {
                     div()

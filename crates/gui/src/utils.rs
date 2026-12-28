@@ -49,6 +49,14 @@ pub fn mime_to_image_format(mime: &str) -> Option<ImageFormat> {
     None
 }
 
+/// Whether a mute is still in force. The store keeps an expired
+/// timestamp until something rewrites it, so presence alone is not
+/// muted: every surface that offers mute/unmute or draws the badge
+/// asks here, or the badge and the menu disagree once it lapses.
+pub fn mute_active(muted_until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    muted_until.is_some_and(|until| until > now)
+}
+
 fn weekday(day: chrono::Weekday, short: bool) -> &'static str {
     use crate::i18n::{Language, TextKey};
     let names = if short {
@@ -298,7 +306,21 @@ mod tests {
         assert!(super::capped_name(&emoji).chars().count() <= super::MAX_NAME_CHARS + 1);
     }
 
-    use super::{mime_to_image_format, scale_media_dimensions};
+    use super::{mime_to_image_format, mute_active, scale_media_dimensions};
+
+    #[test]
+    fn an_expired_mute_is_not_a_mute() {
+        let now = chrono::DateTime::from_timestamp_millis(1_000).unwrap();
+        let at = |ms| chrono::DateTime::from_timestamp_millis(ms);
+        assert!(!mute_active(None, now));
+        assert!(!mute_active(at(999), now));
+        assert!(!mute_active(at(1_000), now));
+        assert!(mute_active(at(1_001), now));
+        assert!(mute_active(
+            Some(chrono::DateTime::<chrono::Utc>::MAX_UTC),
+            now
+        ));
+    }
     use gpui::ImageFormat;
 
     #[test]

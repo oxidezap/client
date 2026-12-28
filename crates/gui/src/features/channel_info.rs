@@ -80,7 +80,7 @@ pub fn render_channel_info(
         .and_then(|i| i.invite_code.as_deref())
         .filter(|s| !s.is_empty())
         .map(|code| format!("https://whatsapp.com/channel/{code}"));
-    let muted = chat.muted_until.is_some();
+    let muted = crate::utils::mute_active(chat.muted_until, oxidezap_core::time::now_utc());
     let jid = chat.jid.clone();
     let name = chat.name.clone();
     let avatar_source = chat

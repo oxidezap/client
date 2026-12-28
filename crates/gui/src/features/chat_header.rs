@@ -331,7 +331,7 @@ fn render_actions(
         is_channel && !is_channel_admin && !chat.channel_info.as_ref().is_some_and(|i| i.following);
     let follow_chat = is_unfollowed_channel.then(|| chat.clone());
     let follow_entity = entity.clone();
-    let channel_muted = chat.muted_until.is_some();
+    let channel_muted = crate::utils::mute_active(chat.muted_until, oxidezap_core::time::now_utc());
     let mute_jid = chat.jid.clone();
     let link_jid = chat.jid.clone();
     let call_jid = chat.jid.clone();

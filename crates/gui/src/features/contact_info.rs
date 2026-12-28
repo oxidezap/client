@@ -88,7 +88,8 @@ pub fn render_contact_info(
         .as_ref()
         .map(|i| i.common_groups.clone())
         .unwrap_or_default();
-    let is_muted = chat.is_some_and(|c| c.muted_until.is_some());
+    let is_muted = chat
+        .is_some_and(|c| crate::utils::mute_active(c.muted_until, oxidezap_core::time::now_utc()));
     let is_favorite = chat.is_some_and(|c| c.is_favorite);
     // The loaded chat row tracks later updates (including turning
     // expiration off); the LoadChatInfo snapshot does not, so it only
