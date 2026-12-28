@@ -281,8 +281,16 @@ mod tests {
         let mut m3 = fixtures::outgoing("m3", "next day");
         m3.timestamp = fixtures::at(90_000);
 
-        let cache = MessageListCache::new(&[m1.clone(), m2.clone(), m3.clone()], false, None);
+        let mut cache = MessageListCache::new(&[m1.clone(), m2.clone(), m3.clone()], false, None);
         assert!(cache.is_valid_for(3, false, None));
+        cache.language = match crate::i18n::Language::current() {
+            crate::i18n::Language::English => crate::i18n::Language::Portuguese,
+            crate::i18n::Language::Portuguese | crate::i18n::Language::Spanish => {
+                crate::i18n::Language::English
+            }
+        };
+        assert!(!cache.is_valid_for(3, false, None));
+        cache.language = crate::i18n::Language::current();
         assert!(!cache.is_valid_for(2, false, None));
         assert!(!cache.is_valid_for(3, true, None));
         assert_eq!(cache.ids.len(), 3);

@@ -64,7 +64,18 @@ fn members_line(roster: &GroupRoster) -> Option<String> {
 }
 
 fn count_of(thing: &str, n: usize) -> String {
-    if crate::i18n::Language::current() == crate::i18n::Language::Portuguese {
+    let language = crate::i18n::Language::current();
+    if language == crate::i18n::Language::Spanish {
+        let noun = match (thing, n == 1) {
+            ("member", true) => "miembro",
+            ("member", false) => "miembros",
+            ("other", true) => "otro",
+            ("other", false) => "otros",
+            _ => thing,
+        };
+        return format!("{n} {noun}");
+    }
+    if language == crate::i18n::Language::Portuguese {
         let noun = match (thing, n == 1) {
             ("member", true) => "membro",
             ("member", false) => "membros",
