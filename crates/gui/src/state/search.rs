@@ -433,8 +433,10 @@ fn matches(message: &ChatMessage, query: &str) -> bool {
 
 /// The local calendar day a UTC timestamp falls on, in `tz`.
 /// Split out so the day-boundary rule is testable without
-/// depending on the host timezone.
-fn calendar_day<Tz: chrono::TimeZone>(
+/// depending on the host timezone, and shared by the search
+/// match and the calendar grid's "today" so the two cannot
+/// disagree near midnight.
+pub(crate) fn calendar_day<Tz: chrono::TimeZone>(
     timestamp: chrono::DateTime<chrono::Utc>,
     tz: &Tz,
 ) -> (i32, u32, u32) {
@@ -459,5 +461,20 @@ mod tests {
         assert_eq!(calendar_day(evening, &chrono::Utc), (2026, 12, 28));
         let morning = evening + chrono::Duration::hours(12);
         assert_eq!(calendar_day(morning, &minus_three), (2026, 12, 28));
+        // East of UTC the same instant is already the next
+        // local day: at 01:30 UTC it is the morning of the
+        // 28th at UTC+3, not the 27th the UTC date suggests
+        // for the evening before.
+        let plus_three = chrono::FixedOffset::east_opt(3 * 3600).expect("valid offset");
+        assert_eq!(calendar_day(evening, &plus_three), (2026, 12, 28));
+        let before_midnight_utc = evening - chrono::Duration::hours(2);
+        assert_eq!(
+            calendar_day(before_midnight_utc, &chrono::Utc),
+            (2026, 12, 27)
+        );
+        assert_eq!(
+            calendar_day(before_midnight_utc, &plus_three),
+            (2026, 12, 28)
+        );
     }
 }

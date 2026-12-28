@@ -294,8 +294,12 @@ fn render_inline_calendar(
     let theme = cx.theme();
     let border = parts::border_subtle(cx);
     let subtle = parts::subtle(cx);
-    let today = oxidezap_core::time::now_utc();
-    let today_tuple = (today.year(), today.month(), today.day());
+    // "Today" is a local day, like the month the calendar
+    // opened on and the days search matches: the UTC date is
+    // already tomorrow late in the evening west of UTC, and
+    // still yesterday early in the morning east of it.
+    let today_tuple =
+        crate::state::search::calendar_day(oxidezap_core::time::now_utc(), &chrono::Local);
 
     let month_name = match month {
         1 => "January",
