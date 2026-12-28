@@ -846,7 +846,13 @@ pub fn render_message_bubble(
                                             let meta_el = render_meta(
                                                 time,
                                                 status,
-                                                is_from_me,
+                                                if is_bare_sticker {
+                                                    MetaSurface::Popover
+                                                } else if is_from_me {
+                                                    MetaSurface::SentBubble
+                                                } else {
+                                                    MetaSurface::ReceivedBubble
+                                                },
                                                 edited,
                                                 ids.edited.clone(),
                                                 metrics,
@@ -1180,20 +1186,32 @@ pub fn render_message_bubble(
         .into_any_element()
 }
 
+/// The ground the timestamp and ticks sit on. A bare
+/// sticker has no bubble: its meta rides a translucent
+/// popover pill, so the ink follows that surface — the
+/// outgoing bubble's near-white meta on the light popover
+/// was unreadable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MetaSurface {
+    SentBubble,
+    ReceivedBubble,
+    Popover,
+}
+
 fn render_meta(
     time: SharedString,
     status: Option<oxidezap_core::MessageStatus>,
-    is_from_me: bool,
+    surface: MetaSurface,
     edited: bool,
     edited_id: SharedString,
     metrics: Metrics,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let product = cx.product();
-    let colour = if is_from_me {
-        product.message_sent_meta()
-    } else {
-        product.message_received_meta()
+    let colour = match surface {
+        MetaSurface::Popover => parts::subtle(cx),
+        MetaSurface::SentBubble => product.message_sent_meta(),
+        MetaSurface::ReceivedBubble => product.message_received_meta(),
     };
 
     h_flex()
@@ -1215,10 +1233,10 @@ fn render_meta(
                 .text_color(colour)
                 .child(time),
         )
-        .children(
-            status
-                .map(|status| StatusTicks::new(status, metrics.icon_small()).on_accent(is_from_me)),
-        )
+        .children(status.map(|status| {
+            StatusTicks::new(status, metrics.icon_small())
+                .on_accent(surface == MetaSurface::SentBubble)
+        }))
 }
 
 fn render_bubble_tail(
