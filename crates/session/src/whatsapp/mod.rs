@@ -2903,7 +2903,7 @@ impl WhatsAppClient {
                     Err(e)
                         if jid.is_pn() && e.to_string().contains("no LID known for recipient") =>
                     {
-                        if let Some(bot_jid) = resolve_bot_target(&client, &jid).await {
+                        if let Some(bot_jid) = resolve_bot_target(client, &jid).await {
                             info!("Retrying Meta AI/bot send: {} -> {}", jid, bot_jid);
                             client
                                 .send(
