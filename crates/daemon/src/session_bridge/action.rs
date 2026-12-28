@@ -421,6 +421,10 @@ impl Action {
                     | Self::LoadStarredMessages { .. }
                     | Self::LoadSharedMedia { .. }
                     | Self::LoadChatInfo { .. }
+                    // The LID/PN pair is read from the local cache and
+                    // store, never asked of WhatsApp, so a number the
+                    // device already knows stays answerable offline.
+                    | Self::ResolvePhones { .. }
             ),
         }
     }

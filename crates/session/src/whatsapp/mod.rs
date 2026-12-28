@@ -3379,6 +3379,13 @@ impl WhatsAppClient {
 
     /// Resolve `@lid` JIDs to their raw phone-number strings using the local
     /// LID/PN cache.
+    ///
+    /// A store read, not a lookup: `get_lid_pn_entry` answers from the
+    /// in-memory cache and the mapping table behind it, and never asks
+    /// WhatsApp. The session slot is populated when the store opens, before
+    /// the connection is even attempted, so this answers while offline —
+    /// which is when a saved group message still has to name its sender.
+    /// Empty only before that open, or for pairs the device never learned.
     pub async fn resolve_phones(&self, jids: Vec<String>) -> Vec<(String, String)> {
         let Some(live) = self.session.lock().await.clone() else {
             return Vec::new();

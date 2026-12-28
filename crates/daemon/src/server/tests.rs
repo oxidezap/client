@@ -1739,6 +1739,15 @@ fn the_local_actions_do_not_need_a_connection() {
         !Action::ForgetSession(crate::session_bridge::AccountDisposition::Reset).needs_network()
     );
     assert!(!Action::ReloadHistory.needs_network());
+    // A sender's number is read from the local LID/PN cache, so saved
+    // group history can name its senders while WhatsApp is unreachable.
+    assert!(
+        !Action::ResolvePhones {
+            jids: vec!["111000011112333@lid".into()],
+            answer_to: outbox(),
+        }
+        .needs_network()
+    );
     // A view is one local row and no stanza, over history a disconnected
     // window can still read — and the ring it watched is already drawn.
     assert!(
