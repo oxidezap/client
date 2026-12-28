@@ -132,6 +132,12 @@ mod tests {
 
     /// The `#[folder]`/`#[include]` pair is resolved at build time, so a
     /// renamed or moved icon fails here rather than as a blank button.
+    ///
+    /// The set is not all SVG: the logo is a PNG, drawn with `gpui::img`
+    /// rather than as a tinted icon, which is why the embed includes
+    /// `icons/**/*.png` beside the SVGs. Each file is therefore checked
+    /// against the format its name claims, and a format nobody taught
+    /// this test about fails instead of slipping through unchecked.
     #[test]
     fn every_embedded_icon_loads() {
         let icons: Vec<String> = CustomIcons::iter().map(|p| p.to_string()).collect();
@@ -142,10 +148,19 @@ mod tests {
                 .load(name)
                 .unwrap_or_else(|e| panic!("{name} failed to load: {e}"));
             let bytes = loaded.unwrap_or_else(|| panic!("{name} resolved to nothing"));
-            assert!(
-                bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
-                "{name} does not look like an SVG"
-            );
+            if name.ends_with(".svg") {
+                assert!(
+                    bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
+                    "{name} does not look like an SVG"
+                );
+            } else if name.ends_with(".png") {
+                assert!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "{name} does not look like a PNG"
+                );
+            } else {
+                panic!("{name} is embedded in a format this test does not validate");
+            }
         }
     }
 
