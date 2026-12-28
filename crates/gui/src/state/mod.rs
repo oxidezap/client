@@ -3054,6 +3054,12 @@ impl WhatsAppApp {
                 && info.jid == bare
             {
                 chat.name = info.name.clone();
+                // Seed what the drawer already knows: a placeholder
+                // with no expiration metadata would otherwise hide
+                // the known setting the moment mute/favourite
+                // materialises this row.
+                chat.ephemeral_expiration =
+                    info.info.as_ref().and_then(|i| i.ephemeral_expiration);
             }
             self.chats.push(Arc::new(chat));
             self.chats.sort_by(|a, b| chats::chat_list_order(a, b));
@@ -3302,10 +3308,17 @@ impl WhatsAppApp {
         cx: &mut Context<Self>,
     ) {
         let bare = bare_jid(&jid);
+        let known_ephemeral = self
+            .contact_info
+            .as_ref()
+            .filter(|info| info.jid == bare)
+            .and_then(|info| info.info.as_ref())
+            .and_then(|info| info.ephemeral_expiration);
         self.contact_info = None;
         if self.find_chat(&bare).is_none() {
             let mut chat = Chat::new(bare.clone());
             chat.name = name;
+            chat.ephemeral_expiration = known_ephemeral;
             self.chats.push(Arc::new(chat));
             self.chats.sort_by(|a, b| chats::chat_list_order(a, b));
             self.invalidate_chat_cache();
