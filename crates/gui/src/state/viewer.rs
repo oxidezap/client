@@ -192,10 +192,67 @@ impl MediaViewer {
     }
 }
 
+/// What the viewer can open: a photo or a video that is either in
+/// hand (full bytes or a cache key) or fetchable (a downloadable, or
+/// preview bytes to show while the full file downloads). Opening
+/// starts that fetch; a tile the drawer can draw must not be a tile
+/// that does nothing when clicked.
 fn is_viewable(message: &ChatMessage) -> bool {
     message.media.as_ref().is_some_and(|media| {
         !message.revoked
-            && media.media_type == MediaType::Image
-            && (media.cache_key.is_some() || (!media.data.is_empty() && !media.data_is_preview))
+            && matches!(media.media_type, MediaType::Image | MediaType::Video)
+            && (media.cache_key.is_some()
+                || media.preview_cache_key.is_some()
+                || media.downloadable.is_some()
+                || !media.data.is_empty())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidezap_core::fixtures;
+
+    fn with_media(id: &str, media: oxidezap_core::MediaContent) -> ChatMessage {
+        let mut message = fixtures::message(id, fixtures::PEER, "");
+        message.media = Some(media);
+        message
+    }
+
+    #[test]
+    fn viewer_opens_videos_and_preview_only_photos_it_can_fetch() {
+        // A video with nothing but a downloadable.
+        let mut video = fixtures::media(MediaType::Video);
+        assert!(!is_viewable(&with_media("v0", video.clone())));
+        video.downloadable = Some(oxidezap_core::DownloadableMedia {
+            direct_path: "/v/fixture".into(),
+            media_key: vec![1; 32],
+            file_enc_sha256: vec![2; 32],
+            file_sha256: vec![],
+            static_url: None,
+            is_thumbnail: false,
+            file_length: 1024,
+            mime_type: "video/mp4".into(),
+            duration_secs: Some(12),
+            download_type: wacore::download::MediaType::Video,
+        });
+        assert!(is_viewable(&with_media("v1", video)));
+
+        // A preview-only photo: preview bytes in hand, full file fetchable.
+        let mut photo = fixtures::media(MediaType::Image);
+        photo.data = std::sync::Arc::new(vec![1, 2, 3]);
+        photo.data_is_preview = true;
+        assert!(is_viewable(&with_media("p1", photo)));
+
+        // Nothing in hand and nothing to fetch stays closed, as does
+        // a revoked message.
+        assert!(!is_viewable(&with_media(
+            "p0",
+            fixtures::media(MediaType::Image)
+        )));
+        let mut revoked = with_media("p2", fixtures::media(MediaType::Image));
+        revoked.revoked = true;
+        revoked.media.as_mut().unwrap().cache_key = Some("k".to_string());
+        assert!(!is_viewable(&revoked));
+    }
 }

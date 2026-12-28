@@ -84,13 +84,46 @@ impl WhatsAppApp {
         let Some(chat) = self.find_chat(&jid) else {
             return;
         };
-        let Some(viewer) = MediaViewer::open(jid, message_id, &chat.messages) else {
+        let Some(viewer) = MediaViewer::open(jid.clone(), message_id, &chat.messages) else {
             return;
         };
-        self.viewer.update(cx, |state, cx| state.open(viewer, cx));
         self.stop_user_media();
+        self.viewer.update(cx, |state, cx| state.open(viewer, cx));
+        self.fetch_viewer_media(&jid, message_id, cx);
         let _ = window;
         cx.notify();
+    }
+
+    /// Start getting what the viewer is showing: the full photo
+    /// behind a preview, or the video itself. Already-in-hand media
+    /// and an already-playing video are left alone.
+    fn fetch_viewer_media(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        let Some(media) = self
+            .find_chat(jid)
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == message_id))
+            .and_then(|message| message.media.clone())
+        else {
+            return;
+        };
+        let Some(downloadable) = media.downloadable.clone() else {
+            return;
+        };
+        match media.media_type {
+            oxidezap_core::MediaType::Image => {
+                if (media.data.is_empty() || media.data_is_preview)
+                    && !self.is_downloading(message_id)
+                {
+                    self.download_image(jid.to_string(), message_id.to_string(), downloadable, cx);
+                }
+            }
+            oxidezap_core::MediaType::Video => {
+                let state = self.video_player_state(message_id);
+                if !state.is_some_and(|state| state.is_playing() || state.is_loading()) {
+                    self.toggle_video(message_id.to_string(), downloadable, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn close_media_viewer(&mut self, cx: &mut Context<Self>) -> bool {
@@ -109,6 +142,14 @@ impl WhatsAppApp {
         let messages = self.find_chat(&jid).map(|chat| chat.messages.as_slice());
         self.viewer
             .update(cx, |state, cx| state.step(forward, messages, cx));
+        if let Some(id) = self
+            .viewer
+            .read(cx)
+            .current_id()
+            .map(str::to_string)
+        {
+            self.fetch_viewer_media(&jid, &id, cx);
+        }
         cx.notify();
     }
 

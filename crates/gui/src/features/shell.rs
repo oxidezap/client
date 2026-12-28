@@ -128,7 +128,9 @@ pub fn render_connected_view(
     let viewer = app.media_viewer(cx).and_then(|viewer| {
         let message = app.media_viewer_message(cx)?.clone();
         let media = message.media.as_ref()?;
-        let image = (!media.data.is_empty() && !media.data_is_preview)
+        // Preview bytes stand in while the full photo downloads;
+        // hiding them would blank a picture the drawer just showed.
+        let image = (!media.data.is_empty())
             .then(|| app.get_decoded_image(&message.id, media, cx))
             .flatten();
         let frame = app.video_current_frame(&message.id);
@@ -137,7 +139,11 @@ pub fn render_connected_view(
         } else {
             SharedString::from(app.author_label(Some(viewer.jid.as_str()), &message))
         };
-        let is_loading = app.awaiting_cached_media(&viewer.jid, &message);
+        let is_loading = app.awaiting_cached_media(&viewer.jid, &message)
+            || app.is_downloading(&message.id)
+            || app
+                .video_player_state(&message.id)
+                .is_some_and(|state| state.is_loading());
         Some(
             render_media_viewer(
                 viewer,
