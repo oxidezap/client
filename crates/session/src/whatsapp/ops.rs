@@ -22,6 +22,80 @@ use crate::exec::Task;
 /// enough that an unreachable one costs a wait and not a hung command.
 const HISTORY_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+struct StatusAudio {
+    mime: String,
+    seconds: Option<u32>,
+    ptt: bool,
+    waveform: Option<Vec<u8>>,
+}
+
+impl StatusAudio {
+    fn voice(mime: String, seconds: u32) -> Self {
+        Self {
+            mime,
+            seconds: Some(seconds),
+            ptt: true,
+            waveform: None,
+        }
+    }
+
+    fn from_message(message: &wa::Message) -> Option<Self> {
+        let audio = message.audio_message.as_option()?;
+        Some(Self {
+            mime: audio
+                .mimetype
+                .clone()
+                .filter(|mime| !mime.is_empty())
+                .unwrap_or_else(|| "audio/ogg; codecs=opus".into()),
+            seconds: audio.seconds,
+            ptt: audio.ptt.unwrap_or(true),
+            waveform: audio.waveform.clone(),
+        })
+    }
+
+    async fn upload(
+        self,
+        client: &super::Client,
+        data: Vec<u8>,
+        context: Option<wa::ContextInfo>,
+    ) -> Result<wa::Message, String> {
+        let uploaded = client
+            .upload(
+                data,
+                whatsapp_rust::download::MediaType::Audio,
+                whatsapp_rust::UploadOptions::default(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(self.message(uploaded.into(), context))
+    }
+
+    fn message(
+        self,
+        uploaded: super::outgoing::Uploaded,
+        context: Option<wa::ContextInfo>,
+    ) -> wa::Message {
+        let mut audio = wa::message::AudioMessage::default();
+        audio.url = Some(uploaded.url);
+        audio.direct_path = Some(uploaded.direct_path);
+        audio.media_key = Some(uploaded.media_key);
+        audio.file_sha256 = Some(uploaded.file_sha256);
+        audio.file_enc_sha256 = Some(uploaded.file_enc_sha256);
+        audio.file_length = Some(uploaded.file_length);
+        audio.media_key_timestamp = Some(uploaded.media_key_timestamp);
+        audio.mimetype = Some(self.mime);
+        audio.seconds = self.seconds;
+        audio.ptt = Some(self.ptt);
+        audio.waveform = self.waveform;
+        if let Some(context) = context {
+            audio.context_info = whatsapp_rust::protobuf::MessageField::some(context);
+        }
+        let mut message = wa::Message::default();
+        message.audio_message = whatsapp_rust::protobuf::MessageField::some(audio);
+        message
+    }
+}
+
 pub(super) fn attribute_channel_status(message: &mut wa::Message) -> Result<(), String> {
     let context = if let Some(body) = message.extended_text_message.as_option_mut() {
         &mut body.context_info
@@ -2531,30 +2605,7 @@ impl WhatsAppClient {
             // destination below differs, so audio cannot fall out of the
             // group/channel routing the way a separate branch did.
             let (message, mediatype) = if let Some(mime) = audio_mime {
-                let file_len = data.len() as u64;
-                let upload = live
-                    .client
-                    .upload(
-                        data,
-                        whatsapp_rust::download::MediaType::Audio,
-                        whatsapp_rust::UploadOptions::default(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut message = wa::Message::default();
-                message.audio_message = whatsapp_rust::protobuf::MessageField::some({
-                    let mut audio = wa::message::AudioMessage::default();
-                    audio.url = Some(upload.url);
-                    audio.direct_path = Some(upload.direct_path);
-                    audio.media_key = Some(upload.media_key.as_bytes().to_vec());
-                    audio.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
-                    audio.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
-                    audio.file_length = Some(file_len);
-                    audio.mimetype = Some(mime.to_string());
-                    audio.ptt = Some(true);
-                    audio.seconds = Some(0);
-                    audio
-                });
+                let message=StatusAudio::voice(mime.into(),0).upload(&live.client,data,None).await?;
                 (message, "audio")
             } else {
                 let (kind, mime_type) = match ext.as_str() {
@@ -2727,11 +2778,14 @@ impl WhatsAppClient {
                     whatsapp_rust::protobuf::MessageField::some(nl);
             }
 
-            let media_opt = stored_to_chat_message(stored.clone())
-                .media
-                .and_then(|m| m.downloadable.map(|d| (m.mime_type, d)));
-
-            let message = if let Some((mime_type, downloadable)) = media_opt {
+            let base = stored
+                .message
+                .as_deref()
+                .map(oxidezap_chat_store::normalized_message);
+            let media = base.and_then(|message| super::media::media_of(message, None));
+            let message = if let Some((kind, downloadable)) =
+                media.and_then(|m| m.downloadable.map(|download| (m.media_type, download)))
+            {
                 let bytes = live
                     .client
                     .download(
@@ -2740,48 +2794,52 @@ impl WhatsAppClient {
                     )
                     .await
                     .map_err(|e| format!("failed to download status media for reshare: {e}"))?;
-                let is_video = mime_type.starts_with("video/");
-                let outgoing_kind = if is_video {
-                    oxidezap_core::OutgoingMedia::Video
+                if let Some(audio) = base.and_then(StatusAudio::from_message) {
+                    audio.upload(&live.client, bytes, Some(reshare_ctx)).await?
                 } else {
-                    oxidezap_core::OutgoingMedia::Image
-                };
-                let file = super::OutgoingFile {
-                    data: bytes,
-                    kind: outgoing_kind,
-                    mime_type: if mime_type.is_empty() {
-                        "image/jpeg".to_string()
-                    } else {
-                        mime_type
-                    },
-                    file_name: "reshare".to_string(),
-                    caption: stored.text.clone(),
-                };
-                let (shape, mut file) =
-                    match crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
-                        .await
-                    {
-                        Ok(Ok(p)) => p,
-                        Ok(Err(r)) => return Err(r),
-                        Err(e) => return Err(format!("could not prepare reshare media: {e}")),
+                    let outgoing_kind = match kind {
+                        oxidezap_core::MediaType::Video => oxidezap_core::OutgoingMedia::Video,
+                        oxidezap_core::MediaType::Image => oxidezap_core::OutgoingMedia::Image,
+                        _ => return Err("unsupported status media".into()),
                     };
-                let raw = std::mem::take(&mut file.data);
-                let (media_type, options) = file.upload_options();
-                let uploaded = live
-                    .client
-                    .upload(raw, media_type, options)
-                    .await
-                    .map(super::outgoing::Uploaded::from)
-                    .map_err(|e| e.to_string())?;
-                let mut msg = super::outgoing::message(&file, shape, uploaded, None);
-                if msg.image_message.is_set() {
-                    msg.image_message.get_or_insert_default().context_info =
-                        whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
-                } else if msg.video_message.is_set() {
-                    msg.video_message.get_or_insert_default().context_info =
-                        whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                    let mime_type = downloadable.mime_type;
+                    let file = super::OutgoingFile {
+                        data: bytes,
+                        kind: outgoing_kind,
+                        mime_type: if mime_type.is_empty() {
+                            "image/jpeg".to_string()
+                        } else {
+                            mime_type
+                        },
+                        file_name: "reshare".to_string(),
+                        caption: stored.text.clone(),
+                    };
+                    let (shape, mut file) =
+                        match crate::exec::unblock(move || super::outgoing::prepare_for_send(file))
+                            .await
+                        {
+                            Ok(Ok(p)) => p,
+                            Ok(Err(r)) => return Err(r),
+                            Err(e) => return Err(format!("could not prepare reshare media: {e}")),
+                        };
+                    let raw = std::mem::take(&mut file.data);
+                    let (media_type, options) = file.upload_options();
+                    let uploaded = live
+                        .client
+                        .upload(raw, media_type, options)
+                        .await
+                        .map(super::outgoing::Uploaded::from)
+                        .map_err(|e| e.to_string())?;
+                    let mut msg = super::outgoing::message(&file, shape, uploaded, None);
+                    if msg.image_message.is_set() {
+                        msg.image_message.get_or_insert_default().context_info =
+                            whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                    } else if msg.video_message.is_set() {
+                        msg.video_message.get_or_insert_default().context_info =
+                            whatsapp_rust::protobuf::MessageField::some(reshare_ctx);
+                    }
+                    msg
                 }
-                msg
             } else {
                 let text = stored
                     .text
@@ -2917,7 +2975,6 @@ impl WhatsAppClient {
         duration_secs: u32,
         recipients: Vec<String>,
     ) -> Task<Result<(String, i64), String>> {
-        use whatsapp_rust::download::MediaType;
         use whatsapp_rust::features::StatusSendOptions;
 
         let session = self.session.clone();
@@ -2936,30 +2993,9 @@ impl WhatsAppClient {
             if explicit.is_empty() {
                 status_audience(&live.client, &live.chat_store, Vec::new()).await?;
             }
-            let file_len = data.len() as u64;
-            let upload = live
-                .client
-                .upload(
-                    data,
-                    MediaType::Audio,
-                    whatsapp_rust::UploadOptions::default(),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut message = wa::Message::default();
-            message.audio_message = whatsapp_rust::protobuf::MessageField::some({
-                let mut audio = wa::message::AudioMessage::default();
-                audio.url = Some(upload.url);
-                audio.direct_path = Some(upload.direct_path);
-                audio.media_key = Some(upload.media_key.as_bytes().to_vec());
-                audio.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
-                audio.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
-                audio.file_length = Some(file_len);
-                audio.mimetype = Some(mime_type);
-                audio.ptt = Some(true);
-                audio.seconds = Some(duration_secs);
-                audio
-            });
+            let message = StatusAudio::voice(mime_type, duration_secs)
+                .upload(&live.client, data, None)
+                .await?;
             let (recipients, privacy) =
                 status_audience(&live.client, &live.chat_store, explicit).await?;
             let result = live
@@ -5891,6 +5927,55 @@ fn build_vcard(display_name: &str, phone: &str, org: Option<&str>) -> String {
 #[cfg(test)]
 mod status_exclusion_tests {
     use super::*;
+
+    #[test]
+    fn reshared_voice_note_uses_fresh_upload_and_preserves_audio_metadata() {
+        let mut original = wa::message::AudioMessage::default();
+        original.mimetype = Some("audio/ogg; codecs=opus".to_owned());
+        original.seconds = Some(7);
+        original.ptt = Some(true);
+        original.waveform = Some(vec![10, 20, 30]);
+        original.direct_path = Some("/old".into());
+        original.media_key = Some(vec![1; 32]);
+        original.file_enc_sha256 = Some(vec![2; 32]);
+        let mut msg = wa::Message::default();
+        msg.audio_message = whatsapp_rust::protobuf::MessageField::some(original);
+        let media = super::super::media::media_of(&msg, None).unwrap();
+        let voice = StatusAudio::from_message(&msg).unwrap();
+        assert_eq!(media.media_type, oxidezap_core::MediaType::Audio);
+        let mut context = wa::ContextInfo::default();
+        context.status_attribution_type =
+            Some(wa::context_info::StatusAttributionType::ResharedFromPost);
+        let result = voice.message(
+            super::super::outgoing::Uploaded {
+                url: "https://example.invalid/audio".into(),
+                direct_path: "/fresh".into(),
+                media_key: vec![3; 32],
+                file_enc_sha256: vec![4; 32],
+                file_sha256: vec![5; 32],
+                file_length: 123,
+                media_key_timestamp: 12345,
+                streaming_sidecar: None,
+            },
+            Some(context),
+        );
+        let audio = result.audio_message.as_option().unwrap();
+        assert_eq!(audio.direct_path.as_deref(), Some("/fresh"));
+        assert_eq!(audio.media_key.as_deref(), Some([3; 32].as_slice()));
+        assert_eq!(audio.mimetype, Some(media.mime_type));
+        assert_eq!(audio.seconds, Some(7));
+        assert_eq!(audio.ptt, Some(true));
+        assert_eq!(audio.waveform.as_deref(), Some([10, 20, 30].as_slice()));
+        assert_eq!(
+            audio
+                .context_info
+                .as_option()
+                .unwrap()
+                .status_attribution_type,
+            Some(wa::context_info::StatusAttributionType::ResharedFromPost)
+        );
+        assert!(!result.image_message.is_set());
+    }
 
     #[test]
     fn status_counts_people_once_across_receipt_states() {

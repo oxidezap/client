@@ -174,7 +174,7 @@ impl StatusFeed {
 
             slot.updates.push(index);
             slot.latest = slot.latest.max(message.timestamp);
-            if !message.is_read && (!message.is_from_me || is_channel_status) {
+            if !message.is_from_me && !message.is_read {
                 slot.unseen += 1;
             }
         }
@@ -297,6 +297,25 @@ mod tests {
     /// real one these tests would start failing a day after they were written.
     fn feed_of(messages: Vec<ChatMessage>) -> StatusFeed {
         StatusFeed::from_chat_at(&broadcast(messages), at(59))
+    }
+
+    #[test]
+    fn own_channel_updates_keep_their_channel_without_an_unseen_badge() {
+        let channel = "123@newsletter";
+        let key = crate::StatusPostKey {
+            origin: channel.into(),
+            sender: channel.into(),
+            id: "mine".into(),
+            from_me: true,
+        };
+        let mut ours = update(&key.feed_id(), channel, None, 10, false);
+        ours.is_from_me = true;
+        let feed = feed_of(vec![ours.clone()]);
+        assert_eq!(feed.author(channel).unwrap().count(), 1);
+        assert_eq!(feed.unseen_authors(), 0);
+        let other = update("other", channel, None, 11, false);
+        let feed = feed_of(vec![ours, other]);
+        assert_eq!(feed.author(channel).unwrap().unseen, 1);
     }
 
     #[test]
