@@ -457,13 +457,35 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_star_message(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        self.request_star_change(jid, message_id, false, cx);
+    }
+
+    /// Star one message, sending nothing when it already
+    /// displays starred. The bulk gallery action reaches this
+    /// state for its whole selection instead of toggling.
+    pub fn star_message(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        self.request_star_change(jid, message_id, true, cx);
+    }
+
+    fn request_star_change(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        star_only: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.require_client(cx) {
             return;
         }
-        // The record decides what toggles, what is displayed while
+        // The record decides what changes, what is displayed while
         // the request is in flight, and what a failure reverts to;
         // this only carries the request and reports its outcome.
-        let Some(toggle) = self.begin_star_toggle(jid, message_id, cx) else {
+        let begun = if star_only {
+            self.begin_star_set(jid, message_id, cx)
+        } else {
+            self.begin_star_toggle(jid, message_id, cx)
+        };
+        let Some(toggle) = begun else {
             return;
         };
         let new_starred = toggle.target;

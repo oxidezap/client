@@ -3025,19 +3025,69 @@ impl WhatsAppApp {
         })
     }
 
-    /// The star state every surface offers for one message: the
-    /// record's displayed value when one exists, else the
-    /// timeline copy's flag.
+    /// The star state every surface offers for one message,
+    /// and the value a toggle flips: one decision, so the
+    /// menu can never offer Star while the click sends an
+    /// unstar. A record this window set or heard decides. A
+    /// record only seeded from a shared page's snapshot
+    /// yields to a timeline copy, which a later history
+    /// reload may have refreshed past a missed unstar. With
+    /// no record, the timeline copy decides, then a held
+    /// shared item's persisted flag.
     pub fn shared_starred(&self, jid: &str, message_id: &str) -> bool {
         let spellings = self.star_spellings(jid, message_id);
-        self.star_record(&spellings, message_id)
-            .map(|record| record.displayed())
-            .or_else(|| self.timeline_starred(&spellings, message_id))
-            .unwrap_or(false)
+        self.star_displayed(jid, &spellings, message_id)
+    }
+
+    fn star_displayed(&self, jid: &str, spellings: &[String], message_id: &str) -> bool {
+        let timeline = self.timeline_starred(spellings, message_id);
+        match self.star_record(spellings, message_id) {
+            Some(record) if record.seeded && record.pending.is_empty() => {
+                timeline.unwrap_or_else(|| record.displayed())
+            }
+            Some(record) => record.displayed(),
+            None => timeline
+                .or_else(|| {
+                    self.shared_message(jid, message_id)
+                        .map(|message| message.starred)
+                })
+                .unwrap_or(false),
+        }
+    }
+
+    /// Whether this window already knows, settled, that the
+    /// message is unstarred — from a record it set or heard,
+    /// a seeded record a timeline reload has since corrected,
+    /// or the timeline copy alone. A starred page read before
+    /// that knowledge landed must not resurrect the row. A
+    /// toggle still in flight is not settled knowledge: its
+    /// failure would leave the row missing from a list it
+    /// still belongs to.
+    fn star_known_unstarred(&self, jids: &[&str], message_id: &str) -> bool {
+        let mut spellings: Vec<String> = Vec::new();
+        for jid in jids {
+            for spelling in self.star_spellings(jid, message_id) {
+                if !spellings.contains(&spelling) {
+                    spellings.push(spelling);
+                }
+            }
+        }
+        let timeline = self.timeline_starred(&spellings, message_id);
+        match self.star_record(&spellings, message_id) {
+            Some(record) if record.pending.is_empty() => {
+                if record.seeded {
+                    timeline == Some(false)
+                } else {
+                    !record.settled
+                }
+            }
+            Some(_) => false,
+            None => timeline == Some(false),
+        }
     }
 
     /// Seed star records from a shared-media page that just
-    /// landed: an item the daemon holds starred gets a settled
+    /// landed: an item the daemon holds starred gets a seeded
     /// record under both spellings the page names, so its menu
     /// offers Unstar even when the timeline never loaded it.
     /// Only a starred item seeds — unstarred is the default
@@ -3047,7 +3097,10 @@ impl WhatsAppApp {
     /// already set or heard is newer knowledge than the page's
     /// snapshot (the query may predate the toggle it would
     /// undo), so the record wins and the item's flag is
-    /// reconciled to it instead of the other way round.
+    /// reconciled to what surfaces display instead of the
+    /// other way round. A seeded record is only a snapshot:
+    /// a timeline copy refreshed by a later reload outranks
+    /// it (see `star_displayed`).
     fn seed_shared_stars(&mut self, page_jid: &str, items: &mut [oxidezap_core::SharedMediaItem]) {
         for item in items {
             let mut spellings = vec![page_jid.to_string()];
@@ -3056,11 +3109,12 @@ impl WhatsAppApp {
             }
             match self.star_record(&spellings, &item.message_id) {
                 Some(record) => {
-                    item.starred = record.displayed();
                     self.store_star_record(&spellings, &item.message_id, record);
+                    item.starred = self.star_displayed(page_jid, &spellings, &item.message_id);
                 }
                 None if item.starred => {
-                    self.store_star_record(&spellings, &item.message_id, StarRecord::settled(true));
+                    self.store_star_record(&spellings, &item.message_id, StarRecord::seeded(true));
+                    item.starred = self.star_displayed(page_jid, &spellings, &item.message_id);
                 }
                 None => {}
             }
@@ -3103,43 +3157,88 @@ impl WhatsAppApp {
         }
         if settled
             && !displayed
-            && let Some(view) = self
-                .starred_view
-                .as_mut()
-                .filter(|view| spellings.contains(&view.chat_jid))
+            && let Some(view) = self.starred_view.as_mut()
             && let Some(messages) = view.messages.as_mut()
         {
-            messages.retain(|starred| starred.message.id != message_id);
+            // The view is scoped to one chat, but it may be
+            // named under the alias the event did not use; the
+            // row's own chat spelling is the other name that
+            // can match. Ids alone never match: they repeat
+            // across chats.
+            let view_named = spellings.contains(&view.chat_jid);
+            messages.retain(|starred| {
+                starred.message.id != message_id
+                    || !(view_named || spellings.contains(&starred.chat_jid))
+            });
         }
     }
 
-    /// Start one optimistic star toggle. The record is the single
-    /// decision point for what the menus offer, what a failure
-    /// reverts to, and which spellings hear about it; the caller
-    /// only carries the request to the daemon and reports its
-    /// outcome back through `resolve_star_toggle`. `None` when
-    /// neither the timeline nor a shared page holds the message.
+    /// Start one optimistic star toggle: flip what surfaces
+    /// display. See `begin_star_change`.
     fn begin_star_toggle(
         &mut self,
         jid: &str,
         message_id: &str,
         cx: &mut Context<Self>,
     ) -> Option<StarToggle> {
+        self.begin_star_change(jid, message_id, None, cx)
+    }
+
+    /// Start starring one message, unless it already displays
+    /// starred: a bulk "Star selected" over a mixed selection
+    /// must star the rest and leave the starred ones starred,
+    /// never toggle each item into the opposite state. `None`
+    /// when there is nothing to send.
+    fn begin_star_set(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<StarToggle> {
+        self.begin_star_change(jid, message_id, Some(true), cx)
+    }
+
+    /// Start one optimistic star change. The record is the
+    /// single decision point for what the menus offer, what a
+    /// failure reverts to, and which spellings hear about it;
+    /// the caller only carries the request to the daemon and
+    /// reports its outcome back through `resolve_star_toggle`.
+    /// `desired` is the state to reach, or `None` to flip the
+    /// displayed state. `None` returned when neither the
+    /// timeline nor a shared page holds the message, or the
+    /// desired state is already displayed.
+    fn begin_star_change(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        desired: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Option<StarToggle> {
         let spellings = self.star_spellings(jid, message_id);
         let timeline = self.timeline_starred(&spellings, message_id);
-        let shared = self.shared_message(jid, message_id);
-        if timeline.is_none() && shared.is_none() {
+        if timeline.is_none() && self.shared_message(jid, message_id).is_none() {
             return None;
         }
-        // No record means this window neither set nor heard the
-        // star, so either held copy naming it starred is the
-        // settled value: a page seeded the record when it
-        // landed, and this covers a copy held without one.
-        let settled = timeline.unwrap_or(false) || shared.is_some_and(|message| message.starred);
+        // The target flips — or reaches — exactly what the
+        // menus display, seeded snapshot and timeline copy
+        // reconciled, so offering Star can never send an
+        // unstar.
+        let displayed = self.star_displayed(jid, &spellings, message_id);
+        let target = desired.unwrap_or(!displayed);
+        if target == displayed {
+            return None;
+        }
         let mut record = self
             .star_record(&spellings, message_id)
-            .unwrap_or_else(|| StarRecord::settled(settled));
-        let target = !record.displayed();
+            .unwrap_or_else(|| StarRecord::settled(displayed));
+        if record.seeded
+            && let Some(timeline) = timeline
+        {
+            // The reload that corrected the seed is the value
+            // a failure reverts to, not the stale snapshot.
+            record.settled = timeline;
+            record.seeded = false;
+        }
         let seq = self.stars.next_seq();
         record.begin(seq, target);
         self.store_star_record(&spellings, message_id, record);
@@ -3493,9 +3592,12 @@ impl WhatsAppApp {
     }
 
     pub fn media_hub_star_selected(&mut self, cx: &mut Context<Self>) {
+        // "Star selected" reaches starred for the whole
+        // selection: already-starred items are skipped, not
+        // toggled off by a mixed selection.
         let selected: Vec<(String, String)> = self.media_hub_selected.iter().cloned().collect();
         for (jid, msg_id) in selected {
-            self.toggle_star_message(&jid, &msg_id, cx);
+            self.star_message(&jid, &msg_id, cx);
         }
         self.media_hub_selecting = false;
         self.media_hub_selected.clear();
@@ -4051,6 +4153,29 @@ impl WhatsAppApp {
                 if app.starred_generation != generation {
                     return;
                 }
+                if !app
+                    .starred_view
+                    .as_ref()
+                    .is_some_and(|view| view.chat_jid == chat_jid)
+                {
+                    return;
+                }
+                // The daemon may have read this page before an
+                // unstar this window has since heard: that row
+                // is stale on arrival and must not reappear
+                // just because the removal only reached the
+                // pages already held.
+                let res = res.map(|result| {
+                    result.map(|mut result| {
+                        result.messages.retain(|row| {
+                            !app.star_known_unstarred(
+                                &[chat_jid.as_str(), row.chat_jid.as_str()],
+                                &row.message.id,
+                            )
+                        });
+                        result
+                    })
+                });
                 let Some(view) = app
                     .starred_view
                     .as_mut()
@@ -6772,6 +6897,13 @@ struct StarRecord {
     /// Sequence of the last write, to pick the newest copy when
     /// spellings were recorded before they were known to match.
     revision: u64,
+    /// `settled` came only from a shared page's snapshot, with
+    /// no toggle ack or daemon event since. A history reload
+    /// that lands after the seed is a newer snapshot, so its
+    /// flag outranks this one: a missed unstar picked up by
+    /// the reload must not leave the gallery offering Unstar
+    /// and the next click sending another unstar.
+    seeded: bool,
 }
 
 impl StarRecord {
@@ -6781,6 +6913,14 @@ impl StarRecord {
             settled_seq: 0,
             pending: Vec::new(),
             revision: 0,
+            seeded: false,
+        }
+    }
+
+    fn seeded(starred: bool) -> Self {
+        Self {
+            seeded: true,
+            ..Self::settled(starred)
         }
     }
 
@@ -6808,6 +6948,7 @@ impl StarRecord {
             if succeeded && seq > self.settled_seq {
                 self.settled = target;
                 self.settled_seq = seq;
+                self.seeded = false;
                 // Older toggles still in flight are superseded
                 // by this landing; dropping them here keeps
                 // `pending` meaning "can still change the
@@ -6820,6 +6961,7 @@ impl StarRecord {
 
     fn heard(&mut self, starred: bool, revision: u64) {
         self.settled = starred;
+        self.seeded = false;
         self.revision = revision;
     }
 }
@@ -7465,7 +7607,10 @@ mod tests {
             // A reply from before an account switch writes nothing
             // and asks for no toast in the new account.
             let star = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            // As `clear_account_view` leaves it: records and
+            // shared pages go together.
             app.stars.forget_account();
+            app.shared_media.clear();
             assert!(!app.resolve_star_toggle(pn, "m1", star, false, cx));
             assert!(app.stars.records.is_empty());
             assert!(!app.shared_starred(pn, "m1"));
@@ -7573,6 +7718,79 @@ mod tests {
             // persisted flag.
             let unstar = app.begin_star_toggle(pn, "m3", cx).expect("shared item");
             assert!(!unstar.target);
+        });
+    }
+
+    /// A seed is a snapshot, not settled knowledge: when a
+    /// history reload picks up a missed unstar, the gallery
+    /// offers Star again and clicking it stars instead of
+    /// sending another unstar. A starred page read before an
+    /// unstar this window heard is stale on arrival. And
+    /// bulk-starring a mixed selection stars the rest without
+    /// unstarring the ones already starred.
+    #[gpui::test]
+    fn a_reload_corrects_a_seeded_star_and_bulk_starring_preserves(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let pn = "5511999@s.whatsapp.net";
+            let lid = "123@lid";
+            let item = |id: &str, starred: bool| oxidezap_core::SharedMediaItem {
+                message_id: id.into(),
+                seq: Some(1),
+                chat_jid: lid.into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: None,
+                starred,
+            };
+            let mut landed = vec![item("m1", true), item("m2", true), item("m3", false)];
+            app.seed_shared_stars(pn, &mut landed);
+            app.shared_media.insert(
+                (pn.into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: landed,
+                    ..Default::default()
+                },
+            );
+            assert!(app.shared_starred(pn, "m1"));
+            // The reload lands m1 unstarred: the seed yields,
+            // under either spelling, and the click stars.
+            let mut chat = Chat::new(lid.to_string());
+            chat.messages = vec![fixtures::message("m1", lid, "kept")];
+            app.chats.push(Arc::new(chat));
+            assert!(!app.shared_starred(pn, "m1") && !app.shared_starred(lid, "m1"));
+            assert!(app.star_known_unstarred(&[pn], "m1"));
+            let star = app.begin_star_toggle(pn, "m1", cx).expect("shared item");
+            assert!(star.target, "Star must not send another unstar");
+            // Its failure reverts to the reload's value, not
+            // the seed's.
+            assert!(app.resolve_star_toggle(pn, "m1", star, false, cx));
+            assert!(!app.shared_starred(pn, "m1"));
+            // Heard unstar is settled knowledge a pending
+            // starred page is filtered by; a toggle still in
+            // flight is not.
+            app.hear_star(lid, "m2", false, cx);
+            assert!(app.star_known_unstarred(&[pn, lid], "m2"));
+            let star = app.begin_star_toggle(pn, "m3", cx).expect("shared item");
+            assert!(star.target);
+            assert!(!app.star_known_unstarred(&[pn], "m3"));
+            assert!(app.resolve_star_toggle(pn, "m3", star, true, cx));
+            // Bulk-starring the mixed selection: m3 already
+            // starred is skipped, m2 is starred, and neither
+            // is toggled off.
+            assert!(app.begin_star_set(pn, "m3", cx).is_none());
+            assert!(app.shared_starred(pn, "m3"));
+            let star = app.begin_star_set(pn, "m2", cx).expect("unstarred item");
+            assert!(star.target);
+            assert!(app.resolve_star_toggle(pn, "m2", star, true, cx));
+            assert!(app.shared_starred(pn, "m2") && app.shared_starred(pn, "m3"));
         });
     }
 
