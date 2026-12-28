@@ -877,6 +877,10 @@ pub struct WhatsAppApp {
     forward_selection_source: Option<String>,
     forward_selection_focus: FocusHandle,
     forward_pick: Option<forward::ForwardPick>,
+    /// Partial-forward progress kept outside the picker, so
+    /// closing it and forwarding the same selection again
+    /// resumes instead of resending what already landed.
+    forward_resume: Option<forward::ForwardResume>,
     sticker_pack_info: Option<StickerPackInfoModal>,
     status_feed_cache: RefCell<Option<(usize, oxidezap_core::StatusFeed)>>,
     status_tick: Option<Task<()>>,
@@ -1641,6 +1645,7 @@ impl WhatsAppApp {
             forward_selection_source: None,
             forward_selection_focus: cx.focus_handle(),
             forward_pick: None,
+            forward_resume: None,
             sticker_pack_info: None,
             status_feed_cache: RefCell::new(None),
             status_tick: None,
@@ -4804,6 +4809,7 @@ impl WhatsAppApp {
         self.incoming_file_reading = false;
         self.paste_preview = None;
         self.forward_pick = None;
+        self.forward_resume = None;
         self.forward_selection = None;
         self.forward_selection_source = None;
         self.delete_confirmation = None;

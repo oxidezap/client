@@ -58,6 +58,85 @@ impl ForwardProgress {
     }
 }
 
+/// Delivery progress kept outside the picker, so closing it
+/// after a partial failure and forwarding the same selection
+/// again resumes per target instead of resending what already
+/// landed. It belongs to exactly one set of groups: a
+/// different selection neither uses nor drops it, and a
+/// forward that fully succeeds clears it, so deliberately
+/// forwarding the same messages again afterwards still
+/// sends them.
+pub struct ForwardResume {
+    groups: Vec<ForwardGroup>,
+    progress: ForwardProgress,
+}
+
+impl ForwardResume {
+    fn progress_for(&self, groups: &[ForwardGroup]) -> Option<ForwardProgress> {
+        (self.groups == groups).then(|| self.progress.clone())
+    }
+}
+
+/// An album bubble names its parent, but the media lives in
+/// child messages with no row of their own: forwarding the
+/// parent alone would send the empty album header and none
+/// of its photos or videos. Expand each parent into its
+/// loaded children, in timeline order; a parent whose
+/// children are not loaded contributes nothing rather than
+/// an empty album. Ids the timeline does not hold (a gallery
+/// item) pass through for the caller's own check.
+fn expand_album_ids(messages: &[oxidezap_core::ChatMessage], ids: Vec<String>) -> Vec<String> {
+    let mut expanded = Vec::with_capacity(ids.len());
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        let is_album_parent = messages.iter().any(|message| {
+            message.id == id
+                && message
+                    .album
+                    .as_ref()
+                    .is_some_and(|album| album.parent_album_id.is_none())
+        });
+        if is_album_parent {
+            for child in messages.iter().filter(|message| {
+                message
+                    .album
+                    .as_ref()
+                    .and_then(|album| album.parent_album_id.as_deref())
+                    == Some(id.as_str())
+            }) {
+                if seen.insert(child.id.clone()) {
+                    expanded.push(child.id.clone());
+                }
+            }
+        } else if seen.insert(id.clone()) {
+            expanded.push(id);
+        }
+    }
+    expanded
+}
+
+/// Split each source group into requests the daemon accepts.
+/// A gallery selection has no cap of its own, so a group can
+/// hold more than one request's worth; chunking here, at the
+/// one entry every forward passes through, means no caller
+/// can build an oversized request that fails whole and whose
+/// retry fails the same way.
+fn chunk_groups(groups: Vec<ForwardGroup>) -> Vec<ForwardGroup> {
+    groups
+        .into_iter()
+        .flat_map(|group| {
+            group
+                .ids
+                .chunks(oxidezap_ipc::MAX_FORWARD_MESSAGES)
+                .map(|ids| ForwardGroup {
+                    source: group.source.clone(),
+                    ids: ids.to_vec(),
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// The picker for where a forward goes, open over the conversation.
 pub struct ForwardPick {
     pub groups: Vec<ForwardGroup>,
@@ -220,26 +299,46 @@ impl WhatsAppApp {
         }
         let groups: Vec<ForwardGroup> = groups
             .into_iter()
-            .map(|group| ForwardGroup {
-                ids: group
-                    .ids
-                    .into_iter()
-                    .filter(|id| {
-                        self.find_chat(&group.source)
-                            .and_then(|chat| chat.messages.iter().find(|m| &m.id == id))
-                            .is_some_and(Self::can_forward)
-                            || self
-                                .shared_message(&group.source, id)
-                                .is_some_and(|message| Self::can_forward(&message))
-                    })
-                    .collect(),
-                source: group.source,
+            .map(|group| {
+                let held: &[oxidezap_core::ChatMessage] = self
+                    .find_chat(&group.source)
+                    .map_or(&[], |chat| &chat.messages);
+                ForwardGroup {
+                    ids: expand_album_ids(held, group.ids)
+                        .into_iter()
+                        .filter(|id| {
+                            held.iter()
+                                .find(|m| &m.id == id)
+                                .is_some_and(Self::can_forward)
+                                || self
+                                    .shared_message(&group.source, id)
+                                    .is_some_and(|message| Self::can_forward(&message))
+                        })
+                        .collect(),
+                    source: group.source,
+                }
             })
             .filter(|group| !group.ids.is_empty())
             .collect();
+        let groups = chunk_groups(groups);
         if groups.is_empty() {
             return false;
         }
+        // A partial failure of this exact selection left its
+        // progress behind; any other selection starts fresh
+        // without forgetting this one's.
+        let progress = if self
+            .forward_resume
+            .as_ref()
+            .is_some_and(|resume| resume.groups == groups)
+        {
+            self.forward_resume
+                .take()
+                .and_then(|resume| resume.progress_for(&groups))
+                .unwrap_or_default()
+        } else {
+            ForwardProgress::default()
+        };
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search name or number"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify())
             .detach();
@@ -263,7 +362,7 @@ impl WhatsAppApp {
             search,
             scroll: UniformListScrollHandle::new(),
             selected_targets: BTreeSet::new(),
-            progress: ForwardProgress::default(),
+            progress,
             pending: false,
         });
         self.navigate_to_chat();
@@ -333,7 +432,10 @@ impl WhatsAppApp {
         if let Some(pick) = &mut self.forward_pick
             && !pick.pending
         {
-            if !pick.selected_targets.remove(jid) {
+            // A target that already received everything cannot
+            // be picked again: confirming with only such
+            // targets would have nothing to send.
+            if !pick.selected_targets.remove(jid) && !pick.progress.target_done(jid, &pick.groups) {
                 pick.selected_targets.insert(jid.to_owned());
             }
             cx.notify();
@@ -378,6 +480,17 @@ impl WhatsAppApp {
             }
         }
         if jobs.is_empty() {
+            // Every selected target already holds everything:
+            // that is a finished forward, not a dead button.
+            self.forward_pick = None;
+            self.forward_selection = None;
+            self.forward_selection_source = None;
+            self.forward_resume = None;
+            self.notify_user(crate::tr!(Forwarded), Tone::Info, cx);
+            if let Some(jid) = self.selected_chat_jid() {
+                self.invalidate_message_cache(&jid, cx);
+            }
+            cx.notify();
             return;
         }
         pick.pending = true;
@@ -427,13 +540,23 @@ impl WhatsAppApp {
                         app.forward_pick = None;
                         app.forward_selection = None;
                         app.forward_selection_source = None;
+                        app.forward_resume = None;
                         app.notify_user(crate::tr!(Forwarded), Tone::Info, cx);
                         if let Some(jid) = app.selected_chat_jid() {
                             app.invalidate_message_cache(&jid, cx);
                         }
                     }
                     Some(err) => {
+                        // The progress outlives the picker: if it
+                        // is closed and the same selection is
+                        // forwarded again, delivery resumes here
+                        // instead of duplicating what landed.
+                        let resume = ForwardResume {
+                            groups: pick.groups.clone(),
+                            progress: pick.progress.clone(),
+                        };
                         pick.pending = false;
+                        app.forward_resume = Some(resume);
                         app.notify_user(err, Tone::Problem, cx);
                     }
                 }
@@ -447,7 +570,7 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{ForwardGroup, ForwardProgress};
+    use super::{ForwardGroup, ForwardProgress, ForwardResume, chunk_groups, expand_album_ids};
 
     fn groups() -> Vec<ForwardGroup> {
         vec![
@@ -503,5 +626,89 @@ mod tests {
         progress.record("x@s.whatsapp.net", 1, 99, 2);
         assert!(progress.target_done("x@s.whatsapp.net", &groups));
         assert!(!progress.target_done("y@s.whatsapp.net", &groups));
+    }
+
+    #[test]
+    fn a_gallery_group_larger_than_one_request_is_chunked() {
+        // 101 items from one chat used to go out as a single
+        // request the daemon rejects whole; now they are a
+        // full request and the remainder, in order, and a
+        // second source chunks independently.
+        let ids: Vec<String> = (0..101).map(|n| format!("m{n}")).collect();
+        let chunked = chunk_groups(vec![
+            ForwardGroup {
+                source: "a@g.us".into(),
+                ids,
+            },
+            ForwardGroup {
+                source: "b@g.us".into(),
+                ids: vec!["b1".into()],
+            },
+        ]);
+        let sizes: Vec<usize> = chunked.iter().map(|group| group.ids.len()).collect();
+        assert_eq!(sizes, [oxidezap_ipc::MAX_FORWARD_MESSAGES, 1, 1]);
+        assert_eq!(chunked[1].ids, ["m100"]);
+        assert_eq!(chunked[2].source, "b@g.us");
+    }
+
+    #[test]
+    fn an_album_parent_forwards_its_children_not_itself() {
+        use oxidezap_core::fixtures;
+        let album = |parent: Option<&str>| {
+            Some(oxidezap_core::AlbumContent {
+                expected_image_count: 0,
+                expected_video_count: 0,
+                parent_album_id: parent.map(str::to_owned),
+            })
+        };
+        let mut parent = fixtures::message("album", fixtures::PEER, "Album (2 items)");
+        parent.album = album(None);
+        let mut first = fixtures::message("c1", fixtures::PEER, "");
+        first.album = album(Some("album"));
+        let mut second = fixtures::message("c2", fixtures::PEER, "");
+        second.album = album(Some("album"));
+        let plain = fixtures::message("plain", fixtures::PEER, "hi");
+        let messages = vec![parent, first, second, plain];
+
+        // The bubble names only the parent; a child ticked
+        // alongside it is not duplicated, and order holds.
+        assert_eq!(
+            expand_album_ids(&messages, vec!["plain".into(), "album".into(), "c1".into()]),
+            ["plain", "c1", "c2"]
+        );
+        // A parent whose children are not loaded sends no
+        // empty album header; an id the timeline does not
+        // hold passes through for the gallery check.
+        assert_eq!(
+            expand_album_ids(&messages[..1], vec!["album".into(), "elsewhere".into()]),
+            ["elsewhere"]
+        );
+    }
+
+    #[test]
+    fn progress_resumes_only_for_the_same_selection() {
+        // Closing the picker after a partial failure and
+        // forwarding the same selection again resumes where
+        // each target stopped; a different selection is a new
+        // forward and starts from nothing.
+        let groups = groups();
+        let mut progress = ForwardProgress::default();
+        progress.record("x@s.whatsapp.net", 0, 3, 3);
+        progress.record("x@s.whatsapp.net", 1, 1, 2);
+        let resume = ForwardResume {
+            groups: groups.clone(),
+            progress,
+        };
+        let resumed = resume.progress_for(&groups).expect("same selection");
+        assert_eq!(
+            resumed.remaining("x@s.whatsapp.net", 1, &groups[1].ids),
+            ["b2"]
+        );
+        assert!(!resumed.target_done("y@s.whatsapp.net", &groups));
+        let other = vec![ForwardGroup {
+            source: "a@g.us".into(),
+            ids: vec!["a1".into()],
+        }];
+        assert!(resume.progress_for(&other).is_none());
     }
 }
