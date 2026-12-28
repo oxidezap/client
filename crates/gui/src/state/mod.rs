@@ -2298,6 +2298,9 @@ impl WhatsAppApp {
         self.channel_info_open = false;
         self.search
             .update(cx, |search, cx| search.close_unless_about(&jid, cx));
+        if self.viewer.read(cx).jid().is_some_and(|open| open != jid) {
+            self.stop_viewer_playback(cx);
+        }
         self.viewer
             .update(cx, |viewer, cx| viewer.close_unless_about(&jid, cx));
         self.navigate_to_chat();
@@ -3611,6 +3614,9 @@ impl WhatsAppApp {
                                 clear_chat_messages(chat, clear_cutoff.as_ref());
                             }
                             app.forget_shared_chat(&jid);
+                            if app.viewer.read(cx).jid() == Some(jid.as_str()) {
+                                app.stop_viewer_playback(cx);
+                            }
                             app.viewer.update(cx, |viewer, cx| {
                                 viewer.close_if_about_any(std::slice::from_ref(&jid), cx);
                             });
@@ -4285,6 +4291,7 @@ impl WhatsAppApp {
         self.saved_documents.clear();
         self.document_downloads_in_flight.clear();
         self.document_state_generation = self.document_state_generation.wrapping_add(1);
+        self.stop_viewer_playback(cx);
         self.viewer.update(cx, |viewer, cx| {
             viewer.close(cx);
         });
@@ -4491,6 +4498,14 @@ impl WhatsAppApp {
             self.drafts.remove(jid);
         }
         self.forget_missing_selection(cx);
+        if self
+            .viewer
+            .read(cx)
+            .jid()
+            .is_some_and(|jid| gone.iter().any(|gone| gone == jid))
+        {
+            self.stop_viewer_playback(cx);
+        }
         self.viewer
             .update(cx, |viewer, cx| viewer.close_if_about_any(&gone, cx));
         self.invalidate_chat_cache();

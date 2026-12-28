@@ -347,6 +347,20 @@ impl WhatsAppApp {
         self.playback_epoch = self.playback_epoch.wrapping_add(1);
     }
 
+    /// Stop one message's playback and cancel its pending start,
+    /// leaving anything else playing alone. Leaving a video —
+    /// closing the viewer, stepping to a photo — must not leave it
+    /// playing, or let a download that finishes later start it.
+    pub(super) fn stop_playback_of(&mut self, message_id: &str) {
+        if self.pending_media_request.as_deref() == Some(message_id) {
+            self.pending_media_request = None;
+        }
+        if matches!(&self.active_media, ActiveMedia::Video { message_id: active } if active == message_id)
+        {
+            self.stop_current_media();
+        }
+    }
+
     pub(super) fn cancel_hidden_media_autoplay(&mut self) {
         if self.audio_preparation.is_some() {
             self.stop_user_media();

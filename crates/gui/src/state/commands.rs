@@ -149,6 +149,7 @@ impl WhatsAppApp {
     }
 
     pub fn close_media_viewer(&mut self, cx: &mut Context<Self>) -> bool {
+        self.stop_viewer_playback(cx);
         let closed = self.viewer.update(cx, |state, cx| state.close(cx));
         if closed {
             cx.notify();
@@ -156,15 +157,29 @@ impl WhatsAppApp {
         closed
     }
 
+    /// The viewer's video stops when the viewer leaves it, however
+    /// it leaves: close, step, clear, or the chat going away.
+    pub(super) fn stop_viewer_playback(&mut self, cx: &App) {
+        if let Some(id) = self.viewer.read(cx).current_id().map(str::to_string) {
+            self.stop_playback_of(&id);
+        }
+    }
+
     /// Walk to the next picture in the conversation.
     pub fn step_media_viewer(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(jid) = self.viewer.read(cx).jid().map(str::to_string) else {
             return;
         };
+        let leaving = self.viewer.read(cx).current_id().map(str::to_string);
         let messages = self.find_chat(&jid).map(|chat| chat.messages.as_slice());
         self.viewer
             .update(cx, |state, cx| state.step(forward, messages, cx));
         if let Some(id) = self.viewer.read(cx).current_id().map(str::to_string) {
+            if leaving.as_deref() != Some(id.as_str())
+                && let Some(leaving) = &leaving
+            {
+                self.stop_playback_of(leaving);
+            }
             self.fetch_viewer_media(&jid, &id, cx);
         }
         cx.notify();
