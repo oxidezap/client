@@ -16,6 +16,17 @@ pub fn is_sticker_reaction(value: &str) -> bool {
         || value == "[sticker]"
 }
 
+/// The base64 WebP a sticker reaction can be joined with, when the
+/// reaction value actually carries one. The bare `[sticker]`
+/// placeholder has no bytes to send, so it stays unjoinable. The
+/// click guard and the send path share this one decision.
+pub fn sticker_reaction_payload(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("webp:")
+        .or_else(|| value.strip_prefix("data:image/webp;base64,"))
+        .filter(|payload| !payload.is_empty())
+}
+
 impl WhatsAppApp {
     /// Focus target for the call card, so its actions are reachable from the
     /// keyboard while it floats.
@@ -241,12 +252,7 @@ impl WhatsAppApp {
             .is_some_and(|senders| senders.contains(&own));
         if is_sticker_reaction(emoji) && !already_ours {
             // Join someone else's sticker reaction with its own payload.
-            // A bare placeholder carries no bytes to send, so it stays
-            // unjoinable rather than pretending.
-            let payload = emoji
-                .strip_prefix("webp:")
-                .or_else(|| emoji.strip_prefix("data:image/webp;base64,"));
-            let Some(payload) = payload.filter(|p| !p.is_empty()) else {
+            let Some(payload) = sticker_reaction_payload(emoji) else {
                 return;
             };
             let Some(session) = &self.client else {
@@ -314,7 +320,7 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::is_sticker_reaction;
+    use super::{is_sticker_reaction, sticker_reaction_payload};
 
     #[test]
     fn sticker_reaction_payloads_are_not_unicode_emoji() {
@@ -323,5 +329,17 @@ mod tests {
         assert!(is_sticker_reaction("[sticker]"));
         assert!(!is_sticker_reaction("\u{1f600}"));
         assert!(!is_sticker_reaction(""));
+    }
+
+    #[test]
+    fn only_a_carried_payload_can_be_joined() {
+        assert_eq!(sticker_reaction_payload("webp:UklGRg=="), Some("UklGRg=="));
+        assert_eq!(
+            sticker_reaction_payload("data:image/webp;base64,UklGRg=="),
+            Some("UklGRg==")
+        );
+        assert_eq!(sticker_reaction_payload("[sticker]"), None);
+        assert_eq!(sticker_reaction_payload("webp:"), None);
+        assert_eq!(sticker_reaction_payload("\u{1f600}"), None);
     }
 }

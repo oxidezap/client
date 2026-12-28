@@ -15,7 +15,7 @@ use gpui_component::scroll::Scrollbar;
 use gpui_component::{Icon, IconName, Sizable as _};
 
 use crate::retained_image::RetainedImage;
-use crate::state::{BubbleIds, WhatsAppApp, is_sticker_reaction};
+use crate::state::{BubbleIds, WhatsAppApp, is_sticker_reaction, sticker_reaction_payload};
 use crate::theme::Metrics;
 use crate::ui::{ActionButton, ProductIcon, parts, sticker};
 
@@ -347,10 +347,13 @@ pub fn render_reaction_details_popover(
                             } else {
                                 parts::border_subtle(cx)
                             };
-                            // A sticker reaction can only be removed (when
-                            // it is ours); joining someone else's has no
-                            // IPC request, so the chip is not clickable.
-                            let clickable = !is_sticker_reaction(&emoji) || is_ours;
+                            // A sticker reaction joins through its own
+                            // WebP payload; only the bare placeholder,
+                            // which carries no bytes, stays unclickable
+                            // for someone else's chip.
+                            let clickable = is_ours
+                                || !is_sticker_reaction(&emoji)
+                                || sticker_reaction_payload(&emoji).is_some();
                             div()
                                 .id(SharedString::from(format!(
                                     "rxn-detail-chip-{message_id}-{ix}"

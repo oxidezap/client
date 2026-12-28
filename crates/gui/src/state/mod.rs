@@ -70,7 +70,7 @@ pub use search::{ConversationSearch, Search};
 pub use settings::{Settings, SettingsSection, SettingsState};
 #[allow(unused_imports)]
 pub use status::{Destination, StatusMediaDraft, StatusPane, StatusPost};
-pub use timeline_ctl::is_sticker_reaction;
+pub use timeline_ctl::{is_sticker_reaction, sticker_reaction_payload};
 #[allow(unused_imports)]
 pub use viewer::{MediaViewer, Viewer};
 
