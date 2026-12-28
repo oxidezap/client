@@ -87,17 +87,22 @@ pub(super) fn latest_preview(
 ) -> QueryResult<Option<String>> {
     use schema::messages::dsl as msgs;
     use schema::reactions::dsl as reactions;
-    // A missing target may still arrive during catch-up. Only a known
-    // tombstone disqualifies the reaction.
+    // A reaction names a stanza ID. A group can have another live author
+    // under that ID, and a missing target can still arrive during catch-up.
     let revoked = msgs::messages
         .filter(msgs::device_id.eq(device_id))
         .filter(msgs::chat_jid.eq(chat))
         .filter(msgs::msg_id.eq(reactions::msg_id))
         .filter(msgs::revoked.eq(true));
+    let live = msgs::messages
+        .filter(msgs::device_id.eq(device_id))
+        .filter(msgs::chat_jid.eq(chat))
+        .filter(msgs::msg_id.eq(reactions::msg_id))
+        .filter(msgs::revoked.eq(false));
     // Aggregate channel counts (`count:<N>:<emoji>`) are post metadata, not
     // a person's reaction, and never owned the preview.
     let newest: Option<(String, String, String)> = reactions::reactions
-        .filter(diesel::dsl::not(diesel::dsl::exists(revoked)))
+        .filter(diesel::dsl::not(diesel::dsl::exists(revoked)).or(diesel::dsl::exists(live)))
         .filter(
             reactions::device_id
                 .eq(device_id)
@@ -138,8 +143,10 @@ fn reaction_preview_text(
             msgs::device_id
                 .eq(device_id)
                 .and(msgs::chat_jid.eq(chat))
-                .and(msgs::msg_id.eq(target_id)),
+                .and(msgs::msg_id.eq(target_id))
+                .and(msgs::revoked.eq(false)),
         )
+        .order(msgs::id.asc())
         .select((msgs::text_content, msgs::kind))
         .first(conn)
         .optional()?;

@@ -635,3 +635,59 @@ async fn own_device_reaction_stays_ours_after_preview_rebuild() {
         Jid::default()
     );
 }
+
+#[tokio::test]
+async fn revoking_a_colliding_author_preserves_the_live_reaction_target() {
+    let (_db, store) = test_store().await;
+    let chat = jid(GROUP);
+    store
+        .record_outgoing(&chat, "SHARED", &wa::Message::text("retired"), ts(100))
+        .unwrap();
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("survivor"),
+                incoming_info(GROUP, PEER, "SHARED", 101),
+            ),
+            react_to(PEER, "SHARED", "🔥", 102, false),
+        ],
+    )
+    .await;
+    store.record_revoke(&chat, "SHARED", ts(103)).unwrap();
+    store.flush().await.unwrap();
+    let row = store.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_message_preview.as_deref(),
+        Some("Someone reacted 🔥 to: \"survivor\"")
+    );
+    let mut target = wa::MessageKey::default();
+    target.id = Some("SHARED".into());
+    target.participant = Some(PEER.into());
+    target.from_me = Some(false);
+    store
+        .record_reaction(&chat, &target, "👍", ts(104))
+        .unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("You reacted 👍 to: \"survivor\"")
+    );
+    store.record_revoke_target(&chat, &target, ts(105)).unwrap();
+    store.flush().await.unwrap();
+    assert!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .is_none()
+    );
+}

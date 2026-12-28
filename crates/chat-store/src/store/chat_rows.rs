@@ -68,7 +68,8 @@ fn refresh_preview(
     if !matches {
         return Ok(false);
     }
-    let reaction = super::reaction::latest_preview(conn, device_id, chat, ts)?;
+    let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);
+    let reaction = super::reaction::latest_preview(conn, device_id, chat, since)?;
     let (preview, kind) = match reaction.as_deref() {
         Some(text) => (Some(text), Some("reaction")),
         None => (preview, kind),
@@ -83,8 +84,7 @@ fn refresh_preview(
 }
 
 struct ChatHead {
-    notice: bool,
-    timestamp_ms: i64,
+    activity: Option<i64>,
     preview: Option<String>,
     kind: Option<String>,
 }
@@ -116,36 +116,46 @@ fn newest_chat_head(
         ))
         .first(conn)
         .optional()?;
-    let mut head = newest.map(|(timestamp_ms, text, kind, revoked, membership)| {
-        // A tombstone previews as nothing at all — its pre-revoke kind must
-        // not leak back into the chat head.
-        let (preview, kind) = if revoked {
-            (None, None)
-        } else if kind == "group_membership" {
-            let preview = membership
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok())
-                .map(|event| event.summary())
-                .unwrap_or_else(|| "Group membership changed".to_owned());
-            (Some(preview), Some(kind))
-        } else {
-            (text, Some(kind))
-        };
-        ChatHead {
-            notice: kind.as_deref().is_some_and(|kind| NOTICES.contains(&kind)),
-            timestamp_ms,
-            preview,
-            kind,
-        }
-    });
-    if let Some(head) = &mut head
-        && let Some(text) =
-            super::reaction::latest_preview(conn, device_id, chat, head.timestamp_ms)?
+    let Some((timestamp_ms, text, kind, revoked, membership)) = newest else {
+        return Ok(None);
+    };
+    let activity = message_activity(conn, device_id, chat, Some(&kind), timestamp_ms)?;
+    let (preview, kind) = if let Some(text) =
+        super::reaction::latest_preview(conn, device_id, chat, activity.unwrap_or(i64::MIN))?
     {
-        head.preview = Some(text);
-        head.kind = Some("reaction".into());
+        (Some(text), Some("reaction".into()))
+    } else if revoked {
+        (None, None)
+    } else if kind == "group_membership" {
+        let preview = membership
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok())
+            .map(|event| event.summary())
+            .unwrap_or_else(|| "Group membership changed".to_owned());
+        (Some(preview), Some(kind))
+    } else {
+        (text, Some(kind))
+    };
+    Ok(Some(ChatHead {
+        activity,
+        preview,
+        kind,
+    }))
+}
+
+/// A notice can supply the fallback text but never sets the activity cutoff.
+fn message_activity(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    kind: Option<&str>,
+    timestamp_ms: i64,
+) -> QueryResult<Option<i64>> {
+    if kind.is_some_and(|kind| NOTICES.contains(&kind)) {
+        newest_activity(conn, device_id, chat)
+    } else {
+        Ok(Some(timestamp_ms))
     }
-    Ok(head)
 }
 
 /// Re-derive the chat-list preview from the newest remaining message (used
@@ -248,11 +258,7 @@ pub(super) fn reconcile_chat_head_after_timestamp_change(
             ))
             .execute(conn)?
     } else {
-        let activity = if head.notice {
-            newest_activity(conn, device_id, chat)?.unwrap_or(current_head)
-        } else {
-            head.timestamp_ms
-        };
+        let activity = head.activity.unwrap_or(current_head);
         diesel::update(chat_row(device_id, chat))
             .set((
                 chats::last_message_ts.eq(activity),

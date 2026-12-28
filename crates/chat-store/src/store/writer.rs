@@ -952,6 +952,8 @@ fn local_reaction_target_matches(
     target_participant: Option<&str>,
 ) -> QueryResult<bool> {
     let target: Option<(bool, String)> = message_row(device_id, chat, target_id)
+        .filter(schema::messages::revoked.eq(false))
+        .order(schema::messages::id.asc())
         .select((schema::messages::from_me, schema::messages::sender_jid))
         .first(conn)
         .optional()?;

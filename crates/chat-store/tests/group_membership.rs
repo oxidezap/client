@@ -241,3 +241,42 @@ async fn confirmation_keeps_notice_preview_without_promoting_the_chat() {
     assert_eq!(row.last_message_at, Some(ts(1_699_999_950)));
     assert_eq!(row.last_message_kind.unwrap().as_str(), "group_membership");
 }
+
+#[tokio::test]
+async fn reaction_and_notice_arrival_order_never_changes_the_activity_cutoff() {
+    for reaction_first in [true, false] {
+        let (_db, store) = test_store().await;
+        let mut msg = wa::Message::default();
+        let mut reaction = wa::message::ReactionMessage::default();
+        let mut key = wa::MessageKey::default();
+        key.id = Some("M".into());
+        reaction.key = MessageField::some(key);
+        reaction.text = Some("🔥".into());
+        msg.reaction_message = MessageField::some(reaction);
+        let reaction = message_event(msg, incoming_info(GROUP, PEER, "RX", 1_699_999_950));
+        let notice = notice("JOINED", 0);
+        feed(
+            &store,
+            [message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER, "M", 1_699_999_900),
+            )],
+        )
+        .await;
+        feed(
+            &store,
+            if reaction_first {
+                [reaction, notice]
+            } else {
+                [notice, reaction]
+            },
+        )
+        .await;
+        let chat = store.chat(&jid(GROUP)).await.unwrap().unwrap();
+        assert_eq!(chat.last_message_at, Some(ts(1_699_999_900)));
+        assert_eq!(
+            chat.last_message_preview.as_deref(),
+            Some("Someone reacted 🔥 to: \"original\"")
+        );
+    }
+}
