@@ -352,43 +352,101 @@ pub struct PrivacySettingsView {
 ///
 /// WhatsApp mobile/desktop requires a non-empty `messageRange` (with unix-second
 /// timestamps) to apply `clearChat` and `deleteChat` across linked devices.
+///
+/// The wire boundary is a whole second, and a keyed range covers only the
+/// boundary messages it names — an unnamed sibling stored in that same
+/// second survives a clear/delete (and stays unread under a mark-read)
+/// by design, because that is how a message that arrived *during* the
+/// action is spared. So the range names every stored message in the
+/// boundary second, paging until the second is exhausted however many
+/// siblings it holds. The same range serves archive and mark-unread,
+/// whose anchors have the same shape.
 pub(super) async fn latest_message_range(
     chat_store: &oxidezap_chat_store::ChatStore,
     local_chat: &Jid,
     app_state_chat: &Jid,
 ) -> wa::sync_action_value::SyncActionMessageRange {
-    let latest = chat_store
-        .messages(local_chat, None, 5)
-        .await
-        .ok()
-        .and_then(|rows| rows.into_iter().max_by_key(|m| m.timestamp));
-    if let Some(stored) = latest {
-        let ts_secs = stored.timestamp.timestamp();
-        let participant = if app_state_chat.is_group() && !stored.from_me {
+    const PAGE: i64 = 256;
+    let mut boundary_secs: Option<i64> = None;
+    let mut siblings: Vec<oxidezap_chat_store::StoredMessage> = Vec::new();
+    let mut cursor: Option<oxidezap_chat_store::MessageCursor> = None;
+    let mut complete = true;
+    loop {
+        let rows = match chat_store.messages(local_chat, cursor, PAGE).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        };
+        let Some(oldest) = rows.last() else { break };
+        let boundary = *boundary_secs.get_or_insert_with(|| {
+            rows.iter()
+                .map(|m| m.timestamp.timestamp())
+                .max()
+                .unwrap_or_default()
+        });
+        let oldest_secs = oldest.timestamp.timestamp();
+        let next_cursor = oxidezap_chat_store::MessageCursor::from(oldest);
+        let exhausted = (rows.len() as i64) < PAGE;
+        siblings.extend(
+            rows.into_iter()
+                .filter(|m| m.timestamp.timestamp() == boundary),
+        );
+        if exhausted || oldest_secs < boundary {
+            break;
+        }
+        cursor = Some(next_cursor);
+    }
+    let Some(ts_secs) = boundary_secs else {
+        let now_secs = whatsapp_rust::wacore::time::now_millis() / 1000;
+        let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+        range.last_message_timestamp = Some(now_secs);
+        return range;
+    };
+    let mut range = wa::sync_action_value::SyncActionMessageRange::default();
+    range.last_message_timestamp = Some(ts_secs);
+    // A partial key list is worse than none: keyed, it spares every
+    // sibling it failed to name; unkeyed, the whole boundary second is
+    // covered. So a page that could not be read, or a sibling no wire
+    // key can name, drops the list instead of truncating it.
+    if !complete {
+        return range;
+    }
+    let participant_keyed = super::participant_keyed_chat(app_state_chat);
+    let mut seen: std::collections::HashSet<(String, bool, Option<String>)> =
+        std::collections::HashSet::new();
+    for stored in siblings {
+        let participant = if participant_keyed && !stored.from_me {
             Some(stored.sender_jid.clone())
         } else {
             None
         };
-        let mut range = wa::sync_action_value::SyncActionMessageRange::default();
-        range.last_message_timestamp = Some(ts_secs);
-        if let Ok(msg_id) = whatsapp_rust::MessageId::new(stored.id)
-            && let Ok(target) = whatsapp_rust::MessageRef::new(
-                app_state_chat,
-                msg_id,
-                participant.as_ref(),
-                stored.from_me,
-            )
-        {
-            let mut msg = wa::sync_action_value::SyncActionMessage::default();
-            msg.key = whatsapp_rust::protobuf::MessageField::some(target.to_raw_key());
-            msg.timestamp = Some(ts_secs);
-            range.messages.push(msg);
+        if !seen.insert((
+            stored.id.clone(),
+            stored.from_me,
+            participant.as_ref().map(ToString::to_string),
+        )) {
+            continue;
         }
-        return range;
+        let Ok(msg_id) = whatsapp_rust::MessageId::new(stored.id) else {
+            range.messages.clear();
+            return range;
+        };
+        let Ok(target) = whatsapp_rust::MessageRef::new(
+            app_state_chat,
+            msg_id,
+            participant.as_ref(),
+            stored.from_me,
+        ) else {
+            range.messages.clear();
+            return range;
+        };
+        let mut msg = wa::sync_action_value::SyncActionMessage::default();
+        msg.key = whatsapp_rust::protobuf::MessageField::some(target.to_raw_key());
+        msg.timestamp = Some(ts_secs);
+        range.messages.push(msg);
     }
-    let now_secs = whatsapp_rust::wacore::time::now_millis() / 1000;
-    let mut range = wa::sync_action_value::SyncActionMessageRange::default();
-    range.last_message_timestamp = Some(now_secs);
     range
 }
 

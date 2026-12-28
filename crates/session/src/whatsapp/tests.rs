@@ -3516,6 +3516,172 @@ fn read_ranges_skip_invalid_references_and_preserve_boundary() {
     assert_eq!(outgoing.participant, None);
 }
 
+/// A keyed range spares same-second siblings it does not name — that is
+/// what keeps a message arriving during a clear. The range a clear is
+/// built from must therefore name *every* sibling already stored in the
+/// boundary second, past one page of them, or the unnamed ones survive
+/// the clear they were part of.
+#[tokio::test]
+async fn clearing_names_every_same_second_sibling() {
+    use whatsapp_rust::wacore::types::events::{
+        BatchOrigin, ClearChatUpdate, Event, InboundMessage, MessageBatch,
+    };
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (chat_store, _client) = test_session("clear-same-second-siblings").await;
+    let chat: Jid = TEST_PEER.parse().expect("test JID");
+    feed(
+        &chat_store,
+        incoming(wa::Message::text("older"), "MSG-OLD", 1_700_000_000),
+    )
+    .await;
+    // More siblings in the boundary second than one enumeration page.
+    let siblings: Vec<InboundMessage> = (0..300)
+        .map(|n| {
+            InboundMessage::builder()
+                .message(Arc::new(wa::Message::text("sibling")))
+                .info(Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: chat.clone(),
+                        sender: chat.clone(),
+                        ..Default::default()
+                    },
+                    id: format!("SIB-{n:03}").into(),
+                    timestamp: whatsapp_rust::wacore::time::from_secs(1_700_000_100)
+                        .expect("test timestamp"),
+                    ..Default::default()
+                }))
+                .build()
+        })
+        .collect();
+    feed(
+        &chat_store,
+        Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from(siblings))
+                .origin(BatchOrigin::Live)
+                .build(),
+        ),
+    )
+    .await;
+
+    let range = super::ops::latest_message_range(&chat_store, &chat, &chat).await;
+    assert_eq!(range.last_message_timestamp, Some(1_700_000_100));
+    let named: std::collections::HashSet<&str> = range
+        .messages
+        .iter()
+        .filter_map(|m| m.key.as_option().and_then(|k| k.id.as_deref()))
+        .collect();
+    assert_eq!(named.len(), 300, "every stored sibling is named");
+    assert!(named.contains("SIB-000") && named.contains("SIB-299"));
+
+    // Arrives after the range was built, inside the same second: the
+    // clear never covered it, so it alone survives.
+    feed(
+        &chat_store,
+        incoming(wa::Message::text("late"), "MSG-LATE", 1_700_000_100),
+    )
+    .await;
+    feed(
+        &chat_store,
+        Event::ClearChatUpdate(
+            ClearChatUpdate::builder()
+                .jid(chat.clone())
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(
+                    whatsapp_rust::wacore::time::from_secs(1_700_000_200).expect("test timestamp"),
+                )
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::ClearChatAction =
+                        Default::default();
+                    constructed.message_range = MessageField::some(range);
+                    constructed
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    let remaining = chat_store.messages(&chat, None, 10).await.unwrap();
+    assert_eq!(
+        remaining.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["MSG-LATE"]
+    );
+}
+
+/// The delete-chat twin, in a group: both same-second siblings are
+/// named with their participants, so neither survives the delete.
+#[tokio::test]
+async fn deleting_names_every_same_second_sibling() {
+    use whatsapp_rust::wacore::types::events::{DeleteChatUpdate, Event};
+
+    let (chat_store, _client) = test_session("delete-same-second-siblings").await;
+    let group: Jid = TEST_GROUP.parse().expect("test JID");
+    for (sender, id) in [
+        ("559900000002@s.whatsapp.net", "GRP-A"),
+        ("559900000003@s.whatsapp.net", "GRP-B"),
+    ] {
+        feed(
+            &chat_store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("sibling"),
+                id,
+                1_700_000_100,
+            ),
+        )
+        .await;
+    }
+
+    let range = super::ops::latest_message_range(&chat_store, &group, &group).await;
+    let named: std::collections::HashSet<(&str, Option<&str>)> = range
+        .messages
+        .iter()
+        .filter_map(|m| m.key.as_option())
+        .filter_map(|k| Some((k.id.as_deref()?, k.participant.as_deref())))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("GRP-A", Some("559900000002@s.whatsapp.net")),
+            ("GRP-B", Some("559900000003@s.whatsapp.net")),
+        ]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>()
+    );
+
+    feed(
+        &chat_store,
+        Event::DeleteChatUpdate(
+            DeleteChatUpdate::builder()
+                .jid(group.clone())
+                .delete_media(false)
+                .timestamp(
+                    whatsapp_rust::wacore::time::from_secs(1_700_000_200).expect("test timestamp"),
+                )
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::DeleteChatAction =
+                        Default::default();
+                    constructed.message_range = MessageField::some(range);
+                    constructed
+                }))
+                .from_full_sync(false)
+                .build(),
+        ),
+    )
+    .await;
+    assert!(
+        chat_store
+            .messages(&group, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// Business mention contexts may be on the template or its interactive body.
 /// Both live projection and a durable reload must resolve the same visible text.
 #[tokio::test]
