@@ -108,6 +108,7 @@ pub fn render_media_viewer(
                         .is_some_and(|media| !media.data.is_empty() && !media.data_is_preview),
                     close_entity,
                     save_entity,
+                    viewer.jid.clone(),
                     message_id.clone(),
                     metrics,
                     cx,
@@ -209,6 +210,7 @@ fn render_bar(
     can_save: bool,
     close_entity: Entity<WhatsAppApp>,
     save_entity: Entity<WhatsAppApp>,
+    chat_jid: String,
     message_id: String,
     metrics: Metrics,
     cx: &App,
@@ -269,7 +271,7 @@ fn render_bar(
                     crate::tr!(NothingToSaveThisFileCouldNotBeRead)
                 })
                 .on_click(move |_, _window, cx| {
-                    save_entity.update(cx, |app, cx| app.save_media(&message_id, cx));
+                    save_entity.update(cx, |app, cx| app.save_media(&chat_jid, &message_id, cx));
                 }),
         )
         .child(

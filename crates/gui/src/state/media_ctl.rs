@@ -1090,34 +1090,38 @@ impl WhatsAppApp {
         }
     }
 
-    /// The media this window holds for a message, wherever it is
-    /// held: the viewer's own copy first (it may show a photo from
-    /// another chat's gallery or an older shared item the selected
-    /// timeline never loaded), then any loaded chat, then the
-    /// shared pages. Full bytes win over a preview copy.
-    pub(super) fn held_message_media(&self, message_id: &str, cx: &App) -> Option<MediaContent> {
+    /// The media this window holds for one message of one chat,
+    /// wherever it is held: the viewer's own copy first (it may
+    /// show an older shared item the timeline never loaded), then
+    /// that chat's timeline, then its shared pages under either
+    /// alias spelling. Message ids repeat across chats, so no
+    /// other chat's copy is ever a candidate, however complete.
+    /// Full bytes win over a preview copy of the same message.
+    pub(super) fn held_message_media(
+        &self,
+        jid: &str,
+        message_id: &str,
+        cx: &App,
+    ) -> Option<MediaContent> {
         let mut candidates: Vec<MediaContent> = Vec::new();
-        if let Some(message) = self.media_viewer_message(cx)
+        if self.viewer.read(cx).jid() == Some(jid)
+            && let Some(message) = self.media_viewer_message(cx)
             && message.id == message_id
             && let Some(media) = message.media
         {
             candidates.push(media);
         }
-        // The selected chat before any other: message ids are
-        // only unique within a chat.
-        let mut chats: Vec<&Arc<Chat>> = self.chats.iter().collect();
-        chats.sort_by_key(|chat| self.selected_chat.as_deref() != Some(chat.jid.as_str()));
-        for chat in chats {
-            if let Some(media) = chat
-                .messages
-                .iter()
-                .find(|message| message.id == message_id)
-                .and_then(|message| message.media.clone())
-            {
-                candidates.push(media);
-            }
+        if let Some(media) = self
+            .chat_named(jid)
+            .and_then(|chat| chat.messages.iter().find(|m| m.id == message_id))
+            .and_then(|message| message.media.clone())
+        {
+            candidates.push(media);
         }
-        for page in self.shared_media.values() {
+        for ((chat, _), page) in &self.shared_media {
+            if chat != jid && !page.items.iter().any(|item| item.chat_jid == jid) {
+                continue;
+            }
             if let Some(media) = page
                 .items
                 .iter()
@@ -1134,8 +1138,8 @@ impl WhatsAppApp {
             .cloned()
     }
 
-    pub fn save_media(&mut self, message_id: &str, cx: &mut Context<Self>) {
-        let Some(media) = self.held_message_media(message_id, cx) else {
+    pub fn save_media(&mut self, jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        let Some(media) = self.held_message_media(jid, message_id, cx) else {
             warn!("nothing to save for {message_id}");
             return;
         };

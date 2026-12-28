@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Whether arriving at a video in the viewer should toggle it:
+/// every state but already playing. A loading player needs the
+/// toggle to re-register its pending start; a paused one to resume.
+fn viewer_video_needs_toggle(state: Option<VideoPlayerState>) -> bool {
+    !state.is_some_and(|state| state.is_playing())
+}
+
 impl WhatsAppApp {
     /// Move the open conversation by one viewport and let normal paging fetch
     /// older rows when the movement reaches the loaded history's start.
@@ -139,8 +146,12 @@ impl WhatsAppApp {
                 }
             }
             oxidezap_core::MediaType::Video => {
-                let state = self.video_player_state(message_id);
-                if !state.is_some_and(|state| state.is_playing() || state.is_loading()) {
+                // Returning to a video re-arms it whatever state
+                // leaving left it in: toggle resumes a paused
+                // player and re-registers the pending start of a
+                // loading one, whose completion otherwise finds
+                // nobody waiting and stays paused.
+                if viewer_video_needs_toggle(self.video_player_state(message_id)) {
                     self.toggle_video(message_id.to_string(), downloadable, cx);
                 }
             }
@@ -549,5 +560,26 @@ impl WhatsAppApp {
     pub fn reload_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings
             .update(cx, |settings, cx| settings.reload(window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::viewer_video_needs_toggle;
+    use crate::video::VideoPlayerState;
+
+    #[test]
+    fn returning_to_a_loading_or_paused_video_rearms_it() {
+        for state in [
+            None,
+            Some(VideoPlayerState::Idle),
+            Some(VideoPlayerState::Downloading),
+            Some(VideoPlayerState::Decoding),
+            Some(VideoPlayerState::Paused),
+            Some(VideoPlayerState::Error),
+        ] {
+            assert!(viewer_video_needs_toggle(state), "{state:?}");
+        }
+        assert!(!viewer_video_needs_toggle(Some(VideoPlayerState::Playing)));
     }
 }

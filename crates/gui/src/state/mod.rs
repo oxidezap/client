@@ -6934,10 +6934,36 @@ mod tests {
                 .first_mut()
                 .unwrap()
                 .media = Some(photo);
+            // Another chat holding a fuller copy of the same id
+            // is not this message: ids repeat across chats.
+            let mut other_item = app
+                .shared_media
+                .values()
+                .next()
+                .unwrap()
+                .items
+                .first()
+                .unwrap()
+                .clone();
+            other_item.chat_jid = "999@s.whatsapp.net".into();
+            let mut other_photo = fixtures::media(oxidezap_core::MediaType::Image);
+            other_photo.data = std::sync::Arc::new(vec![9, 9, 9, 9]);
+            other_item.media = Some(other_photo);
+            app.shared_media.insert(
+                ("999@s.whatsapp.net".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![other_item],
+                    ..Default::default()
+                },
+            );
             let held = app
-                .held_message_media("m1", _cx)
+                .held_message_media("123@lid", "m1", _cx)
                 .expect("shared photo held");
             assert_eq!(held.data.as_slice(), [1, 2, 3]);
+            let other = app
+                .held_message_media("999@s.whatsapp.net", "m1", _cx)
+                .expect("other chat's photo held");
+            assert_eq!(other.data.as_slice(), [9, 9, 9, 9]);
         });
     }
 

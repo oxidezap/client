@@ -773,13 +773,14 @@ pub fn render_message_bubble(
                 );
                 if menu_message.media.is_some() {
                     let save_entity = menu_entity.clone();
+                    let save_jid = menu_jid.to_string();
                     let save_id = menu_id.clone();
                     menu = menu.item(
                         PopupMenuItem::new("Save as")
                             .icon(IconName::ArrowDown)
                             .on_click(move |_, _, cx| {
                                 save_entity.update(cx, |app, cx| {
-                                    app.save_media(&save_id, cx);
+                                    app.save_media(&save_jid, &save_id, cx);
                                 });
                             }),
                     );
