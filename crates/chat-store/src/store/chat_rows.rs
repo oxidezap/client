@@ -32,25 +32,6 @@ pub(super) fn refresh_preview_if_latest(
     )
 }
 
-/// Refresh only when this stable row, including its author, is the newest.
-pub(super) fn refresh_preview_if_latest_row(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    chat: &str,
-    row_id: i64,
-    preview: Option<&str>,
-    kind: Option<&str>,
-) -> QueryResult<bool> {
-    refresh_preview(
-        conn,
-        device_id,
-        chat,
-        LatestTarget::RowId(row_id),
-        preview,
-        kind,
-    )
-}
-
 enum LatestTarget<'a> {
     MessageId(&'a str),
     RowId(i64),
@@ -181,7 +162,10 @@ pub(super) fn recompute_chat_preview(
 ) -> QueryResult<()> {
     let (preview, kind) = match newest_chat_head(conn, device_id, chat)? {
         Some(head) => (head.preview, head.kind),
-        None => (None, None),
+        None => match super::reaction::latest_preview(conn, device_id, chat, i64::MIN)? {
+            Some(preview) => (Some(preview), Some("reaction".to_owned())),
+            None => (None, None),
+        },
     };
     diesel::update(chat_row(device_id, chat))
         .set((

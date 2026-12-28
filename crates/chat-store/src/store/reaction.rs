@@ -14,29 +14,6 @@ pub(super) fn apply_reaction(
     emoji: &str,
     ts_ms: i64,
 ) -> QueryResult<bool> {
-    apply_reaction_with_origin(
-        conn,
-        device_id,
-        chat,
-        target_id,
-        sender,
-        sender.is_empty(),
-        emoji,
-        ts_ms,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn apply_reaction_with_origin(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    chat: &str,
-    target_id: &str,
-    sender: &str,
-    from_me: bool,
-    emoji: &str,
-    ts_ms: i64,
-) -> QueryResult<bool> {
     use schema::reactions::dsl;
     // What this sender already holds, so a redelivery says so rather than
     // buying a reload: an invalidation is a claim that something changed, and
@@ -88,75 +65,18 @@ pub(super) fn apply_reaction_with_origin(
     .execute(conn)?;
     let changed = inserted > 0 || updated > 0;
     if changed {
-        update_chat_preview_for_reaction(
-            conn, device_id, chat, target_id, sender, from_me, emoji, ts_ms,
-        )?;
-    }
-    Ok(changed)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn update_chat_preview_for_reaction(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    chat: &str,
-    target_id: &str,
-    sender: &str,
-    from_me: bool,
-    emoji: &str,
-    ts_ms: i64,
-) -> QueryResult<()> {
-    use schema::chats::dsl as chats;
-
-    let current: Option<(i64, Option<String>)> = chats::chats
-        .filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat)))
-        .select((chats::last_message_ts, chats::last_message_kind))
-        .first(conn)
-        .optional()?;
-
-    let Some((current_ts, current_kind)) = current else {
-        return Ok(());
-    };
-
-    if emoji.is_empty() {
-        // Reaction removed. Only a reaction preview can be stale, and what
-        // replaces it is re-derived from what remains — the newest surviving
-        // reaction, or the newest message — never assumed to be the message:
-        // removing Alice's older reaction must not erase Bob's newer one
-        // from the chat list.
-        if current_kind.as_deref() == Some("reaction") {
+        use schema::chats::dsl as chats;
+        let current: Option<(i64, Option<String>)> = super::chat_rows::chat_row(device_id, chat)
+            .select((chats::last_message_ts, chats::last_message_kind))
+            .first(conn)
+            .optional()?;
+        if let Some((activity, kind)) = current
+            && (kind.as_deref() == Some("reaction") || (!emoji.is_empty() && ts_ms >= activity))
+        {
             super::chat_rows::recompute_chat_preview(conn, device_id, chat)?;
         }
-        return Ok(());
     }
-
-    if ts_ms < current_ts {
-        return Ok(());
-    }
-
-    use schema::reactions::dsl as reactions;
-    if diesel::select(diesel::dsl::exists(
-        reactions::reactions
-            .filter(reactions::device_id.eq(device_id))
-            .filter(reactions::chat_jid.eq(chat))
-            .filter(reactions::ts_ms.gt(ts_ms))
-            .filter(reactions::emoji.ne(""))
-            .filter(reactions::sender_jid.not_like("count:%")),
-    ))
-    .get_result::<bool>(conn)?
-    {
-        return super::chat_rows::recompute_chat_preview(conn, device_id, chat);
-    }
-    let preview = reaction_preview_text(conn, device_id, chat, target_id, sender, from_me, emoji)?;
-    // Update preview/kind without advancing `last_message_ts`, so a reaction
-    // does not lift a chat above another in the chat list.
-    diesel::update(chats::chats.filter(chats::device_id.eq(device_id).and(chats::jid.eq(chat))))
-        .set((
-            chats::last_message_preview.eq(Some(preview)),
-            chats::last_message_kind.eq(Some("reaction")),
-        ))
-        .execute(conn)?;
-    Ok(())
+    Ok(changed)
 }
 
 pub(super) fn latest_preview(
@@ -165,10 +85,19 @@ pub(super) fn latest_preview(
     chat: &str,
     since: i64,
 ) -> QueryResult<Option<String>> {
+    use schema::messages::dsl as msgs;
     use schema::reactions::dsl as reactions;
+    // A missing target may still arrive during catch-up. Only a known
+    // tombstone disqualifies the reaction.
+    let revoked = msgs::messages
+        .filter(msgs::device_id.eq(device_id))
+        .filter(msgs::chat_jid.eq(chat))
+        .filter(msgs::msg_id.eq(reactions::msg_id))
+        .filter(msgs::revoked.eq(true));
     // Aggregate channel counts (`count:<N>:<emoji>`) are post metadata, not
     // a person's reaction, and never owned the preview.
     let newest: Option<(String, String, String)> = reactions::reactions
+        .filter(diesel::dsl::not(diesel::dsl::exists(revoked)))
         .filter(
             reactions::device_id
                 .eq(device_id)
@@ -188,15 +117,7 @@ pub(super) fn latest_preview(
 
     newest
         .map(|(target, sender, emoji)| {
-            reaction_preview_text(
-                conn,
-                device_id,
-                chat,
-                &target,
-                &sender,
-                sender.is_empty(),
-                &emoji,
-            )
+            reaction_preview_text(conn, device_id, chat, &target, &sender, &emoji)
         })
         .transpose()
 }
@@ -207,7 +128,6 @@ fn reaction_preview_text(
     chat: &str,
     target_id: &str,
     sender: &str,
-    from_me: bool,
     emoji: &str,
 ) -> QueryResult<String> {
     use schema::contacts::dsl as contacts;
@@ -229,7 +149,7 @@ fn reaction_preview_text(
         .unwrap_or_default();
 
     let canonical_sender = strip_device_suffix(sender);
-    let actor = if from_me || sender.is_empty() {
+    let actor = if sender.is_empty() {
         "You".to_string()
     } else {
         contacts::contacts

@@ -27,7 +27,7 @@ use crate::store::edit::apply_edit;
 use crate::store::event::apply_event;
 use crate::store::message_identity::authors_match;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message, message_row};
-use crate::store::reaction::apply_reaction_with_origin;
+use crate::store::reaction::apply_reaction;
 use crate::store::revoke::apply_revoke;
 use crate::store::{BarrierOutcome, QueuedWrite, WriterHealth, WriterMsg};
 use crate::types::StoreChange;
@@ -617,7 +617,7 @@ fn apply_writer_msg(
                 target_id,
                 *target_from_me,
                 target_participant.as_deref(),
-            )? && apply_reaction_with_origin(
+            )? && apply_reaction(
                 conn,
                 device_id,
                 &chat_str,
@@ -626,7 +626,6 @@ fn apply_writer_msg(
                 // used by history sync for key.from_me reactions; another
                 // sender's upgrade lands under their own key only.
                 sender,
-                sender.is_empty(),
                 emoji,
                 *timestamp_ms,
             )? {

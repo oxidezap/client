@@ -522,3 +522,116 @@ async fn record_reaction_from_upgrades_only_that_senders_row() {
         "own reaction overwritten: {reactions:?}"
     );
 }
+
+fn react_to(sender: &str, target: &str, emoji: &str, time: i64, mine: bool) -> Event {
+    let mut msg = wa::Message::default();
+    let mut reaction = wa::message::ReactionMessage::default();
+    let mut key = wa::MessageKey::default();
+    key.id = Some(target.into());
+    reaction.key = MessageField::some(key);
+    reaction.text = Some(emoji.into());
+    msg.reaction_message = MessageField::some(reaction);
+    let mut info = incoming_info(GROUP, sender, &format!("RX-{time}"), time);
+    info.source.is_from_me = mine;
+    message_event(msg, info)
+}
+
+#[tokio::test]
+async fn revoked_photo_cannot_supply_a_reaction_preview() {
+    let (_, store) = test_store().await;
+    let chat = jid(GROUP);
+    let mut photo = wa::Message::default();
+    photo.image_message = MessageField::some(Default::default());
+    store
+        .record_outgoing(&chat, "PHOTO", &photo, ts(100))
+        .unwrap();
+    feed(&store, [react_to(PEER, "PHOTO", "👍", 101, false)]).await;
+    assert!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .unwrap()
+            .contains("Photo")
+    );
+    store.record_revoke(&chat, "PHOTO", ts(102)).unwrap();
+    store.flush().await.unwrap();
+    assert!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .is_none()
+    );
+    feed(&store, [react_to(PEER, "PHOTO", "🔥", 103, false)]).await;
+    assert!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn reaction_removal_keeps_the_other_preview_before_history_arrives() {
+    let (_, store) = test_store().await;
+    let chat = jid(GROUP);
+    store.record_pin_chat(&chat, true, ts(100)).unwrap();
+    feed(
+        &store,
+        [
+            react_to(PEER, "a", "👍", 101, false),
+            react_to(PEER, "b", "🔥", 102, false),
+            react_to(PEER, "a", "", 103, false),
+        ],
+    )
+    .await;
+    let row = store.chat(&chat).await.unwrap().unwrap();
+    assert_eq!(
+        row.last_message_preview.as_deref(),
+        Some("Someone reacted 🔥")
+    );
+    assert!(store.messages(&chat, None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn own_device_reaction_stays_ours_after_preview_rebuild() {
+    let (_, store) = test_store().await;
+    let chat = jid(GROUP);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("message"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            react_to("3@s.whatsapp.net", "M", "🔥", 102, true),
+            message_event(
+                wa::Message::text("later"),
+                incoming_info(GROUP, PEER, "N", 101),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("You reacted 🔥 to: \"message\"")
+    );
+    assert_eq!(
+        store.reactions(&chat, "M").await.unwrap()[0].sender_jid,
+        Jid::default()
+    );
+}
