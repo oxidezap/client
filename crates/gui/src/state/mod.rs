@@ -3559,6 +3559,13 @@ impl WhatsAppApp {
             return;
         };
         confirmation.busy = true;
+        // What this clear is allowed to remove, captured before
+        // the request leaves: the session deletes up to the newest
+        // message it holds when it runs, so anything arriving
+        // while the ack is in flight is kept by WhatsApp and must
+        // be kept here too.
+        let clear_cutoff = (kind == ChatConfirmationKind::ClearChat)
+            .then(|| ClearCutoff::capture(self.chat_named(&jid)));
         cx.notify();
         let reply = match kind {
             ChatConfirmationKind::LeaveGroup => client.leave_group(jid.clone()),
@@ -3596,7 +3603,7 @@ impl WhatsAppApp {
                             // timeline keeps showing them and a later
                             // history merge never removes them.
                             if let Some(chat) = app.find_chat_mut(&jid) {
-                                clear_chat_messages(chat);
+                                clear_chat_messages(chat, clear_cutoff.as_ref());
                             }
                             app.forget_shared_chat(&jid);
                             app.viewer.update(cx, |viewer, cx| {
@@ -6035,10 +6042,41 @@ pub struct StickerPackInfoModal {
     pub cover: Option<RetainedImage>,
 }
 
+/// The loaded messages a clear request covers, captured when it
+/// is sent. Messages outside it — arriving while the ack was in
+/// flight, past the newest loaded timestamp — are ones WhatsApp
+/// kept, so the local clear keeps them too. An older page loaded
+/// in the same window is still covered by the timestamp: the
+/// daemon deleted it whether this window had paged it in or not.
+struct ClearCutoff {
+    ids: std::collections::HashSet<String>,
+    cutoff_ms: i64,
+}
+
+impl ClearCutoff {
+    fn capture(chat: Option<&Chat>) -> Self {
+        let messages = chat.map_or(&[][..], |chat| &chat.messages);
+        Self {
+            ids: messages.iter().map(|message| message.id.clone()).collect(),
+            cutoff_ms: messages
+                .iter()
+                .map(|message| message.timestamp.timestamp_millis())
+                .max()
+                .unwrap_or_else(|| oxidezap_core::time::now_utc().timestamp_millis()),
+        }
+    }
+
+    fn covers(&self, message: &ChatMessage) -> bool {
+        self.ids.contains(&message.id) || message.timestamp.timestamp_millis() <= self.cutoff_ms
+    }
+}
+
 /// Drop a cleared chat's loaded messages, keeping the starred ones
-/// the daemon kept, and re-derive the list preview from what remains.
-fn clear_chat_messages(chat: &mut Chat) {
-    chat.messages.retain(|message| message.starred);
+/// the daemon kept and any the clear never covered, and re-derive
+/// the list preview from what remains.
+fn clear_chat_messages(chat: &mut Chat, cutoff: Option<&ClearCutoff>) {
+    chat.messages
+        .retain(|message| message.starred || cutoff.is_some_and(|cutoff| !cutoff.covers(message)));
     let kept: std::collections::HashSet<&str> =
         chat.messages.iter().map(|m| m.id.as_str()).collect();
     chat.pinned_messages
@@ -6053,8 +6091,19 @@ fn clear_chat_messages(chat: &mut Chat) {
             chat.last_message_time = None;
         }
     }
-    chat.unread_count = 0;
-    chat.manually_unread = false;
+    // Unread belongs to what remains: a message that arrived
+    // during the clear is still unread, everything the clear
+    // covered is gone.
+    let kept_unstarred = chat.messages.iter().any(|message| !message.starred);
+    chat.unread_count = if kept_unstarred {
+        chat.messages
+            .iter()
+            .filter(|message| !message.is_from_me && !message.is_read)
+            .count() as u32
+    } else {
+        0
+    };
+    chat.manually_unread &= kept_unstarred;
 }
 
 /// Format a WhatsApp PN JID (`"557197108211@s.whatsapp.net"`) or raw digits into
@@ -6277,17 +6326,50 @@ mod tests {
         chat.messages = vec![starred, fixtures::message("m2", fixtures::PEER, "gone")];
         chat.last_message = Some("gone".to_string());
         chat.unread_count = 2;
-        clear_chat_messages(&mut chat);
+        let cutoff = ClearCutoff::capture(Some(&chat));
+        clear_chat_messages(&mut chat, Some(&cutoff));
         assert_eq!(chat.messages.len(), 1);
         assert_eq!(chat.messages[0].id, "m1");
         assert_eq!(chat.last_message.as_deref(), Some("kept"));
         assert_eq!(chat.unread_count, 0);
 
         chat.messages[0].starred = false;
-        clear_chat_messages(&mut chat);
+        let cutoff = ClearCutoff::capture(Some(&chat));
+        clear_chat_messages(&mut chat, Some(&cutoff));
         assert!(chat.messages.is_empty());
         assert_eq!(chat.last_message, None);
         assert_eq!(chat.last_message_time, None);
+    }
+
+    #[test]
+    fn clearing_keeps_a_message_that_arrived_during_the_clear() {
+        let mut chat = Chat::new(fixtures::PEER.to_string());
+        let mut old = fixtures::message("m1", fixtures::PEER, "old");
+        old.timestamp = fixtures::at(0);
+        chat.messages = vec![old];
+        chat.unread_count = 1;
+        let cutoff = ClearCutoff::capture(Some(&chat));
+        // Arrives while the clear ack is in flight: WhatsApp kept
+        // it, so the local clear must too, unread and all. An
+        // older page paged in during the same window was deleted
+        // by the daemon and goes.
+        let mut arrived = fixtures::message("m2", fixtures::PEER, "new");
+        arrived.timestamp = fixtures::at(60);
+        arrived.is_read = false;
+        let mut paged_old = fixtures::message("m0", fixtures::PEER, "older");
+        paged_old.timestamp = fixtures::at(-60);
+        chat.messages = vec![paged_old, chat.messages.remove(0), arrived];
+        chat.unread_count = 2;
+        clear_chat_messages(&mut chat, Some(&cutoff));
+        assert_eq!(
+            chat.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["m2"]
+        );
+        assert_eq!(chat.unread_count, 1);
+        assert_eq!(chat.last_message.as_deref(), Some("new"));
     }
 
     #[test]
