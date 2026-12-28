@@ -116,6 +116,11 @@ impl WhatsAppApp {
                                 chat.remove_message_for_me(&id_owned);
                             }
                         }
+                        // The gallery lists shared items the
+                        // timeline no longer holds, so the
+                        // cached page copy must go too, in
+                        // either scope.
+                        app.forget_shared_message(&jid_owned, &id_owned);
                         if app.forward_selection_source.as_deref() == Some(&jid_owned)
                             && let Some(selection) = &mut app.forward_selection
                         {

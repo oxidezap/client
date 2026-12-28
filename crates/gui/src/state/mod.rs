@@ -956,6 +956,13 @@ pub struct WhatsAppApp {
     /// cleared (or a newer request replaced it) is dropped instead
     /// of recreating the page with rows from before the clear.
     shared_media_generation: u64,
+    /// `(chat, message)` pairs deleted in this window, under
+    /// every spelling the chat is known by. A shared page
+    /// fetched before the deletion can still land after it;
+    /// without the tombstone its copy of the deleted item
+    /// resurfaces in the gallery, whose rows are exactly
+    /// the items the timeline no longer holds.
+    deleted_shared_messages: HashSet<(String, String)>,
     /// Star state this window has set or heard for messages the
     /// timeline may not hold, seeded from the persisted flag a
     /// shared-media page carries when it lands. Without the
@@ -1776,6 +1783,7 @@ impl WhatsAppApp {
             media_hub_scroll: gpui::ScrollHandle::new(),
             shared_media: HashMap::new(),
             shared_media_generation: 0,
+            deleted_shared_messages: HashSet::new(),
             stars: StarState::default(),
             destination_selections: HashMap::new(),
             status_pane: StatusPane::default(),
@@ -3054,6 +3062,11 @@ impl WhatsAppApp {
                     ),
                 };
                 if let Some(result) = &mut result {
+                    // A deletion confirmed while this page was
+                    // in flight wins over the page's copy.
+                    result
+                        .items
+                        .retain(|item| !app.shared_item_deleted(&jid, item));
                     app.seed_shared_stars(&jid, &mut result.items);
                 }
                 let Some(page) = app.shared_media.get_mut(&(jid, tab)) else {
@@ -3454,6 +3467,47 @@ impl WhatsAppApp {
     /// matching ids alone would unstar another chat's gallery.
     fn forget_shared_chat(&mut self, jid: &str) {
         self.forget_shared_chat_except(jid, &HashSet::new());
+    }
+
+    /// Drop one deleted message from every shared page
+    /// holding it, under either alias spelling, and
+    /// tombstone it so a page fetched before the deletion
+    /// cannot restore it when it lands. The gallery lists
+    /// precisely the items absent from the timeline, so a
+    /// deleted-for-me row left here reappears there.
+    pub(super) fn forget_shared_message(&mut self, jid: &str, message_id: &str) {
+        let mut spellings: HashSet<String> = HashSet::from([jid.to_string()]);
+        for ((chat, _), page) in &mut self.shared_media {
+            let mut held = false;
+            page.items.retain(|item| {
+                let matches =
+                    item.message_id == message_id && (chat == jid || item.chat_jid == jid);
+                if matches {
+                    held = true;
+                    spellings.insert(item.chat_jid.clone());
+                }
+                !matches
+            });
+            if held {
+                spellings.insert(chat.clone());
+            }
+        }
+        self.media_hub_selected
+            .retain(|(chat, id)| id != message_id || !spellings.contains(chat));
+        for spelling in spellings {
+            self.deleted_shared_messages
+                .insert((spelling, message_id.to_string()));
+        }
+    }
+
+    /// Whether a landing shared item was deleted in this
+    /// window after its page was fetched.
+    fn shared_item_deleted(&self, page_jid: &str, item: &oxidezap_core::SharedMediaItem) -> bool {
+        self.deleted_shared_messages
+            .contains(&(page_jid.to_string(), item.message_id.clone()))
+            || self
+                .deleted_shared_messages
+                .contains(&(item.chat_jid.clone(), item.message_id.clone()))
     }
 
     /// As `forget_shared_chat`, but star records for `keep`
@@ -5324,6 +5378,7 @@ impl WhatsAppApp {
         self.media_hub_open = false;
         self.media_hub_chat = None;
         self.shared_media.clear();
+        self.deleted_shared_messages.clear();
         self.stars.forget_account();
         self.collapsed_communities.clear();
         self.selected_chat = None;
@@ -8246,6 +8301,62 @@ mod tests {
         assert_eq!(read_bound(&chat), ReadBound::WhenLoaded);
         chat.messages = vec![fixtures::message("m1", fixtures::PEER, "hi")];
         assert_eq!(read_bound(&chat), ReadBound::Now(Some("m1".to_string())));
+    }
+
+    #[gpui::test]
+    fn a_deleted_message_leaves_shared_pages_and_stays_out(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, _cx| {
+            let item = |chat_jid: &str| oxidezap_core::SharedMediaItem {
+                message_id: "m1".into(),
+                seq: Some(1),
+                chat_jid: chat_jid.into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: None,
+                starred: false,
+            };
+            // Page fetched under the PN spelling, item stamped
+            // with the canonical LID; another chat holds the
+            // same message id and must keep its copy.
+            app.shared_media.insert(
+                ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![item("123@lid")],
+                    ..Default::default()
+                },
+            );
+            app.shared_media.insert(
+                ("222@newsletter".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![item("222@newsletter")],
+                    ..Default::default()
+                },
+            );
+            app.media_hub_selected
+                .insert(("5511999@s.whatsapp.net".into(), "m1".into()));
+            app.forget_shared_message("123@lid", "m1");
+            assert!(
+                app.shared_media_page("5511999@s.whatsapp.net", MediaHubTab::Media)
+                    .is_some_and(|page| page.items.is_empty())
+            );
+            assert!(
+                app.shared_media_page("222@newsletter", MediaHubTab::Media)
+                    .is_some_and(|page| page.items.len() == 1)
+            );
+            assert!(app.media_hub_selected.is_empty());
+            // A page fetched before the deletion landing now
+            // is filtered by the tombstone, either spelling.
+            assert!(app.shared_item_deleted("5511999@s.whatsapp.net", &item("123@lid")));
+            assert!(!app.shared_item_deleted("222@newsletter", &item("222@newsletter")));
+        });
     }
 
     #[test]
