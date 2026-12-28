@@ -366,6 +366,40 @@ impl Materialization {
         self.evicted_visible.insert(key, weight);
     }
 
+    /// The message's identity changed spelling (a shared page
+    /// taught the canonical chat): demand, failures, the
+    /// running read, the visible sets, and the evicted-weight
+    /// record move with it, or admission and the sweep would
+    /// keep answering for a key no lookup returns any more.
+    pub(super) fn rekey(&mut self, alias: &MediaKey, canonical: &MediaKey) {
+        for key in self
+            .gallery_visible
+            .iter_mut()
+            .chain(self.conversation_visible.iter_mut())
+        {
+            if key == alias {
+                *key = canonical.clone();
+            }
+        }
+        if let Some(weight) = self.evicted_visible.remove(alias) {
+            let held = self.evicted_visible.entry(canonical.clone()).or_default();
+            *held = (*held).max(weight);
+        }
+        let mut targets = self
+            .desired
+            .iter_mut()
+            .chain(self.failed.iter_mut())
+            .collect::<Vec<_>>();
+        if let Some(running) = &mut self.running {
+            targets.push(&mut running.target);
+        }
+        for target in targets {
+            if target.jid == alias.chat() && target.id == alias.message_id() {
+                target.jid = canonical.chat().to_string();
+            }
+        }
+    }
+
     fn admission_estimate(&self, key: &MediaKey, estimate: usize) -> usize {
         self.evicted_visible
             .get(key)

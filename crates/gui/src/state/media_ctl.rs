@@ -654,7 +654,7 @@ impl WhatsAppApp {
     /// closing the viewer, stepping to a photo — must not leave it
     /// playing, or let a download that finishes later start it.
     pub(super) fn stop_playback_of(&mut self, chat: &str, message_id: &str) {
-        let key = self.resolve_media_key(chat, message_id);
+        let key = self.player_key(chat, message_id);
         if self
             .pending_media_request
             .as_ref()
@@ -839,8 +839,35 @@ impl WhatsAppApp {
         // The player lives under the canonical spelling; a
         // surface naming the alias finds the same player, not
         // an empty slot that would download the video again.
+        // The alias fallback covers a player started before
+        // the page that taught the canonical spelling landed
+        // and not yet moved by a mutating lookup.
         let key = self.resolve_media_key(chat, message_id);
-        self.video_players.get(&key)
+        self.video_players.get(&key).or_else(|| {
+            self.star_spellings(chat, message_id)
+                .iter()
+                .find_map(|spelling| {
+                    self.video_players
+                        .get(&MediaKey::new(spelling.clone(), message_id.to_string()))
+                })
+        })
+    }
+
+    /// The identity this message's player is held under,
+    /// moving a player started under the alias spelling to
+    /// the canonical one the lookup now answers.
+    fn player_key(&mut self, chat: &str, message_id: &str) -> MediaKey {
+        let key = self.resolve_media_key(chat, message_id);
+        if !self.video_players.contains_key(&key)
+            && let Some(alias) = self
+                .star_spellings(chat, message_id)
+                .into_iter()
+                .map(|spelling| MediaKey::new(spelling, message_id.to_string()))
+                .find(|alias| alias != &key && self.video_players.contains_key(alias))
+        {
+            self.rekey_media_identity(&alias, &key);
+        }
+        key
     }
 
     fn begin_audio_preparation(
@@ -1629,7 +1656,7 @@ impl WhatsAppApp {
         // the PN drawer and the LID timeline naming the same
         // message resolve to the same key, so the second open
         // resumes the first download instead of starting one.
-        let key = self.resolve_media_key(&chat, &message_id);
+        let key = self.player_key(&chat, &message_id);
         let player_state = self.video_players.get(&key).map(|p| p.state());
 
         self.audio_player.unlock();
@@ -1761,6 +1788,12 @@ impl WhatsAppApp {
 
                     let current = entity
                         .update(cx, |app, cx| {
+                            // Re-resolve: a shared page landing
+                            // during the download taught the
+                            // canonical spelling and moved the
+                            // player and pending start to it; the
+                            // captured alias finds neither.
+                            let key = app.player_key(key.chat(), key.message_id());
                             let Some(player) = app
                                 .video_players
                                 .get_mut(&key)
@@ -1780,6 +1813,7 @@ impl WhatsAppApp {
                     let decode_result = crate::video::build_decoder(cx, data).await;
 
                     let _ = entity.update(cx, |app, cx| {
+                        let key = app.player_key(key.chat(), key.message_id());
                         if !app
                             .video_players
                             .get(&key)
@@ -1816,6 +1850,10 @@ impl WhatsAppApp {
 
                                     let _ =
                                         entity.update(cx, |app, cx| {
+                                            let key_for_play = app.player_key(
+                                                key_for_play.chat(),
+                                                key_for_play.message_id(),
+                                            );
                                             if app.pending_media_request.as_ref().is_some_and(
                                                 |pending| pending.is_video(&key_for_play),
                                             ) && let Some(player) =
@@ -1865,6 +1903,7 @@ impl WhatsAppApp {
                 Err(e) => {
                     error!("Failed to download video: {}", e);
                     let _ = entity.update(cx, |app, cx| {
+                        let key = app.player_key(key.chat(), key.message_id());
                         if let Some(player) = app
                             .video_players
                             .get_mut(&key)

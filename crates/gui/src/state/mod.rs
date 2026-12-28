@@ -3069,6 +3069,31 @@ impl WhatsAppApp {
                         .retain(|item| !app.shared_item_deleted(&jid, item));
                     app.seed_shared_stars(&jid, &mut result.items);
                 }
+                // The page teaches the alias: items carry the
+                // canonical chat while the page was fetched
+                // under the other spelling, so from here
+                // `resolve_media_key` answers the canonical
+                // identity. Anything already held under the
+                // alias — a player started from the PN
+                // timeline, its pending start — moves with it
+                // below, or pause and resume would miss the
+                // active player and download the video again.
+                let aliases: Vec<(MediaKey, MediaKey)> = result
+                    .as_ref()
+                    .map(|result| {
+                        result
+                            .items
+                            .iter()
+                            .filter(|item| item.chat_jid != jid)
+                            .map(|item| {
+                                (
+                                    MediaKey::new(jid.clone(), item.message_id.clone()),
+                                    MediaKey::new(item.chat_jid.clone(), item.message_id.clone()),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let Some(page) = app.shared_media.get_mut(&(jid, tab)) else {
                     return;
                 };
@@ -3088,6 +3113,9 @@ impl WhatsAppApp {
                 } else if let Some((error, failed_cursor)) = failure {
                     page.error = Some(error);
                     page.failed_cursor = failed_cursor;
+                }
+                for (alias, canonical) in &aliases {
+                    app.rekey_media_identity(alias, canonical);
                 }
                 cx.notify();
             });
@@ -3124,6 +3152,57 @@ impl WhatsAppApp {
             }
         }
         MediaKey::new(chat.to_string(), message_id.to_string())
+    }
+
+    /// Move everything held under one spelling of a message's
+    /// media identity to the other: the player, what is
+    /// playing or pending on it, its audio track, and the
+    /// hydration demand and budget records. Learning the
+    /// canonical spelling from a shared page changes what
+    /// `resolve_media_key` answers; without the move, the
+    /// state stayed under the alias the lookup no longer
+    /// returns, and the next pause or resume started over.
+    pub(super) fn rekey_media_identity(&mut self, alias: &MediaKey, canonical: &MediaKey) {
+        if alias == canonical {
+            return;
+        }
+        if let Some(player) = self.video_players.remove(alias) {
+            // Both spellings somehow hold a player: the one
+            // further along wins, so a playing or downloading
+            // copy is never replaced by an idle duplicate.
+            let rank = |state: VideoPlayerState| match state {
+                VideoPlayerState::Playing => 4,
+                VideoPlayerState::Downloading | VideoPlayerState::Decoding => 3,
+                VideoPlayerState::Paused => 2,
+                VideoPlayerState::Idle | VideoPlayerState::Error => 1,
+            };
+            match self.video_players.entry(canonical.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(player);
+                }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if rank(player.state()) > rank(slot.get().state()) {
+                        *slot.get_mut() = player;
+                    }
+                }
+            }
+        }
+        if let ActiveMedia::Video { key } = &mut self.active_media
+            && key == alias
+        {
+            *key = canonical.clone();
+        }
+        if let Some(PendingMedia::Video(key)) = &mut self.pending_media_request
+            && key == alias
+        {
+            *key = canonical.clone();
+        }
+        if let AudioHolder::VideoTrack { key } = &mut self.audio
+            && key == alias
+        {
+            *key = canonical.clone();
+        }
+        self.media_materialization.rekey(alias, canonical);
     }
 
     /// Every spelling this chat is known under for one message:
@@ -7861,6 +7940,37 @@ mod tests {
                 app.resolve_media_key("5511999@s.whatsapp.net", "other")
                     .chat(),
                 "5511999@s.whatsapp.net"
+            );
+            // A player started from the PN timeline before this
+            // page landed lives under the alias; learning the
+            // canonical spelling moves it, its pending start,
+            // and its audio track, so pause and resume find the
+            // active player instead of downloading again.
+            let alias = MediaKey::new("5511999@s.whatsapp.net", "m1");
+            let canonical = MediaKey::new("123@lid", "m1");
+            let mut player = VideoPlayer::new();
+            player.set_downloading();
+            app.video_players.insert(alias.clone(), player);
+            app.active_media = ActiveMedia::Video { key: alias.clone() };
+            app.pending_media_request = Some(PendingMedia::Video(alias.clone()));
+            app.audio = AudioHolder::VideoTrack { key: alias.clone() };
+            app.rekey_media_identity(&alias, &canonical);
+            assert!(!app.video_players.contains_key(&alias));
+            assert_eq!(
+                app.video_players.get(&canonical).map(|p| p.state()),
+                Some(VideoPlayerState::Downloading)
+            );
+            assert!(app.active_media.is_playing_video(&canonical));
+            assert!(
+                app.pending_media_request
+                    .as_ref()
+                    .is_some_and(|pending| pending.is_video(&canonical))
+            );
+            assert_eq!(app.audio.video_key(), Some(&canonical));
+            // Either spelling now finds the same player.
+            assert_eq!(
+                app.video_player_state("5511999@s.whatsapp.net", "m1"),
+                Some(VideoPlayerState::Downloading)
             );
             // Save resolves a shared item's bytes even with no
             // chat selected to look in.
