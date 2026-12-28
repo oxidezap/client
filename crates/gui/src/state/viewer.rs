@@ -143,11 +143,11 @@ impl Viewer {
             .and_then(|message| message.media.as_mut())
             .filter(|media| *media == expected)
         {
+            // The cache key stays, as in the timeline adopt: it
+            // makes releasing the bytes reversible.
             if preview {
-                media.preview_cache_key = None;
                 media.data = data;
             } else {
-                media.cache_key = None;
                 media.adopt_full_bytes(data);
             }
             cx.notify();

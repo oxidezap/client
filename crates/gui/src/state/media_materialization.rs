@@ -76,6 +76,38 @@ impl Target {
         Self::with_reference(app, owner, jid, message, Self::reference(message)?)
     }
 
+    /// What a gallery tile can show: a preview already in hand is
+    /// enough for a tile, so it never upgrades itself to the full
+    /// photo; with nothing in hand the preview key wins over the
+    /// full key. The viewer keeps `gallery_reference`, which asks
+    /// for the full photo.
+    fn tile_reference(message: &ChatMessage) -> Option<(&String, bool)> {
+        let media = message.media.as_ref()?;
+        if message.revoked || !media.data.is_empty() {
+            return None;
+        }
+        match media.media_type {
+            oxidezap_core::MediaType::Image => media
+                .preview_cache_key
+                .as_ref()
+                .map(|key| (key, true))
+                .or_else(|| media.cache_key.as_ref().map(|key| (key, false))),
+            oxidezap_core::MediaType::Video => {
+                media.preview_cache_key.as_ref().map(|key| (key, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn new_gallery_tile(
+        app: &WhatsAppApp,
+        owner: Owner,
+        jid: &str,
+        message: &ChatMessage,
+    ) -> Option<Self> {
+        Self::with_reference(app, owner, jid, message, Self::tile_reference(message)?)
+    }
+
     fn new_gallery(
         app: &WhatsAppApp,
         owner: Owner,
@@ -139,12 +171,21 @@ impl Materialization {
             return;
         }
         self.owner = owner;
+        // A cache miss is remembered for this surface's epoch
+        // only: leaving and returning may find the bytes cached
+        // by then, and the set cannot grow across surfaces.
+        self.failed.clear();
         self.set_desired(Vec::new());
     }
 
     fn set_desired(&mut self, desired: Vec<Target>) {
-        self.desired = desired.into_iter().take(MAX_DEMAND).collect();
-        self.failed.retain(|target| self.desired.contains(target));
+        // Misses never occupy demand slots: the next candidates
+        // behind them are asked instead of the same miss forever.
+        self.desired = desired
+            .into_iter()
+            .filter(|target| !self.failed.contains(target))
+            .take(MAX_DEMAND)
+            .collect();
         if let Some(running) = &self.running
             && !self.desired.contains(&running.target)
         {
@@ -171,7 +212,7 @@ impl Materialization {
         Some((self.ticket, target, cancelled))
     }
 
-    fn finish(&mut self, ticket: u64) -> Option<Target> {
+    fn finish(&mut self, ticket: u64, succeeded: bool) -> Option<Target> {
         if self.running.as_ref()?.ticket != ticket {
             return None;
         }
@@ -179,7 +220,12 @@ impl Materialization {
         let wanted =
             self.desired.contains(&running.target) && !running.cancelled.load(Ordering::Acquire);
         if wanted {
-            self.failed.push(running.target.clone());
+            // Only a miss is remembered. A success whose bytes are
+            // later released under memory pressure must be asked
+            // for again when its surface returns.
+            if !succeeded {
+                self.failed.push(running.target.clone());
+            }
             Some(running.target)
         } else {
             None
@@ -224,27 +270,38 @@ impl WhatsAppApp {
         if self.destination == Destination::Status {
             return self.status_pane.shown().map(|id| Owner::Status(id.into()));
         }
-        if self.media_hub_open
-            && self.media_hub_tab == MediaHubTab::Media
-            && let Some(jid) = &self.media_hub_chat
-        {
-            return Some(Owner::Gallery(jid.clone()));
-        }
-        if let Some(info) = &self.contact_info {
-            return Some(Owner::Gallery(info.jid.clone()));
-        }
-        if let Some(info) = &self.group_info {
-            return Some(Owner::Gallery(info.jid.clone()));
+        if let Some(jid) = self.gallery_surface_jid() {
+            return Some(Owner::Gallery(jid.to_string()));
         }
         self.visible_chat.clone().map(Owner::Conversation)
     }
 
-    pub(super) fn reconcile_media_owner(&mut self, cx: &App) {
+    /// The chat whose gallery surface is up, if any: the media
+    /// hub's media tab or an info drawer's strip. One decision
+    /// for hydration demand and for retained-media allowance.
+    pub(super) fn gallery_surface_jid(&self) -> Option<&str> {
+        if self.media_hub_open && self.media_hub_tab == MediaHubTab::Media {
+            return self.media_hub_chat.as_deref();
+        }
+        if let Some(info) = &self.contact_info {
+            return Some(&info.jid);
+        }
+        self.group_info.as_ref().map(|info| info.jid.as_str())
+    }
+
+    pub(super) fn reconcile_media_owner(&mut self, cx: &mut App) {
         let owner = self
             .media_cache()
             .filter(|cache| cache.defers_message_media())
             .and_then(|_| self.materialization_owner(cx));
-        self.media_materialization.surface(owner);
+        let previous = self.media_materialization.owner.clone();
+        self.media_materialization.surface(owner.clone());
+        // Leaving a gallery or the viewer releases what that
+        // surface was holding beyond the retained budget, instead
+        // of waiting for some unrelated event to sweep.
+        if previous != owner && matches!(previous, Some(Owner::Gallery(_) | Owner::Viewer(..))) {
+            self.sweep_retained_media(cx);
+        }
     }
 
     /// A message wherever this window holds it: timeline row,
@@ -308,36 +365,63 @@ impl WhatsAppApp {
     /// bounded and re-asked as tiles land, so older items hydrate
     /// as the surface is scrolled and re-rendered.
     fn gallery_targets(&self, jid: &str, owner: Owner) -> Vec<Target> {
-        // Only tiles actually missing bytes are candidates, and
-        // loaded rows are borrowed: this runs on every render
-        // while the surface is up.
+        // Demand is bounded by bytes as well as count: tiles
+        // already holding the retained budget ask for no more,
+        // so a long gallery cannot pile full photos into memory
+        // by re-asking on every render. The same bytes held by
+        // the timeline and the shared page count once.
+        let mut held_by_id: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
         let mut candidates: Vec<(i64, std::borrow::Cow<'_, ChatMessage>)> = Vec::new();
         if let Some(page) = self.shared_media_page(jid, MediaHubTab::Media) {
-            candidates.extend(page.items.iter().filter_map(|item| {
-                let message = shared_item_message(item);
-                if Target::gallery_reference(&message).is_some() {
-                    Some((item.timestamp_ms, std::borrow::Cow::Owned(message)))
-                } else {
-                    None
+            for item in &page.items {
+                if let Some(media) = &item.media
+                    && matches!(
+                        media.media_type,
+                        oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
+                    )
+                {
+                    let held = held_by_id.entry(item.message_id.as_str()).or_default();
+                    *held = (*held).max(media.data.len());
                 }
-            }));
+                let message = shared_item_message(item);
+                if Target::tile_reference(&message).is_some() {
+                    candidates.push((item.timestamp_ms, std::borrow::Cow::Owned(message)));
+                }
+            }
         }
         if let Some(chat) = self.chat_named(jid) {
-            candidates.extend(chat.messages.iter().filter_map(|message| {
-                Target::gallery_reference(message).map(|_| {
-                    (
+            for message in &chat.messages {
+                if let Some(media) = &message.media
+                    && matches!(
+                        media.media_type,
+                        oxidezap_core::MediaType::Image | oxidezap_core::MediaType::Video
+                    )
+                {
+                    let held = held_by_id.entry(message.id.as_str()).or_default();
+                    *held = (*held).max(media.data.len());
+                }
+                if Target::tile_reference(message).is_some() {
+                    candidates.push((
                         message.timestamp.timestamp_millis(),
                         std::borrow::Cow::Borrowed(message),
-                    )
-                })
-            }));
+                    ));
+                }
+            }
+        }
+        let held: usize = held_by_id
+            .values()
+            .fold(0usize, |total, bytes| total.saturating_add(*bytes));
+        if held >= oxidezap_core::RETAINED_MEDIA_BUDGET_BYTES as usize {
+            return Vec::new();
         }
         candidates.sort_by_key(|(timestamp_ms, _)| std::cmp::Reverse(*timestamp_ms));
         let mut seen = std::collections::HashSet::new();
         candidates
             .into_iter()
             .filter(|(_, message)| seen.insert(message.id.clone()))
-            .filter_map(|(_, message)| Target::new_gallery(self, owner.clone(), jid, &message))
+            .filter_map(|(_, message)| Target::new_gallery_tile(self, owner.clone(), jid, &message))
+            .filter(|target| !self.media_materialization.failed.contains(target))
             .take(MAX_DEMAND)
             .collect()
     }
@@ -354,7 +438,6 @@ impl WhatsAppApp {
             .into_iter()
             .flat_map(|chat| {
                 ids.iter()
-                    .take(MAX_DEMAND)
                     .filter_map(|id| chat.messages.iter().find(|m| &m.id == id))
             })
             .filter_map(|message| {
@@ -409,7 +492,7 @@ impl WhatsAppApp {
             let result = read.await;
             let _ = entity.update(cx, |app, cx| {
                 app.reconcile_media_owner(cx);
-                if let Some(target) = app.media_materialization.finish(ticket)
+                if let Some(target) = app.media_materialization.finish(ticket, result.is_ok())
                     && app.target_is_current(&target, cx)
                 {
                     if let Ok(bytes) = result {
@@ -429,12 +512,14 @@ impl WhatsAppApp {
                             // surface keeps the placeholder another
                             // just filled. Only copies still matching
                             // the target are touched.
+                            // The cache key stays: it is what makes
+                            // releasing these bytes under memory
+                            // pressure reversible, by asking the
+                            // cache again when the surface returns.
                             let adopt = |media: &mut MediaContent| {
                                 if recipient.preview {
-                                    media.preview_cache_key = None;
                                     media.data = Arc::clone(&bytes);
                                 } else {
-                                    media.cache_key = None;
                                     media.adopt_full_bytes(Arc::clone(&bytes));
                                 }
                             };
@@ -499,7 +584,7 @@ impl WhatsAppApp {
 
 #[cfg(test)]
 mod tests {
-    use super::Target;
+    use super::{Materialization, Owner, Target};
     use oxidezap_core::{MediaType, fixtures};
 
     fn message(media_type: MediaType) -> oxidezap_core::ChatMessage {
@@ -510,14 +595,25 @@ mod tests {
 
     #[test]
     fn a_gallery_tile_hydrates_a_photo_or_a_poster_never_a_film() {
-        // Cached photo: full bytes.
+        // Cached photo: the tile takes the thumbnail, the viewer
+        // the full photo.
         let mut photo = message(MediaType::Image);
         photo.media.as_mut().unwrap().cache_key = Some("full".into());
         photo.media.as_mut().unwrap().preview_cache_key = Some("thumb".into());
         assert_eq!(
+            Target::tile_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
+            Some(("thumb", true))
+        );
+        assert_eq!(
             Target::gallery_reference(&photo).map(|(key, preview)| (key.as_str(), preview)),
             Some(("full", false))
         );
+        // A preview in hand is enough for a tile: no upgrade.
+        photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
+        photo.media.as_mut().unwrap().data_is_preview = true;
+        assert_eq!(Target::tile_reference(&photo), None);
+        photo.media.as_mut().unwrap().data = std::sync::Arc::new(Vec::new());
+        photo.media.as_mut().unwrap().data_is_preview = false;
         // Preview-only photo: the thumbnail.
         photo.media.as_mut().unwrap().cache_key = None;
         assert_eq!(
@@ -539,5 +635,43 @@ mod tests {
         photo.media.as_mut().unwrap().data = std::sync::Arc::new(vec![1]);
         photo.media.as_mut().unwrap().data_is_preview = false;
         assert_eq!(Target::gallery_reference(&photo), None);
+    }
+    fn target(id: &str) -> Target {
+        let message = message(MediaType::Image);
+        Target {
+            owner: Owner::Gallery("chat".into()),
+            generation: 0,
+            account: (None, None),
+            jid: "chat".into(),
+            id: id.into(),
+            expected: message.media.unwrap(),
+            key: format!("key-{id}"),
+            preview: false,
+        }
+    }
+
+    #[test]
+    fn a_cache_miss_frees_its_demand_slot_and_a_success_is_not_a_miss() {
+        let mut materialization = Materialization::default();
+        materialization.surface(Some(Owner::Gallery("chat".into())));
+        materialization.set_desired(vec![target("a"), target("b")]);
+        let (ticket, asked, _) = materialization.start().expect("first demand");
+        assert_eq!(asked.id, "a");
+        materialization.finish(ticket, false);
+        // The miss no longer occupies demand: b is asked next, and
+        // re-asking the same surface does not resurrect a.
+        materialization.set_desired(vec![target("a"), target("b")]);
+        let (ticket, asked, _) = materialization.start().expect("next demand");
+        assert_eq!(asked.id, "b");
+        materialization.finish(ticket, true);
+        // A success released later can be asked again.
+        materialization.set_desired(vec![target("b")]);
+        let (ticket, asked, _) = materialization.start().expect("re-asked after release");
+        assert_eq!(asked.id, "b");
+        materialization.finish(ticket, true);
+        // Leaving the surface ends the miss epoch.
+        materialization.surface(Some(Owner::Conversation("chat".into())));
+        materialization.set_desired(vec![target("a")]);
+        assert!(materialization.start().is_some());
     }
 }

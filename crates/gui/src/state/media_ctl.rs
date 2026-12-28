@@ -108,6 +108,30 @@ fn media_identity(data: &Arc<Vec<u8>>) -> usize {
     Arc::as_ptr(data) as usize
 }
 
+/// Bytes this window can get back without the network or with
+/// it: a downloadable beside them, or the cache key they were
+/// materialized from. Cache-only media has no downloadable, and
+/// treating it as irreplaceable is how gallery photos piled up
+/// beyond every budget.
+fn media_recoverable(media: &MediaContent) -> bool {
+    !media.data.is_empty()
+        && (media.is_releasable() || media.cache_key.is_some() || media.preview_cache_key.is_some())
+}
+
+/// Let go of recoverable bytes, keeping the key that brings
+/// them back. Answers how many bytes went.
+fn release_recoverable(media: &mut MediaContent) -> usize {
+    if media.is_releasable() {
+        return media.release();
+    }
+    if media.cache_key.is_none() && media.preview_cache_key.is_none() {
+        return 0;
+    }
+    let released = media.data.len();
+    media.data = Arc::new(Vec::new());
+    released
+}
+
 impl WhatsAppApp {
     pub(super) fn sweep_retained_media(&mut self, cx: &mut App) {
         self.sweep_retained_media_keeping(None, cx);
@@ -160,14 +184,37 @@ impl WhatsAppApp {
                     return false;
                 };
                 held = held.saturating_add(media.data.len());
-                media.is_releasable() && held > allowance && !open.contains(&message.id)
+                media_recoverable(media) && held > allowance && !open.contains(&message.id)
             });
             if !over {
                 continue;
             }
 
-            let released = std::sync::Arc::make_mut(chat)
+            let mut released = std::sync::Arc::make_mut(chat)
                 .release_media(allowance, |message| open.contains(&message.id));
+            // Cache-only bytes the core release cannot touch:
+            // same newest-first accounting, key kept for return.
+            {
+                let mut held = 0usize;
+                for message in std::sync::Arc::make_mut(chat).messages.iter_mut().rev() {
+                    let Some(media) = message.media.as_mut() else {
+                        continue;
+                    };
+                    let weight = media.data.len();
+                    if weight == 0 {
+                        continue;
+                    }
+                    if !open.contains(&message.id) && held.saturating_add(weight) > allowance {
+                        let let_go = release_recoverable(media);
+                        if let_go > 0 {
+                            released.bytes = released.bytes.saturating_add(let_go);
+                            released.rows.push(message.id.clone());
+                            continue;
+                        }
+                    }
+                    held = held.saturating_add(weight);
+                }
+            }
             if released.is_empty() {
                 continue;
             }
@@ -187,6 +234,43 @@ impl WhatsAppApp {
             }
             touched.push(chat.jid.clone());
             released_rows.extend(released.rows);
+        }
+
+        // Shared gallery pages hold the same bytes under the same
+        // budget: the open gallery's chat may keep the budget,
+        // every other page lets recoverable bytes go, so closing
+        // a gallery does not keep its full photos resident.
+        // Items are newest first, as pages append older ones.
+        let gallery = self.gallery_surface_jid().map(str::to_string);
+        for ((chat, tab), page) in &mut self.shared_media {
+            if *tab != MediaHubTab::Media {
+                continue;
+            }
+            let allowance = if gallery.as_deref().is_some_and(|jid| {
+                jid == chat || page.items.iter().any(|item| item.chat_jid == jid)
+            }) {
+                budget
+            } else {
+                0
+            };
+            let mut held = 0usize;
+            for item in &mut page.items {
+                let Some(media) = item.media.as_mut() else {
+                    continue;
+                };
+                let weight = media.data.len();
+                if weight == 0 {
+                    continue;
+                }
+                if !open.contains(&item.message_id) && held.saturating_add(weight) > allowance {
+                    let let_go = release_recoverable(media);
+                    if let_go > 0 {
+                        released_rows.push(item.message_id.clone());
+                        continue;
+                    }
+                }
+                held = held.saturating_add(weight);
+            }
         }
 
         if !released_rows.is_empty() {
@@ -1651,5 +1735,25 @@ async fn hand_to_user(
             .await
     } else {
         crate::platform::download::save(&file_name, &data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{media_recoverable, release_recoverable};
+    use oxidezap_core::{MediaType, fixtures};
+    use std::sync::Arc;
+
+    #[test]
+    fn cache_only_bytes_release_and_keep_their_key() {
+        let mut photo = fixtures::media(MediaType::Image);
+        photo.data = Arc::new(vec![1, 2, 3]);
+        assert!(!media_recoverable(&photo));
+        assert_eq!(release_recoverable(&mut photo), 0);
+        photo.cache_key = Some("full".into());
+        assert!(media_recoverable(&photo));
+        assert_eq!(release_recoverable(&mut photo), 3);
+        assert!(photo.data.is_empty());
+        assert_eq!(photo.cache_key.as_deref(), Some("full"));
     }
 }

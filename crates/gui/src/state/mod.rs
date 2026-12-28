@@ -6967,6 +6967,53 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn a_closed_gallery_lets_its_full_photos_go(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let mut photo = fixtures::media(oxidezap_core::MediaType::Image);
+            photo.data = std::sync::Arc::new(vec![1, 2, 3]);
+            photo.cache_key = Some("full".into());
+            app.shared_media.insert(
+                ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![oxidezap_core::SharedMediaItem {
+                        message_id: "m1".into(),
+                        seq: Some(1),
+                        chat_jid: "5511999@s.whatsapp.net".into(),
+                        sender_name: None,
+                        timestamp_ms: 1_000,
+                        kind: "image".into(),
+                        text: String::new(),
+                        links: Vec::new(),
+                        media: Some(photo),
+                    }],
+                    ..Default::default()
+                },
+            );
+            // No gallery surface is up: the sweep releases the
+            // bytes and keeps the key that brings them back.
+            app.sweep_retained_media(cx);
+            let media = app
+                .shared_media
+                .values()
+                .next()
+                .unwrap()
+                .items
+                .first()
+                .unwrap()
+                .media
+                .as_ref()
+                .unwrap();
+            assert!(media.data.is_empty());
+            assert_eq!(media.cache_key.as_deref(), Some("full"));
+        });
+    }
+
     /// Two quick toggles are two pending writes over one settled
     /// value: whichever way their outcomes land, the display
     /// settles on the newest write that actually succeeded — or
