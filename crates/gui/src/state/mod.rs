@@ -2561,7 +2561,18 @@ impl WhatsAppApp {
     }
 
     pub fn shared_media_page(&self, jid: &str, tab: MediaHubTab) -> Option<&SharedMediaPage> {
-        self.shared_media.get(&(jid.to_string(), tab))
+        // Pages are keyed by the JID they were requested under,
+        // which may be the PN/LID alias of the canonical JID the
+        // daemon stamps on the items. A caller holding the other
+        // spelling still finds the page its items came from.
+        self.shared_media.get(&(jid.to_string(), tab)).or_else(|| {
+            self.shared_media
+                .iter()
+                .find(|((_, page_tab), page)| {
+                    *page_tab == tab && page.items.iter().any(|item| item.chat_jid == jid)
+                })
+                .map(|(_, page)| page)
+        })
     }
 
     /// Fetch a chat's first shared-media page for `tab` unless one
@@ -2660,7 +2671,9 @@ impl WhatsAppApp {
     pub fn shared_message(&self, jid: &str, message_id: &str) -> Option<ChatMessage> {
         self.shared_media
             .iter()
-            .filter(|((chat, _), _)| chat == jid)
+            .filter(|((chat, _), page)| {
+                chat == jid || page.items.iter().any(|item| item.chat_jid == jid)
+            })
             .flat_map(|(_, page)| page.items.iter())
             .find(|item| item.message_id == message_id)
             .map(shared_item_message)
@@ -6148,6 +6161,49 @@ mod tests {
         };
         assert!(shared_reply_lands(&page, 9));
         assert!(!shared_reply_lands(&page, 8));
+    }
+
+    /// The daemon canonicalizes the alias a drawer asked under, so
+    /// the page key and the items' `chat_jid` can differ. Both
+    /// spellings must find the page and the item.
+    #[gpui::test]
+    fn a_shared_page_answers_to_both_alias_spellings(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, _cx| {
+            let item = oxidezap_core::SharedMediaItem {
+                message_id: "m1".into(),
+                seq: Some(1),
+                chat_jid: "123@lid".into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: None,
+            };
+            app.shared_media.insert(
+                ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![item],
+                    ..Default::default()
+                },
+            );
+            for jid in ["5511999@s.whatsapp.net", "123@lid"] {
+                assert!(
+                    app.shared_media_page(jid, MediaHubTab::Media).is_some(),
+                    "{jid}"
+                );
+                assert!(app.shared_message(jid, "m1").is_some(), "{jid}");
+            }
+            assert!(
+                app.shared_media_page("123@lid", MediaHubTab::Docs)
+                    .is_none()
+            );
+        });
     }
 
     #[test]

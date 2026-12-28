@@ -40,7 +40,7 @@ const MAX_LINK_ITEMS: usize = 150;
 fn shared_items(
     app: &WhatsAppApp,
     tab: MediaHubTab,
-) -> Vec<(&oxidezap_core::SharedMediaItem, bool)> {
+) -> Vec<(&oxidezap_core::SharedMediaItem, bool, &str)> {
     let Some(jid) = app.media_hub_chat() else {
         return Vec::new();
     };
@@ -56,7 +56,12 @@ fn shared_items(
     page.items
         .iter()
         .filter(|item| !loaded.contains(item.message_id.as_str()))
-        .map(|item| (item, item.sender_name.as_deref() == Some("You")))
+        // The scoped JID the page was fetched under, not the
+        // item's canonical one: the daemon canonicalizes PN/LID
+        // aliases, so `item.chat_jid` can name a different key
+        // than the page, the drawer, and the chat row all use —
+        // and every lookup by it missed the page it came from.
+        .map(|item| (item, item.sender_name.as_deref() == Some("You"), jid))
         .collect()
 }
 
@@ -777,7 +782,7 @@ fn render_media_tab(
         }
     }
 
-    for (item, from_me) in shared_items(app, MediaHubTab::Media) {
+    for (item, from_me, scoped_jid) in shared_items(app, MediaHubTab::Media) {
         let Some(media) = item.media.as_ref() else {
             continue;
         };
@@ -798,7 +803,7 @@ fn render_media_tab(
         }
         let is_video = media.media_type == MediaType::Video;
         entries.push(MediaEntry {
-            chat_jid: item.chat_jid.clone(),
+            chat_jid: scoped_jid.to_string(),
             message_id: item.message_id.clone(),
             timestamp: item_timestamp(item),
             sender_name: sender,
@@ -1098,7 +1103,7 @@ fn render_docs_tab(
         }
     }
 
-    for (item, from_me) in shared_items(app, MediaHubTab::Docs) {
+    for (item, from_me, scoped_jid) in shared_items(app, MediaHubTab::Docs) {
         let Some(media) = item.media.as_ref() else {
             continue;
         };
@@ -1131,7 +1136,7 @@ fn render_docs_tab(
             continue;
         }
         entries.push(DocEntry {
-            chat_jid: item.chat_jid.clone(),
+            chat_jid: scoped_jid.to_string(),
             message_id: item.message_id.clone(),
             timestamp: item_timestamp(item),
             ext: doc_extension(&file_name, &media.mime_type),
@@ -1537,7 +1542,7 @@ fn render_links_tab(
         }
     }
 
-    for (item, from_me) in shared_items(app, MediaHubTab::Links) {
+    for (item, from_me, scoped_jid) in shared_items(app, MediaHubTab::Links) {
         if !matches_sent_by_flag(from_me, sent_by) {
             continue;
         }
@@ -1560,7 +1565,7 @@ fn render_links_tab(
                 || sender.to_lowercase().contains(query)
             {
                 entries.push(LinkEntry {
-                    chat_jid: item.chat_jid.clone(),
+                    chat_jid: scoped_jid.to_string(),
                     message_id: item.message_id.clone(),
                     timestamp: item_timestamp(item),
                     title: url.clone(),

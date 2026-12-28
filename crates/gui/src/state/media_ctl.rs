@@ -250,7 +250,11 @@ impl WhatsAppApp {
         // the shared page and the viewer's fallback instead.
         let mut shared_touched = false;
         for ((jid, _), page) in self.shared_media.iter_mut() {
-            if chat_jid.is_some_and(|wanted| wanted != jid) {
+            // Either spelling of the chat: the page key is the
+            // requested alias, the items carry the canonical JID.
+            if chat_jid.is_some_and(|wanted| {
+                wanted != jid && !page.items.iter().any(|item| item.chat_jid == wanted)
+            }) {
                 continue;
             }
             for item in page
