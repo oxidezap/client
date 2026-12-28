@@ -735,6 +735,12 @@ pub(crate) fn merge_split_chat(
     // surviving chat and a later vote skips the monotonic timestamp check
     // against them. Newest `sender_ts_ms` per (poll, voter) wins, with the
     // peer's two identities counting as one voter, as with reactions.
+    // Unlike reactions, the voter itself is never renamed: the envelope is
+    // encrypted under a key the SDK derives from the voter JID it was cast
+    // with, so rewriting `voter_jid` to the surviving identity makes the
+    // stored vote undecryptable and it silently stops counting. The row
+    // keeps the identity it was cast under; the read side collapses the
+    // peer's two spellings to the newest vote.
     // `?1` device_id, `?2` src, `?3` dest.
     diesel::sql_query(
         "DELETE FROM poll_votes \
@@ -748,22 +754,6 @@ pub(crate) fn merge_split_chat(
                           AND (s.sender_ts_ms, s.chat_jid, s.voter_jid) \
                               > (poll_votes.sender_ts_ms, poll_votes.chat_jid, \
                                  poll_votes.voter_jid))",
-    )
-    .bind::<Integer, _>(device_id)
-    .bind::<Text, _>(src)
-    .bind::<Text, _>(dest)
-    .execute(conn)?;
-    diesel::sql_query(
-        "UPDATE OR IGNORE poll_votes SET voter_jid = ?3 \
-         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) AND voter_jid = ?2",
-    )
-    .bind::<Integer, _>(device_id)
-    .bind::<Text, _>(src)
-    .bind::<Text, _>(dest)
-    .execute(conn)?;
-    diesel::sql_query(
-        "DELETE FROM poll_votes \
-         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) AND voter_jid = ?2",
     )
     .bind::<Integer, _>(device_id)
     .bind::<Text, _>(src)

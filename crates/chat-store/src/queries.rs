@@ -217,10 +217,15 @@ struct PollVoteRow {
 /// SDK derives the vote key from the voter JID, and the default JID
 /// decrypts nothing, so the vote silently went uncounted. The same voter
 /// filed under both spellings (empty and resolved, or either chat alias)
-/// collapses to their newest vote.
+/// collapses to their newest vote. `chat_aliases` is every key the peer's
+/// rows may live under: a vote cast under either identity is the peer's one
+/// vote, but the surviving row keeps the voter it was cast with — that
+/// spelling is what the envelope decrypts under, so canonicalizing it here
+/// would lose the vote the dedup exists to count once.
 fn stored_poll_votes(
     rows: Vec<PollVoteRow>,
     own_jid: Option<&str>,
+    chat_aliases: &[String],
 ) -> Vec<(String, StoredPollVote)> {
     let mut newest: HashMap<(String, String), StoredPollVote> = HashMap::new();
     for row in rows {
@@ -235,7 +240,12 @@ fn stored_poll_votes(
             enc_iv: row.enc_iv,
             sender_ts_ms: row.sender_ts_ms,
         };
-        match newest.entry((row.poll_msg_id, voter)) {
+        let voter_key = if chat_aliases.len() > 1 && chat_aliases.contains(&voter) {
+            chat_aliases[0].clone()
+        } else {
+            voter
+        };
+        match newest.entry((row.poll_msg_id, voter_key)) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if vote.sender_ts_ms >= entry.get().sender_ts_ms {
                     entry.insert(vote);
@@ -3027,7 +3037,7 @@ impl ChatStore {
         let device_id = self.device_id();
         let chat_key = chat.to_non_ad_string();
         let poll_msg_id = poll_msg_id.to_owned();
-        let (rows, own_jid): (Vec<PollVoteRow>, Option<String>) = self
+        let (rows, own_jid, keys): (Vec<PollVoteRow>, Option<String>, Vec<String>) = self
             .db()
             .read(move |conn| {
                 let keys =
@@ -3039,7 +3049,7 @@ impl ChatStore {
                     .filter(
                         dsl::device_id
                             .eq(device_id)
-                            .and(dsl::chat_jid.eq_any(keys))
+                            .and(dsl::chat_jid.eq_any(&keys))
                             .and(dsl::poll_msg_id.eq(&poll_msg_id)),
                     )
                     .select((
@@ -3052,10 +3062,10 @@ impl ChatStore {
                     .order(dsl::sender_ts_ms.asc())
                     .load(conn)
                     .map_err(db_err)?;
-                Ok((rows, own_jid))
+                Ok((rows, own_jid, keys))
             })
             .await?;
-        Ok(stored_poll_votes(rows, own_jid.as_deref())
+        Ok(stored_poll_votes(rows, own_jid.as_deref(), &keys)
             .into_iter()
             .map(|(_, vote)| vote)
             .collect())
@@ -3075,7 +3085,7 @@ impl ChatStore {
         let device_id = self.device_id();
         let chat_key = chat.to_non_ad_string();
         let ids: Vec<String> = poll_msg_ids.to_vec();
-        let (rows, own_jid): (Vec<PollVoteRow>, Option<String>) = self
+        let (rows, own_jid, keys): (Vec<PollVoteRow>, Option<String>, Vec<String>) = self
             .db()
             .read(move |conn| {
                 let keys =
@@ -3087,7 +3097,7 @@ impl ChatStore {
                     .filter(
                         dsl::device_id
                             .eq(device_id)
-                            .and(dsl::chat_jid.eq_any(keys))
+                            .and(dsl::chat_jid.eq_any(&keys))
                             .and(dsl::poll_msg_id.eq_any(&ids)),
                     )
                     .select((
@@ -3100,11 +3110,11 @@ impl ChatStore {
                     .order(dsl::sender_ts_ms.asc())
                     .load(conn)
                     .map_err(db_err)?;
-                Ok((rows, own_jid))
+                Ok((rows, own_jid, keys))
             })
             .await?;
         let mut grouped: HashMap<String, Vec<StoredPollVote>> = HashMap::new();
-        for (poll_msg_id, vote) in stored_poll_votes(rows, own_jid.as_deref()) {
+        for (poll_msg_id, vote) in stored_poll_votes(rows, own_jid.as_deref(), &keys) {
             grouped.entry(poll_msg_id).or_default().push(vote);
         }
         Ok(grouped)
