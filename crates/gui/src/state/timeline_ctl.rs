@@ -253,6 +253,50 @@ impl WhatsAppApp {
         cx.notify();
     }
 
+    fn track_sticker_reaction(
+        &self,
+        reply: tokio::sync::oneshot::Receiver<Result<(), crate::session::Failure>>,
+        chat_jid: String,
+        message_id: String,
+        emoji: String,
+        own: String,
+        cx: &mut Context<Self>,
+    ) {
+        let epoch = self.account_epoch;
+        cx.spawn(async move |entity: WeakEntity<Self>, cx| {
+            let res = reply.await;
+            let _ = entity.update(cx, |app, cx| {
+                if app.account_epoch != epoch {
+                    return;
+                }
+                match res {
+                    Ok(Ok(())) => {
+                        if let Some(chat) = app.find_chat_mut(&chat_jid) {
+                            chat.add_reaction(&message_id, emoji, own);
+                            app.invalidate_message_cache(&chat_jid, cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not send sticker reaction", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    Err(_) => {
+                        app.notify_user(
+                            "Could not send sticker reaction: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn toggle_reaction(
         &mut self,
         message_id: &str,
@@ -301,35 +345,7 @@ impl WhatsAppApp {
             let message_id = message_id.to_string();
             self.reaction_picker_for = None;
             self.reaction_details_for = None;
-            cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-                let res = reply.await;
-                let _ = entity.update(cx, |app, cx| {
-                    match res {
-                        Ok(Ok(())) => {
-                            if let Some(chat) = app.find_chat_mut(&chat_jid) {
-                                chat.add_reaction(&message_id, emoji, own);
-                                app.invalidate_message_cache(&chat_jid, cx);
-                            }
-                        }
-                        Ok(Err(err)) => {
-                            app.notify_user(
-                                notices::what_went_wrong("Could not send sticker reaction", &err),
-                                notices::Tone::Problem,
-                                cx,
-                            );
-                        }
-                        Err(_) => {
-                            app.notify_user(
-                                "Could not send sticker reaction: the daemon did not respond.",
-                                notices::Tone::Problem,
-                                cx,
-                            );
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+            self.track_sticker_reaction(reply, chat_jid, message_id, emoji, own, cx);
             cx.notify();
             return;
         }
@@ -355,6 +371,50 @@ impl WhatsAppApp {
 #[cfg(test)]
 mod tests {
     use super::{is_sticker_reaction, sticker_reaction_payload};
+
+    #[gpui::test]
+    fn stale_sticker_replies_cannot_touch_the_replacement_account(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use oxidezap_core::fixtures;
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(super::WhatsAppApp::new)
+        });
+        let replies = app.update(cx, |app, cx| {
+            let mut replies = Vec::new();
+            for _ in 0..3 {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                app.track_sticker_reaction(
+                    rx,
+                    fixtures::PEER.into(),
+                    "m".into(),
+                    "webp:AA".into(),
+                    "old".into(),
+                    cx,
+                );
+                replies.push(tx);
+            }
+            app.account_epoch += 1;
+            let mut chat = fixtures::chat(fixtures::PEER, 0);
+            chat.add_message(fixtures::message("m", fixtures::PEER, "new account"));
+            app.chats = vec![std::sync::Arc::new(chat)];
+            replies
+        });
+        let mut replies = replies.into_iter();
+        replies.next().unwrap().send(Ok(())).unwrap();
+        replies
+            .next()
+            .unwrap()
+            .send(Err(crate::session::Failure::permanent("refused")))
+            .unwrap();
+        drop(replies);
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            assert!(app.chats[0].messages[0].reactions.is_empty());
+            assert!(app.notices.read(cx).shown().is_empty());
+        });
+    }
 
     #[test]
     fn sticker_reaction_payloads_are_not_unicode_emoji() {

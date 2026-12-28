@@ -591,6 +591,40 @@ impl WhatsAppApp {
         Some(result)
     }
 
+    fn fail_sidebar_read(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if matches!(
+            self.owed_reads.get(jid),
+            Some(super::DeferredRead::Explicit { .. })
+        ) {
+            self.owed_reads.remove(jid);
+            self.notify_user(
+                crate::tr!(SidebarReadFailed),
+                super::notices::Tone::Problem,
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(super) fn request_sidebar_boundary(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if !matches!(
+            self.owed_reads.get(jid),
+            Some(super::DeferredRead::Explicit { .. })
+        ) {
+            return;
+        }
+        match self.pages.read(cx).timelines.get(jid) {
+            Some(Paging::Done { .. } | Paging::Stalled { .. }) => self.fail_sidebar_read(jid, cx),
+            _ if self.client.is_none() || self.find_chat(jid).is_none() => {
+                self.fail_sidebar_read(jid, cx)
+            }
+            Some(Paging::Loading { .. }) => {}
+            None | Some(Paging::Unasked | Paging::More(_)) => {
+                self.want_older_store_messages(jid, cx)
+            }
+        }
+    }
+
     /// Fold one page of a conversation into it.
     pub(super) fn apply_message_page(
         &mut self,
@@ -616,6 +650,7 @@ impl WhatsAppApp {
             return;
         }
         if messages.is_empty() {
+            self.request_sidebar_boundary(&jid, cx);
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();
             }
@@ -655,6 +690,7 @@ impl WhatsAppApp {
         }
         let Some(chat) = self.find_chat_mut(&jid) else {
             debug!("a page arrived for {}, which is gone", observe_str(&jid));
+            self.fail_sidebar_read(&jid, cx);
             self.chase_pending_jump(&jid, cx);
             return;
         };
@@ -663,6 +699,7 @@ impl WhatsAppApp {
             moved |= chat.insert_history_message(message);
         }
         self.finish_deferred_read(&jid, cx);
+        self.request_sidebar_boundary(&jid, cx);
         if !moved {
             if jid == oxidezap_core::STATUS_BROADCAST_JID {
                 cx.notify();
@@ -796,6 +833,9 @@ impl WhatsAppApp {
         {
             cx.notify();
         }
+        if let Some(jid) = jid.as_deref() {
+            self.fail_sidebar_read(jid, cx);
+        }
         // A jump waiting on that page gives up rather than re-asking
         // in a loop against a daemon that just refused.
         if let Some(jid) = jid
@@ -881,6 +921,54 @@ mod tests {
     use super::{OlderChannelStep, Paging, older_channel_step, page_materializes_row};
     use crate::state::ChannelPage;
     use oxidezap_ipc::PageCursor;
+
+    #[gpui::test]
+    fn sidebar_read_fails_on_lost_or_exhausted_pages_and_never_replays(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::state::{DeferredRead, WhatsAppApp};
+        use gpui::AppContext as _;
+        use oxidezap_core::fixtures;
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            for (index, jid) in ["1@lid", "2@lid", "3@lid"].into_iter().enumerate() {
+                app.chats.push(std::sync::Arc::new(fixtures::chat(jid, 1)));
+                app.owed_reads.insert(
+                    jid.into(),
+                    DeferredRead::Explicit {
+                        through: Some(fixtures::at(10)),
+                        unread: 1,
+                    },
+                );
+                app.pages
+                    .update(cx, |pages, _| assert!(pages.open_timeline(jid)));
+                if index == 0 {
+                    app.page_lost(Some(jid.into()), false, cx);
+                } else {
+                    let messages = if index == 1 {
+                        vec![]
+                    } else {
+                        vec![fixtures::message("local_1", jid, "local")]
+                    };
+                    app.apply_message_page(jid.into(), messages, None, cx);
+                }
+                assert!(!app.owed_reads.contains_key(jid));
+                assert!(
+                    app.notices
+                        .read(cx)
+                        .has_problem(crate::tr!(SidebarReadFailed))
+                );
+                assert_eq!(app.find_chat(jid).unwrap().unread_count, 1);
+                app.merge_chats(vec![fixtures::chat(jid, 1)], cx);
+                assert!(!app.owed_reads.contains_key(jid));
+                app.notices.update(cx, |n, _| n.forget());
+            }
+        });
+    }
 
     #[test]
     fn search_then_timeline_share_the_first_request() {

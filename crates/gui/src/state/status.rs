@@ -664,7 +664,7 @@ impl WhatsAppApp {
                     unread: chat.unread_count,
                 },
             );
-            self.ensure_timeline_page(&jid, cx);
+            self.request_sidebar_boundary(&jid, cx);
             return;
         }
         let mark_unread = toggle_unread(chat);

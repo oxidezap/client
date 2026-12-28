@@ -214,14 +214,23 @@ impl MessageListCache {
     /// album parent's row for a child, which has no row of its own.
     /// A jump to an album child lands on the album, not nowhere.
     pub fn item_ix_for_message(&self, position: usize) -> Option<usize> {
+        let parent_id = self
+            .messages
+            .get(position)?
+            .album
+            .as_ref()
+            .and_then(|album| album.parent_album_id.as_deref());
         self.items.iter().position(|item| match item {
             TimelineItem::Message { ix, .. } => {
                 *ix == position
-                    || self
-                        .messages
-                        .get(*ix)
-                        .and_then(|parent| self.album_children.get(&parent.id))
-                        .is_some_and(|children| children.contains(&position))
+                    || parent_id.is_some_and(|parent| {
+                        let row = &self.messages[*ix];
+                        row.id == parent
+                            && row
+                                .album
+                                .as_ref()
+                                .is_some_and(|album| album.parent_album_id.is_none())
+                    })
             }
             _ => false,
         })
@@ -378,6 +387,6 @@ mod tests {
         child.mark_revoked();
         let cache = MessageListCache::new(&[parent, child], false, None);
         assert!(cache.album_children.is_empty());
-        assert!(cache.item_ix_for_message(1).is_none());
+        assert_eq!(cache.item_ix_for_message(1), Some(parent_row));
     }
 }

@@ -150,7 +150,12 @@ impl WhatsAppApp {
                         self.pending_unread.remove(&jid);
                         Arc::make_mut(&mut self.chats[at]).mark_as_read();
                     }
-                    self.finish_deferred_read(&jid, cx);
+                    if matches!(
+                        self.owed_reads.get(&jid),
+                        Some(super::DeferredRead::Visible)
+                    ) {
+                        self.finish_deferred_read(&jid, cx);
+                    }
                     self.invalidate_message_cache(&jid, cx);
                 }
                 None => {
