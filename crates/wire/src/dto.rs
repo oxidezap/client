@@ -498,6 +498,32 @@ pub struct PrivacySettingsDto {
     pub disable_link_previews: Option<bool>,
 }
 
+/// One custom status privacy audience list (such as Close friends).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusPrivacyCustomListDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_jids: Vec<String>,
+    #[serde(default)]
+    pub is_selected: bool,
+}
+
+/// WhatsApp status privacy audience synced through App State (`status_privacy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusPrivacyDto {
+    /// One of `"contacts"`, `"blacklist"`, `"allowlist"`, or `"unknown"`.
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_jids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_lists: Vec<StatusPrivacyCustomListDto>,
+}
+
 /// Embedded music metadata attached to a status update.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusMusicDto {

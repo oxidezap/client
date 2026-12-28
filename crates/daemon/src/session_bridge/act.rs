@@ -178,6 +178,31 @@ impl Bridge {
                 });
                 None
             }
+            Action::GetStatusPrivacy { id, answer_to } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.get_status_privacy();
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(privacy)) => Ok(DaemonMessage::StatusPrivacy { id, privacy }),
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
+            Action::SetStatusPrivacy { mode, user_jids } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                run_command_ack(reply, permit, client.set_status_privacy(mode, user_jids));
+                None
+            }
             Action::SyncedStickers {
                 id,
                 favorites,
@@ -2445,6 +2470,18 @@ impl Bridge {
                     DaemonResponse::Ack
                 });
             }
+            WireRequest::GetStatusPrivacy => {
+                let task = client.get_status_privacy();
+                run_wire(answer_to.clone(), id, reply, permit, task, |p| {
+                    DaemonResponse::StatusPrivacy(p)
+                });
+            }
+            WireRequest::SetStatusPrivacy { mode, user_jids } => {
+                let task = client.set_status_privacy(mode, user_jids);
+                run_wire(answer_to.clone(), id, reply, permit, task, |()| {
+                    DaemonResponse::Ack
+                });
+            }
             WireRequest::ListGroups => {
                 let task = client.list_groups();
                 run_wire(answer_to.clone(), id, reply, permit, task, |groups| {
@@ -3158,6 +3195,8 @@ impl Bridge {
             | Action::PublishStatusMedia { .. }
             | Action::CheckContact { .. }
             | Action::StatusMutes { .. }
+            | Action::GetStatusPrivacy { .. }
+            | Action::SetStatusPrivacy { .. }
             | Action::SyncedStickers { .. }
             | Action::ReuseComposerMedia { .. }
             | Action::DiscoverChannels { .. }

@@ -119,6 +119,25 @@ pub(super) async fn handle_request(
             )
             .await
         }
+        ClientRequest::GetStatusPrivacy => {
+            let id = match addressed(id, "status privacy needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetStatusPrivacy {
+                    id,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::SetStatusPrivacy { mode, user_jids } => {
+            acted(dispatch(hub, commands, Action::SetStatusPrivacy { mode, user_jids }).await)
+        }
         ClientRequest::SyncedStickers { favorites } => {
             let id = match addressed(id, "sticker sync needs an id to answer under") {
                 Ok(id) => id,
@@ -1321,7 +1340,9 @@ pub(super) async fn handle_wire_request(
         | WireRequest::DeleteChatList { .. }
         | WireRequest::SetChatListMember { .. }
         | WireRequest::GetPrivacySettings
+        | WireRequest::GetStatusPrivacy
         | WireRequest::SetPrivacySetting { .. }
+        | WireRequest::SetStatusPrivacy { .. }
         | WireRequest::ClearChat { .. }
         | WireRequest::DeleteChat { .. }
         | WireRequest::ListGroups

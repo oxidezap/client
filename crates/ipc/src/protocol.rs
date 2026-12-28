@@ -477,6 +477,11 @@ pub enum DaemonMessage {
     },
     /// The addresses whose status updates the account has muted.
     StatusMutes { id: RequestId, jids: Vec<String> },
+    /// Response to [`ClientRequest::GetStatusPrivacy`].
+    StatusPrivacy {
+        id: RequestId,
+        privacy: oxidezap_wire::dto::StatusPrivacyDto,
+    },
     /// Device work answered only to the front end that requested it.
     CallDevices {
         id: RequestId,
@@ -1285,6 +1290,14 @@ pub enum ClientRequest {
     /// Whose status updates the account has muted. Answered by
     /// [`DaemonMessage::StatusMutes`].
     StatusMutes,
+    /// Read the account's synced status privacy audience.
+    GetStatusPrivacy,
+    /// Update the account's synced status privacy audience.
+    SetStatusPrivacy {
+        mode: String,
+        #[serde(default)]
+        user_jids: Vec<String>,
+    },
     ReuseComposerMedia {
         source: Option<String>,
         message_id: String,

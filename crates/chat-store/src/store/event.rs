@@ -50,6 +50,16 @@ pub(super) fn apply_event(
         }
         Event::Messages(batch) => {
             for inbound in batch.iter() {
+                if inbound.info.is_status_stanza || inbound.info.source.chat.is_status_broadcast() {
+                    super::history_sync::sync_debug_log(&format!(
+                        "LIVE_STATUS device={device_id} id={} chat={} sender={} is_status_stanza={} ts_ms={}",
+                        inbound.info.id,
+                        inbound.info.source.chat,
+                        inbound.info.source.sender,
+                        inbound.info.is_status_stanza,
+                        inbound.info.timestamp.as_millis()
+                    ));
+                }
                 apply_inbound(conn, device_id, inbound, cs)?;
             }
             Ok(())

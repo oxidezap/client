@@ -1413,6 +1413,22 @@ pub enum StatusesSubcommand {
     Delete(StatusDeleteArgs),
     /// Mark a status update as viewed and send a read receipt
     View(StatusReshareArgs),
+    /// Show the account's status privacy audience
+    Privacy(StatusPrivacyArgs),
+    /// Update the account's status privacy audience
+    SetPrivacy(StatusSetPrivacyArgs),
+}
+
+#[derive(Args)]
+pub struct StatusPrivacyArgs {}
+
+#[derive(Args)]
+pub struct StatusSetPrivacyArgs {
+    /// Mode: contacts, blacklist, allowlist, or close_friends
+    pub mode: String,
+    /// Comma-separated JIDs (for blacklist, allowlist, or close_friends)
+    #[usage(long)]
+    pub jids: Option<String>,
 }
 
 #[derive(Args)]

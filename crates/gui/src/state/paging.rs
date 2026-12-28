@@ -343,8 +343,29 @@ pub(super) fn older_channel_step(
 
 impl WhatsAppApp {
     /// An already open Status view also needs its first page after reconnect.
-    pub fn ensure_status_page(&mut self, cx: &mut App) {
+    /// Automatically pulls up to three additional pages so users do not have
+    /// to click a manual "Load more updates" button.
+    pub fn ensure_status_page(&mut self, cx: &mut Context<Self>) {
         self.ensure_timeline_page(oxidezap_core::STATUS_BROADCAST_JID, cx);
+        cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+            for _ in 0..3 {
+                crate::platform::sleep(std::time::Duration::from_millis(350)).await;
+                let should_continue = entity
+                    .update(cx, |app, cx| {
+                        if app.status_can_load_more(cx) {
+                            app.load_more_status(cx);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !should_continue {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Whether the status feed has a page that can be requested or retried.

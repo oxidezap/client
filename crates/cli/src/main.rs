@@ -1841,6 +1841,46 @@ fn execute_command(
             }
         },
         Commands::Statuses(statuses) => match statuses.command {
+            Some(args::StatusesSubcommand::Privacy(_)) => {
+                let resp = client.request(ClientRequest::GetStatusPrivacy)?;
+                if let DaemonResponse::StatusPrivacy(p) = resp {
+                    print_result(output_mode, &p, |s| {
+                        println!("Mode:         {}", s.mode);
+                        println!("Recipients:   {} ({})", s.user_jids.len(), s.user_jids.join(", "));
+                        for list in &s.custom_lists {
+                            println!(
+                                "Custom list:  {} {} ({}) selected={} members={}",
+                                list.emoji.as_deref().unwrap_or(""),
+                                list.name.as_deref().unwrap_or(""),
+                                list.list_id.as_deref().unwrap_or(""),
+                                list.is_selected,
+                                list.user_jids.len()
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::SetPrivacy(s)) => {
+                let user_jids = s
+                    .jids
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                client.request(ClientRequest::SetStatusPrivacy {
+                    mode: s.mode,
+                    user_jids,
+                })?;
+                print_action(output_mode, "status_privacy_updated", || {
+                    println!("Status privacy updated.");
+                });
+                Ok(())
+            }
             Some(args::StatusesSubcommand::List(l)) => {
                 let resp = client.request(ClientRequest::ListStatuses {
                     origin_jid: l.origin,

@@ -4035,6 +4035,149 @@ impl WhatsAppClient {
         })
     }
 
+    /// Read the account's synced status privacy audience (`status_privacy` app state).
+    pub fn get_status_privacy(
+        &self,
+    ) -> Task<Result<oxidezap_wire::dto::StatusPrivacyDto, String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let Some(action) = live.client.status().audience() else {
+                return Ok(oxidezap_wire::dto::StatusPrivacyDto {
+                    mode: "unknown".to_string(),
+                    user_jids: Vec::new(),
+                    custom_lists: Vec::new(),
+                });
+            };
+            let mode = match action
+                .mode
+                .as_ref()
+                .or_else(|| action.modes.first())
+                .map(|m| m.to_i32())
+            {
+                Some(0) => "allowlist",
+                Some(1) => "blacklist",
+                Some(2) => "contacts",
+                Some(3) => "close_friends",
+                _ => "unknown",
+            };
+            let custom_lists = action
+                .custom_lists
+                .iter()
+                .map(|list| oxidezap_wire::dto::StatusPrivacyCustomListDto {
+                    list_id: list.list_id.clone(),
+                    name: list.name.clone(),
+                    emoji: list.emoji.clone(),
+                    user_jids: list.user_jid.clone(),
+                    is_selected: list.is_selected.unwrap_or(false),
+                })
+                .collect();
+            Ok(oxidezap_wire::dto::StatusPrivacyDto {
+                mode: mode.to_string(),
+                user_jids: action.user_jid.clone(),
+                custom_lists,
+            })
+        })
+    }
+
+    /// Update the account's status privacy audience via App State (`status_privacy`).
+    pub fn set_status_privacy(
+        &self,
+        mode: String,
+        user_jids: Vec<String>,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let mut action = live
+                .client
+                .status()
+                .audience()
+                .map(|a| (*a).clone())
+                .unwrap_or_default();
+            use wa::sync_action_value::status_privacy_action::StatusDistributionMode;
+            for raw in &user_jids {
+                let parsed: Jid = raw
+                    .parse()
+                    .map_err(|_| format!("invalid status privacy JID: {raw}"))?;
+                if !parsed.is_pn() && !parsed.is_lid() {
+                    return Err(format!("unsupported status privacy JID: {raw}"));
+                }
+            }
+            let mode_str = mode.to_ascii_lowercase();
+            match mode_str.as_str() {
+                "contacts" | "my_contacts" => {
+                    action.mode = Some(whatsapp_rust::waproto::protobuf::EnumValue::Known(
+                        StatusDistributionMode::CONTACTS,
+                    ));
+                    action.user_jid.clear();
+                    for list in &mut action.custom_lists {
+                        list.is_selected = Some(false);
+                    }
+                }
+                "blacklist" | "except" | "my_contacts_except" => {
+                    action.mode = Some(whatsapp_rust::waproto::protobuf::EnumValue::Known(
+                        StatusDistributionMode::DENY_LIST,
+                    ));
+                    action.user_jid = user_jids;
+                    for list in &mut action.custom_lists {
+                        list.is_selected = Some(false);
+                    }
+                }
+                "allowlist" | "only" | "only_share_with" => {
+                    action.mode = Some(whatsapp_rust::waproto::protobuf::EnumValue::Known(
+                        StatusDistributionMode::ALLOW_LIST,
+                    ));
+                    action.user_jid = user_jids;
+                    for list in &mut action.custom_lists {
+                        list.is_selected = Some(false);
+                    }
+                }
+                "close_friends" => {
+                    action.mode = Some(whatsapp_rust::waproto::protobuf::EnumValue::Known(
+                        StatusDistributionMode::CLOSE_FRIENDS,
+                    ));
+                    if let Some(cf) = action
+                        .custom_lists
+                        .iter_mut()
+                        .find(|l| l.list_id.as_deref() == Some("close_friends"))
+                    {
+                        cf.user_jid = user_jids;
+                        cf.is_selected = Some(true);
+                    } else {
+                        let mut cf =
+                            wa::sync_action_value::status_privacy_action::CustomList::default();
+                        cf.list_id = Some("close_friends".to_string());
+                        cf.name = Some("Close friends".to_string());
+                        cf.emoji = Some("💜".to_string());
+                        cf.user_jid = user_jids;
+                        cf.is_selected = Some(true);
+                        action.custom_lists.push(cf);
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported status privacy mode '{other}' (expected contacts, blacklist, allowlist, or close_friends)"
+                    ));
+                }
+            }
+            let mut sync_value = wa::SyncActionValue::default();
+            sync_value.status_privacy = whatsapp_rust::waproto::protobuf::MessageField::some(action);
+            live.client
+                .send_app_state_action(
+                    &whatsapp_rust::wacore::appstate::schemas::STATUS_PRIVACY,
+                    &[],
+                    &sync_value,
+                )
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     /// Fetch WhatsApp's AI bot directory (including Meta AI).
     pub fn list_bots(&self) -> Task<Result<Vec<BotEntryView>, String>> {
         let session = self.session.clone();

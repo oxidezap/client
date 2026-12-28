@@ -28,6 +28,14 @@ pub enum Action {
         id: RequestId,
         answer_to: Outbox,
     },
+    GetStatusPrivacy {
+        id: RequestId,
+        answer_to: Outbox,
+    },
+    SetStatusPrivacy {
+        mode: String,
+        user_jids: Vec<String>,
+    },
     SyncedStickers {
         id: RequestId,
         favorites: bool,
@@ -541,7 +549,9 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::DeleteChatList { .. }
         | R::SetChatListMember { .. }
         | R::GetPrivacySettings
+        | R::GetStatusPrivacy
         | R::SetPrivacySetting { .. }
+        | R::SetStatusPrivacy { .. }
         | R::MuteChat { .. }
         | R::ArchiveChat { .. }
         | R::EditMessage { .. }

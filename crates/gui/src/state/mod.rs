@@ -734,6 +734,14 @@ pub struct WhatsAppApp {
     paste_preview: Option<PendingPastePreview>,
     chat_list_scroll: VirtualListScrollHandle,
     status_list_scroll: gpui::ScrollHandle,
+    status_privacy_open: bool,
+    status_privacy: Option<oxidezap_ipc::StatusPrivacyDto>,
+    status_privacy_picker: Option<&'static str>,
+    status_privacy_draft_jids: Vec<String>,
+    status_privacy_search: String,
+    status_privacy_search_input: Option<Entity<InputState>>,
+    status_privacy_search_sub: Option<gpui::Subscription>,
+    status_privacy_picker_scroll: gpui::ScrollHandle,
     chat_list_focus: FocusHandle,
     call_focus: FocusHandle,
     paste_preview_focus: FocusHandle,
@@ -1624,6 +1632,14 @@ impl WhatsAppApp {
             paste_preview: None,
             chat_list_scroll: VirtualListScrollHandle::new(),
             status_list_scroll: gpui::ScrollHandle::new(),
+            status_privacy_open: false,
+            status_privacy: None,
+            status_privacy_picker: None,
+            status_privacy_draft_jids: Vec::new(),
+            status_privacy_search: String::new(),
+            status_privacy_search_input: None,
+            status_privacy_search_sub: None,
+            status_privacy_picker_scroll: gpui::ScrollHandle::new(),
             chat_list_focus: cx.focus_handle(),
             call_focus: cx.focus_handle(),
             paste_preview_focus: cx.focus_handle(),
@@ -2900,6 +2916,187 @@ impl WhatsAppApp {
         self.chats
             .iter()
             .any(|chat| chat.archived && !chat.is_status && !chat.jid.ends_with("@newsletter"))
+    }
+
+    pub fn status_privacy_open(&self) -> bool {
+        self.status_privacy_open
+    }
+
+    pub fn status_privacy(&self) -> Option<&oxidezap_ipc::StatusPrivacyDto> {
+        self.status_privacy.as_ref()
+    }
+
+    pub fn status_privacy_picker_mode(&self) -> Option<&'static str> {
+        self.status_privacy_picker
+    }
+
+    pub fn status_privacy_draft_jids(&self) -> &[String] {
+        &self.status_privacy_draft_jids
+    }
+
+    pub fn status_privacy_search(&self) -> &str {
+        &self.status_privacy_search
+    }
+
+    pub fn status_privacy_search_input(&self) -> Option<&Entity<InputState>> {
+        self.status_privacy_search_input.as_ref()
+    }
+
+    pub fn status_privacy_picker_scroll(&self) -> &gpui::ScrollHandle {
+        &self.status_privacy_picker_scroll
+    }
+
+    pub fn open_status_privacy(&mut self, cx: &mut Context<Self>) {
+        self.status_privacy_open = true;
+        cx.notify();
+        if let Some(client) = &self.client {
+            let reply = client.get_status_privacy();
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                if let Ok(Ok(privacy)) = reply.await {
+                    let _ = entity.update(cx, |app, cx| {
+                        app.status_privacy = Some(privacy);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn close_status_privacy(&mut self, cx: &mut Context<Self>) {
+        self.status_privacy_open = false;
+        self.status_privacy_picker = None;
+        self.status_privacy_draft_jids.clear();
+        self.status_privacy_search.clear();
+        cx.notify();
+    }
+
+    pub fn open_status_privacy_picker(
+        &mut self,
+        mode: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let seeded = match self.status_privacy.as_ref() {
+            Some(privacy) if mode == "close_friends" => privacy
+                .custom_lists
+                .iter()
+                .find(|l| l.list_id.as_deref() == Some("close_friends"))
+                .map(|l| l.user_jids.clone())
+                .unwrap_or_default(),
+            Some(privacy) if privacy.mode == mode => privacy.user_jids.clone(),
+            _ => Vec::new(),
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search name or number"));
+        let sub = cx.subscribe(
+            &input,
+            |app, input, _: &gpui_component::input::InputEvent, cx| {
+                let value = input.read(cx).value().to_string();
+                if app.status_privacy_search != value {
+                    app.status_privacy_search = value;
+                    cx.notify();
+                }
+            },
+        );
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.status_privacy_picker = Some(mode);
+        self.status_privacy_draft_jids = seeded;
+        self.status_privacy_search.clear();
+        self.status_privacy_search_input = Some(input);
+        self.status_privacy_search_sub = Some(sub);
+        cx.notify();
+    }
+
+    pub fn close_status_privacy_picker(&mut self, cx: &mut Context<Self>) {
+        self.status_privacy_picker = None;
+        self.status_privacy_draft_jids.clear();
+        self.status_privacy_search.clear();
+        self.status_privacy_search_input = None;
+        self.status_privacy_search_sub = None;
+        cx.notify();
+    }
+
+    pub fn toggle_status_privacy_jid(&mut self, jid: String, cx: &mut Context<Self>) {
+        if let Some(pos) = self.status_privacy_draft_jids.iter().position(|j| j == &jid) {
+            self.status_privacy_draft_jids.remove(pos);
+        } else {
+            self.status_privacy_draft_jids.push(jid);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_all_status_privacy_jids(&mut self, visible_jids: Vec<String>, cx: &mut Context<Self>) {
+        let all_selected = !visible_jids.is_empty()
+            && visible_jids
+                .iter()
+                .all(|j| self.status_privacy_draft_jids.contains(j));
+        if all_selected {
+            self.status_privacy_draft_jids
+                .retain(|j| !visible_jids.contains(j));
+        } else {
+            for jid in visible_jids {
+                if !self.status_privacy_draft_jids.contains(&jid) {
+                    self.status_privacy_draft_jids.push(jid);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn save_status_privacy_picker(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.status_privacy_picker else {
+            return;
+        };
+        let user_jids = self.status_privacy_draft_jids.clone();
+        self.close_status_privacy_picker(cx);
+        self.send_status_privacy(mode, user_jids, cx);
+    }
+
+    pub fn set_status_privacy_mode(
+        &mut self,
+        mode: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if mode != "contacts" {
+            self.open_status_privacy_picker(mode, window, cx);
+            return;
+        }
+        self.send_status_privacy("contacts", Vec::new(), cx);
+    }
+
+    fn send_status_privacy(
+        &mut self,
+        mode: &'static str,
+        user_jids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(client) = &self.client {
+            let reply = client.set_status_privacy(mode.to_string(), user_jids);
+            cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
+                let res = reply.await;
+                let _ = entity.update(cx, |app, cx| match res {
+                    Ok(Ok(())) => app.open_status_privacy(cx),
+                    Ok(Err(err)) => {
+                        app.notify_user(
+                            notices::what_went_wrong("Could not update status privacy", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        app.notify_user(
+                            "Could not update status privacy: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     pub fn is_media_hub_open(&self) -> bool {

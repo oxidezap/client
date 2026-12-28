@@ -418,7 +418,7 @@ mod cpal_output {
             let spawn_res = std::thread::Builder::new()
                 .name("oxidezap-audio-out".to_string())
                 .spawn(move || {
-                    let Some(device) = cpal::default_host().default_output_device() else {
+                    let Some(device) = pick_output_device() else {
                         let _ = ready_tx.send(Err(PlayerError::NoOutputDevice));
                         return;
                     };
@@ -557,6 +557,34 @@ mod cpal_output {
             *sample = T::from_sample(s);
         }
         track.position.store(pos, Ordering::Relaxed);
+    }
+
+    fn pick_output_device() -> Option<cpal::Device> {
+        let host = cpal::default_host();
+        #[cfg(windows)]
+        {
+            // cpal 0.18.2's `DefaultOutput` path initializes STA before calling
+            // `activate_audio_interface_sync` (which needs MTA), triggering
+            // `RPC_E_CHANGED_MODE` even on a fresh thread. Picking the matching
+            // enumerated device uses `IMMDevice::Activate`, which works in STA.
+            if let Ok(mut devices) = host.output_devices()
+                && let Some(first) = devices.next()
+            {
+                let wanted = host.default_output_device().and_then(|d| d.id().ok());
+                if let Some(wanted) = wanted {
+                    if first.id().ok().as_ref() == Some(&wanted) {
+                        return Some(first);
+                    }
+                    for dev in devices {
+                        if dev.id().ok().as_ref() == Some(&wanted) {
+                            return Some(dev);
+                        }
+                    }
+                }
+                return Some(first);
+            }
+        }
+        host.default_output_device()
     }
 
     /// Build the output stream for the device's sample format, converting our
@@ -737,10 +765,7 @@ mod cpal_output {
     /// background executor. The device is looked up again only when the
     /// prepared samples are installed, where CPAL needs its handle.
     fn output_config() -> Result<(StreamConfig, SampleFormat), PlayerError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(PlayerError::NoOutputDevice)?;
+        let device = pick_output_device().ok_or(PlayerError::NoOutputDevice)?;
 
         // Try the device's own default shared-mode output config first so WASAPI
         // (and other backends) never reject a synthesized rate/channel combination.

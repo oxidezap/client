@@ -509,6 +509,15 @@ impl<'a> Frames<'a> {
                 Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected status mutes")),
                 None => debug!("status mutes arrived for a cancelled request"),
             },
+            DaemonMessage::StatusPrivacy { id, privacy } => match take_pending(self.pending, id) {
+                Some(Awaiting::StatusPrivacy(tx)) => {
+                    let _ = tx.send(Ok(privacy));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected status privacy"))
+                }
+                None => debug!("status privacy arrived for a cancelled request"),
+            },
             DaemonMessage::SyncedStickers { id, items } => match take_pending(self.pending, id) {
                 Some(Awaiting::SyncedStickers(tx)) => {
                     let _ = tx.send(Ok(items));

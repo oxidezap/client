@@ -350,6 +350,13 @@ pub enum ClientRequest {
         category: String,
         value: String,
     },
+    GetStatusPrivacy,
+    SetStatusPrivacy {
+        /// `"contacts"`, `"blacklist"`, `"allowlist"`, or `"close_friends"`.
+        mode: String,
+        #[serde(default)]
+        user_jids: Vec<String>,
+    },
 
     // --- Media ---
     DownloadMedia {
@@ -714,6 +721,7 @@ impl ClientRequest {
             | Self::ListBots
             | Self::ListChatLists
             | Self::GetPrivacySettings
+            | Self::GetStatusPrivacy
             | Self::GetStorageUsage
             | Self::DoctorCheck
             | Self::ListAccounts => Access::Read,
@@ -792,6 +800,7 @@ impl ClientRequest {
             | Self::DeleteChatList { .. }
             | Self::SetChatListMember { .. }
             | Self::SetPrivacySetting { .. }
+            | Self::SetStatusPrivacy { .. }
             | Self::ClearChat { .. }
             | Self::DeleteChat { .. }
             | Self::CleanupChats

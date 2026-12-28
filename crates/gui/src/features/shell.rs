@@ -264,9 +264,10 @@ pub fn render_connected_view(
             feed,
             author_avatars,
             self_avatar_key: app.self_avatar_key().map(str::to_owned),
-            can_load_more: app.status_can_load_more(cx),
             selected: StatusSelection::of(app.status_pane().author()),
             scroll: app.status_list_scroll().clone(),
+            privacy_open: app.status_privacy_open(),
+            privacy: app.status_privacy().cloned(),
         }
     });
     let unseen_status = app.status_unseen();
@@ -498,6 +499,16 @@ pub fn render_connected_view(
     });
     let forward_pick = app.forward_pick().is_some().then(|| {
         render_forward_pick(app, entity.clone(), layout.viewport(), metrics, cx).into_any_element()
+    });
+    let status_privacy_picker_modal = app.status_privacy_picker_mode().is_some().then(|| {
+        crate::features::status::render_status_privacy_picker_modal(
+            app,
+            entity.clone(),
+            layout.viewport(),
+            metrics,
+            cx,
+        )
+        .into_any_element()
     });
     let cc_emoji_modal = app.is_create_channel_emoji_modal_open().then(|| {
         crate::features::chat_list::render_create_channel_emoji_modal(
@@ -753,6 +764,7 @@ pub fn render_connected_view(
         .children(leave_group_modal)
         .children(viewer)
         .children(forward_pick)
+        .children(status_privacy_picker_modal)
 }
 
 fn render_new_list_modal(

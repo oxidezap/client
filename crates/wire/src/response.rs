@@ -6,6 +6,7 @@ use crate::dto::{
     AccountDto, ActiveCallDto, BotEntryDto, CallEventDto, ChannelDto, ChatDto, ChatListLabelDto,
     CommunitySubgroupDto, ConnectionStatusDto, ContactDto, DoctorDto, GroupDto,
     GroupJoinRequestDto, MessageDto, MessageReceiptDto, PollDto, PrivacySettingsDto, ProfileDto,
+    StatusPrivacyDto,
     ReactionDto, StatusItemDto, StorageDto,
 };
 use crate::envelope::PageCursor;
@@ -163,6 +164,7 @@ pub enum DaemonResponse {
     },
     ChatList(ChatListLabelDto),
     PrivacySettings(PrivacySettingsDto),
+    StatusPrivacy(StatusPrivacyDto),
     Statuses {
         statuses: Vec<StatusItemDto>,
     },

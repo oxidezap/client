@@ -54,6 +54,7 @@ pub use framing::{
 };
 pub use link::Link;
 pub use oxidezap_wire as wire;
+pub use oxidezap_wire::dto::{StatusPrivacyCustomListDto, StatusPrivacyDto};
 #[cfg(feature = "legacy-protocol")]
 pub use protocol::{
     AccountIdentity, AccountOverview, AccountStatus, AccountsSnapshot, AvatarDemand, CallAction,

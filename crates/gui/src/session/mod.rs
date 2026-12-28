@@ -343,6 +343,7 @@ type SyncedStickers = Vec<oxidezap_core::PickerSticker>;
 enum Awaiting {
     SyncedStickers(oneshot::Sender<Result<SyncedStickers, Failure>>),
     StatusMutes(oneshot::Sender<Result<Vec<String>, Failure>>),
+    StatusPrivacy(oneshot::Sender<Result<oxidezap_ipc::StatusPrivacyDto, Failure>>),
     /// Whether a click-to-chat number is on WhatsApp, for the window to
     /// choose between an empty conversation and a notice.
     ContactCheck(oneshot::Sender<Result<CheckedNumber, Failure>>),
@@ -439,6 +440,7 @@ impl Awaiting {
             Self::StagedMutation { tx, .. } => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
             Self::StatusMutes(tx) => tx.is_closed(),
+            Self::StatusPrivacy(tx) => tx.is_closed(),
             Self::ContactCheck(tx) => tx.is_closed(),
             Self::Channel(tx) => tx.is_closed(),
             Self::Channels(tx) => tx.is_closed(),
@@ -489,6 +491,9 @@ impl Awaiting {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::StatusMutes(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::StatusPrivacy(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::ContactCheck(tx) => {
@@ -1562,6 +1567,27 @@ impl SessionHandle {
     pub fn status_mutes(&self) -> oneshot::Receiver<Result<Vec<String>, Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(ClientRequest::StatusMutes, Awaiting::StatusMutes(tx));
+        rx
+    }
+
+    pub fn get_status_privacy(
+        &self,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StatusPrivacyDto, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::GetStatusPrivacy, Awaiting::StatusPrivacy(tx));
+        rx
+    }
+
+    pub fn set_status_privacy(
+        &self,
+        mode: String,
+        user_jids: Vec<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SetStatusPrivacy { mode, user_jids },
+            Awaiting::Mutation(tx),
+        );
         rx
     }
 
