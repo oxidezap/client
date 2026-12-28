@@ -4501,9 +4501,7 @@ impl WhatsAppApp {
             && let Some(position) = self
                 .find_chat(chat_jid)
                 .and_then(|chat| chat.messages.iter().position(|m| m.id == message_id))
-            && let Some(item_ix) = rows.items.iter().position(
-                |item| matches!(item, TimelineItem::Message { ix, .. } if *ix == position),
-            )
+            && let Some(item_ix) = rows.item_ix_for_message(position)
         {
             self.pending_jump = None;
             self.message_list.scroll_to_reveal_item(item_ix);

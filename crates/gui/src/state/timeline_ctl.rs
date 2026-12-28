@@ -65,11 +65,9 @@ impl WhatsAppApp {
             return;
         };
         let cache = self.message_list_cache.borrow();
-        let item_ix = cache.get(&chat.jid).and_then(|cache| {
-            cache.items.iter().position(
-                |item| matches!(item, TimelineItem::Message { ix, .. } if *ix == position),
-            )
-        });
+        let item_ix = cache
+            .get(&chat.jid)
+            .and_then(|cache| cache.item_ix_for_message(position));
         drop(cache);
 
         match item_ix {

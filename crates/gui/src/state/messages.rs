@@ -209,6 +209,23 @@ impl MessageListCache {
         }
     }
 
+    /// The row that draws message `position`: its own row, or the
+    /// album parent's row for a child, which has no row of its own.
+    /// A jump to an album child lands on the album, not nowhere.
+    pub fn item_ix_for_message(&self, position: usize) -> Option<usize> {
+        self.items.iter().position(|item| match item {
+            TimelineItem::Message { ix, .. } => {
+                *ix == position
+                    || self
+                        .messages
+                        .get(*ix)
+                        .and_then(|parent| self.album_children.get(&parent.id))
+                        .is_some_and(|children| children.contains(&position))
+            }
+            _ => false,
+        })
+    }
+
     /// Whether this snapshot still describes the current inputs.
     pub fn is_valid_for(
         &self,
@@ -336,5 +353,26 @@ mod tests {
         assert_eq!(cache.common_prefix(&with_typing), 6);
         assert_eq!(with_typing.items.len(), 7);
         assert!(matches!(with_typing.items[6], TimelineItem::Typing(_)));
+    }
+    #[test]
+    fn an_album_child_jumps_to_its_parents_row() {
+        let mut parent = fixtures::message("album", fixtures::PEER, "");
+        parent.timestamp = fixtures::at(0);
+        parent.album = Some(oxidezap_core::AlbumContent {
+            expected_image_count: 1,
+            expected_video_count: 0,
+            parent_album_id: None,
+        });
+        let mut child = fixtures::message("child", fixtures::PEER, "");
+        child.timestamp = fixtures::at(1);
+        child.album = Some(oxidezap_core::AlbumContent {
+            expected_image_count: 0,
+            expected_video_count: 0,
+            parent_album_id: Some("album".into()),
+        });
+        let cache = MessageListCache::new(&[parent, child], false, None);
+        let parent_row = cache.item_ix_for_message(0).expect("parent row");
+        assert_eq!(cache.item_ix_for_message(1), Some(parent_row));
+        assert_eq!(cache.item_ix_for_message(2), None);
     }
 }

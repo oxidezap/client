@@ -25,6 +25,20 @@ use crate::ui::{
 };
 use crate::utils::format_date_divider;
 
+/// The deferred-media ids one drawn row is responsible for: the
+/// row's own message plus its album children, which have no row.
+fn row_media_ids(
+    message: &oxidezap_core::ChatMessage,
+    album_children: &[&oxidezap_core::ChatMessage],
+    deferred: impl Fn(&oxidezap_core::ChatMessage) -> bool,
+) -> Vec<String> {
+    std::iter::once(message)
+        .chain(album_children.iter().copied())
+        .filter(|candidate| deferred(candidate))
+        .map(|candidate| candidate.id.clone())
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_message_list(
     cache: MessageListCache,
@@ -224,22 +238,40 @@ pub fn render_message_list(
         .child(div().absolute().size_0().child(RetainedSelectionKeepalive))
         .child(
             list(state.clone(), move |ix, _window, cx| {
-                let media_id = match items.get(ix) {
+                // An album row draws its children inside itself, so
+                // the row reports every deferred picture it paints,
+                // not only the parent's.
+                let media_ids: Vec<String> = match items.get(ix) {
                     Some(TimelineItem::Message { ix, .. }) => messages
                         .get(*ix)
-                        .filter(|message| entity.read(cx).has_deferred_media_reference(message))
-                        .map(|message| message.id.clone()),
-                    _ => None,
+                        .map(|message| {
+                            let children: Vec<&oxidezap_core::ChatMessage> = album_children
+                                .get(&message.id)
+                                .map(|child_ixs| {
+                                    child_ixs
+                                        .iter()
+                                        .filter_map(|&cix| messages.get(cix).map(Arc::as_ref))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            row_media_ids(message, &children, |candidate| {
+                                entity.read(cx).has_deferred_media_reference(candidate)
+                            })
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
                 };
                 let is_channel_feed = chat_jid.ends_with("@newsletter");
                 div()
                     .w_full()
                     .px(gutter)
-                    .when_some(media_id, |element, id| {
+                    .when(!media_ids.is_empty(), |element| {
                         let hits = std::rc::Rc::clone(&media_hits);
                         element.on_children_prepainted(move |bounds, _, _| {
                             if let Some(bounds) = bounds.first() {
-                                hits.borrow_mut().push((id.clone(), *bounds));
+                                for id in &media_ids {
+                                    hits.borrow_mut().push((id.clone(), *bounds));
+                                }
                             }
                         })
                     })
@@ -781,4 +813,21 @@ fn render_typing(
                         })),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::row_media_ids;
+    use oxidezap_core::fixtures;
+
+    #[test]
+    fn a_visible_album_row_reports_its_deferred_children() {
+        let parent = fixtures::message("album", fixtures::PEER, "");
+        let child = fixtures::message("child", fixtures::PEER, "");
+        let settled = fixtures::message("settled", fixtures::PEER, "");
+        let ids = row_media_ids(&parent, &[&child, &settled], |message| {
+            message.id != "settled"
+        });
+        assert_eq!(ids, ["album", "child"]);
+    }
 }
