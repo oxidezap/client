@@ -177,6 +177,15 @@ impl RenderOnce for AvatarNode {
 
         let surface = match self.image {
             Some(source) => {
+                // Do not draw the fallback initial letter behind a real image:
+                // transparent PNG avatars (such as Meta AI) let the letter
+                // bleed straight through.
+                let backdrop = div()
+                    .size(inner_size)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background);
                 let photo = img(source)
                     .absolute()
                     .inset_0()
@@ -194,7 +203,7 @@ impl RenderOnce for AvatarNode {
                 div()
                     .relative()
                     .size(inner_size)
-                    .child(fallback)
+                    .child(backdrop)
                     .child(revealed)
             }
             None => fallback,

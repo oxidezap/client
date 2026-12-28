@@ -62,4 +62,4 @@ pub use notifications::{
     show_notification_with_avatar,
 };
 pub use plugins::Home as PluginHome;
-pub use startup::{application, clocks, logging};
+pub use startup::{application, clocks, diag_log, logging};

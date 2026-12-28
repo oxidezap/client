@@ -360,6 +360,23 @@ pub(super) fn apply_event(
         Event::DeleteChatUpdate(update) => {
             let chat = crate::lid::route_chat_key(conn, device_id, &update.jid.to_string(), cs)?;
             let bound = range_bound(&update.action.message_range);
+            let update_ts_ms = update.timestamp.as_millis();
+            let stored_pinned: Option<i64> = chat_row(device_id, &chat)
+                .select(schema::chats::pinned_at)
+                .first(conn)
+                .optional()?
+                .flatten();
+            let pinned_after_delete = stored_pinned.is_some_and(|p| p > update_ts_ms);
+            // A stale deleteChat replayed from app state after the chat was
+            // already pinned (ranged or unranged) must not wipe the pinned row
+            // or its messages.
+            if pinned_after_delete {
+                log::info!(
+                    "ignoring stale DeleteChatUpdate for {chat} (update_ts={update_ts_ms} < pinned_at={:?})",
+                    stored_pinned
+                );
+                return Ok(());
+            }
             delete_chat_rows(conn, device_id, &chat, true, bound.as_ref())?;
             // A delayed delete only covers up to its range: when newer
             // messages were already materialized locally, the chat survives
@@ -387,6 +404,19 @@ pub(super) fn apply_event(
         Event::ClearChatUpdate(update) => {
             let chat = crate::lid::route_chat_key(conn, device_id, &update.jid.to_string(), cs)?;
             let bound = range_bound(&update.action.message_range);
+            let update_ts_ms = update.timestamp.as_millis();
+            let stored_pinned: Option<i64> = chat_row(device_id, &chat)
+                .select(schema::chats::pinned_at)
+                .first(conn)
+                .optional()?
+                .flatten();
+            if stored_pinned.is_some_and(|p| p > update_ts_ms) {
+                log::info!(
+                    "ignoring stale ClearChatUpdate for {chat} (update_ts={update_ts_ms} < pinned_at={:?})",
+                    stored_pinned
+                );
+                return Ok(());
+            }
             delete_chat_rows(
                 conn,
                 device_id,

@@ -4576,8 +4576,32 @@ impl WhatsAppClient {
                 .oldest_message(&chat)
                 .await
                 .map_err(|e| format!("database query failed: {e}"))?;
-            if let Some(oldest) = oldest {
-                let from_me = oldest.from_me;
+            let anchor = match oldest {
+                Some(oldest) => Some((
+                    oldest.id,
+                    oldest.from_me,
+                    oldest.timestamp.timestamp_millis(),
+                )),
+                None => match live.chat_store.newest_msg_secret_anchor(&chat).await {
+                    Ok(Some((msg_id, sender, ts_ms))) => {
+                        let own_pn = live.client.pn().map(|j| j.to_non_ad_string());
+                        let own_lid = live.client.lid().map(|j| j.to_non_ad_string());
+                        let from_me = own_pn.as_deref() == Some(sender.as_str())
+                            || own_lid.as_deref() == Some(sender.as_str());
+                        log::info!(
+                            "history_backfill using msg_secrets fallback anchor for {}: msg_id={msg_id} from_me={from_me} ts_ms={ts_ms}",
+                            chat
+                        );
+                        Some((msg_id, from_me, ts_ms))
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        log::warn!("could not read msg_secrets fallback anchor: {e}");
+                        None
+                    }
+                },
+            };
+            if let Some((anchor_id, from_me, anchor_ts_ms)) = anchor {
                 // Read before the request, not after it. The baseline is what
                 // the store held *before* the ask, and a reply fast enough to
                 // land before a post-request read would already be inside the
@@ -4594,9 +4618,9 @@ impl WhatsAppClient {
                     .client
                     .fetch_message_history(
                         &chat,
-                        &oldest.id,
+                        &anchor_id,
                         from_me,
-                        oldest.timestamp.timestamp_millis(),
+                        anchor_ts_ms,
                         count.clamp(1, 500) as i32,
                     )
                     .await

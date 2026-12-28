@@ -77,6 +77,9 @@ pub struct ChatMessage {
     /// Whether this message is starred.
     #[serde(default, skip_serializing_if = "is_false")]
     pub starred: bool,
+    /// Whether this message was forwarded from another chat.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_forwarded: bool,
     /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_until_ms: Option<i64>,
@@ -250,6 +253,7 @@ impl ChatMessage {
             channel_server_id: None,
             views_count: None,
             starred: false,
+            is_forwarded: false,
             pinned_until_ms: None,
             contacts: Vec::new(),
             event: None,
@@ -293,6 +297,7 @@ impl ChatMessage {
             channel_server_id: None,
             views_count: None,
             starred: false,
+            is_forwarded: false,
             pinned_until_ms: None,
             contacts: Vec::new(),
             event: None,

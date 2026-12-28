@@ -296,6 +296,26 @@ impl WhatsAppApp {
         } else {
             None
         };
+        let diag_before = format!(
+            "jid={} name={:?} action={} prev_pinned_at={:?} new_pinned_at={:?} archived={} muted_until={:?} fav={} labels={:?} msgs={} last_ts={:?} last_msg={:?}",
+            chat.jid,
+            chat.name,
+            if new_pinned { "pin" } else { "unpin" },
+            previous.map(|t| t.to_rfc3339()),
+            chat.pinned_at.map(|t| t.to_rfc3339()),
+            chat.archived,
+            chat.muted_until.map(|t| t.to_rfc3339()),
+            chat.is_favorite,
+            chat.label_ids,
+            chat.messages.len(),
+            chat.last_message_time.map(|t| t.to_rfc3339()),
+            chat.last_message.as_deref().map(|s| s
+                .chars()
+                .take(60)
+                .collect::<String>()
+                .replace('\n', "\\n")),
+        );
+        crate::platform::diag_log("pin_request", &diag_before);
         self.chats
             .sort_by(|a, b| super::chats::chat_list_order(a, b));
         self.invalidate_chat_cache();
@@ -306,8 +326,20 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
                 let _ = entity.update(cx, |app, cx| match res {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        crate::platform::diag_log(
+                            "pin_result",
+                            &format!("jid={jid} pin={new_pinned} status=ok"),
+                        );
+                        app.log_chat_list_snapshot(&format!(
+                            "after_pin_ok(jid={jid},pin={new_pinned})"
+                        ));
+                    }
                     Ok(Err(err)) => {
+                        crate::platform::diag_log(
+                            "pin_result",
+                            &format!("jid={jid} pin={new_pinned} status=err error={err:?}"),
+                        );
                         if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
                             std::sync::Arc::make_mut(chat).pinned_at = previous;
                             app.chats
@@ -322,6 +354,10 @@ impl WhatsAppApp {
                         cx.notify();
                     }
                     Err(_) => {
+                        crate::platform::diag_log(
+                            "pin_result",
+                            &format!("jid={jid} pin={new_pinned} status=no_response"),
+                        );
                         if let Some(chat) = app.chats.iter_mut().find(|c| c.jid == jid) {
                             std::sync::Arc::make_mut(chat).pinned_at = previous;
                             app.chats

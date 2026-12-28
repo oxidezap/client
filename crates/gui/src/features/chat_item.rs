@@ -438,12 +438,6 @@ fn render_name_row(
                         } else {
                             gpui::FontWeight::MEDIUM
                         })
-                        .children(row.disambiguator.as_ref().map(|ordinal| {
-                            div()
-                                .flex_shrink_0()
-                                .text_color(cx.theme().primary)
-                                .child(format!("#{ordinal}"))
-                        }))
                         .child(crate::emoji::render_inline_text(
                             name.to_string(),
                             metrics.text_body() * 1.25,

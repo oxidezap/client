@@ -482,6 +482,28 @@ struct ColdStart {
 }
 
 /// What a caller can see of the session right now: whether the client, the
+/// Resolve a bot's PN JID (e.g. `13135550002@s.whatsapp.net` for Meta AI) to
+/// its `@bot` delivery JID using the server bot directory.
+async fn resolve_bot_target(
+    client: &whatsapp_rust::Client,
+    jid: &whatsapp_rust::wacore_binary::jid::Jid,
+) -> Option<whatsapp_rust::wacore_binary::jid::Jid> {
+    let list = client.bots().list().await.ok()?;
+    let bot = list
+        .flatten()
+        .into_iter()
+        .find(|b| b.jid.user == jid.user)?;
+    let bot_user = bot
+        .persona_id
+        .split('$')
+        .next()
+        .unwrap_or(jid.user.as_str());
+    Some(whatsapp_rust::wacore_binary::jid::Jid::new(
+        bot_user,
+        whatsapp_rust::wacore_binary::jid::Server::Bot,
+    ))
+}
+
 /// history and the address book are each reachable.
 ///
 /// Only the tests ask, and what they ask is whether the answer can ever be
@@ -2548,6 +2570,7 @@ impl WhatsAppClient {
             channel_server_id: None,
             views_count: None,
             starred: false,
+            is_forwarded: convert::is_forwarded_of(base_msg),
             pinned_until_ms: None,
             contacts: convert::contacts_of(base_msg),
             event,
@@ -2766,6 +2789,16 @@ impl WhatsAppClient {
         }
         let notification_allowed = notification_allowed && already_read == Some(false);
 
+        let chat_jid = if matches!(chat_jid.as_str(), "867051314767696@bot" | "13135550002@bot") {
+            log::info!(
+                "MessageReceived: remapping Meta AI bot JID {} -> 13135550002@s.whatsapp.net (msg_id={})",
+                chat_jid,
+                chat_message.id
+            );
+            "13135550002@s.whatsapp.net".to_string()
+        } else {
+            chat_jid
+        };
         let _ = ui_tx.send(UiEvent::MessageReceived {
             chat_jid,
             message: Box::new(chat_message),
@@ -2860,10 +2893,31 @@ impl WhatsAppClient {
                     return;
                 }
                 let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-                match client
-                    .send(whatsapp_rust::SendRequest::new(&jid, message).with_options(options))
+                let send_result = match client
+                    .send(
+                        whatsapp_rust::SendRequest::new(&jid, message.clone())
+                            .with_options(options.clone()),
+                    )
                     .await
                 {
+                    Err(e)
+                        if jid.is_pn() && e.to_string().contains("no LID known for recipient") =>
+                    {
+                        if let Some(bot_jid) = resolve_bot_target(&client, &jid).await {
+                            info!("Retrying Meta AI/bot send: {} -> {}", jid, bot_jid);
+                            client
+                                .send(
+                                    whatsapp_rust::SendRequest::new(&bot_jid, message)
+                                        .with_options(options),
+                                )
+                                .await
+                        } else {
+                            Err(e)
+                        }
+                    }
+                    other => other,
+                };
+                match send_result {
                     Ok(result) => {
                         info!("Message sent successfully: {}", result.message_id);
                     }

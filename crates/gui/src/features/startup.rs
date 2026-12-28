@@ -1,8 +1,11 @@
 //! Starting up: one centered stage showing which step is running.
 
-use gpui::{App, IntoElement, ParentElement as _, Styled as _, div, prelude::FluentBuilder as _};
+use gpui::{
+    App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, relative,
+};
 use gpui_component::ActiveTheme as _;
-use gpui_component::{Icon, IconName, Sizable as _, spinner::Spinner};
+use gpui_component::{Icon, IconName};
 
 use crate::theme::{ActiveProductTheme as _, Metrics};
 use crate::ui::{Card, CenteredStage, RadiusRole, SpacingScale, SurfaceRole, parts};
@@ -26,6 +29,15 @@ impl Step {
             Self::Loading => crate::tr!(OpeningYourMessageStore),
             Self::Connecting => crate::tr!(ConnectingToWhatsapp),
             Self::Syncing => crate::tr!(SyncingRecentChats),
+        }
+    }
+
+    /// Deterministic progress fraction for the startup line loader.
+    pub const fn progress(self) -> f32 {
+        match self {
+            Self::Loading => 1.0 / 3.0,
+            Self::Connecting => 2.0 / 3.0,
+            Self::Syncing => 0.92,
         }
     }
 
@@ -60,17 +72,28 @@ fn render_progress(current: Step, cx: &App) -> impl IntoElement + use<> {
         .padding(SpacingScale::Xxl)
         .gap(SpacingScale::Xxl)
         .child(
-            Spinner::new()
-                .large()
-                .icon(IconName::Loader)
-                .color(cx.theme().primary),
-        )
-        .child(
             div()
                 .text_size(metrics.text_title())
                 .font_weight(gpui::FontWeight::NORMAL)
                 .text_color(cx.theme().foreground)
                 .child(current.title()),
+        )
+        .child(
+            div()
+                .id("startup-progress-track")
+                .w(metrics.space_xxl() * 10.0)
+                .h(metrics.space_xs())
+                .rounded_full()
+                .bg(cx.theme().border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("startup-progress-fill")
+                        .h_full()
+                        .w(relative(current.progress()))
+                        .rounded_full()
+                        .bg(cx.theme().primary),
+                ),
         )
         .child(
             Card::new(metrics)

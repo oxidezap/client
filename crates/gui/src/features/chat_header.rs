@@ -105,6 +105,15 @@ fn subtitle(
         ));
     }
     if chat.is_group {
+        if matches!(
+            chat.group_hierarchy,
+            Some(oxidezap_core::GroupHierarchy::Subgroup {
+                kind: oxidezap_core::SubgroupKind::Announcement,
+                ..
+            })
+        ) {
+            return Some((crate::tr!(Announcement).to_string(), false));
+        }
         return members.and_then(members_line).map(|line| (line, false));
     }
     match availability {
@@ -134,9 +143,17 @@ pub fn render_chat_header(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let metrics = *layout.metrics();
-    let name: SharedString = display_name(&chat.name, is_own_number).into();
+    let is_meta_ai = matches!(
+        chat.jid.as_str(),
+        "13135550002@s.whatsapp.net" | "13135550002@bot" | "867051314767696@bot"
+    );
+    let name: SharedString = if is_meta_ai {
+        "Meta AI".into()
+    } else {
+        display_name(&chat.name, is_own_number).into()
+    };
     let is_channel = chat.jid.ends_with("@newsletter");
-    let channel_verified = chat.channel_info.as_ref().is_some_and(|i| i.verified);
+    let channel_verified = chat.channel_info.as_ref().is_some_and(|i| i.verified) || is_meta_ai;
     let sub = if is_channel {
         let followers = chat
             .channel_info
@@ -334,7 +351,11 @@ fn render_actions(
         can_send,
         follow_pending,
     } = state;
-    let callable = is_callable_user(&chat.jid) && can_send;
+    let is_meta_ai = matches!(
+        chat.jid.as_str(),
+        "13135550002@s.whatsapp.net" | "13135550002@bot" | "867051314767696@bot"
+    );
+    let callable = is_callable_user(&chat.jid) && can_send && !is_meta_ai;
     let is_channel = chat.jid.ends_with("@newsletter");
     let is_channel_admin = is_channel
         && matches!(
