@@ -48,7 +48,7 @@ pub use editing::{EditDraft, EditMessage, can_edit_text};
 #[allow(unused_imports)]
 pub use events::generate_qr_png;
 #[allow(unused_imports)]
-pub use forward::ForwardPick;
+pub use forward::{ForwardGroup, ForwardPick};
 pub use media::RecordingState;
 #[allow(unused_imports)]
 pub use media_ctl::{AUDIO_SPEEDS, sticker_payload_is_valid};
@@ -3192,18 +3192,39 @@ impl WhatsAppApp {
     }
 
     pub fn media_hub_forward_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((source, _)) = self.media_hub_selected.iter().next().cloned() else {
+        // The global hub's selection can span chats: group by
+        // source so every selected message is forwarded, each
+        // group in the order it was written. Keeping only the
+        // first source silently dropped the rest.
+        let mut by_source: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (jid, id) in &self.media_hub_selected {
+            by_source.entry(jid.clone()).or_default().push(id.clone());
+        }
+        if by_source.is_empty() {
             return;
-        };
-        let ids: Vec<String> = self
-            .media_hub_selected
-            .iter()
-            .filter(|(jid, _)| jid == &source)
-            .map(|(_, id)| id.clone())
+        }
+        let groups: Vec<ForwardGroup> = by_source
+            .into_iter()
+            .map(|(source, mut ids)| {
+                ids.sort_by_key(|id| {
+                    self.find_chat(&source)
+                        .and_then(|chat| chat.messages.iter().find(|m| &m.id == id))
+                        .map(|message| message.timestamp.timestamp_millis())
+                        .or_else(|| {
+                            self.shared_message(&source, id)
+                                .map(|message| message.timestamp.timestamp_millis())
+                        })
+                        .unwrap_or(i64::MAX)
+                });
+                ForwardGroup { source, ids }
+            })
             .collect();
-        self.media_hub_selecting = false;
-        self.media_hub_selected.clear();
-        self.begin_forward_from(source, ids, window, cx);
+        if self.begin_forward_groups(groups, window, cx) {
+            self.media_hub_selecting = false;
+            self.media_hub_selected.clear();
+            cx.notify();
+        }
     }
 
     pub fn sticker_pack_info(&self) -> Option<&StickerPackInfoModal> {

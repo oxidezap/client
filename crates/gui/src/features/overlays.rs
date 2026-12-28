@@ -424,7 +424,11 @@ pub fn render_forward_pick(
 ) -> impl IntoElement + use<> {
     use gpui::prelude::FluentBuilder as _;
     let pick = app.forward_pick().expect("the forward picker is open");
-    let title = if pick.source.ends_with("@newsletter") {
+    let title = if pick
+        .groups
+        .iter()
+        .all(|group| group.source.ends_with("@newsletter"))
+    {
         "Forward update to"
     } else {
         "Forward message to"
