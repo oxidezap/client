@@ -781,7 +781,14 @@ pub struct WhatsAppApp {
     new_community_name_input: Option<Entity<InputState>>,
     new_community_desc_input: Option<Entity<InputState>>,
     new_community_busy: bool,
+    /// Bumped whenever the new-community form opens or closes, so a
+    /// reply to a dismissed attempt cannot close or un-busy a form
+    /// reopened after it. Same guard as the new-list dialog.
+    new_community_generation: u64,
     sidebar_action_panel: Option<SidebarActionPanel>,
+    /// The same guard for the sidebar forms (create channel, new
+    /// chat), which share one panel slot.
+    sidebar_form_generation: u64,
     create_channel_name_input: Option<Entity<InputState>>,
     create_channel_desc_input: Option<Entity<InputState>>,
     create_channel_name_sub: Option<gpui::Subscription>,
@@ -1535,7 +1542,9 @@ impl WhatsAppApp {
             new_community_name_input: None,
             new_community_desc_input: None,
             new_community_busy: false,
+            new_community_generation: 0,
             sidebar_action_panel: None,
+            sidebar_form_generation: 0,
             create_channel_name_input: None,
             create_channel_desc_input: None,
             create_channel_name_sub: None,
@@ -1710,6 +1719,7 @@ impl WhatsAppApp {
         self.new_community_desc_input =
             Some(cx.new(|cx| InputState::new(window, cx).placeholder("Description (optional)")));
         self.new_community_busy = false;
+        self.new_community_generation = self.new_community_generation.wrapping_add(1);
         self.new_community_open = true;
         cx.notify();
     }
@@ -1719,6 +1729,7 @@ impl WhatsAppApp {
         self.new_community_name_input = None;
         self.new_community_desc_input = None;
         self.new_community_busy = false;
+        self.new_community_generation = self.new_community_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -1762,10 +1773,34 @@ impl WhatsAppApp {
         };
         self.new_community_busy = true;
         cx.notify();
+        let generation = self.new_community_generation;
         let reply = client.create_community(name.clone(), description);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
+                if app.new_community_generation != generation {
+                    // Dismissed (and maybe reopened) in flight: report
+                    // the outcome, never touch the newer form.
+                    match res {
+                        Ok(Ok(())) => app.notify_user(
+                            format!("Community \"{name}\" created"),
+                            notices::Tone::Info,
+                            cx,
+                        ),
+                        Ok(Err(err)) => app.notify_user(
+                            notices::what_went_wrong("Could not create community", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        ),
+                        Err(_) => app.notify_user(
+                            "Could not create community: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                    return;
+                }
                 app.new_community_busy = false;
                 match res {
                     Ok(Ok(())) => {
@@ -1979,6 +2014,7 @@ impl WhatsAppApp {
         self.create_channel_emoji_for = None;
         self.create_channel_emoji_modal_open = false;
         self.create_channel_emoji_draft = (None, 0);
+        self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.sidebar_action_panel = Some(SidebarActionPanel::CreateChannel);
         name_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -1996,6 +2032,7 @@ impl WhatsAppApp {
         phone_input.update(cx, |input, cx| input.set_value("", window, cx));
         self.new_chat_status = None;
         self.new_chat_busy = false;
+        self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.sidebar_action_panel = Some(SidebarActionPanel::NewChat);
         phone_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
@@ -2023,6 +2060,7 @@ impl WhatsAppApp {
     }
 
     pub fn close_sidebar_action_panel(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.sidebar_action_panel = None;
         self.create_channel_status = None;
         self.create_channel_busy = false;
@@ -2311,11 +2349,34 @@ impl WhatsAppApp {
         };
         self.create_channel_busy = true;
         self.create_channel_status = Some("Creating channel...".to_string());
+        let generation = self.sidebar_form_generation;
         let reply = client.create_channel(name, description, picture);
         cx.notify();
         cx.spawn_in(window, async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update_in(cx, |this, window, cx| {
+                if this.sidebar_form_generation != generation {
+                    // The form was left (and maybe reopened) in flight:
+                    // keep the created channel, touch nothing else.
+                    match outcome {
+                        Ok(Ok(channel)) => {
+                            this.merge_chats(vec![channel], cx);
+                            this.invalidate_chat_cache();
+                        }
+                        Ok(Err(err)) => this.notify_user(
+                            notices::what_went_wrong("Could not create channel", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        ),
+                        Err(_) => this.notify_user(
+                            "Could not create channel: the daemon did not respond.",
+                            notices::Tone::Problem,
+                            cx,
+                        ),
+                    }
+                    cx.notify();
+                    return;
+                }
                 this.create_channel_busy = false;
                 match outcome {
                     Ok(Ok(channel)) => {
@@ -2375,11 +2436,25 @@ impl WhatsAppApp {
         };
         self.new_chat_busy = true;
         self.new_chat_status = Some("Checking number...".to_string());
+        let generation = self.sidebar_form_generation;
         let reply = client.check_contact(digits.clone());
         cx.notify();
         cx.spawn_in(window, async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update_in(cx, |this, window, cx| {
+                if this.sidebar_form_generation != generation {
+                    // Left (and maybe reopened) in flight: the newer
+                    // form keeps its inputs, busy flag and place.
+                    if let Ok(Err(err)) = outcome {
+                        this.notify_user(
+                            notices::what_went_wrong("Could not check that number", &err),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                    return;
+                }
                 this.new_chat_busy = false;
                 match outcome {
                     Ok(Ok(checked)) if checked.registered => {
@@ -3847,6 +3922,8 @@ impl WhatsAppApp {
         self.new_list_input = None;
         self.new_list_busy = false;
         self.new_list_generation = self.new_list_generation.wrapping_add(1);
+        self.new_community_generation = self.new_community_generation.wrapping_add(1);
+        self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.starred_view = None;
         self.starred_generation = self.starred_generation.wrapping_add(1);
         self.leave_group_confirmation = None;
