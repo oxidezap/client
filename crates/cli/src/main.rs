@@ -22,7 +22,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use args::{Commands, OxidezapCli};
-use output::{OutputMode, print_action, print_error, print_event, print_result};
+use output::{
+    OutputMode, print_action, print_error, print_event, print_paged_result, print_result,
+};
 use oxidezap_ipc::IpcClient;
 use oxidezap_wire::envelope::CURRENT_PROTOCOL_VERSION;
 use oxidezap_wire::request::ClientRequest;
@@ -814,19 +816,20 @@ fn execute_command(
                     next_cursor,
                 } = resp
                 {
-                    let payload = serde_json::json!({
-                        "messages": messages,
-                        "next_cursor": next_cursor,
-                    });
-                    print_result(output_mode, &payload, |_| {
-                        for m in &messages {
-                            let text = m.text.as_deref().unwrap_or(&m.kind);
-                            println!("[{}] in {}: {text}", m.id, m.chat_jid);
-                        }
-                        if let Some(cursor) = &next_cursor {
-                            println!("Next cursor (--before): {}", cursor.0);
-                        }
-                    });
+                    print_paged_result(
+                        output_mode,
+                        &messages,
+                        next_cursor.as_ref().map(|cursor| cursor.as_str()),
+                        |items| {
+                            for m in items {
+                                let text = m.text.as_deref().unwrap_or(&m.kind);
+                                println!("[{}] in {}: {text}", m.id, m.chat_jid);
+                            }
+                            if let Some(cursor) = &next_cursor {
+                                println!("Next cursor (--before): {}", cursor.0);
+                            }
+                        },
+                    );
                 }
                 Ok(())
             }
