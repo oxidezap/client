@@ -81,6 +81,25 @@ pub struct AudioProgress {
     pub elapsed_secs: f32,
 }
 
+/// The rich cards a bubble may draw. A revoked message
+/// draws none of its original content, however much of it
+/// the copy in hand still carries: the deletion ack can
+/// land before the store refresh replaces the row, and
+/// `mark_revoked` does not clear these newer fields. The
+/// sticker-pack card additionally suppressed the deletion
+/// text itself through `has_sticker_pack`.
+fn link_preview_card(message: &ChatMessage) -> Option<&oxidezap_core::LinkPreview> {
+    (!message.revoked)
+        .then_some(message.link_preview.as_ref())
+        .flatten()
+}
+
+fn sticker_pack_card(message: &ChatMessage) -> Option<&oxidezap_core::StickerPackContent> {
+    (!message.revoked)
+        .then_some(message.sticker_pack.as_ref())
+        .flatten()
+}
+
 pub fn render_message_bubble(
     props: BubbleProps,
     entity: Entity<WhatsAppApp>,
@@ -184,8 +203,12 @@ pub fn render_message_bubble(
     let menu_delete_for_everyone = can_delete_sent(&message, true, now_ms);
     let is_channel = props.chat_jid.ends_with("@newsletter");
     let menu_links = content.link_targets().clone();
-    let has_album = !props.album_items.is_empty();
-    let has_sticker_pack = message.sticker_pack.is_some();
+    // A revoked bubble is a tombstone: no quoted, card,
+    // poll, album or media surface draws the original
+    // content, whatever fields the held copy still carries.
+    let live = !message.revoked;
+    let has_album = live && !props.album_items.is_empty();
+    let has_sticker_pack = sticker_pack_card(&message).is_some();
     let (layout_max_media_w, layout_max_media_h) = layout.max_media_bounds();
     let max_media_w = if is_channel {
         (f32::from(layout.channel_feed_max_width()) - f32::from(metrics.bubble_padding_x() * 2.0))
@@ -447,7 +470,7 @@ pub fn render_message_bubble(
                                             )
                                         })
                                 }))
-                                .children(message.quoted.as_ref().map(|quoted| {
+                                .children(message.quoted.as_ref().filter(|_| live).map(|quoted| {
                                     render_quote(
                                         quoted,
                                         props.quoted_media.clone(),
@@ -458,7 +481,7 @@ pub fn render_message_bubble(
                                         cx,
                                     )
                                 }))
-                                .children(message.link_preview.as_ref().map(|preview| {
+                                .children(link_preview_card(&message).map(|preview| {
                                     render_link_preview_card(
                                         preview,
                                         props.decoded_image.as_ref(),
@@ -472,7 +495,7 @@ pub fn render_message_bubble(
                                         cx,
                                     )
                                 }))
-                                .children(message.business.as_ref().map(|_| {
+                                .children(message.business.as_ref().filter(|_| live).map(|_| {
                                     business::render_header(
                                         content.business(),
                                         props.selection_order,
@@ -481,7 +504,7 @@ pub fn render_message_bubble(
                                         cx,
                                     )
                                 }))
-                                .children(message.poll.as_ref().map(|poll| {
+                                .children(message.poll.as_ref().filter(|_| live).map(|poll| {
                                     render_poll(
                                         poll,
                                         props.chat_jid.clone(),
@@ -503,7 +526,7 @@ pub fn render_message_bubble(
                                         cx,
                                     ))
                                 })
-                                .when_some(message.sticker_pack.as_ref(), |el, pack| {
+                                .when_some(sticker_pack_card(&message), |el, pack| {
                                     el.child(render_sticker_pack_card(
                                         pack,
                                         props.chat_jid.to_string(),
@@ -517,7 +540,7 @@ pub fn render_message_bubble(
                                 })
                                 .when_some(
                                     message.media.clone().filter(|_| {
-                                        message.link_preview.is_none()
+                                        live && link_preview_card(&message).is_none()
                                             && !has_album
                                             && !has_sticker_pack
                                     }),
@@ -556,7 +579,7 @@ pub fn render_message_bubble(
                                     },
                                 )
                                 .child({
-                                    let show_body = message.poll.is_none()
+                                    let show_body = (message.revoked || message.poll.is_none())
                                         && !has_sticker_pack
                                         && !content.is_empty();
                                     let big_emojis = (show_body
@@ -639,16 +662,18 @@ pub fn render_message_bubble(
                                             .into_any_element()
                                     }
                                 })
-                                .children(message.business.as_ref().map(|business| {
-                                    business::render_footer(
-                                        business,
-                                        content.business(),
-                                        props.selection_order,
-                                        is_from_me,
-                                        metrics,
-                                        cx,
-                                    )
-                                })),
+                                .children(message.business.as_ref().filter(|_| live).map(
+                                    |business| {
+                                        business::render_footer(
+                                            business,
+                                            content.business(),
+                                            props.selection_order,
+                                            is_from_me,
+                                            metrics,
+                                            cx,
+                                        )
+                                    },
+                                )),
                         ),
                 )
                 .when(can_retry, |el| {
@@ -1404,3 +1429,37 @@ fn render_sticker_pack_card(
 // Keep unused-import warning away when `link_buttons` is gone.
 #[allow(dead_code)]
 fn _legacy_link_preview_unused_anchor() {}
+
+#[cfg(test)]
+mod tests {
+    use super::{link_preview_card, sticker_pack_card};
+    use oxidezap_core::fixtures;
+
+    /// A revoked copy that still carries its rich cards —
+    /// the deletion ack landing before the store refresh —
+    /// draws neither card, so the deletion text is what
+    /// shows instead of the original URL and pack.
+    #[test]
+    fn a_revoked_message_draws_no_rich_cards() {
+        let mut message = fixtures::message("m1", fixtures::PEER, "https://example.invalid");
+        message.link_preview = Some(oxidezap_core::LinkPreview {
+            url: "https://example.invalid".into(),
+            title: Some("Title".into()),
+            description: None,
+            thumbnail: None,
+        });
+        message.sticker_pack = Some(oxidezap_core::StickerPackContent {
+            pack_id: "pack".into(),
+            name: "Pack".into(),
+            publisher: "Publisher".into(),
+            description: None,
+            caption: None,
+            sticker_count: 1,
+        });
+        assert!(link_preview_card(&message).is_some());
+        assert!(sticker_pack_card(&message).is_some());
+        message.revoked = true;
+        assert!(link_preview_card(&message).is_none());
+        assert!(sticker_pack_card(&message).is_none());
+    }
+}

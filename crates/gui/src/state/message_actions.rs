@@ -23,6 +23,19 @@ pub fn can_delete_sent(message: &ChatMessage, for_everyone: bool, now_ms: i64) -
                 <= 2 * 24 * 60 * 60 * 1_000)
 }
 
+/// Tombstone a message whose deletion the daemon accepted.
+/// `mark_revoked` clears text and media but not the newer
+/// rich-card fields, so they are cleared here too: the row
+/// in hand must not keep displaying the deleted message's
+/// link preview or sticker pack until a store refresh
+/// replaces it. The bubble also refuses to draw them for a
+/// revoked row, whichever copy it is handed.
+fn revoke_locally(message: &mut ChatMessage) {
+    message.mark_revoked();
+    message.link_preview = None;
+    message.sticker_pack = None;
+}
+
 impl WhatsAppApp {
     pub fn delete_confirmation(&self) -> Option<&DeleteConfirmation> {
         self.delete_confirmation.as_ref()
@@ -94,7 +107,7 @@ impl WhatsAppApp {
                                 if let Some(message) =
                                     chat.messages.iter_mut().find(|m| m.id == id_owned)
                                 {
-                                    message.mark_revoked();
+                                    revoke_locally(message);
                                     if last_id.as_deref() == Some(id_owned.as_str()) {
                                         chat.last_message = Some(message.preview_text());
                                     }
@@ -200,5 +213,37 @@ impl WhatsAppApp {
             confirmation.for_everyone,
             cx,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::revoke_locally;
+    use oxidezap_core::fixtures;
+
+    /// The deletion ack tombstones the row in hand, rich
+    /// cards included, without waiting for a store refresh
+    /// to replace it.
+    #[test]
+    fn revoking_locally_clears_the_rich_cards() {
+        let mut message = fixtures::message("m1", fixtures::PEER, "https://example.invalid");
+        message.link_preview = Some(oxidezap_core::LinkPreview {
+            url: "https://example.invalid".into(),
+            title: Some("Title".into()),
+            description: Some("Description".into()),
+            thumbnail: None,
+        });
+        message.sticker_pack = Some(oxidezap_core::StickerPackContent {
+            pack_id: "pack".into(),
+            name: "Pack".into(),
+            publisher: "Publisher".into(),
+            description: None,
+            caption: None,
+            sticker_count: 1,
+        });
+        revoke_locally(&mut message);
+        assert!(message.revoked);
+        assert!(message.link_preview.is_none());
+        assert!(message.sticker_pack.is_none());
     }
 }
