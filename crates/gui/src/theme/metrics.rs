@@ -350,6 +350,10 @@ tokens! {
 
     /// The sidebar's own header, which holds the title and its actions.
     sidebar_header_height = dense(56.0);
+    /// Fixed left navigation bar width (10% slimmer than 68.4px).
+    nav_rail_width = dense(55.4);
+    /// Slightly larger glyph inside left navigation rail circular buttons.
+    nav_icon = scaled(21.0);
     /// The account row at the foot of the sidebar.
     sidebar_footer_height = dense(56.0);
     /// The conversation header: taller than the sidebar's, because it carries
@@ -437,10 +441,6 @@ tokens! {
     typing_row_height = dense(46.0);
     /// Reactions overlap the bubble's lower edge by this much.
     reaction_overlap = dense(6.0);
-    #[expect(
-        dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
-    )]
     reaction_height = dense(22.0);
     /// How far beyond the viewport the timeline keeps rows laid out.
     ///
@@ -514,6 +514,29 @@ tokens! {
     call_action_height = dense(42.0);
     /// A round call control: mute, hang up, camera.
     call_control = dense(44.0);
+
+    // ---- status -------------------------------------------------------
+
+    /// Outer diameter of the segmented status ring around a sidebar avatar.
+    status_ring_size = scaled(48.0);
+    /// Maximum card width of the full-window Status Viewer.
+    status_viewer_card_max_w = scaled(448.0);
+    /// Maximum card height of the full-window Status Viewer.
+    status_viewer_card_max_h = scaled(760.0);
+    /// Height of each top progress segment inside the Status Viewer.
+    status_progress_bar_h = scaled(3.0);
+    /// Display text size inside a coloured text status slide.
+    status_text_display = scaled(33.6);
+    /// Editable text size inside the full-window text status composer.
+    status_composer_text = scaled(41.6);
+    /// Square thumbnail size in the media status composer strip.
+    status_thumb_size = scaled(52.0);
+    /// Compact status privacy / composer popover width.
+    status_menu_width = scaled(168.0);
+    /// Contact picker modal max width inside Status Privacy.
+    status_picker_max_w = scaled(420.0);
+    /// Contact picker modal max height inside Status Privacy.
+    status_picker_max_h = scaled(560.0);
 
     // ---- audio --------------------------------------------------------
 

@@ -40,6 +40,29 @@ struct Source {
     sticker: bool,
 }
 
+/// Decodes a static or animated WebP sticker payload into BGRA frames for GPUI.
+pub(crate) fn decode_sticker(bytes: &[u8]) -> image::ImageResult<Arc<RenderImage>> {
+    use image::AnimationDecoder as _;
+    let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes))?;
+    let frames: smallvec::SmallVec<[_; 1]> = if decoder.has_animation() {
+        let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
+        decoder.into_frames().collect::<image::ImageResult<_>>()?
+    } else {
+        let image = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+        smallvec::smallvec![image::Frame::new(image)]
+    };
+    let frames: smallvec::SmallVec<[_; 1]> = frames
+        .into_iter()
+        .map(|mut frame| {
+            for pixel in frame.buffer_mut().as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+            frame
+        })
+        .collect();
+    Ok(Arc::new(RenderImage::new(frames)))
+}
+
 struct Decoder;
 
 impl Asset for Decoder {
@@ -50,8 +73,7 @@ impl Asset for Decoder {
         let renderer = cx.svg_renderer();
         async move {
             if source.sticker {
-                crate::features::message_bubble::decode_sticker(&source.image.bytes)
-                    .map_err(Into::into)
+                decode_sticker(&source.image.bytes).map_err(Into::into)
             } else {
                 source.image.to_image_data(renderer).map_err(Into::into)
             }

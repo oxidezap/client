@@ -351,7 +351,7 @@ mod page {
         // it is there so a sequence of keys cannot multiply one stall, and
         // this frame names exactly one.
         let budget = if answering_a_request {
-            std::time::Duration::from_secs(crate::state::DOWNLOAD_TIMEOUT_SECS)
+            std::time::Duration::from_secs(crate::session::DOWNLOAD_TIMEOUT_SECS)
         } else {
             FRAME_MEDIA_BUDGET
         };

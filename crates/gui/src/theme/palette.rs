@@ -356,6 +356,7 @@ impl Palette {
 #[serde(rename_all = "kebab-case")]
 pub enum Preset {
     #[default]
+    Geist,
     Emerald,
     MicaSlate,
     FluentCobalt,
@@ -369,7 +370,8 @@ pub enum Preset {
 
 impl Preset {
     /// Every preset, in the order Settings offers them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
+        Self::Geist,
         Self::Emerald,
         Self::MicaSlate,
         Self::FluentCobalt,
@@ -384,6 +386,7 @@ impl Preset {
     /// The value written to `theme.json`'s `preset` field.
     pub fn id(self) -> &'static str {
         match self {
+            Self::Geist => "geist",
             Self::Emerald => "emerald",
             Self::MicaSlate => "mica-slate",
             Self::FluentCobalt => "fluent-cobalt",
@@ -398,6 +401,7 @@ impl Preset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Geist => "Geist",
             Self::Emerald => "Emerald",
             Self::MicaSlate => "Mica Slate",
             Self::FluentCobalt => "Fluent Cobalt",
@@ -467,6 +471,94 @@ const LIGHT_SPEAKERS: [Rgb; 7] = [
     rgb(0xbe123c),
     rgb(0x006d59),
 ];
+
+/// Geist Dark — Vercel true-black high-contrast default dark ground.
+pub const GEIST_DARK: Palette = Palette {
+    rail: rgb(0x000000),
+    background: rgb(0x000000),
+    sidebar: rgb(0x09090b),
+    secondary: rgb(0x111113),
+    input: rgb(0x0a0a0c),
+    elevated: rgb(0x0f0f11),
+
+    foreground: rgb(0xfafafa),
+    muted_foreground: rgb(0xb8b8be),
+    subtle_foreground: rgb(0x94949e),
+    faint_foreground: rgb(0x71717a),
+
+    border: rgb(0x3a3a40),
+    border_subtle: rgb(0x27272a),
+    list_hover: rgb(0x1c1c1f),
+    list_active: rgb(0x27272a),
+
+    primary: rgb(0xfafafa),
+    primary_strong: rgb(0xffffff),
+    on_primary: rgb(0x09090b),
+    ring: rgb(0x52a8ff),
+    danger: rgb(0xf87171),
+    warning: rgb(0xfbbf24),
+    success: rgb(0x4ade80),
+    info: rgb(0x60a5fa),
+
+    scrim: rgb(0x000000),
+    on_scrim: rgb(0xfafafa),
+
+    message_sent: rgb(0x1a1a1d),
+    on_message_sent: rgb(0xfafafa),
+    message_received: rgb(0x101012),
+    on_message_received: rgb(0xfafafa),
+
+    unread_badge: rgb(0xfafafa),
+    on_unread_badge: rgb(0x09090b),
+    read_tick: rgb(0x60a5fa),
+    online: rgb(0x4ade80),
+
+    speakers: DARK_SPEAKERS,
+};
+
+/// Geist Light — crisp Vercel light ground.
+pub const GEIST_LIGHT: Palette = Palette {
+    rail: rgb(0xfafafa),
+    background: rgb(0xfafafa),
+    sidebar: rgb(0xffffff),
+    secondary: rgb(0xf3f3f4),
+    input: rgb(0xffffff),
+    elevated: rgb(0xffffff),
+
+    foreground: rgb(0x111111),
+    muted_foreground: rgb(0x4b4b52),
+    subtle_foreground: rgb(0x66666e),
+    faint_foreground: rgb(0x888890),
+
+    border: rgb(0xd4d4d8),
+    border_subtle: rgb(0xe4e4e7),
+    list_hover: rgb(0xf0f0f2),
+    list_active: rgb(0xe4e4e7),
+
+    primary: rgb(0x171717),
+    primary_strong: rgb(0x000000),
+    on_primary: rgb(0xffffff),
+    ring: rgb(0x0070f3),
+    danger: rgb(0xb91c1c),
+    warning: rgb(0x92400e),
+    success: rgb(0x166534),
+    info: rgb(0x005ec4),
+
+    scrim: rgb(0x000000),
+    on_scrim: rgb(0xffffff),
+
+    message_sent: rgb(0x171717),
+    on_message_sent: rgb(0xffffff),
+    message_received: rgb(0xf3f3f4),
+    on_message_received: rgb(0x111111),
+
+    unread_badge: rgb(0x171717),
+    on_unread_badge: rgb(0xffffff),
+    read_tick: rgb(0x0070f3),
+    online: rgb(0x15803d),
+
+    speakers: LIGHT_SPEAKERS,
+};
 
 /// Emerald Dark — the default dark ground.
 pub const EMERALD_DARK: Palette = Palette {
@@ -557,6 +649,9 @@ pub const EMERALD_LIGHT: Palette = Palette {
 };
 
 fn palette_for(preset: Preset, is_dark: bool) -> Palette {
+    if preset == Preset::Geist {
+        return if is_dark { GEIST_DARK } else { GEIST_LIGHT };
+    }
     let mut p = if is_dark { EMERALD_DARK } else { EMERALD_LIGHT };
 
     let apply_row_states = |p: &mut Palette| {
@@ -590,6 +685,9 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
     };
 
     let mut p = match preset {
+        Preset::Geist => {
+            return if is_dark { GEIST_DARK } else { GEIST_LIGHT };
+        }
         Preset::Emerald => p,
         Preset::MicaSlate => {
             let tint = if is_dark {
@@ -1021,6 +1119,36 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
     }
     p
 }
+
+/// Authentic solid WhatsApp text-status background colours.
+pub const STATUS_TEXT_BACKGROUNDS: [Rgb; 10] = [
+    Rgb::new(0x4f8df9), // royal blue
+    Rgb::new(0xc09bc7), // lavender
+    Rgb::new(0xef6c57), // coral
+    Rgb::new(0x25a27a), // emerald
+    Rgb::new(0xd9923b), // amber
+    Rgb::new(0x2a9d8f), // teal
+    Rgb::new(0x7b5ea7), // plum
+    Rgb::new(0x546e7a), // slate
+    Rgb::new(0xd64550), // crimson
+    Rgb::new(0x5c6bc0), // indigo
+];
+
+/// High-contrast white ink drawn over solid text-status canvases.
+pub const STATUS_TEXT_FG: Rgb = Rgb::new(0xffffff);
+
+/// Close-friends heart accent inside Status privacy.
+pub const STATUS_CLOSE_FRIENDS_ACCENT: Rgb = Rgb::new(0x8b5cf6);
+
+/// Always-dark theater card canvas for media statuses so white chrome is readable
+/// regardless of whether the app is in Light or Dark mode.
+pub const STATUS_VIEWER_CARD_BG: Rgb = Rgb::new(0x111b21);
+
+/// Dark translucent scrim behind the Status Viewer header, caption, and reply bar.
+pub const STATUS_VIEWER_BAR_BG: Rgb = Rgb::new(0x0b141a);
+
+/// Dark pill background for the Status Viewer reply input and floating nav buttons.
+pub const STATUS_VIEWER_INPUT_BG: Rgb = Rgb::new(0x202c33);
 
 #[cfg(test)]
 mod tests {

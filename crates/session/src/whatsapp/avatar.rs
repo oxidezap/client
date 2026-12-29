@@ -270,6 +270,10 @@ async fn lookup(
                         hash = hash.wrapping_mul(1_099_511_628_211);
                     }
                     let picture_id = format!("nl-{hash:016x}");
+                    debug!(
+                        "[channels] resolved newsletter avatar for {} (id={picture_id})",
+                        jid.observe()
+                    );
                     Lookup::Found { picture_id, source }
                 }
                 None => Lookup::NotFound,

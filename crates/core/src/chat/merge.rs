@@ -344,6 +344,12 @@ fn merge_from_existing(existing: &ChatMessage, message: &mut ChatMessage) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => b.or(a),
     };
+    if message.status_background_argb.is_none() {
+        message.status_background_argb = existing.status_background_argb;
+    }
+    if message.status_font.is_none() {
+        message.status_font = existing.status_font;
+    }
 }
 
 #[cfg(test)]

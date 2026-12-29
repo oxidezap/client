@@ -1,0 +1,878 @@
+//! Single standard chat row (1:1 or group) decomposed into clean sub-elements:
+//! - Profile element: photo buffer / placeholder, stacked community+subgroup avatar,
+//!   status ring indicator, and disappearing-messages clock badge
+//! - Identity element: optional community parent eyebrow, LID-free name, timestamp
+//! - Preview element: outgoing delivery ticks + inline emoji preview / typing indicator
+//! - App state element: muted, pinned, unread counter (`99+`), and manual-unread dot
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Datelike as _, Local, Utc};
+use gpui::{
+    App, FontWeight, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, div, img, prelude::FluentBuilder as _, svg,
+};
+use oxidezap_core::{
+    Chat, ComposingKind, GroupHierarchy, MediaType, MessageStatus, SubgroupKind, SystemNotice,
+};
+
+use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
+use crate::widgets::{Avatar, IconName};
+
+pub struct RowProps<'a> {
+    pub chat: Arc<Chat>,
+    pub display_name: String,
+    pub community_parent: Option<String>,
+    pub parent_avatar_key: Option<String>,
+    pub presence: Option<ComposingKind>,
+    pub preview_sticker: Option<ImageSource>,
+    /// Active 24h status author for this row: `(author_jid, first_unseen_index, unseen_count)`.
+    pub status_ring: Option<(String, usize, usize)>,
+    pub selected: bool,
+    pub multi_select: bool,
+    pub checked: bool,
+    pub now: DateTime<Utc>,
+    pub _marker: std::marker::PhantomData<&'a ()>,
+}
+
+/// Infer an icon + clean label from a message or its raw text preview.
+///
+/// Handles:
+/// - Typing indicator
+/// - Stub / system notices (call, group changed, membership updates)
+/// - Sticker & emoji reactions on the latest message
+/// - Revoked messages, polls, contacts, sticker packs, albums, media, text
+/// - Raw fallback strings including channel admin invites & reaction summaries
+fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, String) {
+    if is_typing {
+        return (None, false, "typing…".to_string());
+    }
+    if let Some(msg) = chat.messages.last() {
+        // 1. Stub / system messages never carry sender prefix or delivery ticks.
+        if let Some(notice) = &msg.system {
+            let text = match notice {
+                SystemNotice::Call(call) => call.summary(),
+                SystemNotice::GroupChanged(desc) => desc.clone(),
+                SystemNotice::GroupMembership(_) => {
+                    if !msg.content.trim().is_empty() {
+                        msg.content.clone()
+                    } else {
+                        "Group membership updated".to_string()
+                    }
+                }
+            };
+            return (None, false, text);
+        }
+
+        let prefix = if msg.is_from_me && chat.is_group && !msg.revoked {
+            "You: "
+        } else {
+            ""
+        };
+        if msg.revoked {
+            return (
+                Some(IconName::MinusCircle),
+                false,
+                format!("{prefix}{}", crate::tr!(ThisMessageWasDeleted)),
+            );
+        }
+
+        // 2. If the latest message has reactions, surface the reaction summary
+        //    only when it is not replaced by a newer raw reaction text from daemon.
+        if !msg.reactions.is_empty()
+            && let Some(raw_last) = chat.last_message.as_deref()
+            && raw_last.contains("reacted ")
+        {
+            if raw_last.contains("[sticker]") || raw_last.contains("Sticker") {
+                return (Some(IconName::Sticker), true, raw_last.to_string());
+            }
+            return (None, false, raw_last.to_string());
+        }
+
+        if let Some(poll) = &msg.poll {
+            return (
+                Some(IconName::ListPlus),
+                false,
+                format!("{prefix}{}", poll.question),
+            );
+        }
+        if !msg.contacts.is_empty() {
+            return (
+                Some(IconName::User),
+                false,
+                format!("{prefix}{}", msg.contacts[0].display_name),
+            );
+        }
+        if let Some(pack) = &msg.sticker_pack {
+            return (
+                Some(IconName::Sticker),
+                false,
+                format!("{prefix}{}", pack.name),
+            );
+        }
+        if let Some(album) = &msg.album
+            && album.parent_album_id.is_none()
+        {
+            let total = album.expected_image_count + album.expected_video_count;
+            let text = if total > 0 {
+                format!("{prefix}Album ({total})")
+            } else {
+                format!("{prefix}Album")
+            };
+            return (Some(IconName::Grid), false, text);
+        }
+        if let Some(media) = &msg.media {
+            let is_sticker = media.media_type == MediaType::Sticker;
+            let (icon, fallback) = match media.media_type {
+                MediaType::Image => (IconName::Image, crate::tr!(Photo)),
+                MediaType::Video => (IconName::Film, crate::tr!(Video)),
+                MediaType::Audio => (IconName::Mic, crate::tr!(VoiceMessage)),
+                MediaType::Document => (
+                    IconName::FileText,
+                    media.file_name.as_deref().unwrap_or(crate::tr!(Document)),
+                ),
+                MediaType::Sticker => (IconName::Sticker, crate::tr!(StickerText)),
+            };
+            let caption = media
+                .caption
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!msg.content.trim().is_empty()).then_some(msg.content.as_str()));
+            let label = caption.unwrap_or(fallback);
+            return (Some(icon), is_sticker, format!("{prefix}{label}"));
+        }
+        let trimmed_content = msg.content.trim();
+        if trimmed_content.eq_ignore_ascii_case("Channel admin invite") {
+            return (
+                Some(IconName::Channels),
+                false,
+                format!("{prefix}Channel admin invite"),
+            );
+        }
+        return (None, false, format!("{prefix}{}", msg.content));
+    }
+
+    let raw = chat
+        .last_message
+        .as_deref()
+        .unwrap_or_else(|| crate::tr!(NoMessages));
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("Channel admin invite") {
+        return (
+            Some(IconName::Channels),
+            false,
+            "Channel admin invite".to_string(),
+        );
+    }
+    if trimmed.contains("reacted ") {
+        if let Some((before, after)) = trimmed.split_once("webp:") {
+            let prefix = before.trim_end();
+            let suffix = after
+                .find(' ')
+                .map(|i| after[i..].trim())
+                .unwrap_or_default();
+            let label = if suffix.is_empty() {
+                format!("{prefix}Sticker")
+            } else {
+                format!("{prefix} {suffix}")
+            };
+            return (Some(IconName::Sticker), true, label);
+        }
+        if trimmed.contains("to: \"Sticker") || trimmed.contains("to: \"[sticker]") {
+            return (Some(IconName::Sticker), true, trimmed.to_string());
+        }
+        return (None, false, trimmed.to_string());
+    }
+    const EMOJI_PREFIXES: &[(&str, IconName, bool, &str)] = &[
+        ("📷", IconName::Image, false, "Photo"),
+        ("🎥", IconName::Film, false, "Video"),
+        ("🎤", IconName::Mic, false, "Voice message"),
+        ("📄", IconName::FileText, false, "Document"),
+        ("🎭", IconName::Sticker, true, "Sticker"),
+        ("📊", IconName::ListPlus, false, "Poll"),
+    ];
+    for &(marker, icon, is_sticker, fallback) in EMOJI_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            let rest = rest.trim();
+            return (
+                Some(icon),
+                is_sticker,
+                if rest.is_empty() {
+                    fallback.to_string()
+                } else {
+                    rest.to_string()
+                },
+            );
+        }
+    }
+    if trimmed == "[sticker]" {
+        return (
+            Some(IconName::Sticker),
+            true,
+            crate::tr!(StickerText).to_string(),
+        );
+    }
+    (None, false, raw.to_string())
+}
+
+pub(crate) fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let count = collapsed.chars().count();
+    if count <= max_chars {
+        collapsed
+    } else {
+        let truncated: String = collapsed.chars().take(max_chars).collect();
+        format!("{}…", truncated.trim_end())
+    }
+}
+
+pub(crate) fn format_timestamp(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let local_ts = ts.with_timezone(&Local);
+    let local_now = now.with_timezone(&Local);
+    if local_ts.date_naive() == local_now.date_naive() {
+        local_ts.format("%H:%M").to_string()
+    } else if local_now
+        .date_naive()
+        .signed_duration_since(local_ts.date_naive())
+        .num_days()
+        == 1
+    {
+        "Yesterday".to_string()
+    } else if local_now
+        .date_naive()
+        .signed_duration_since(local_ts.date_naive())
+        .num_days()
+        < 7
+    {
+        local_ts.weekday().to_string()
+    } else {
+        local_ts.format("%d/%m/%y").to_string()
+    }
+}
+
+/// 1. Profile element: avatar photo buffer / placeholder, stacked community+subgroup
+///    avatars, active status ring, and disappearing-messages clock badge.
+fn render_profile_element(
+    chat: &Chat,
+    display_name: &str,
+    photo: Option<ImageSource>,
+    parent_photo: Option<ImageSource>,
+    status_ring: Option<(String, usize, usize)>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let metrics = cx.product().metrics;
+    let micro_size = Pixels::from(f32::from(metrics.icon_micro()).round());
+    let small_size = Pixels::from(f32::from(metrics.icon_small()).round());
+    let has_status = status_ring.is_some() || chat.status_count > 0;
+    let has_unseen_status = status_ring
+        .as_ref()
+        .is_some_and(|(_, _, unseen)| *unseen > 0)
+        || (status_ring.is_none() && chat.status_count > 0);
+    let has_disappearing = chat.ephemeral_expiration.is_some_and(|s| s > 0);
+    let is_subgroup = matches!(chat.group_hierarchy, Some(GroupHierarchy::Subgroup { .. }));
+    let is_announcement = matches!(
+        chat.group_hierarchy,
+        Some(GroupHierarchy::Subgroup {
+            kind: SubgroupKind::Announcement,
+            ..
+        })
+    );
+
+    let core_avatar = if is_subgroup {
+        let back_size = metrics.avatar_header();
+        let front_size = metrics.avatar_inline();
+        let back = div()
+            .size(back_size)
+            .rounded(theme.radius_md)
+            .bg(theme.primary_soft)
+            .border_1()
+            .border_color(theme.border_subtle)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if let Some(p_img) = parent_photo {
+                img(p_img)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                svg()
+                    .path(IconName::NavCommunities.path())
+                    .size(small_size)
+                    .text_color(theme.primary)
+                    .into_any_element()
+            });
+
+        let front = div()
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .size(front_size)
+            .rounded_full()
+            .bg(if is_announcement {
+                theme.primary_soft
+            } else {
+                theme.elevated
+            })
+            .border_2()
+            .border_color(theme.surface)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if let Some(s_img) = photo {
+                img(s_img)
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element()
+            } else if is_announcement {
+                svg()
+                    .path(IconName::Megaphone.path())
+                    .size(micro_size)
+                    .text_color(theme.primary)
+                    .into_any_element()
+            } else {
+                svg()
+                    .path(IconName::Users.path())
+                    .size(micro_size)
+                    .text_color(theme.secondary_foreground)
+                    .into_any_element()
+            });
+
+        div()
+            .relative()
+            .size(metrics.avatar_row() + metrics.space_xs())
+            .flex_shrink_0()
+            .child(back)
+            .child(front)
+            .into_any_element()
+    } else {
+        let mut avatar = Avatar::user_placeholder().photo(photo);
+        if chat.is_group && chat.avatar_cache_key.is_none() {
+            avatar = avatar.group();
+        } else if chat.avatar_cache_key.is_none() {
+            avatar = Avatar::from_name(display_name);
+        }
+        avatar.into_any_element()
+    };
+
+    let ringed = if has_status {
+        let ring_color = if has_unseen_status {
+            theme.primary
+        } else {
+            theme.muted_foreground.opacity(0.5)
+        };
+        div()
+            .id(SharedString::from(format!("chat-avatar-st-{}", chat.jid)))
+            .p(metrics.space_xxs())
+            .rounded_full()
+            .border_2()
+            .border_color(ring_color)
+            .when_some(status_ring, |el, (author_jid, idx, _)| {
+                el.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        crate::components::status_page::open_author_in_viewer(
+                            author_jid.clone(),
+                            idx,
+                            false,
+                            cx,
+                        );
+                    })
+            })
+            .child(core_avatar)
+            .into_any_element()
+    } else {
+        core_avatar
+    };
+
+    div()
+        .relative()
+        .flex_shrink_0()
+        .child(ringed)
+        .when(has_disappearing, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .right_0()
+                    .size(metrics.checkbox_size_sm())
+                    .rounded_full()
+                    .bg(theme.elevated)
+                    .border_1()
+                    .border_color(theme.surface)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(IconName::Clock.path())
+                            .size(micro_size)
+                            .text_color(theme.muted_foreground),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+/// 2. Identity element: optional parent community eyebrow, LID-free name, and timestamp.
+#[allow(clippy::too_many_arguments)]
+fn render_identity_element(
+    display_name: String,
+    is_verified: bool,
+    community_parent: Option<String>,
+    is_announcement: bool,
+    time_label: String,
+    emphasize: bool,
+    mono_family: SharedString,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let metrics = cx.product().metrics;
+    let badge_size = Pixels::from(f32::from(metrics.icon_small()).round());
+
+    let has_community_parent = community_parent.is_some();
+    let main_name = if is_announcement && community_parent.as_deref() == Some(display_name.as_str())
+    {
+        crate::tr!(Announcements).to_string()
+    } else {
+        display_name
+    };
+
+    let time_node = (!time_label.is_empty()).then(|| {
+        div()
+            .flex_shrink_0()
+            .font_family(mono_family)
+            .text_size(metrics.text_micro())
+            .text_color(if emphasize {
+                theme.primary
+            } else {
+                theme.muted_foreground
+            })
+            .child(time_label)
+    });
+
+    let (eyebrow_time, title_time) = if has_community_parent {
+        (time_node, None)
+    } else {
+        (None, time_node)
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(metrics.space_xxs())
+        .when_some(community_parent, |el, parent| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(metrics.space_sm())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(Pixels::ZERO)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(metrics.text_micro())
+                            .text_color(theme.muted_foreground)
+                            .child(parent),
+                    )
+                    .when_some(eyebrow_time, |row, t| row.child(t)),
+            )
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(metrics.space_sm())
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(Pixels::ZERO)
+                        .flex()
+                        .items_center()
+                        .gap(metrics.space_xs())
+                        .child(
+                            div()
+                                .min_w(Pixels::ZERO)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_size(metrics.text_strong())
+                                .font_weight(if emphasize {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(theme.foreground)
+                                .child(main_name),
+                        )
+                        .when(is_verified, |el| {
+                            el.child(
+                                svg()
+                                    .path(IconName::VerifiedBadge.path())
+                                    .size(badge_size)
+                                    .flex_shrink_0()
+                                    .text_color(theme.ring),
+                            )
+                        }),
+                )
+                .when_some(title_time, |el, t| el.child(t)),
+        )
+        .into_any_element()
+}
+
+/// 3. Preview element: outgoing delivery ticks, inline sticker thumbnail or media icon,
+///    and single-line truncated preview text or typing state.
+fn render_preview_element(
+    preview_text: String,
+    preview_icon: Option<IconName>,
+    preview_sticker: Option<ImageSource>,
+    is_sticker: bool,
+    is_typing: bool,
+    out_status: Option<MessageStatus>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let metrics = cx.product().metrics;
+    let icon_size = Pixels::from(f32::from(metrics.icon_small()).round());
+    let sticker_thumb_size = Pixels::from(f32::from(metrics.icon_media()).round());
+    let preview_color = if is_typing {
+        theme.ring
+    } else {
+        theme.muted_foreground
+    };
+
+    let tick_el = out_status.map(|status| match status {
+        MessageStatus::Read | MessageStatus::Played => svg()
+            .path(IconName::CheckCheck.path())
+            .size(icon_size)
+            .flex_shrink_0()
+            .text_color(theme.ring)
+            .into_any_element(),
+        MessageStatus::Delivered => svg()
+            .path(IconName::CheckCheck.path())
+            .size(icon_size)
+            .flex_shrink_0()
+            .text_color(theme.muted_foreground)
+            .into_any_element(),
+        MessageStatus::Pending => svg()
+            .path(IconName::Clock.path())
+            .size(icon_size)
+            .flex_shrink_0()
+            .text_color(theme.muted_foreground)
+            .into_any_element(),
+        MessageStatus::Sent => svg()
+            .path(IconName::Check.path())
+            .size(icon_size)
+            .flex_shrink_0()
+            .text_color(theme.muted_foreground)
+            .into_any_element(),
+        MessageStatus::Failed => svg()
+            .path(IconName::MinusCircle.path())
+            .size(icon_size)
+            .flex_shrink_0()
+            .text_color(theme.danger)
+            .into_any_element(),
+    });
+
+    let sticker_or_icon = if is_sticker && let Some(src) = preview_sticker {
+        Some(
+            img(src)
+                .size(sticker_thumb_size)
+                .flex_shrink_0()
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element(),
+        )
+    } else {
+        preview_icon.map(|ic| {
+            svg()
+                .path(ic.path())
+                .size(icon_size)
+                .flex_shrink_0()
+                .text_color(theme.muted_foreground)
+                .into_any_element()
+        })
+    };
+
+    let content = if crate::emoji::ranges(&preview_text).is_empty() {
+        div()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(preview_text)
+            .into_any_element()
+    } else {
+        crate::emoji::render_inline_text(preview_text, metrics.text_secondary()).into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .min_w(Pixels::ZERO)
+        .flex()
+        .items_center()
+        .gap(metrics.space_xs())
+        .text_size(metrics.text_secondary())
+        .text_color(preview_color)
+        .when_some(tick_el, |el, tick| el.child(tick))
+        .when_some(sticker_or_icon, |el, node| el.child(node))
+        .child(div().flex_1().min_w(Pixels::ZERO).child(content))
+        .into_any_element()
+}
+
+/// 4. App state element: muted, pinned, unread counter (`99+` cap), and manual-unread dot.
+fn render_app_state_element(
+    is_muted: bool,
+    is_pinned: bool,
+    unread: u32,
+    manual_unread: bool,
+    mono_family: SharedString,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let metrics = cx.product().metrics;
+    let icon_size = Pixels::from(f32::from(metrics.icon_small()).round());
+
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(metrics.space_sm())
+        .when(is_muted, |el| {
+            el.child(
+                svg()
+                    .path(IconName::BellOff.path())
+                    .size(icon_size)
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground),
+            )
+        })
+        .when(is_pinned, |el| {
+            el.child(
+                svg()
+                    .path(IconName::Pin.path())
+                    .size(icon_size)
+                    .flex_shrink_0()
+                    .text_color(theme.muted_foreground),
+            )
+        })
+        .when(unread > 0, |el| {
+            let label = if unread > 99 {
+                "99+".to_string()
+            } else {
+                unread.to_string()
+            };
+            el.child(
+                div()
+                    .min_w(metrics.checkbox_size())
+                    .h(metrics.checkbox_size())
+                    .px(metrics.space_xs())
+                    .rounded_full()
+                    .bg(theme.primary)
+                    .font_family(mono_family)
+                    .text_color(theme.primary_foreground)
+                    .text_size(metrics.text_micro())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label),
+            )
+        })
+        .when(unread == 0 && manual_unread, |el| {
+            el.child(div().size(metrics.dot()).rounded_full().bg(theme.primary))
+        })
+        .into_any_element()
+}
+
+pub fn render_chat_row(
+    props: RowProps<'_>,
+    on_select: impl Fn(&mut gpui::Window, &mut App) + 'static,
+    on_context: impl Fn(gpui::Point<Pixels>, &mut gpui::Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let metrics = cx.product().metrics;
+    let mono_family = theme.mono_font_family.clone();
+
+    let chat = props.chat;
+    let jid = chat.jid.clone();
+    let time_label = chat
+        .last_message_time
+        .map(|ts| format_timestamp(ts, props.now))
+        .unwrap_or_default();
+
+    let last_msg = chat.messages.last();
+    let is_typing = props.presence.is_some();
+    let out_status = if is_typing {
+        None
+    } else {
+        last_msg.and_then(|msg| (msg.is_from_me && msg.system.is_none()).then_some(msg.status))
+    };
+    let (preview_icon, is_sticker, raw_preview) = classify_preview(&chat, is_typing);
+    let preview_text = single_line_preview(&raw_preview, 56);
+
+    let is_pinned = chat.pinned_at.is_some();
+    let is_muted = crate::utils::mute_active(chat.muted_until, props.now);
+    let is_announcement = matches!(
+        chat.group_hierarchy,
+        Some(GroupHierarchy::Subgroup {
+            kind: SubgroupKind::Announcement,
+            ..
+        })
+    );
+    let unread = chat.unread_count;
+    let manual_unread = chat.manually_unread;
+    let emphasize = unread > 0 || manual_unread;
+
+    let photo = crate::hooks::resolve_avatar_image(chat.avatar_cache_key.as_deref(), cx);
+    let parent_photo = crate::hooks::resolve_avatar_image(props.parent_avatar_key.as_deref(), cx);
+
+    let bg = if props.selected {
+        theme.list_active
+    } else {
+        theme.surface.opacity(0.0)
+    };
+    let hover_bg = if props.selected {
+        theme.list_active
+    } else {
+        theme.list_hover
+    };
+    let micro_size = Pixels::from(f32::from(metrics.icon_micro()).round());
+
+    let has_community_parent = props.community_parent.is_some();
+    let profile_el = render_profile_element(
+        &chat,
+        &props.display_name,
+        photo,
+        parent_photo,
+        props.status_ring,
+        cx,
+    );
+    let is_verified = crate::stores::chats::is_meta_ai_jid(&chat.jid);
+    let identity_el = render_identity_element(
+        props.display_name,
+        is_verified,
+        props.community_parent,
+        is_announcement,
+        time_label,
+        emphasize,
+        mono_family.clone(),
+        cx,
+    );
+    let preview_el = render_preview_element(
+        preview_text,
+        preview_icon,
+        props.preview_sticker,
+        is_sticker,
+        is_typing,
+        out_status,
+        cx,
+    );
+    let state_el =
+        render_app_state_element(is_muted, is_pinned, unread, manual_unread, mono_family, cx);
+
+    div()
+        .id(SharedString::from(format!("chat-row-{jid}")))
+        .w_full()
+        .flex_shrink_0()
+        .h(if has_community_parent {
+            metrics.chat_row_height() + metrics.space_md()
+        } else {
+            metrics.chat_row_height()
+        })
+        .overflow_hidden()
+        .px(metrics.chat_row_padding_x())
+        .py(metrics.space_md())
+        .rounded(theme.radius_md)
+        .bg(bg)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(move |_, window, cx| on_select(window, cx))
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_context(ev.position, window, cx);
+        })
+        .flex()
+        .items_center()
+        .gap(metrics.space_lg())
+        .when(props.multi_select, |el| {
+            el.child(
+                div()
+                    .size(metrics.checkbox_size())
+                    .flex_shrink_0()
+                    .rounded(theme.radius_sm)
+                    .border_1()
+                    .border_color(if props.checked {
+                        theme.primary
+                    } else {
+                        theme.border
+                    })
+                    .bg(if props.checked {
+                        theme.primary
+                    } else {
+                        theme.surface.opacity(0.0)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(props.checked, |el| {
+                        el.child(
+                            svg()
+                                .path(IconName::Check.path())
+                                .size(micro_size)
+                                .text_color(theme.primary_foreground),
+                        )
+                    }),
+            )
+        })
+        .child(profile_el)
+        .child(
+            div()
+                .flex_1()
+                .min_w(Pixels::ZERO)
+                .flex()
+                .flex_col()
+                .gap(metrics.space_xs())
+                .child(identity_el)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(metrics.space_md())
+                        .child(preview_el)
+                        .child(state_el),
+                ),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::single_line_preview;
+
+    #[test]
+    fn single_line_preview_collapses_newlines_and_truncates_with_ellipsis() {
+        assert_eq!(
+            single_line_preview("line 1\n\nline 2\tline 3", 50),
+            "line 1 line 2 line 3"
+        );
+        let long = "For the Lord hath created a new thing on the earth today and tomorrow";
+        let clipped = single_line_preview(long, 30);
+        assert!(clipped.ends_with('…'));
+        assert!(clipped.chars().count() <= 31);
+        assert!(!clipped.contains('\n'));
+    }
+}

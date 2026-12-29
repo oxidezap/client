@@ -43,7 +43,9 @@ pub struct VideoPlayer {
     state: VideoPlayerState,
     decoder: Option<StreamingVideoDecoder>,
     playback_start: Option<Instant>,
+    playback_origin: Duration,
     paused_at: Option<Duration>,
+    speed: f32,
     error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
     current_timestamp: Duration,
@@ -66,7 +68,9 @@ impl VideoPlayer {
             state: VideoPlayerState::Idle,
             decoder: None,
             playback_start: None,
+            playback_origin: Duration::ZERO,
             paused_at: None,
+            speed: 1.0,
             error: None,
             current_frame: None,
             current_timestamp: Duration::ZERO,
@@ -134,8 +138,8 @@ impl VideoPlayer {
         };
 
         self.completed = false;
-        let offset = self.paused_at.unwrap_or(Duration::ZERO);
-        self.playback_start = Some(Instant::now() - offset);
+        self.playback_origin = self.paused_at.unwrap_or(Duration::ZERO);
+        self.playback_start = Some(Instant::now());
         self.paused_at = None;
         self.state = VideoPlayerState::Playing;
 
@@ -157,7 +161,9 @@ impl VideoPlayer {
 
     pub fn pause(&mut self) {
         if self.state == VideoPlayerState::Playing {
-            self.paused_at = Some(self.current_time());
+            let now = self.current_time();
+            self.paused_at = Some(now);
+            self.playback_origin = now;
             self.playback_start = None;
             self.state = VideoPlayerState::Paused;
         }
@@ -166,6 +172,7 @@ impl VideoPlayer {
     pub fn stop(&mut self) {
         self.completed = false;
         self.playback_start = None;
+        self.playback_origin = Duration::ZERO;
         self.paused_at = Some(Duration::ZERO);
         self.state = VideoPlayerState::Paused;
         if let Some(decoder) = &mut self.decoder {
@@ -203,9 +210,55 @@ impl VideoPlayer {
 
     pub fn current_time(&self) -> Duration {
         self.playback_start
-            .map(|start| start.elapsed())
+            .map(|start| self.playback_origin + start.elapsed().mul_f32(self.speed))
             .or(self.paused_at)
             .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        let clamped = speed.clamp(0.25, 4.0);
+        if self.state == VideoPlayerState::Playing {
+            self.playback_origin = self.current_time();
+            self.playback_start = Some(Instant::now());
+        }
+        self.speed = clamped;
+    }
+
+    pub fn duration(&self) -> Duration {
+        self.decoder
+            .as_ref()
+            .map(|d| d.duration())
+            .unwrap_or(Duration::ZERO)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn seek_fraction(&mut self, fraction: f32) -> Duration {
+        let clamped = fraction.clamp(0.0, 1.0);
+        let target = self
+            .decoder
+            .as_ref()
+            .map(|d| d.duration().mul_f32(clamped))
+            .unwrap_or(Duration::ZERO);
+        self.completed = false;
+        if let Some(decoder) = &mut self.decoder {
+            decoder.seek(target);
+        }
+        self.playback_origin = target;
+        if self.state == VideoPlayerState::Playing {
+            self.playback_start = Some(Instant::now());
+            self.paused_at = None;
+        } else {
+            self.paused_at = Some(target);
+        }
+        self.update_current_frame();
+        target
     }
 
     pub fn progress(&self) -> f32 {

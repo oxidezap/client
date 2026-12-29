@@ -433,6 +433,7 @@ fn coalesce_index(state: &State, event: &UiEvent, class: Class) -> Option<usize>
 enum CoalesceKey {
     ChatPresence(String, String),
     Presence(String),
+    MessageEdit(String, String),
 }
 
 fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
@@ -446,6 +447,14 @@ fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
             sender_jid.clone(),
         )),
         UiEvent::PresenceUpdated { jid, .. } => Some(CoalesceKey::Presence(jid.clone())),
+        UiEvent::MessageEdited {
+            chat_jid,
+            message_id,
+            ..
+        } => Some(CoalesceKey::MessageEdit(
+            chat_jid.clone(),
+            message_id.clone(),
+        )),
         _ => None,
     }
 }
@@ -455,7 +464,9 @@ fn class_of(event: &UiEvent) -> Class {
         UiEvent::MessageReceived { .. }
         | UiEvent::HistoryLoaded { .. }
         | UiEvent::ReceiptReceived { .. }
-        | UiEvent::ReactionReceived { .. } => Class::Recoverable,
+        | UiEvent::ReactionReceived { .. }
+        | UiEvent::MessageEdited { .. }
+        | UiEvent::PollVotesUpdated { .. } => Class::Recoverable,
         UiEvent::ChatPresence { .. } | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
         // A batch of resolved pictures is control, not data. It is bounded by
         // the chunk the resolver publishes (a handful of small strings), and
@@ -714,6 +725,12 @@ fn event_strings(event: &UiEvent) -> usize {
             local_id,
             message_id,
         } => string_bytes(chat_jid) + string_bytes(local_id) + string_bytes(message_id),
+        UiEvent::MessageEdited {
+            chat_jid,
+            message_id,
+            new_content,
+            ..
+        } => string_bytes(chat_jid) + string_bytes(message_id) + string_bytes(new_content),
         UiEvent::SendFailed {
             chat_jid,
             message_id,
@@ -754,6 +771,18 @@ fn event_strings(event: &UiEvent) -> usize {
                 + string_bytes(emoji)
         }
         UiEvent::PresenceUpdated { jid, .. } => string_bytes(jid),
+        UiEvent::PollVotesUpdated {
+            chat_jid,
+            poll_id,
+            option_votes,
+            my_votes,
+            ..
+        } => {
+            string_bytes(chat_jid)
+                + string_bytes(poll_id)
+                + option_votes.len() * std::mem::size_of::<oxidezap_core::PollOptionVotes>()
+                + my_votes.len() * std::mem::size_of::<u32>()
+        }
         UiEvent::IncomingCall(call) => {
             string_bytes(&call.call_id)
                 + string_bytes(&call.caller_name)
@@ -766,9 +795,14 @@ fn event_strings(event: &UiEvent) -> usize {
             ..
         } => string_bytes(call_id) + string_bytes(recipient_jid) + string_bytes(placeholder_id),
         UiEvent::OutgoingCallFailed {
+            placeholder_id,
             recipient_jid,
             error,
-        } => string_bytes(recipient_jid) + string_bytes(error),
+        } => {
+            opt_string_bytes(placeholder_id.as_deref())
+                + string_bytes(recipient_jid)
+                + string_bytes(error)
+        }
         UiEvent::CallAccepted(call_id)
         | UiEvent::CallEnded(call_id)
         | UiEvent::CallEndedElsewhere(call_id)

@@ -488,20 +488,76 @@ async fn resolve_bot_target(
     client: &whatsapp_rust::Client,
     jid: &whatsapp_rust::wacore_binary::jid::Jid,
 ) -> Option<whatsapp_rust::wacore_binary::jid::Jid> {
-    let list = client.bots().list().await.ok()?;
-    let bot = list
-        .flatten()
-        .into_iter()
-        .find(|b| b.jid.user == jid.user)?;
-    let bot_user = bot
-        .persona_id
-        .split('$')
-        .next()
-        .unwrap_or(jid.user.as_str());
-    Some(whatsapp_rust::wacore_binary::jid::Jid::new(
-        bot_user,
-        whatsapp_rust::wacore_binary::jid::Server::Bot,
-    ))
+    if let Ok(list) = client.bots().list().await
+        && let Some(bot) = list.flatten().into_iter().find(|b| b.jid.user == jid.user)
+    {
+        let bot_user = bot
+            .persona_id
+            .split('$')
+            .next()
+            .unwrap_or(jid.user.as_str());
+        return Some(whatsapp_rust::wacore_binary::jid::Jid::new(
+            bot_user,
+            whatsapp_rust::wacore_binary::jid::Server::Bot,
+        ));
+    }
+    if jid.user == "13135550002" {
+        return Some(whatsapp_rust::wacore_binary::jid::Jid::new(
+            "867051314767696",
+            whatsapp_rust::wacore_binary::jid::Server::Bot,
+        ));
+    }
+    None
+}
+
+async fn send_with_bot_fallback(
+    client: &whatsapp_rust::Client,
+    jid: &Jid,
+    message: wa::Message,
+    options: whatsapp_rust::SendOptions,
+) -> Result<whatsapp_rust::SendResult, whatsapp_rust::send::SendError> {
+    match client
+        .send(whatsapp_rust::SendRequest::new(jid, message.clone()).with_options(options.clone()))
+        .await
+    {
+        Err(e) if jid.is_pn() && e.to_string().contains("no LID known for recipient") => {
+            if let Some(bot_jid) = resolve_bot_target(client, jid).await {
+                info!("Retrying Meta AI/bot send: {} -> {}", jid, bot_jid);
+                client
+                    .send(whatsapp_rust::SendRequest::new(&bot_jid, message).with_options(options))
+                    .await
+            } else {
+                Err(e)
+            }
+        }
+        other => other,
+    }
+}
+
+fn extract_edited_text(base: &wa::Message) -> Option<String> {
+    base.conversation
+        .clone()
+        .or_else(|| {
+            base.extended_text_message
+                .as_option()
+                .and_then(|e| e.text.clone())
+        })
+        .or_else(|| {
+            base.image_message
+                .as_option()
+                .and_then(|m| m.caption.clone())
+        })
+        .or_else(|| {
+            base.video_message
+                .as_option()
+                .and_then(|m| m.caption.clone())
+        })
+        .or_else(|| {
+            base.document_message
+                .as_option()
+                .and_then(|m| m.caption.clone())
+        })
+        .filter(|s| !s.is_empty())
 }
 
 /// history and the address book are each reachable.
@@ -2438,7 +2494,41 @@ impl WhatsAppClient {
         // Revokes/edits and other protocol stubs carry no displayable body;
         // the chat store materializes them durably (a reload shows the right
         // state), so don't fabricate a "[Media]" bubble under their own id.
-        if base_msg.protocol_message.is_set() {
+        // For MESSAGE_EDIT (including Meta AI streaming response chunks),
+        // forward the updated text immediately so open chats update live.
+        if let Some(pm) = base_msg.protocol_message.as_option() {
+            if pm.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
+                && let Some(target_id) = pm
+                    .key
+                    .as_option()
+                    .and_then(|k| k.id.as_deref())
+                    .filter(|id| !id.is_empty())
+                && let Some(edited) = pm.edited_message.as_option()
+            {
+                let edited_base = oxidezap_chat_store::normalized_message(edited);
+                if let Some(new_content) = extract_edited_text(edited_base) {
+                    let chat = pm
+                        .key
+                        .as_option()
+                        .and_then(|k| k.remote_jid.as_deref())
+                        .and_then(|j| j.parse::<Jid>().ok())
+                        .unwrap_or_else(|| info.source.chat.clone());
+                    if let Some(chat_jid) = names.chat_key(client, &chat).await {
+                        debug!(
+                            "Message edit in {} on {} ({} bytes)",
+                            chat.observe(),
+                            target_id,
+                            new_content.len()
+                        );
+                        let _ = ui_tx.send(UiEvent::MessageEdited {
+                            chat_jid,
+                            message_id: target_id.to_string(),
+                            new_content,
+                            edited_at_ms: pm.timestamp_ms,
+                        });
+                    }
+                }
+            }
             return;
         }
 
@@ -2506,11 +2596,7 @@ impl WhatsAppClient {
                     };
                     held.unwrap_or_else(|| oxidezap_chat_store::sticker_reaction_emoji(base_msg))
                 };
-                // An early sticker can enrich its pending store row. Until
-                // the author resolves, no particular group bubble owns it.
-                if chat.is_group() && target_author.is_none() {
-                    return;
-                }
+                let visible = !chat.is_group() || target_author.is_some();
                 let reactor = history::reaction_sender(
                     client,
                     names,
@@ -2518,16 +2604,88 @@ impl WhatsAppClient {
                     info.source.is_from_me,
                 )
                 .await;
-                let _ = ui_tx.send(UiEvent::ReactionReceived {
-                    target_author,
-                    target_author_alt,
-                    chat_jid,
-                    message_id: target_id.clone(),
-                    sender: reactor,
-                    emoji,
-                });
+                let upgrade = !eager
+                    && sticker
+                        .direct_path
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty())
+                    && emoji == oxidezap_chat_store::sticker_reaction_emoji(base_msg);
+                if visible {
+                    let _ = ui_tx.send(UiEvent::ReactionReceived {
+                        target_author: target_author.clone(),
+                        target_author_alt: target_author_alt.clone(),
+                        chat_jid: chat_jid.clone(),
+                        message_id: target_id.clone(),
+                        sender: reactor.clone(),
+                        emoji,
+                    });
+                }
+                // Offline delivery must not wait for a download. A removal
+                // or replacement can commit while the download runs.
+                if upgrade && let Some(store) = names.chat_store_arc() {
+                    let client = client.clone();
+                    let ui_tx = ui_tx.clone();
+                    let sticker = sticker.clone();
+                    let key = parent_key.clone();
+                    let source = info.source.clone();
+                    let timestamp = info.timestamp;
+                    let message_id = target_id.clone();
+                    oxidezap_platform::spawn(async move {
+                        let Ok(bytes) = client.download(&sticker, Default::default()).await else {
+                            return;
+                        };
+                        if bytes.is_empty() {
+                            return;
+                        }
+                        let emoji = format!("webp:{}", oxidezap_core::base64::encode(&bytes));
+                        if let Err(error) =
+                            record_sticker_upgrade(&store, &chat, &key, &source, &emoji, timestamp)
+                        {
+                            warn!("sticker reaction upgrade could not be queued: {error}");
+                            return;
+                        }
+                        if visible
+                            && store.flush().await.is_ok()
+                            && let Ok(Some(held)) = store
+                                .stored_reaction(
+                                    &chat,
+                                    &message_id,
+                                    target_author.as_deref(),
+                                    &source,
+                                )
+                                .await
+                            && held == emoji
+                        {
+                            let _ = ui_tx.send(UiEvent::ReactionReceived {
+                                target_author,
+                                target_author_alt,
+                                chat_jid,
+                                message_id,
+                                sender: reactor,
+                                emoji,
+                            });
+                        }
+                    });
+                }
             }
             return;
+        }
+
+        if let Some(poll_update) = base_msg.poll_update_message.as_option()
+            && let Some(parent_key) = poll_update.poll_creation_message_key.as_option()
+            && let Some(poll_id) = parent_key.id.as_deref().filter(|id| !id.is_empty())
+            && let Some(store) = names.chat_store()
+        {
+            let chat = parent_key
+                .remote_jid
+                .as_deref()
+                .and_then(|jid| jid.parse::<Jid>().ok())
+                .unwrap_or_else(|| info.source.chat.clone());
+            if let Some(event) =
+                convert::aggregate_poll_update_event(client, store, &chat, poll_id).await
+            {
+                let _ = ui_tx.send(event);
+            }
         }
 
         // The same question the store asks, so a live conversation and a
@@ -2641,6 +2799,9 @@ impl WhatsAppClient {
             album: convert::album_of(msg),
             sticker_pack: convert::sticker_pack_of(base_msg),
             link_preview: convert::link_preview_of(base_msg),
+            forwarded_channel: convert::forwarded_channel_of(msg),
+            status_background_argb: convert::status_background_argb_of(msg),
+            status_font: convert::status_font_of(msg),
         };
 
         if let Some(media) = media_result {
@@ -2949,30 +3110,7 @@ impl WhatsAppClient {
                     return;
                 }
                 let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-                let send_result = match client
-                    .send(
-                        whatsapp_rust::SendRequest::new(&jid, message.clone())
-                            .with_options(options.clone()),
-                    )
-                    .await
-                {
-                    Err(e)
-                        if jid.is_pn() && e.to_string().contains("no LID known for recipient") =>
-                    {
-                        if let Some(bot_jid) = resolve_bot_target(client, &jid).await {
-                            info!("Retrying Meta AI/bot send: {} -> {}", jid, bot_jid);
-                            client
-                                .send(
-                                    whatsapp_rust::SendRequest::new(&bot_jid, message)
-                                        .with_options(options),
-                                )
-                                .await
-                        } else {
-                            Err(e)
-                        }
-                    }
-                    other => other,
-                };
+                let send_result = send_with_bot_fallback(client, &jid, message, options).await;
                 match send_result {
                     Ok(result) => {
                         info!("Message sent successfully: {}", result.message_id);
@@ -3052,6 +3190,7 @@ impl WhatsAppClient {
     /// Send a PTT audio message to a chat
     /// Returns a handle that completes when the send has run its course; see
     /// [`WhatsAppClient::send_message`] for why.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_audio_message(
         &self,
         jid_str: &str,
@@ -3060,6 +3199,7 @@ impl WhatsAppClient {
         waveform: Vec<u8>,
         local_id: String,
         quoted: Option<oxidezap_core::QuotedMessage>,
+        view_once: bool,
     ) -> Task<()> {
         let session = self.session.clone();
         let ui_sender = self.ui_sender.clone();
@@ -3113,6 +3253,9 @@ impl WhatsAppClient {
                     // This marks it as a voice message
                     constructed.ptt = Some(true);
                     constructed.waveform = Some(waveform);
+                    if view_once {
+                        constructed.view_once = Some(true);
+                    }
                     constructed
                 };
 
@@ -3153,10 +3296,7 @@ impl WhatsAppClient {
                     return;
                 }
                 let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-                match client
-                    .send(whatsapp_rust::SendRequest::new(&jid, message).with_options(options))
-                    .await
-                {
+                match send_with_bot_fallback(client, &jid, message, options).await {
                     Ok(result) => {
                         info!("Audio message sent successfully: {}", result.message_id);
                     }
@@ -3303,10 +3443,7 @@ impl WhatsAppClient {
                 return;
             }
             let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-            match client
-                .send(whatsapp_rust::SendRequest::new(&jid, message).with_options(options))
-                .await
-            {
+            match send_with_bot_fallback(client, &jid, message, options).await {
                 Ok(result) => {
                     info!("Media message sent successfully: {}", result.message_id);
                 }

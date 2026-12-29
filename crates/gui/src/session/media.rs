@@ -80,6 +80,11 @@ pub trait MediaCache: Send + Sync {
         cached_image_source(key, || self.read(key))
     }
 
+    #[allow(dead_code)]
+    fn static_image_source(&self, key: &str) -> Option<ImageSource> {
+        self.image_source(key)
+    }
+
     fn clear_cached(&self) {}
 
     /// The bytes answering a request somebody is waiting on.
@@ -185,6 +190,9 @@ fn cached_image_source(
 }
 
 pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<(Arc<RenderImage>, u64)> {
+    if let Some(first) = crate::utils::decode_first_webp_frame(bytes, AVATAR_PREVIEW_EDGE) {
+        return Some(first);
+    }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -234,14 +242,12 @@ pub(crate) fn get_avatar_image(key: &str) -> Option<ImageSource> {
 }
 
 pub(crate) fn put_avatar_image(key: String, image: Arc<RenderImage>, decoded_size: u64) {
-    let evicted =
+    let _evicted =
         AVATAR_IMAGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(key, image, decoded_size);
-    if evicted {
-        AVATAR_CACHE_EPOCH.fetch_add(1, portable_atomic::Ordering::Relaxed);
-    }
+    AVATAR_CACHE_EPOCH.fetch_add(1, portable_atomic::Ordering::Relaxed);
 }
 
 pub(crate) fn avatar_cache_epoch() -> u64 {
@@ -253,7 +259,62 @@ pub(crate) fn clear_image_sources() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    #[cfg(not(target_family = "wasm"))]
+    {
+        FAILED_DISK_DECODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
     AVATAR_CACHE_EPOCH.fetch_add(1, portable_atomic::Ordering::Relaxed);
+}
+
+#[allow(dead_code)]
+pub(crate) fn avatar_cache_stats() -> (usize, u64) {
+    let cache = AVATAR_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    (cache.entries.len(), cache.bytes)
+}
+
+#[allow(dead_code)]
+pub(crate) fn avatar_decode_queue_stats() -> (usize, usize) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let pending = PENDING_DISK_DECODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let failed = FAILED_DISK_DECODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        (pending, failed)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        (0, 0)
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn trim_avatar_cache(max_bytes: u64, max_entries: usize) -> usize {
+    let mut cache = AVATAR_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut removed = 0usize;
+    while cache.bytes > max_bytes || cache.entries.len() > max_entries {
+        let Some(key) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.touched)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        if let Some(entry) = cache.entries.remove(&key) {
+            cache.bytes = cache.bytes.saturating_sub(entry.bytes);
+            crate::utils::queue_gpu_drop(entry.image);
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// The media cache as a process that shares the daemon's filesystem sees it:
@@ -272,8 +333,8 @@ struct SourceCache {
     bytes: u64,
 }
 
-const MAX_SOURCE_ENTRIES: usize = 256;
-const AVATAR_PREVIEW_EDGE: u32 = 96;
+const MAX_SOURCE_ENTRIES: usize = 128;
+const AVATAR_PREVIEW_EDGE: u32 = 64;
 
 struct SourceEntry {
     image: Arc<RenderImage>,
@@ -294,6 +355,7 @@ impl SourceCache {
         let mut evicted = false;
         if let Some(entry) = self.entries.remove(&key) {
             self.bytes = self.bytes.saturating_sub(entry.bytes);
+            crate::utils::queue_gpu_drop(entry.image);
         }
         self.clock = self.clock.wrapping_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
@@ -318,6 +380,7 @@ impl SourceCache {
             };
             if let Some(entry) = self.entries.remove(&key) {
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
+                crate::utils::queue_gpu_drop(entry.image);
                 evicted = true;
             }
         }
@@ -325,8 +388,89 @@ impl SourceCache {
     }
 
     fn clear(&mut self) {
-        self.entries.clear();
+        for (_, entry) in self.entries.drain() {
+            crate::utils::queue_gpu_drop(entry.image);
+        }
         self.bytes = 0;
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+static PENDING_DISK_DECODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(not(target_family = "wasm"))]
+static FAILED_DISK_DECODES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(not(target_family = "wasm"))]
+fn enqueue_disk_decode(key: String, allow_animation: bool) {
+    let cache_key = if allow_animation {
+        key.clone()
+    } else {
+        format!("static:{key}")
+    };
+    if FAILED_DISK_DECODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&cache_key)
+    {
+        return;
+    }
+    let inserted = PENDING_DISK_DECODES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(cache_key.clone());
+    if !inserted {
+        return;
+    }
+    type DiskJob = (String, String, bool);
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<DiskJob>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<DiskJob>();
+        let _ = std::thread::Builder::new()
+            .name("oxidezap-img-decode".to_string())
+            .spawn(move || {
+                while let Ok((k, ck, anim)) = rx.recv() {
+                    let decoded = oxidezap_ipc::media_path(&k)
+                        .and_then(|path| std::fs::read(path).ok())
+                        .and_then(|bytes| {
+                            if anim && let Some(a) = crate::utils::decode_animated_webp(&bytes) {
+                                let approx = (a.frame_count().max(1) as u64)
+                                    .saturating_mul(u64::from(a.size(0).width.0.max(1) as u32))
+                                    .saturating_mul(u64::from(a.size(0).height.0.max(1) as u32))
+                                    .saturating_mul(4);
+                                Some((a, approx.max(bytes.len() as u64)))
+                            } else {
+                                decode_avatar(&bytes)
+                            }
+                        });
+                    if let Some((image, decoded_size)) = decoded {
+                        put_avatar_image(ck.clone(), image, decoded_size);
+                    } else {
+                        let mut failed = FAILED_DISK_DECODES
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if failed.len() > 256 {
+                            failed.clear();
+                        }
+                        failed.insert(ck.clone());
+                    }
+                    PENDING_DISK_DECODES
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&ck);
+                }
+            });
+        tx
+    });
+    if tx.send((key, cache_key.clone(), allow_animation)).is_err() {
+        PENDING_DISK_DECODES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cache_key);
     }
 }
 
@@ -365,11 +509,19 @@ impl MediaCache for Directory {
         if let Some(source) = get_avatar_image(key) {
             return Some(source);
         }
-        let path = oxidezap_ipc::media_path(key)?;
-        let bytes = std::fs::read(path).ok()?;
-        let (image, decoded_size) = decode_avatar(&bytes)?;
-        put_avatar_image(key.to_string(), image.clone(), decoded_size);
-        Some(ImageSource::from(image))
+        // Never block the UI thread with synchronous disk I/O or image decoding:
+        // schedule off-thread decoding and let the coalesced epoch watcher repaint.
+        enqueue_disk_decode(key.to_string(), true);
+        None
+    }
+
+    fn static_image_source(&self, key: &str) -> Option<ImageSource> {
+        let cache_key = format!("static:{key}");
+        if let Some(source) = get_avatar_image(&cache_key) {
+            return Some(source);
+        }
+        enqueue_disk_decode(key.to_string(), false);
+        None
     }
 
     fn clear_cached(&self) {
@@ -1039,7 +1191,7 @@ mod tests {
 
     #[test]
     fn avatar_previews_preserve_aspect_ratio_and_fit_the_cache_slots() {
-        for (height, expected_cost) in [(512, 96 * 48 * 4), (1024, 96 * 96 * 4)] {
+        for (height, expected_cost) in [(512, 64 * 32 * 4), (1024, 64 * 64 * 4)] {
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::DynamicImage::new_rgba8(1024, height)
                 .write_to(&mut bytes, image::ImageFormat::Png)
@@ -1119,4 +1271,86 @@ mod tests {
         assert_eq!(std::fs::read(&staged).unwrap(), b"a voice note");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Persistent content-addressed disk cache for downloaded chat media so images,
+/// stickers, videos, and voice notes are never re-downloaded across chats or restarts.
+pub(crate) fn read_persistent_media_async(
+    content_hash: Vec<u8>,
+) -> tokio::sync::oneshot::Receiver<Option<Vec<u8>>> {
+    persistent_imp::read_async(content_hash)
+}
+
+pub(crate) fn write_persistent_media_async(content_hash: Vec<u8>, bytes: Vec<u8>) {
+    persistent_imp::write_async(content_hash, bytes);
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod persistent_imp {
+    const MAX_PERSISTENT_BYTES: usize = 64 * 1024 * 1024;
+
+    fn cache_path(hash: &[u8]) -> Option<std::path::PathBuf> {
+        if hash.is_empty() {
+            return None;
+        }
+        let base = oxidezap_ipc::media_path("probe")?;
+        let dir = base.parent()?.join("gui-dl");
+        let mut name = String::with_capacity(hash.len() * 2 + 4);
+        for b in hash {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{b:02x}");
+        }
+        name.push_str(".bin");
+        Some(dir.join(name))
+    }
+
+    pub(super) fn read_async(hash: Vec<u8>) -> tokio::sync::oneshot::Receiver<Option<Vec<u8>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let result = cache_path(&hash).and_then(|path| {
+                let meta = std::fs::metadata(&path).ok()?;
+                if meta.len() == 0 || meta.len() as usize > MAX_PERSISTENT_BYTES {
+                    return None;
+                }
+                std::fs::read(&path).ok()
+            });
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    pub(super) fn write_async(hash: Vec<u8>, bytes: Vec<u8>) {
+        if hash.is_empty() || bytes.is_empty() || bytes.len() > MAX_PERSISTENT_BYTES {
+            return;
+        }
+        std::thread::spawn(move || {
+            let Some(path) = cache_path(&hash) else {
+                return;
+            };
+            if path.exists() {
+                return;
+            }
+            let Some(dir) = path.parent() else {
+                return;
+            };
+            if std::fs::create_dir_all(dir).is_err() {
+                return;
+            }
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, &bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        });
+    }
+}
+
+#[cfg(target_family = "wasm")]
+mod persistent_imp {
+    pub(super) fn read_async(_hash: Vec<u8>) -> tokio::sync::oneshot::Receiver<Option<Vec<u8>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(None);
+        rx
+    }
+
+    pub(super) fn write_async(_hash: Vec<u8>, _bytes: Vec<u8>) {}
 }

@@ -42,6 +42,7 @@ pub mod launch;
 pub mod lifecycle;
 pub mod locale;
 pub mod log_store;
+pub mod memory;
 pub(crate) mod notifications;
 pub mod picker;
 pub mod plugins;
@@ -49,17 +50,23 @@ pub mod prefs;
 pub mod startup;
 pub mod window_identity;
 
+#[allow(unused_imports)]
 pub use activity::application_is_active;
+#[allow(unused_imports)]
 pub use capabilities::{calls_belong_to_another_tab, calls_unavailable, video_decode_unavailable};
+#[allow(unused_imports)]
 pub use clock::{sleep, with_timeout};
 pub use fonts::{fonts, with_downloaded_fonts};
 pub use identity::front_end_id;
 pub use launch::run;
+#[allow(unused_imports)]
 pub use lifecycle::{leave, watch_for_departure};
+#[allow(unused_imports)]
 pub use notifications::{
     clear_notifications, next_notification_activation,
     request_authorization as request_notification_authorization, request_gesture_authorization,
     show_notification_with_avatar,
 };
+#[allow(unused_imports)]
 pub use plugins::Home as PluginHome;
 pub use startup::{application, clocks, logging};

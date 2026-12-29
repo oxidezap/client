@@ -1574,6 +1574,7 @@ impl WhatsAppClient {
         selected_option_indices: Vec<u32>,
     ) -> Task<Result<(), String>> {
         let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
         self.exec.spawn(async move {
             let chat: Jid = chat_jid
                 .parse()
@@ -1675,6 +1676,16 @@ impl WhatsAppClient {
                     vote_ts,
                 );
                 let _ = live.chat_store.flush().await;
+                if let Some(event) = super::convert::aggregate_poll_update_event(
+                    &live.client,
+                    &live.chat_store,
+                    &chat,
+                    &poll_id,
+                )
+                .await
+                {
+                    let _ = ui_tx.send(event);
+                }
             }
             if let Err(error) = live
                 .chat_store
@@ -2130,6 +2141,8 @@ impl WhatsAppClient {
         &self,
         text: String,
         recipients: Vec<String>,
+        background_argb: Option<u32>,
+        font: Option<i32>,
     ) -> Task<Result<(String, i64), String>> {
         use whatsapp_rust::features::StatusSendOptions;
 
@@ -2153,8 +2166,16 @@ impl WhatsAppClient {
             let mut message = wa::Message::default();
             let mut body = wa::message::ExtendedTextMessage::default();
             body.text = Some(text.to_owned());
-            body.background_argb = Some(0xFF1E_6E4F);
-            body.font = Some(wa::message::extended_text_message::FontType::System);
+            body.background_argb = Some(background_argb.unwrap_or(0xFF1E_6E4F));
+            let font_type = match font {
+                Some(1) => wa::message::extended_text_message::FontType::SystemText,
+                Some(2) => wa::message::extended_text_message::FontType::FbScript,
+                Some(3) => wa::message::extended_text_message::FontType::MorningbreezeRegular,
+                Some(4) => wa::message::extended_text_message::FontType::CalistogaRegular,
+                Some(5) => wa::message::extended_text_message::FontType::Exo2Extrabold,
+                _ => wa::message::extended_text_message::FontType::System,
+            };
+            body.font = Some(font_type);
             message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(body);
             let result = live
                 .client
@@ -3380,6 +3401,7 @@ impl WhatsAppClient {
         &self,
         query: Option<String>,
         view: Option<String>,
+        country_code: Option<String>,
         limit: Option<u32>,
     ) -> Task<Result<Vec<ChannelView>, String>> {
         let session = self.session.clone();
@@ -3387,7 +3409,7 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            super::channels::discover_channels(&live.client, query, view, limit).await
+            super::channels::discover_channels(&live.client, query, view, country_code, limit).await
         })
     }
 
@@ -3425,12 +3447,42 @@ impl WhatsAppClient {
                 .channel_mute_snapshot()
                 .await
                 .map_err(|e| e.to_string())?;
-            let meta = live
+            let mut meta = live
                 .client
                 .newsletter()
                 .join(&channel)
                 .await
                 .map_err(|e| e.to_string())?;
+            if (meta.subscriber_count == 0
+                || meta.picture_url.is_none()
+                || meta.description.is_none())
+                && let Ok(enriched) = live.client.newsletter().get_metadata(&channel).await
+            {
+                if enriched.subscriber_count > meta.subscriber_count {
+                    meta.subscriber_count = enriched.subscriber_count;
+                }
+                if meta.name.trim().is_empty() && !enriched.name.trim().is_empty() {
+                    meta.name = enriched.name;
+                }
+                if meta.description.is_none() {
+                    meta.description = enriched.description;
+                }
+                if meta.invite_code.is_none() {
+                    meta.invite_code = enriched.invite_code;
+                }
+                if meta.picture_url.is_none() {
+                    meta.picture_url = enriched.picture_url.filter(|u| !u.is_empty()).map(|u| {
+                        if u.starts_with('/') {
+                            format!("https://pps.whatsapp.net{u}")
+                        } else {
+                            u
+                        }
+                    });
+                }
+                if super::channels::is_verified(&enriched.verification) {
+                    meta.verification = enriched.verification;
+                }
+            }
             if let Some(muted) = meta.muted {
                 live.chat_store
                     .apply_channel_mute_metadata(vec![(meta.jid.to_string(), muted)], mute_snapshot)

@@ -44,4 +44,9 @@ formatted_catalog! {
     forward_limit_reached(maximum) => ("You can forward up to {maximum} messages at once.", "Você pode encaminhar até {maximum} mensagens por vez.", "Puedes reenviar hasta {maximum} mensajes a la vez.");
     forward_partial_single(error) => ("The message was forwarded, but the rest failed: {error}", "A mensagem foi encaminhada, mas o restante falhou: {error}", "El mensaje se reenvió, pero el resto falló: {error}");
     forward_partial_multiple(count, error) => ("{count} messages were forwarded before the failure: {error}", "{count} mensagens foram encaminhadas antes da falha: {error}", "Se reenviaron {count} mensajes antes del error: {error}");
+    contacts_excluded_count(count) => ("{count} contacts excluded", "{count} contatos excluídos", "{count} contactos excluidos");
+    contacts_selected_count(count) => ("{count} contacts selected", "{count} contatos selecionados", "{count} contactos seleccionados");
+    status_privacy_excluded_pill(count) => ("Status ({count} excluded)", "Status ({count} excluídos)", "Estado ({count} excluidos)");
+    status_privacy_included_pill(count) => ("Status ({count} included)", "Status ({count} incluídos)", "Estado ({count} incluidos)");
+    viewed_by_count(count) => ("Viewed by {count}", "Visto por {count}", "Visto por {count}");
 }

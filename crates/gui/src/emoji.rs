@@ -2,7 +2,6 @@
 
 use std::ops::Range;
 
-use gpui_component::input::{InlineToken, InputContent};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub(crate) const FAMILY: &str = "OxideZap Emoji";
@@ -19,16 +18,24 @@ pub(crate) fn ranges(text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Draft restoration keeps the same Unicode text, with presentation attached.
-pub(crate) fn content(text: &str) -> InputContent {
+/// A detected emoji grapheme cluster inside a text buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct EmojiSpan {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// Draft inspection keeps the exact Unicode text alongside detected emoji spans.
+#[allow(dead_code)]
+pub(crate) fn spans(text: &str) -> Vec<EmojiSpan> {
     ranges(text)
         .into_iter()
-        .fold(InputContent::new(text.to_owned()), |content, range| {
-            let emoji = &text[range.clone()];
-            content
-                .with_token(range, InlineToken::new("emoji", emoji.to_owned()))
-                .expect("emoji spans are disjoint complete graphemes")
+        .map(|range| EmojiSpan {
+            text: text[range.clone()].to_owned(),
+            range,
         })
+        .collect()
 }
 
 /// Extract the original PNG for a shaped glyph from the bundled sbix table.
@@ -436,9 +443,9 @@ mod tests {
         let text = "hi 👩🏽‍💻 🇧🇷 1️⃣ ❤️ ☺\u{fe0e}";
         let found: Vec<_> = ranges(text).into_iter().map(|r| &text[r]).collect();
         assert_eq!(found, ["👩🏽‍💻", "🇧🇷", "1️⃣", "❤️"]);
-        let draft = content(text);
-        assert_eq!(draft.text().as_ref(), text);
-        assert_eq!(draft.tokens().len(), 4);
+        let detected = spans(text);
+        assert_eq!(detected.len(), 4);
+        assert_eq!(detected[0].text, "👩🏽‍💻");
         assert!(ranges("ordinary 123 text").is_empty());
     }
 }

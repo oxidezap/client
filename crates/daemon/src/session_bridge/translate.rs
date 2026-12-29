@@ -195,8 +195,16 @@ impl Bridge {
             // The stage empties for good here — nothing is about to replace
             // a call that never got placed — so a second caller parked behind
             // it comes forward, the same as when a call ends.
-            UiEvent::OutgoingCallFailed { recipient_jid, .. } => self.hub.calls(|s| {
-                s.fail_outgoing_to(recipient_jid);
+            UiEvent::OutgoingCallFailed {
+                placeholder_id,
+                recipient_jid,
+                ..
+            } => self.hub.calls(|s| {
+                if let Some(id) = placeholder_id {
+                    s.dismiss_outgoing(id);
+                } else {
+                    s.fail_outgoing_to(recipient_jid);
+                }
             }),
             _ => {}
         }
@@ -446,6 +454,28 @@ impl Bridge {
                     message_id,
                     starred,
                 })]
+            }
+            UiEvent::MessageEdited {
+                chat_jid,
+                message_id,
+                new_content,
+                ..
+            } => {
+                let Some(mut summary) = self.hub.chat(&chat_jid) else {
+                    return Vec::new();
+                };
+                if summary.archived {
+                    return Vec::new();
+                }
+                let matches_tail = summary
+                    .last_message
+                    .as_ref()
+                    .is_some_and(|lm| lm.id.as_deref() == Some(message_id.as_str()));
+                if matches_tail && let Some(lm) = summary.last_message.as_mut() {
+                    lm.text = new_content;
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                Vec::new()
             }
             UiEvent::FavoritesUpdated { jids } => {
                 vec![Change::live(DaemonEvent::FavoritesUpdated { jids })]

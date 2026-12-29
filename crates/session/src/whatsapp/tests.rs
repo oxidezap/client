@@ -2314,6 +2314,9 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         album: None,
         sticker_pack: None,
         link_preview: None,
+        forwarded_channel: None,
+        status_background_argb: None,
+        status_font: None,
         is_forwarded: false,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
@@ -2370,6 +2373,9 @@ fn watched_updates_come_back_watched() {
         album: None,
         sticker_pack: None,
         link_preview: None,
+        forwarded_channel: None,
+        status_background_argb: None,
+        status_font: None,
         is_forwarded: false,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());

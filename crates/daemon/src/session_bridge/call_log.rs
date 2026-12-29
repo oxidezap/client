@@ -105,7 +105,13 @@ impl CallLog {
             UiEvent::CallEndedElsewhere(call_id) | UiEvent::CallUnrecorded(call_id) => {
                 self.interim.remove(call_id);
             }
-            UiEvent::OutgoingCallFailed { recipient_jid, .. } => {
+            // The log starts at OutgoingCallStarted. A failed placeholder never
+            // reached it and cannot retire a later call to the same person.
+            UiEvent::OutgoingCallFailed {
+                placeholder_id: None,
+                recipient_jid,
+                ..
+            } => {
                 let key = self
                     .interim
                     .iter()
