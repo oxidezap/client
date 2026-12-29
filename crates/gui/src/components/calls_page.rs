@@ -610,6 +610,9 @@ impl Render for stores::calls::CallsStore {
             }
         };
         let mut card = div()
+            .id("active-call-card")
+            .max_h_full()
+            .overflow_y_scroll()
             .w(metrics.call_card_width_wide())
             .max_w_full()
             .p(metrics.space_lg())

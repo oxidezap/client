@@ -5,6 +5,10 @@ use super::{HooksRuntime, daemon_sync};
 use crate::stores::{self, NavPage, nav::LinkIssue};
 
 pub fn visible(jid: &str, cx: &App) -> bool {
+    stores::nav(cx).read(cx).active_page() != NavPage::Channels && timeline_visible(jid, cx)
+}
+
+pub fn timeline_visible(jid: &str, cx: &App) -> bool {
     let nav = stores::nav(cx);
     let nav = nav.read(cx);
     let status = stores::status(cx);
@@ -15,10 +19,11 @@ pub fn visible(jid: &str, cx: &App) -> bool {
         && chats.hydrated()
         && chats.selected_jid() == Some(jid)
         && chats.chat_by_jid(jid).is_some()
-        && matches!(
-            nav.active_page(),
-            NavPage::Chats | NavPage::Archived | NavPage::Communities
-        )
+        && match nav.active_page() {
+            NavPage::Chats | NavPage::Archived | NavPage::Communities => true,
+            NavPage::Channels => jid.ends_with("@newsletter"),
+            _ => false,
+        }
         && !stores::calls(cx).read(cx).calls.is_busy()
         && !nav.is_media_modal_open()
         && !nav.viewer_open()

@@ -405,6 +405,10 @@ pub fn select_chat(jid: Option<String>, cx: &mut App) {
     };
 
     let needs_load = stores::timeline(cx).update(cx, |tl, cx| tl.open_chat(jid.clone(), cx));
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        stores::timeline(cx).update(cx, |tl, cx| tl.finish_page_lost(&jid, cx));
+        return;
+    };
     let (needs_roster, needs_pins, needs_info) = stores::chats(cx).update(cx, |c, _| {
         let roster = if c.needs_roster(&jid) {
             c.mark_roster_requested(&jid);
@@ -426,24 +430,20 @@ pub fn select_chat(jid: Option<String>, cx: &mut App) {
         };
         (roster, pins, info)
     });
-    let client = stores::session(cx).read(cx).client_arc();
-
-    if let Some(client) = client {
-        if needs_load {
-            request_messages(&client, jid.clone(), None, cx);
-        }
-        if needs_roster {
-            client.load_group_members(jid.clone());
-        }
-        if !needs_load || has_unread {
-            mark_active_chat_read(&jid, None, cx);
-        }
-        if needs_pins {
-            load_pinned_messages(jid.clone(), cx);
-        }
-        if needs_info {
-            load_chat_info(jid, cx);
-        }
+    if needs_load {
+        request_messages(&client, jid.clone(), None, cx);
+    }
+    if needs_roster {
+        client.load_group_members(jid.clone());
+    }
+    if !needs_load || has_unread {
+        mark_active_chat_read(&jid, None, cx);
+    }
+    if needs_pins {
+        load_pinned_messages(jid.clone(), cx);
+    }
+    if needs_info {
+        load_chat_info(jid, cx);
     }
 }
 
@@ -711,10 +711,10 @@ pub(super) fn request_messages(
 /// Request an older page of messages for the given chat.
 #[allow(dead_code)]
 pub fn load_older_messages(jid: String, cx: &mut App) {
-    let cursor = stores::timeline(cx).update(cx, |tl, cx| tl.begin_load_older(&jid, cx));
-    if let Some(cursor) = cursor
-        && let Some(client) = stores::session(cx).read(cx).client_arc()
-    {
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        return;
+    };
+    if let Some(cursor) = stores::timeline(cx).update(cx, |tl, cx| tl.begin_load_older(&jid, cx)) {
         request_messages(&client, jid, Some(cursor), cx);
     }
 }
