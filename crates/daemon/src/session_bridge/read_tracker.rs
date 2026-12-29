@@ -88,7 +88,7 @@ impl ReadRecord {
     /// proof the read is stale ends the override with the reload it was
     /// waiting for still in flight, so the badge comes straight back.
     fn undermined_by(&self, message: &ChatMessage) -> bool {
-        message.system.is_none() && !message.is_from_me && !message.is_read && !self.covers(message)
+        message.system.is_none() && message.is_unread_incoming() && !self.covers(message)
     }
 
     fn expired(&self) -> bool {
@@ -227,7 +227,7 @@ impl ChatReads {
         }
         // Seen either way: a message the store already reports as read is one
         // this chat has been handed, and owes no receipt for.
-        if message.is_read {
+        if !message.is_unread_incoming() {
             return false;
         }
         self.unread
@@ -1087,6 +1087,18 @@ mod tests {
         assert!(bridge.reads().boundary("1@s.whatsapp.net").is_none());
         assert!(!bridge.reads().read_through.contains_key("1@s.whatsapp.net"));
     }
+    #[test]
+    fn revoked_rows_do_not_owe_a_receipt_or_break_read_coverage() {
+        let jid = "1@s.whatsapp.net";
+        let mut bridge = bridge();
+        let mut deleted = message("deleted", jid, 20, false, false);
+        deleted.revoked = true;
+        assert!(!read_through(10, &["older"]).undermined_by(&deleted));
+        bridge.observe(received(jid, deleted, None));
+        assert_eq!(bridge.hub.chat(jid).unwrap().unread, 0);
+        assert!(bridge.reads().take_receipts(jid).is_empty());
+    }
+
     #[test]
     fn membership_notice_does_not_advance_or_undermine_a_shared_read() {
         use oxidezap_core::{GroupMembership, MembershipAction, SystemNotice};

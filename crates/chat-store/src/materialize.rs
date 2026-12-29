@@ -113,6 +113,13 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "product"
     } else if base.event_message.is_set() {
         "event"
+    } else if base
+        .call_log_messsage
+        .as_option()
+        .and_then(|call| call.call_outcome)
+        == Some(wa::message::call_log_message::CallOutcome::MISSED)
+    {
+        "missed_call"
     } else if base.call_log_messsage.is_set() || base.scheduled_call_creation_message.is_set() {
         "call"
     } else if base.group_invite_message.is_set() {
@@ -618,6 +625,11 @@ pub fn is_control_only(msg: &wa::Message) -> bool {
     is_control_carrier(base)
         || base.pin_in_chat_message.is_set()
         || base.message_history_bundle.is_set()
+        || match message_kind(base) {
+            KIND_SCHEDULED_MESSAGE | "history_notice" => true,
+            "unknown" => !has_any_content(base),
+            _ => false,
+        }
         || rendition_parent_key(msg).is_some()
         || sticker_annotation_target_id(msg).is_some()
 }
@@ -1086,6 +1098,7 @@ mod tests {
         let msg = scheduled_envelope();
         assert_eq!(message_kind(&msg), "scheduled_message");
         assert_eq!(MessageKind::of(&msg), MessageKind::ScheduledMessage);
+        assert!(is_control_only(&msg));
         assert_eq!(store_result(&msg), ("scheduled_message", None));
     }
 
@@ -1117,6 +1130,7 @@ mod tests {
             constructed
         };
         assert!(matches!(classify(&skdm_only), MessageOp::Ignore));
+        assert!(is_control_only(&skdm_only));
 
         let key_share = {
             let mut constructed: wa::Message = Default::default();
@@ -1158,6 +1172,8 @@ mod tests {
             constructed
         };
         assert!(matches!(classify(&carrier_only), MessageOp::Ignore));
+        assert!(is_control_only(&carrier_only));
+        assert!(!is_control_only(&msg));
     }
 
     #[test]

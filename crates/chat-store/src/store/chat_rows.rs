@@ -329,10 +329,8 @@ fn bump_chat_target(
     target: LatestTarget<'_>,
 ) -> QueryResult<()> {
     use schema::chats::dsl;
-    ensure_chat(conn, device_id, chat)?;
-    diesel::update(chat_row(device_id, chat).filter(dsl::unread_initialized.eq(false)))
-        .set(dsl::unread_initialized.eq(true))
-        .execute(conn)?;
+    // Preview-only updates do not establish the account's unread count.
+    ensure_preference_chat(conn, device_id, chat)?;
     // Ordering timestamp is monotonic on its own, except stub/system notices
     // (`group_membership`, `history_notice`) must not lift a chat above other
     // conversations in the chat list.
@@ -353,7 +351,10 @@ fn bump_chat_target(
         let state = read_state(conn, device_id, chat)?;
         if !state.covers(bump.ts_ms, bump.msg_id) {
             diesel::update(chat_row(device_id, chat).filter(dsl::unread_count.ge(0)))
-                .set(dsl::unread_count.eq(dsl::unread_count + bump.unread_delta))
+                .set((
+                    dsl::unread_count.eq(dsl::unread_count + bump.unread_delta),
+                    dsl::unread_initialized.eq(true),
+                ))
                 .execute(conn)?;
         }
     }
@@ -534,6 +535,28 @@ pub(super) fn delete_chat_rows(
 ) -> QueryResult<()> {
     use schema::messages::dsl as m;
     super::shared_history::retire_for_deletion(conn, device_id, chat, delete_starred, bound)?;
+    // A keyed boundary covers only selected rows in its final second.
+    let through = match bound {
+        None => i64::MAX,
+        Some(range) if range.keys.is_some() => range.second_start_ms.saturating_sub(1),
+        Some(range) => range.second_end_ms,
+    };
+    if bound.is_some() {
+        // Only the scalar prefix remains read for future arrivals. The
+        // clear's keys apply to its boundary second, unlike ReadSelf IDs.
+        super::read_state::advance_read_state(
+            conn,
+            device_id,
+            chat,
+            through.min(wacore::time::now_millis()),
+            &[],
+        )?;
+    }
+    diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::unread_seed_ms.between(1, through)),
+    )
+    .set(schema::chats::unread_seed_ms.eq(0))
+    .execute(conn)?;
     // Every branch below deletes from the same set — this chat's rows, minus
     // the starred ones when they are spared — and differs only in the time
     // window it adds. A boxed statement is consumed by `execute`, and the

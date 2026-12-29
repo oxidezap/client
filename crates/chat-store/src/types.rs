@@ -30,6 +30,9 @@ pub enum MessageKind {
     HistoryNotice,
     /// A locally materialized membership notification.
     GroupMembership,
+    System,
+    CallLog,
+    MissedCall,
     /// WhatsApp product/catalog message.
     Product,
     Event,
@@ -111,6 +114,9 @@ impl MessageKind {
             Self::ScheduledMessage => "scheduled_message",
             Self::HistoryNotice => "history_notice",
             Self::GroupMembership => "group_membership",
+            Self::System => "system",
+            Self::CallLog => "call",
+            Self::MissedCall => "missed_call",
             Self::Unknown => "unknown",
             Self::Other(label) => label,
         }
@@ -160,6 +166,9 @@ impl MessageKind {
             "scheduled_message" => Self::ScheduledMessage,
             "history_notice" => Self::HistoryNotice,
             "group_membership" => Self::GroupMembership,
+            "system" => Self::System,
+            "call" => Self::CallLog,
+            "missed_call" => Self::MissedCall,
             "unknown" => Self::Unknown,
             _ => Self::Other(label),
         }
@@ -298,6 +307,13 @@ pub struct ChatNotificationMetadata {
     pub name: Option<String>,
 }
 
+/// The last store check before publishing a decrypted message to a front end.
+/// A missing chat has no notification policy. A revoked row must stay hidden.
+pub enum MessagePublication {
+    Revoked,
+    Visible(Option<ChatNotificationMetadata>),
+}
+
 /// A stored message. `message` is the decoded proto when the row has one and
 /// it decodes cleanly; the denormalized columns (`kind`, `text`) always work
 /// even when it doesn't.
@@ -320,6 +336,8 @@ pub struct StoredMessage {
     pub local_revoke_placeholder: bool,
     /// Shared history is read backfill and never contributes unread attention.
     pub received_as_shared_history: bool,
+    /// Ordinary history for which no unread count was supplied.
+    pub unread_backfill: bool,
     /// Arrival order within this store, ascending. Opaque: compare it, don't
     /// interpret it. It exists because the server's `t` is whole seconds, so
     /// two messages exchanged in the same second carry the same `timestamp`

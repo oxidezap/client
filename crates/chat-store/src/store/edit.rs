@@ -8,6 +8,7 @@ use waproto::whatsapp as wa;
 use crate::schema;
 use crate::store::chat_rows::{ChatBump, bump_chat, refresh_preview_if_latest};
 use crate::store::message_identity::{resolve_target, stored_sender};
+use crate::store::message_rows::RowSource;
 use crate::store::writer::ChangeSet;
 
 /// Apply an edit to its target row. Monotonic on `edited_at_ms` so a replayed
@@ -16,7 +17,7 @@ use crate::store::writer::ChangeSet;
 /// edited content up front — `insert_message` skips edited rows, so the
 /// original's later arrival can't show pre-edit text. Returns whether the
 /// chat-list preview changed.
-/// `shared` marks only a newly inserted placeholder as read backfill. An
+/// The source affects only a newly inserted placeholder. An
 /// existing live target keeps its original unread eligibility.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_edit(
@@ -30,7 +31,7 @@ pub(super) fn apply_edit(
     new_kind: &str,
     new_proto: &[u8],
     ts_ms: i64,
-    shared: bool,
+    source: RowSource,
     changes: &mut ChangeSet,
 ) -> QueryResult<bool> {
     use schema::messages::dsl;
@@ -56,6 +57,38 @@ pub(super) fn apply_edit(
         ))
         .execute(conn)?;
         if updated == 0 {
+            // An edit may be the only evidence of the original position.
+            // An early revoke still owns the content and deletion time.
+            if source.starts_as_backfill() && !from_me {
+                let repaired = diesel::update(
+                    dsl::messages
+                        .filter(dsl::id.eq(target.id))
+                        .filter(dsl::revoked.eq(true))
+                        .filter(dsl::kind.eq("unknown"))
+                        .filter(dsl::seed_revoke_ms.is_null())
+                        .filter(dsl::proto.is_null()),
+                )
+                .set((
+                    dsl::seed_revoke_ms.eq(dsl::timestamp_ms.nullable()),
+                    dsl::timestamp_ms.eq(ts_ms),
+                    dsl::edited_at_ms.eq(Some(ts_ms)),
+                    dsl::kind.eq(new_kind),
+                    dsl::unread_backfill.eq(true),
+                ))
+                .execute(conn)?;
+                if repaired > 0 {
+                    let old_ts = dsl::messages
+                        .filter(dsl::id.eq(target.id))
+                        .select(dsl::seed_revoke_ms)
+                        .first::<Option<i64>>(conn)?;
+                    if let Some(old_ts) = old_ts {
+                        super::chat_rows::reconcile_chat_head_after_timestamp_change(
+                            conn, device_id, chat, old_ts, ts_ms,
+                        )?;
+                    }
+                    return Ok(true);
+                }
+            }
             return Ok(false);
         }
         return refresh_preview_if_latest(
@@ -87,7 +120,9 @@ pub(super) fn apply_edit(
                 wa::web_message_info::Status::DELIVERY_ACK as i32
             }),
             dsl::edited_at_ms.eq(Some(ts_ms)),
-            dsl::received_as_shared_history.eq(shared),
+            dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
+            dsl::unread_live.eq(source == RowSource::Live && !from_me),
+            dsl::unread_backfill.eq(source.starts_as_backfill() && !from_me),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?
@@ -106,7 +141,11 @@ pub(super) fn apply_edit(
             ts_ms,
             preview: new_text,
             kind: Some(new_kind),
-            unread_delta: i32::from(!from_me && !shared),
+            unread_delta: i32::from(
+                !from_me
+                    && source == RowSource::Live
+                    && super::read_state::counts_incoming(new_kind),
+            ),
         },
     )?;
     Ok(true)

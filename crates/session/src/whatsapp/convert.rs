@@ -18,7 +18,7 @@ use super::media;
 use crate::quoting::quoted_from;
 
 /// Hydrate an oldest-first page, assigning unread slots only to incoming
-/// rows that contributed to the durable counter. Local revoke placeholders
+/// rows that contributed to the durable counter. Revoked rows
 /// stay read and cannot displace a real unread message or its receipt.
 pub(super) fn stored_with_unread_tail(
     rows: Vec<oxidezap_chat_store::StoredMessage>,
@@ -31,8 +31,12 @@ pub(super) fn stored_with_unread_tail(
         .map(|row| {
             let eligible = !row.chat_jid.is_status_broadcast()
                 && !row.from_me
+                && !row.revoked
                 && !row.local_revoke_placeholder
                 && !row.received_as_shared_history
+                && !row.unread_backfill
+                && row.kind != oxidezap_chat_store::MessageKind::CallLog
+                && row.kind != oxidezap_chat_store::MessageKind::System
                 && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
                 && row.kind != oxidezap_chat_store::MessageKind::GroupMembership
                 && row.kind != oxidezap_chat_store::MessageKind::ScheduledMessage;
@@ -107,7 +111,8 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         .group_membership
         .map(|event| oxidezap_core::SystemNotice::GroupMembership(Box::new(event)))
         .or_else(|| match stored.kind {
-            oxidezap_chat_store::MessageKind::HistoryNotice => {
+            oxidezap_chat_store::MessageKind::System
+            | oxidezap_chat_store::MessageKind::HistoryNotice => {
                 Some(oxidezap_core::SystemNotice::GroupChanged(content.clone()))
             }
             oxidezap_chat_store::MessageKind::GroupMembership => Some(
@@ -692,6 +697,7 @@ mod tests {
             revoked: false,
             local_revoke_placeholder: false,
             received_as_shared_history: false,
+            unread_backfill: false,
             seq: 1,
             channel_server_id: None,
             views_count: None,
@@ -718,6 +724,21 @@ mod tests {
             Some(oxidezap_core::SystemNotice::GroupChanged(_))
         ));
         assert!(!rendered.content.contains("unknown"));
+    }
+
+    #[test]
+    fn tombstones_and_membership_do_not_displace_unread_messages() {
+        let incoming = stored_poll_creation();
+        let mut deleted = stored_poll_creation();
+        deleted.id = "REVOKED".into();
+        deleted.revoked = true;
+        let mut notice = stored_poll_creation();
+        notice.id = "GROUP".into();
+        notice.kind = oxidezap_chat_store::MessageKind::GroupMembership;
+        let messages = stored_with_unread_tail(vec![incoming, deleted, notice], 1);
+        assert!(!messages[0].is_read);
+        assert!(messages[1].is_read);
+        assert!(messages[2].is_read);
     }
 
     #[test]
@@ -960,6 +981,19 @@ mod business_tests {
         assert!(revoked.media.is_none());
         assert_eq!(revoked.content, "[Message deleted]");
     }
+    #[test]
+    fn history_system_stubs_never_displace_unread_content() {
+        let mut row = tests::stored_poll_creation();
+        row.kind = oxidezap_chat_store::MessageKind::from_db("system".into());
+        row.message = None;
+        row.text = Some("A member left the group".into());
+        row.id = "NOTICE".into();
+        let messages = stored_with_unread_tail(vec![tests::stored_poll_creation(), row], 1);
+        assert!(!messages[0].is_read);
+        assert!(messages[1].is_read);
+        assert!(messages[1].system.is_some());
+    }
+
     #[test]
     fn a_membership_row_with_missing_facts_has_an_honest_read_notice() {
         let mut row = tests::stored_poll_creation();

@@ -16,6 +16,7 @@ use crate::error::{ChatStoreError, Result, db_err};
 use crate::schema;
 use crate::store::ChatStore;
 use crate::store::status_posts::{POSTS, storage_key};
+use crate::types::MessagePublication;
 use crate::types::{
     ArrivalCursor, AvatarDescriptor, ChatArchiveFilter, ChatCursor, ChatEntry,
     ChatNotificationMetadata, ContactEntry, LabelEntry, MediaRef, MessageCoverage, MessageCursor,
@@ -360,6 +361,9 @@ pub(crate) struct MessageRow {
     received_as_shared_history: bool,
     group_membership: Option<String>,
     _rendition_parent_id: Option<String>,
+    unread_backfill: bool,
+    _unread_live: bool,
+    _seed_revoke_ms: Option<i64>,
 }
 
 impl MessageRow {
@@ -421,6 +425,8 @@ fn fold_read_duplicate(
         held.status
     };
     survivor.revoked = revoked;
+    survivor.unread_backfill = (held.unread_backfill || held.received_as_shared_history)
+        && (incoming.unread_backfill || incoming.received_as_shared_history);
     survivor.received_as_shared_history =
         held.received_as_shared_history && incoming.received_as_shared_history;
     survivor.local_revoke_placeholder =
@@ -632,6 +638,7 @@ impl From<MessageRow> for StoredMessage {
             revoked: row.revoked,
             local_revoke_placeholder: row.local_revoke_placeholder,
             received_as_shared_history: row.received_as_shared_history,
+            unread_backfill: row.unread_backfill,
             seq: row.id,
             channel_server_id: None,
             views_count: None,
@@ -1186,26 +1193,84 @@ impl ChatStore {
         &self,
         jid: &Jid,
     ) -> Result<Option<ChatNotificationMetadata>> {
+        match self.notification_snapshot(jid, None).await? {
+            MessagePublication::Visible(metadata) => Ok(metadata),
+            MessagePublication::Revoked => unreachable!("no message key supplied"),
+        }
+    }
+
+    pub async fn message_publication(
+        &self,
+        info: &wacore::types::message::MessageInfo,
+    ) -> Result<MessagePublication> {
+        self.notification_snapshot(&info.source.chat, Some(info))
+            .await
+    }
+
+    async fn notification_snapshot(
+        &self,
+        jid: &Jid,
+        message: Option<&wacore::types::message::MessageInfo>,
+    ) -> Result<MessagePublication> {
         use schema::chats::dsl;
+        use schema::messages as m;
         let device_id = self.device_id();
         let is_group = jid.is_group();
         let jid = jid.to_string();
+        let key = message.map(|info| {
+            (
+                info.id.clone(),
+                info.source.is_from_me,
+                info.source.sender.clone(),
+            )
+        });
         let now_ms = wacore::time::now_millis();
-        let rows: Vec<(Option<i64>, bool, Option<String>)> = self
+        let rows = self
             .db()
             .read(move |conn| {
                 let keys =
                     crate::lid::chat_key_candidates(conn, device_id, &jid).map_err(db_err)?;
+                if let Some((id, own, sender)) = key {
+                    // A group stanza id can belong to several authors. Resolve aliases
+                    // only for the rare replay that actually hits a tombstone.
+                    let authors = m::table
+                        .filter(m::device_id.eq(device_id))
+                        .filter(m::chat_jid.eq_any(&keys))
+                        .filter(m::msg_id.eq(id.as_str()))
+                        .filter(m::from_me.eq(own))
+                        .filter(m::revoked.eq(true))
+                        .select(m::sender_jid)
+                        .load::<String>(conn)
+                        .map_err(db_err)?;
+                    for author in authors {
+                        if crate::store::message_identity::authors_match(
+                            conn,
+                            device_id,
+                            own,
+                            &author,
+                            own,
+                            &sender.to_non_ad_string(),
+                        )
+                        .map_err(db_err)?
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
                 dsl::chats
                     .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq_any(keys)))
                     .order((dsl::last_message_ts.desc(), dsl::jid.desc()))
                     .select((dsl::muted_until, dsl::archived, dsl::name))
-                    .load(conn)
+                    .load::<(Option<i64>, bool, Option<String>)>(conn)
+                    .map(Some)
                     .map_err(db_err)
             })
             .await?;
+        let Some(rows) = rows else {
+            return Ok(MessagePublication::Revoked);
+        };
         if rows.is_empty() {
-            return Ok(None);
+            return Ok(MessagePublication::Visible(None));
         }
         let muted_until_ms = rows.iter().filter_map(|(mute, _, _)| *mute).max();
         let muted = muted_until_ms.is_some_and(|until| until > now_ms);
@@ -1218,13 +1283,15 @@ impl ChatStore {
                 !(name.is_empty()
                     || is_group && matches!(name, "Unnamed group" | "Group name unavailable"))
             });
-        Ok(Some(ChatNotificationMetadata {
-            muted,
-            muted_until_ms,
-            archived,
-            allowed: !muted && !archived,
-            name,
-        }))
+        Ok(MessagePublication::Visible(Some(
+            ChatNotificationMetadata {
+                muted,
+                muted_until_ms,
+                archived,
+                allowed: !muted && !archived,
+                name,
+            },
+        )))
     }
 
     /// Snapshot channel mute state before awaiting server metadata.
@@ -1394,17 +1461,11 @@ impl ChatStore {
                     return Ok((messages, unread));
                 };
                 let ahead: i64 = dsl::messages
-                    .filter(dsl::rendition_parent_id.is_null())
+                    .filter(crate::store::read_state::unread_candidate())
                     .filter(
                         dsl::device_id
                             .eq(device_id)
                             .and(dsl::chat_jid.eq_any(keys))
-                            .and(dsl::from_me.eq(false))
-                            .and(dsl::local_revoke_placeholder.eq(false))
-                            .and(dsl::received_as_shared_history.eq(false))
-                            .and(dsl::kind.ne("history_notice"))
-                            .and(dsl::kind.ne("group_membership"))
-                            .and(dsl::kind.ne("scheduled_message"))
                             .and(
                                 dsl::timestamp_ms
                                     .gt(cursor.timestamp_ms)

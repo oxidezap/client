@@ -639,6 +639,80 @@ async fn hydrated_preview_labels_a_revoked_newest_message() {
     assert_eq!(chats[0].last_message.as_deref(), Some("[Message deleted]"));
 }
 
+#[tokio::test]
+async fn parity_call_alerts_match_the_stored_unread_count() {
+    use wa::message::call_log_message::CallOutcome;
+    let (store, client) = test_session("live-call-alerts").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for (id, outcome) in [
+        ("done", CallOutcome::CONNECTED),
+        ("missed", CallOutcome::MISSED),
+    ] {
+        let mut msg = wa::Message::default();
+        msg.call_log_messsage.get_or_insert_default().call_outcome = Some(outcome);
+        feed(&store, incoming(msg.clone(), id, 100)).await;
+        let info = live_info(TEST_PEER, TEST_PEER, None, id, 100);
+        WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), true)
+            .await;
+        let Ok(oxidezap_core::UiEvent::MessageReceived {
+            message,
+            notification_allowed,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing call")
+        };
+        assert_eq!(notification_allowed, outcome == CallOutcome::MISSED);
+        assert_eq!(message.is_unread_incoming(), notification_allowed);
+    }
+}
+
+#[tokio::test]
+async fn replay_of_a_revoked_message_never_publishes_a_fresh_bubble() {
+    let (store, client) = test_session("revoked-replay").await;
+    let mut target = wa::MessageKey::default();
+    target.id = Some("GONE".into());
+    target.participant = Some(TEST_PEER.into());
+    let group = TEST_GROUP.parse().unwrap();
+    store
+        .record_revoke_target(
+            &group,
+            &target,
+            oxidezap_core::time::from_sdk(wacore::time::from_secs(101).unwrap()),
+        )
+        .unwrap();
+    store.flush().await.unwrap();
+    let names = book_with(&store);
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let body = wa::Message::text("late original");
+    for eager in [true, false] {
+        let info = live_info(TEST_GROUP, TEST_PEER, None, "GONE", 100);
+        WhatsAppClient::handle_inbound_message_with_read(
+            &body,
+            &info,
+            &client,
+            &tx,
+            &names,
+            eager,
+            (!eager).then_some(Some(false)),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+    }
+    let other = live_info(TEST_GROUP, "559900000088@s.whatsapp.net", None, "GONE", 100);
+    WhatsAppClient::handle_inbound_message(&body, &other, &client, &tx, &names, true).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(oxidezap_core::UiEvent::MessageReceived { .. })
+    ));
+}
+
 /// The store's own text still wins where it has one.
 #[tokio::test]
 async fn hydrated_preview_prefers_the_stored_text() {
@@ -2868,6 +2942,7 @@ fn a_message_cursor_survives_the_round_trip() {
         revoked: false,
         local_revoke_placeholder: false,
         received_as_shared_history: false,
+        unread_backfill: false,
         edited_at: None,
         starred: false,
         seq: 4242,
@@ -2920,6 +2995,7 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 revoked: false,
                 local_revoke_placeholder: false,
                 received_as_shared_history: false,
+                unread_backfill: false,
                 seq: 1,
                 channel_server_id: None,
                 views_count: None,
@@ -3361,6 +3437,85 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
         assert_eq!(message.is_read, expected_read);
         assert_eq!(notification_allowed, !expected_read);
     }
+}
+
+#[tokio::test]
+async fn inline_scheduled_content_is_published_only_with_the_matching_key() {
+    use wacore::scheduled::{ScheduledMessageMetadata, ScheduledRevealKey};
+    use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    // Same synthetic envelope as the store's scheduled delivery tests.
+    fn envelope() -> wa::Message {
+        use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+        let mut constructed: wa::Message = Default::default();
+        constructed.conditional_reveal_message = MessageField::some({
+            let mut reveal: wa::message::ConditionalRevealMessage = Default::default();
+            reveal.conditional_reveal_message_type =
+                Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
+            reveal.reveal_key_id = Some("vector-key".into());
+            reveal.enc_iv = Some(vec![0x5a; 12]);
+            reveal.enc_payload = Some(vec![
+                0x8d, 0x33, 0x8c, 0x3b, 0xcb, 0x28, 0x6b, 0x3e, 0x8b, 0xa2, 0xda, 0x1a, 0x3e, 0x1a,
+                0x8e, 0xa7, 0xf4, 0x69, 0x99, 0x6d, 0xd3,
+            ]);
+            reveal
+        });
+        constructed
+    }
+
+    let (store, client) = test_session("inline-scheduled").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for key in ["different", "vector-key"] {
+        let mut info = live_info(TEST_PEER, TEST_PEER, None, key, 1_700_000_100);
+        info.source.is_from_me = true;
+        info.meta_info.get_or_insert_default().scheduled =
+            Some(Box::new(ScheduledMessageMetadata::new(
+                key,
+                1_700_000_200,
+                ScheduledRevealKey::from_bytes(std::array::from_fn(|i| i as u8)),
+            )));
+        let inbound = InboundMessage::builder()
+            .info(Arc::new(info))
+            .message(Arc::new(envelope()))
+            .build();
+        store
+            .commit_inbound_batch(std::slice::from_ref(&inbound))
+            .await
+            .unwrap();
+        let batch = MessageBatch::builder()
+            .messages(Arc::from([inbound]))
+            .origin(BatchOrigin::Live)
+            .hook_committed(true)
+            .build();
+        WhatsAppClient::handle_event(
+            Arc::new(Event::Messages(batch)),
+            client.clone(),
+            tx.clone(),
+            CallRegistry::default(),
+            Arc::new(book_with(&store)),
+            None,
+            None,
+            None,
+            0,
+        )
+        .await;
+        if key == "different" {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    let Ok(oxidezap_core::UiEvent::MessageReceived {
+        message,
+        notification_allowed,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("missing opened scheduled message");
+    };
+    assert_eq!(message.content, "hey");
+    assert!(message.is_from_me);
+    assert!(!notification_allowed);
 }
 
 #[tokio::test]
@@ -4629,6 +4784,7 @@ fn stored_to_chat_message_preserves_starred_and_pinned_until_ms() {
         revoked: false,
         local_revoke_placeholder: false,
         received_as_shared_history: false,
+        unread_backfill: false,
         seq: 1,
         channel_server_id: None,
         views_count: None,

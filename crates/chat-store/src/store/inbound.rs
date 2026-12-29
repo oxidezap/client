@@ -7,7 +7,7 @@ use wacore::types::events::InboundMessage;
 use wacore_binary::JidExt;
 use waproto::whatsapp as wa;
 
-use crate::materialize::{KIND_SCHEDULED_MESSAGE, MessageOp, classify};
+use crate::materialize::{MessageOp, classify};
 use crate::store::chat_rows::{ChatBump, bump_chat};
 use crate::store::contacts::{upsert_contact_business_name, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
@@ -25,20 +25,7 @@ pub(super) fn apply_inbound(
 ) -> QueryResult<()> {
     let info = &inbound.info;
     let sender = info.source.sender.to_string();
-    // An own-device envelope arrives with its reveal key in the stanza
-    // metadata, so it opens here and never waits pending on this device.
-    // A peer's envelope carries no key and stores sealed (see classify).
-    let opened = inbound
-        .scheduled_metadata()
-        .and_then(|metadata| {
-            metadata
-                .reveal_key
-                .as_ref()
-                .map(|key| (metadata.reveal_key_id.as_str(), key))
-        })
-        .and_then(|(reveal_key_id, key)| {
-            super::scheduled::opened_inner(&inbound.message, reveal_key_id, key)
-        });
+    let opened = super::scheduled::opened_inbound(inbound);
     let message = opened.as_ref().unwrap_or(&inbound.message);
     let op = classify(message);
     let status_post = info.is_status_stanza && !info.source.chat.is_status_broadcast();
@@ -158,8 +145,7 @@ pub(super) fn apply_inbound(
             let unread_delta = i32::from(
                 inserted == StoredRow::Inserted
                     && !info.source.is_from_me
-                    && kind != "history_notice"
-                    && kind != KIND_SCHEDULED_MESSAGE,
+                    && super::read_state::counts_incoming(kind),
             );
             if inserted != StoredRow::Skipped && rendition_parent_id.is_none() {
                 bump_chat(
@@ -264,7 +250,7 @@ pub(super) fn apply_inbound(
                 new_kind,
                 &new_proto,
                 sender_timestamp_ms.unwrap_or(ts_ms),
-                false,
+                super::message_rows::RowSource::Live,
                 cs,
             )? {
                 cs.chats = true;
@@ -352,7 +338,7 @@ pub(super) fn apply_inbound(
                     target_from_me,
                     ts_ms,
                     false,
-                    false,
+                    super::message_rows::RowSource::Live,
                     cs,
                 )?
             };

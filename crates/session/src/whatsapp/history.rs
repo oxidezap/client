@@ -1193,18 +1193,20 @@ pub(super) fn merge_alias_history_messages(
     let existing_unread_ids: HashSet<String> = chat
         .messages
         .iter()
-        .filter(|message| !message.is_from_me && !message.is_read)
+        .filter(|message| message.is_unread_incoming())
         .map(|message| message.id.clone())
         .collect();
     let duplicate_unread = messages
         .iter()
-        .filter(|message| {
-            !message.is_from_me && !message.is_read && existing_unread_ids.contains(&message.id)
-        })
+        .filter(|message| message.is_unread_incoming() && existing_unread_ids.contains(&message.id))
         .count() as u32;
 
     for message in &mut messages {
-        if !message.is_from_me && existing_unread_ids.contains(&message.id) {
+        if !message.is_from_me
+            && !message.revoked
+            && message.system.is_none()
+            && existing_unread_ids.contains(&message.id)
+        {
             message.is_read = false;
         }
     }
@@ -1215,7 +1217,7 @@ pub(super) fn merge_alias_history_messages(
     let visible_unread = chat
         .messages
         .iter()
-        .filter(|message| !message.is_from_me && !message.is_read)
+        .filter(|message| message.is_unread_incoming())
         .count() as u32;
     chat.unread_count = chat
         .unread_count

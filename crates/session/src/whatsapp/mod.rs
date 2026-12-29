@@ -2059,8 +2059,9 @@ impl WhatsAppClient {
                                 )
                             })
                         });
+                    let opened = oxidezap_chat_store::opened_inbound(inbound);
                     Self::handle_inbound_message_with_read(
-                        &inbound.message,
+                        opened.as_ref().unwrap_or(&inbound.message),
                         &inbound.info,
                         &client,
                         &ui_tx,
@@ -2535,7 +2536,7 @@ impl WhatsAppClient {
         // is a `[Media]` bubble with an unread badge, and the store writes no
         // row for it, so it vanishes at the next hydration having already
         // raised a count nothing sent a receipt for.
-        if oxidezap_chat_store::is_control_only(msg) || base_msg.message_history_notice.is_set() {
+        if oxidezap_chat_store::is_control_only(msg) {
             return;
         }
 
@@ -2786,7 +2787,12 @@ impl WhatsAppClient {
         // a durable self-read verdict even though it is not an offline batch.
         // Resolve this after all notification/name I/O, immediately before
         // publication. Offline drains reuse their per-chat batch snapshot.
-        let already_read = if info.source.is_from_me {
+        let already_read = if (base_msg.call_log_messsage.is_set()
+            || base_msg.scheduled_call_creation_message.is_set())
+            && oxidezap_chat_store::message_kind(base_msg) == "call"
+        {
+            Some(true)
+        } else if info.source.is_from_me {
             None
         } else if let Some(read) = cached_read {
             read
@@ -2815,8 +2821,10 @@ impl WhatsAppClient {
         // Name/identity lookups above may await network I/O. A linked-device
         // mute committed while those ran must win before we publish attention.
         if let Some(store) = names.chat_store() {
-            match store.notification_metadata(&info.source.chat).await {
-                Ok(Some(metadata)) => {
+            use oxidezap_chat_store::types::MessagePublication;
+            match store.message_publication(info).await {
+                Ok(MessagePublication::Revoked) => return,
+                Ok(MessagePublication::Visible(Some(metadata))) => {
                     notification_archived = Some(metadata.archived);
                     chat_muted_until_ms = metadata.muted_until_ms;
                     notification_allowed = eager
@@ -2839,7 +2847,7 @@ impl WhatsAppClient {
                         None
                     };
                 }
-                Ok(None) | Err(_) => {
+                Ok(MessagePublication::Visible(None)) | Err(_) => {
                     notification_allowed = false;
                     notification_title = None;
                 }
