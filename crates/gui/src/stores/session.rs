@@ -57,7 +57,8 @@ pub struct SessionStore {
     retry_in: Option<u64>,
     has_retained_history: bool,
     chat_count: usize,
-    connecting: bool,
+    connecting: Option<u64>,
+    attachment_seq: u64,
     pair_code_requesting: bool,
     pair_code_error: Option<String>,
 }
@@ -76,7 +77,8 @@ impl SessionStore {
             retry_in: None,
             has_retained_history: false,
             chat_count: 0,
-            connecting: false,
+            connecting: None,
+            attachment_seq: 0,
             pair_code_requesting: false,
             pair_code_error: None,
         }
@@ -103,7 +105,7 @@ impl SessionStore {
     }
 
     pub fn is_connecting(&self) -> bool {
-        self.connecting
+        self.connecting.is_some()
     }
 
     pub fn retry_in(&self) -> Option<u64> {
@@ -165,8 +167,16 @@ impl SessionStore {
         cx.notify();
     }
 
-    pub fn set_connecting(&mut self, connecting: bool) {
-        self.connecting = connecting;
+    pub fn begin_attach(&mut self) -> u64 {
+        self.attachment_seq = self.attachment_seq.wrapping_add(1);
+        self.connecting = Some(self.attachment_seq);
+        self.attachment_seq
+    }
+
+    pub fn finish_attach(&mut self, attempt: u64) -> bool {
+        self.connecting
+            .take_if(|current| *current == attempt)
+            .is_some()
     }
 
     pub fn set_client(&mut self, client: Option<Arc<Session>>) {
@@ -271,6 +281,7 @@ impl SessionStore {
         self.chat_count = 0;
         self.has_retained_history = false;
         self.client = None;
+        self.connecting = None;
         cx.notify();
     }
 
@@ -317,6 +328,21 @@ impl Default for SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn changing_accounts_releases_an_unfinished_attach(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let session = cx.new(|_| SessionStore::new());
+        session.update(cx, |s, cx| {
+            let old = s.begin_attach();
+            s.reset_for_account_switch(AccountId::new(2).unwrap(), cx);
+            assert!(!s.is_connecting());
+            let current = s.begin_attach();
+            assert!(!s.finish_attach(old));
+            assert!(s.is_connecting());
+            assert!(s.finish_attach(current));
+        });
+    }
 
     #[test]
     fn generate_qr_png_produces_valid_png_bytes() {

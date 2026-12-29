@@ -29,10 +29,10 @@ pub fn connect_session(cx: &mut App) {
         return;
     }
 
-    session_entity.update(cx, |s, cx| {
-        s.set_connecting(true);
+    let attempt = session_entity.update(cx, |s, cx| {
         s.set_retry_in(None, cx);
         s.set_app_state(AppState::Loading, cx);
+        s.begin_attach()
     });
     cx.global_mut::<HooksRuntime>().retry_task = None;
     crate::session::avatar::set_active_account(Some(account));
@@ -47,7 +47,9 @@ pub fn connect_session(cx: &mut App) {
 
         cx.update(|cx| {
             let sess = stores::session(cx);
-            sess.update(cx, |s, _| s.set_connecting(false));
+            if !sess.update(cx, |s, _| s.finish_attach(attempt)) {
+                return;
+            }
 
             if let Some(Ok((ctrl, ctrl_rx))) = control {
                 #[allow(clippy::arc_with_non_send_sync)]
@@ -1324,6 +1326,9 @@ pub fn check_and_open_phone(digits: String, cx: &mut App) {
         cx.update(|cx| {
             cx.global_mut::<HooksRuntime>().phone_lookup = None;
             if PhoneRequest::current(cx) != Some(request) {
+                if PhoneRequest::owner(cx) == Some(request) {
+                    stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
+                }
                 return;
             }
             let Ok(Ok(checked)) = result else {
