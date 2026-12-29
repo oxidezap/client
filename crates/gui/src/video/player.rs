@@ -183,6 +183,15 @@ impl VideoPlayer {
         self.completion_tx = None;
     }
 
+    pub fn unload(&mut self) {
+        if self.state != VideoPlayerState::Idle {
+            *self = Self {
+                speed: self.speed,
+                ..Self::new()
+            };
+        }
+    }
+
     /// Stop a hidden viewer and release temporary decode resources.
     /// Invalidate work from this opening, even if the same message reopens.
     pub fn stop_hidden(&mut self) {
@@ -259,6 +268,14 @@ impl VideoPlayer {
         }
         self.update_current_frame();
         target
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.current_frame.is_some()
     }
 
     pub fn progress(&self) -> f32 {

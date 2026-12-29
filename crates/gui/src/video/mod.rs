@@ -45,6 +45,8 @@ mod platform;
 
 // Memory-efficient streaming decoder (on-demand decoding, ~3MB vs ~48MB)
 pub use platform::StreamingVideoDecoder;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use platform::tests::synthetic_video;
 
 // A live call's two directions, decoded off the IPC thread.
 #[allow(unused_imports)]

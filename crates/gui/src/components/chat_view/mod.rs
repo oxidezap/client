@@ -771,19 +771,30 @@ impl ChatView {
         }
     }
 
-    pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
-        self.dismiss_popovers(cx);
-        self.stop_voice_playback();
+    fn switch_media_item(&mut self, next: Option<String>, cx: &mut Context<Self>) {
         self.audio_player.stop();
-        self.video_player.stop_hidden();
         self.video_tick_task = None;
         self.video_load_seq = self.video_load_seq.wrapping_add(1);
-        self.media_viewer_seq = self.media_viewer_seq.wrapping_add(1);
+        self.video_player.unload();
         self.video_fullscreen = false;
         self.video_pip = false;
         self.caption_expanded = false;
-        self.media_viewer_msg_id = Some(msg_id.clone());
-        stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(true, cx));
+        let previous = std::mem::replace(&mut self.media_viewer_msg_id, next);
+        if let Some(id) = previous
+            && self.media_viewer_msg_id.as_ref() != Some(&id)
+        {
+            stores::timeline(cx).update(cx, |tl, cx| tl.evict_video(&id, cx));
+        }
+        stores::nav(cx).update(cx, |n, cx| {
+            n.set_viewer_open(self.media_viewer_msg_id.is_some(), cx)
+        });
+    }
+
+    pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        self.dismiss_popovers(cx);
+        self.stop_voice_playback();
+        self.media_viewer_seq = self.media_viewer_seq.wrapping_add(1);
+        self.switch_media_item(Some(msg_id.clone()), cx);
 
         let is_video = stores::chats(cx)
             .read(cx)
@@ -805,18 +816,8 @@ impl ChatView {
     }
 
     pub fn close_media_viewer(&mut self, cx: &mut Context<Self>) {
-        self.audio_player.stop();
-        self.video_player.stop_hidden();
-        self.video_tick_task = None;
-        self.video_load_seq = self.video_load_seq.wrapping_add(1);
-        self.video_fullscreen = false;
-        self.video_pip = false;
-        self.caption_expanded = false;
-        if let Some(id) = self.media_viewer_msg_id.take() {
-            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
-            stores::timeline(cx).update(cx, |tl, cx| tl.evict_video(&id, cx));
-            cx.notify();
-        }
+        self.switch_media_item(None, cx);
+        cx.notify();
     }
 
     fn start_video_for_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
@@ -1784,14 +1785,7 @@ impl Render for ChatView {
             self.react_menu = None;
             self.msg_menu = None;
             self.bg_menu = None;
-            self.audio_player.stop();
-            self.video_player.stop_hidden();
-            self.video_tick_task = None;
-            self.video_load_seq = self.video_load_seq.wrapping_add(1);
-            self.video_fullscreen = false;
-            self.video_pip = false;
-            self.media_viewer_msg_id = None;
-            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
+            self.switch_media_item(None, cx);
             self.stop_voice_playback();
             self.chat_enter_seq = self.chat_enter_seq.wrapping_add(1);
             self.info_msg_id = None;
@@ -6674,6 +6668,37 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn moving_to_a_photo_releases_the_previous_video(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            let mut photo = fixtures::message("photo", fixtures::PEER, "");
+            photo.media = Some(fixtures::media(MediaType::Image));
+            let mut video = fixtures::message("video", fixtures::PEER, "");
+            video.media = Some(fixtures::media(MediaType::Video));
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.set_test_messages(fixtures::PEER, vec![video, photo], cx)
+            });
+        });
+        view.update(cx, |v, cx| {
+            let timeline = stores::timeline(cx);
+            v.open_media_viewer("video".into(), cx);
+            v.video_player.set_speed(1.5);
+            timeline.update(cx, |t, cx| {
+                t.apply_video_downloaded("video".into(), std::sync::Arc::new(vec![1]), cx)
+            });
+            v.open_media_viewer("photo".into(), cx);
+            v.close_media_viewer(cx);
+            assert!(timeline.read(cx).downloaded_video_for("video").is_none());
+            assert_eq!(v.video_player.speed(), 1.5);
+        });
+    }
 
     #[gpui::test]
     fn page_keys_follow_the_visible_timeline_and_respect_dialogs(cx: &mut gpui::TestAppContext) {

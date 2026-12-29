@@ -104,6 +104,9 @@ impl StatusOverlay {
         );
         subs.push(
             cx.subscribe(&viewer_reply_input, |this, input, ev: &InputEvent, cx| {
+                if let InputEvent::Change(_) = ev {
+                    cx.notify();
+                }
                 if let InputEvent::Submit(text) = ev {
                     let trimmed = text.trim().to_string();
                     if !trimmed.is_empty()
@@ -238,10 +241,7 @@ impl StatusOverlay {
         match media.media_type {
             MediaType::Video => {
                 self.active_video_msg_id.as_deref() == Some(msg.id.as_str())
-                    && self
-                        .video_player
-                        .as_ref()
-                        .is_some_and(|vp| vp.state().is_playing())
+                    && self.video_player.as_ref().is_some_and(|vp| vp.has_frame())
             }
             MediaType::Audio => stores::timeline(cx)
                 .read(cx)
@@ -418,6 +418,31 @@ impl StatusOverlay {
         self.restart_autoplay_if_needed(cx);
     }
 
+    fn playback_paused(&self, viewer: &StatusViewerState, cx: &App) -> bool {
+        viewer.paused
+            || viewer.menu_open
+            || viewer.emoji_open
+            || viewer.caption_expanded
+            || viewer.viewers_sheet_open
+            || !self.viewer_reply_input.read(cx).value().is_empty()
+    }
+
+    fn advance_video(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) -> bool {
+        if self.active_video_msg_id.as_deref() != Some(&msg.id) {
+            return false;
+        }
+        let Some(player) = self.video_player.as_mut() else {
+            return false;
+        };
+        player.update();
+        // Completion resets the playback clock and leaves the player paused.
+        if player.is_completed() {
+            self.step_viewer(true, cx);
+            return true;
+        }
+        false
+    }
+
     fn restart_autoplay_if_needed(&mut self, cx: &mut Context<Self>) {
         self.autoplay_task = None;
         if stores::status(cx).read(cx).viewer().is_none() {
@@ -432,25 +457,28 @@ impl StatusOverlay {
                 last = now;
 
                 let action = this.update(cx, |overlay, cx| {
-                    let reply_typing = !overlay.viewer_reply_input.read(cx).value().is_empty();
                     let Some(v) = stores::status(cx).read(cx).viewer().cloned() else {
                         return 0u8;
                     };
-                    if v.paused
-                        || v.menu_open
-                        || v.emoji_open
-                        || v.caption_expanded
-                        || v.viewers_sheet_open
-                        || reply_typing
-                    {
+                    if overlay.playback_paused(&v, cx) {
+                        // A browser decoder may deliver its first frame after pause.
+                        if let Some(player) = &mut overlay.video_player
+                            && player.state().is_paused()
+                            && !player.has_frame()
+                        {
+                            player.update();
+                            if player.has_frame() {
+                                cx.notify();
+                            }
+                        }
                         return 1u8;
                     }
                     let Some((_author, active_msg)) = overlay.active_viewer_message(cx) else {
                         overlay.stop_viewer(cx);
                         return 0u8;
                     };
-                    if let Some(ref mut vp) = overlay.video_player {
-                        vp.update();
+                    if overlay.advance_video(&active_msg, cx) {
+                        return 0u8;
                     }
                     let media_ready = overlay.is_active_media_ready(&active_msg, cx);
                     if !media_ready {
@@ -466,10 +494,6 @@ impl StatusOverlay {
                     {
                         let cur_ms = vp.current_time().as_millis() as u64;
                         let dur_ms = vp.duration().as_millis() as u64;
-                        if vp.progress() >= 0.995 {
-                            overlay.step_viewer(true, cx);
-                            return 0u8;
-                        }
                         stores::status(cx).update(cx, |st, cx| {
                             st.update_viewer(
                                 |state| {
@@ -577,7 +601,6 @@ impl StatusOverlay {
                                     tl.apply_video_poster(mid_p, poster, cx);
                                 });
                             }
-                            vp.play();
                             cx.notify();
                         }
                     });
@@ -586,10 +609,11 @@ impl StatusOverlay {
             }
         }
 
+        let paused = self.playback_paused(viewer, cx);
         if let Some(ref mut vp) = self.video_player {
-            let should_play = !viewer.paused && !viewer.menu_open && !viewer.caption_expanded;
+            let should_play = !paused && !vp.is_completed();
             let playing = vp.state().is_playing();
-            if should_play && !playing {
+            if should_play && vp.state().is_paused() {
                 vp.play();
             } else if !should_play && playing {
                 vp.pause();
@@ -719,6 +743,79 @@ mod tests {
     use super::*;
     use crate::stores::{NavPage, StatusPrivacyOption};
     use oxidezap_core::fixtures;
+
+    #[cfg(not(target_family = "wasm"))]
+    fn with_status_video(
+        cx: &mut gpui::TestAppContext,
+        check: impl FnOnce(
+            &mut StatusOverlay,
+            &ChatMessage,
+            &mut StatusViewerState,
+            &mut Context<StatusOverlay>,
+        ),
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let mut clip = fixtures::message("clip", fixtures::PEER, "");
+        clip.media = Some(fixtures::media(MediaType::Video));
+        clip.timestamp = oxidezap_core::time::now_utc();
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.set_test_messages(STATUS_BROADCAST_JID, vec![clip.clone()], cx)
+            });
+            stores::status(cx).update(cx, |s, cx| {
+                s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx)
+            });
+        });
+        overlay.update(cx, |v, cx| {
+            let mut viewer = stores::status(cx).read(cx).viewer().unwrap().clone();
+            let decoder =
+                crate::video::StreamingVideoDecoder::new(&crate::video::synthetic_video()).unwrap();
+            let mut player = VideoPlayer::new();
+            player.load(decoder);
+            player.play();
+            v.video_player = Some(player);
+            v.active_video_msg_id = Some(clip.id.clone());
+            check(v, &clip, &mut viewer, cx);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_paused_status_keeps_its_decoded_frame(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, viewer, cx| {
+            viewer.menu_open = true;
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.video_player.as_ref().unwrap().state().is_paused());
+            assert!(v.is_active_media_ready(clip, cx));
+            viewer.menu_open = false;
+            viewer.paused = true;
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.is_active_media_ready(clip, cx));
+            viewer.paused = false;
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.video_player.as_ref().unwrap().state().is_playing());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_tick_past_the_video_end_does_not_restart_it(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, viewer, cx| {
+            let player = v.video_player.as_mut().unwrap();
+            player.seek_fraction(1.0);
+            player.update();
+            assert_eq!(player.progress(), 1.0);
+            v.sync_active_media(clip, viewer, cx);
+            assert_eq!(v.video_player.as_ref().unwrap().progress(), 1.0);
+            assert!(v.video_player.as_ref().unwrap().state().is_paused());
+            assert!(v.advance_video(clip, cx));
+            assert!(stores::status(cx).read(cx).viewer().is_none());
+        });
+    }
 
     #[gpui::test]
     fn automatic_status_cleanup_preserves_a_chat_video(cx: &mut gpui::TestAppContext) {
