@@ -355,10 +355,20 @@ impl TimelineStore {
         changed
     }
 
-    pub fn needs_media_download(&self, message_id: &str) -> bool {
+    pub fn needs_viewer_download(&self, message_id: &str) -> bool {
         !self.downloaded_media.contains_key(message_id)
-            && !self.settled_media.contains(message_id)
             && !self.requested_downloads.contains(message_id)
+    }
+
+    pub fn needs_media_download(&self, message_id: &str) -> bool {
+        self.needs_viewer_download(message_id) && !self.settled_media.contains(message_id)
+    }
+
+    pub fn has_media(&self, jid: &str, id: &str) -> bool {
+        self.messages.get(jid).is_some_and(|rows| {
+            rows.iter()
+                .any(|m| m.id == id && !m.revoked && m.media.is_some())
+        })
     }
 
     pub fn mark_media_download_requested(&mut self, message_id: &str) {
@@ -947,6 +957,19 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn reopening_an_evicted_status_reloads_once(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |s, cx| {
+            s.apply_media_downloaded("status".into(), Arc::new(vec![1]), cx);
+            s.downloaded_media.clear();
+            assert!(!s.needs_media_download("status"));
+            assert!(s.needs_viewer_download("status"));
+            s.mark_media_download_requested("status");
+            assert!(!s.needs_viewer_download("status"));
+        });
+    }
 
     #[gpui::test]
     fn live_arrival_does_not_complete_history(cx: &mut gpui::TestAppContext) {

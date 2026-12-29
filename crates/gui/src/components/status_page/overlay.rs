@@ -506,8 +506,10 @@ impl StatusOverlay {
         let Some(media) = msg.media.as_ref() else {
             return;
         };
-        if let Some(dl) = media.downloadable.clone() {
-            crate::hooks::ensure_message_media_downloaded(msg.id.clone(), dl, cx);
+        if stores::timeline(cx).read(cx).needs_viewer_download(&msg.id)
+            && let Some(dl) = media.downloadable.clone()
+        {
+            crate::hooks::enqueue_media_priority(msg.id.clone(), dl, cx);
         }
 
         if media.media_type != MediaType::Video {

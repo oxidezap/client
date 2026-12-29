@@ -209,6 +209,7 @@ pub struct StatusStore {
     viewer: Option<StatusViewerState>,
     viewer_open_seq: u64,
     viewer_slide_seq: u64,
+    media_pick_seq: u64,
     composer: Option<StatusComposerState>,
     privacy_picker_mode: Option<StatusPrivacyOption>,
     privacy_picker_draft: Vec<String>,
@@ -234,6 +235,7 @@ impl StatusStore {
             viewer: None,
             viewer_open_seq: 0,
             viewer_slide_seq: 0,
+            media_pick_seq: 0,
             composer: None,
             privacy_picker_mode: None,
             privacy_picker_draft: Vec::new(),
@@ -510,6 +512,7 @@ impl StatusStore {
             StatusPrivacyOption::CloseFriends => self.close_friends_jids.clone(),
             StatusPrivacyOption::MyContacts => Vec::new(),
         };
+        self.begin_media_pick();
         self.privacy_picker_mode = Some(option);
         self.privacy_picker_draft = seed;
         cx.notify();
@@ -615,6 +618,7 @@ impl StatusStore {
         forward: bool,
         cx: &mut Context<Self>,
     ) {
+        self.begin_media_pick();
         if is_new_open || self.viewer.is_none() {
             self.viewer_open_seq = self.viewer_open_seq.wrapping_add(1);
         }
@@ -657,7 +661,21 @@ impl StatusStore {
         }
     }
 
+    pub fn begin_media_pick(&mut self) -> u64 {
+        self.media_pick_seq = self.media_pick_seq.wrapping_add(1);
+        self.media_pick_seq
+    }
+
+    pub fn accept_media_pick(&mut self, ticket: u64) -> bool {
+        if self.media_pick_seq != ticket {
+            return false;
+        }
+        self.begin_media_pick();
+        true
+    }
+
     pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) {
+        self.begin_media_pick();
         self.composer = Some(StatusComposerState::Text {
             for_channel,
             selected_channel_jid: None,
@@ -716,6 +734,7 @@ impl StatusStore {
     }
 
     pub fn close_composer(&mut self, cx: &mut Context<Self>) {
+        self.begin_media_pick();
         if self.composer.take().is_some() {
             cx.notify();
         }
@@ -751,7 +770,11 @@ impl StatusStore {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        *self = Self::new();
+        let media_pick_seq = self.begin_media_pick();
+        *self = Self {
+            media_pick_seq,
+            ..Self::new()
+        };
         cx.notify();
     }
 }
@@ -827,6 +850,24 @@ mod tests {
         let mut audio = fixtures::message("A1", STATUS_BROADCAST_JID, "voice");
         audio.media = Some(make_media(MediaType::Audio, "audio/ogg", None));
         assert!(StatusStore::is_audible_media(&audio));
+    }
+
+    #[gpui::test]
+    fn stale_file_selection_cannot_replace_a_new_composer(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let old = s.begin_media_pick();
+            let new = s.begin_media_pick();
+            assert!(!s.accept_media_pick(old));
+            assert!(s.accept_media_pick(new));
+            assert!(!s.accept_media_pick(new));
+            let old = s.begin_media_pick();
+            s.open_text_composer(false, cx);
+            assert!(!s.accept_media_pick(old));
+            let old = s.begin_media_pick();
+            s.close_composer(cx);
+            assert!(!s.accept_media_pick(old));
+        });
     }
 
     #[gpui::test]
