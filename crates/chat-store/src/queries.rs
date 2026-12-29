@@ -23,6 +23,13 @@ use crate::types::{
 };
 use oxidezap_core::{STATUS_BROADCAST_JID, StatusPostKey};
 
+/// The last store check before publishing a decrypted message to a front end.
+/// A missing chat has no notification policy. A revoked row must stay hidden.
+pub enum MessagePublication {
+    Revoked,
+    Visible(Option<ChatNotificationMetadata>),
+}
+
 /// A conversation's durable read verdicts at one point in time.
 /// Reuse within an offline batch; live arrivals should request fresh state.
 pub struct MessageReadState {
@@ -838,26 +845,84 @@ impl ChatStore {
         &self,
         jid: &Jid,
     ) -> Result<Option<ChatNotificationMetadata>> {
+        match self.notification_snapshot(jid, None).await? {
+            MessagePublication::Visible(metadata) => Ok(metadata),
+            MessagePublication::Revoked => unreachable!("no message key supplied"),
+        }
+    }
+
+    pub async fn message_publication(
+        &self,
+        info: &wacore::types::message::MessageInfo,
+    ) -> Result<MessagePublication> {
+        self.notification_snapshot(&info.source.chat, Some(info))
+            .await
+    }
+
+    async fn notification_snapshot(
+        &self,
+        jid: &Jid,
+        message: Option<&wacore::types::message::MessageInfo>,
+    ) -> Result<MessagePublication> {
         use schema::chats::dsl;
+        use schema::messages as m;
         let device_id = self.device_id();
         let is_group = jid.is_group();
         let jid = jid.to_string();
+        let key = message.map(|info| {
+            (
+                info.id.clone(),
+                info.source.is_from_me,
+                info.source.sender.clone(),
+            )
+        });
         let now_ms = wacore::time::now_millis();
-        let rows: Vec<(Option<i64>, bool, Option<String>)> = self
+        let rows = self
             .db()
             .read(move |conn| {
                 let keys =
                     crate::lid::chat_key_candidates(conn, device_id, &jid).map_err(db_err)?;
+                if let Some((id, own, sender)) = key {
+                    // A group stanza id can belong to several authors. Resolve aliases
+                    // only for the rare replay that actually hits a tombstone.
+                    let authors = m::table
+                        .filter(m::device_id.eq(device_id))
+                        .filter(m::chat_jid.eq_any(&keys))
+                        .filter(m::msg_id.eq(id.as_str()))
+                        .filter(m::from_me.eq(own))
+                        .filter(m::revoked.eq(true))
+                        .select(m::sender_jid)
+                        .load::<String>(conn)
+                        .map_err(db_err)?;
+                    for author in authors {
+                        if crate::store::message_identity::authors_match(
+                            conn,
+                            device_id,
+                            own,
+                            &author,
+                            own,
+                            &sender.to_non_ad_string(),
+                        )
+                        .map_err(db_err)?
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
                 dsl::chats
                     .filter(dsl::device_id.eq(device_id).and(dsl::jid.eq_any(keys)))
                     .order((dsl::last_message_ts.desc(), dsl::jid.desc()))
                     .select((dsl::muted_until, dsl::archived, dsl::name))
-                    .load(conn)
+                    .load::<(Option<i64>, bool, Option<String>)>(conn)
+                    .map(Some)
                     .map_err(db_err)
             })
             .await?;
+        let Some(rows) = rows else {
+            return Ok(MessagePublication::Revoked);
+        };
         if rows.is_empty() {
-            return Ok(None);
+            return Ok(MessagePublication::Visible(None));
         }
         let muted_until_ms = rows.iter().filter_map(|(mute, _, _)| *mute).max();
         let muted = muted_until_ms.is_some_and(|until| until > now_ms);
@@ -870,13 +935,15 @@ impl ChatStore {
                 !(name.is_empty()
                     || is_group && matches!(name, "Unnamed group" | "Group name unavailable"))
             });
-        Ok(Some(ChatNotificationMetadata {
-            muted,
-            muted_until_ms,
-            archived,
-            allowed: !muted && !archived,
-            name,
-        }))
+        Ok(MessagePublication::Visible(Some(
+            ChatNotificationMetadata {
+                muted,
+                muted_until_ms,
+                archived,
+                allowed: !muted && !archived,
+                name,
+            },
+        )))
     }
 
     /// Snapshot channel mute state before awaiting server metadata.

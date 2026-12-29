@@ -2621,8 +2621,10 @@ impl WhatsAppClient {
         // Name/identity lookups above may await network I/O. A linked-device
         // mute committed while those ran must win before we publish attention.
         if let Some(store) = names.chat_store() {
-            match store.notification_metadata(&info.source.chat).await {
-                Ok(Some(metadata)) => {
+            use oxidezap_chat_store::MessagePublication;
+            match store.message_publication(info).await {
+                Ok(MessagePublication::Revoked) => return,
+                Ok(MessagePublication::Visible(Some(metadata))) => {
                     notification_archived = Some(metadata.archived);
                     chat_muted_until_ms = metadata.muted_until_ms;
                     notification_allowed = eager
@@ -2645,7 +2647,7 @@ impl WhatsAppClient {
                         None
                     };
                 }
-                Ok(None) | Err(_) => {
+                Ok(MessagePublication::Visible(None)) | Err(_) => {
                     notification_allowed = false;
                     notification_title = None;
                 }

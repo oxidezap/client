@@ -594,6 +594,49 @@ async fn hydrated_preview_labels_a_revoked_newest_message() {
     assert_eq!(chats[0].last_message.as_deref(), Some("[Message deleted]"));
 }
 
+#[tokio::test]
+async fn replay_of_a_revoked_message_never_publishes_a_fresh_bubble() {
+    let (store, client) = test_session("revoked-replay").await;
+    let mut target = wa::MessageKey::default();
+    target.id = Some("GONE".into());
+    target.participant = Some(TEST_PEER.into());
+    let group = TEST_GROUP.parse().unwrap();
+    store
+        .record_revoke_target(
+            &group,
+            &target,
+            oxidezap_core::time::from_sdk(wacore::time::from_secs(101).unwrap()),
+        )
+        .unwrap();
+    store.flush().await.unwrap();
+    let names = book_with(&store);
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let body = wa::Message::text("late original");
+    for eager in [true, false] {
+        let info = live_info(TEST_GROUP, TEST_PEER, None, "GONE", 100);
+        WhatsAppClient::handle_inbound_message_with_read(
+            &body,
+            &info,
+            &client,
+            &tx,
+            &names,
+            eager,
+            (!eager).then_some(Some(false)),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+    }
+    let other = live_info(TEST_GROUP, "559900000088@s.whatsapp.net", None, "GONE", 100);
+    WhatsAppClient::handle_inbound_message(&body, &other, &client, &tx, &names, true).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(oxidezap_core::UiEvent::MessageReceived { .. })
+    ));
+}
+
 /// The store's own text still wins where it has one.
 #[tokio::test]
 async fn hydrated_preview_prefers_the_stored_text() {
