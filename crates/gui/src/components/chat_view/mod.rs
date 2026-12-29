@@ -1048,9 +1048,15 @@ impl ChatView {
             1.0
         };
         self.video_player.set_speed(next);
-        if self.video_player.state().is_playing() && !self.video_muted {
+        let state = self.video_player.state();
+        if !self.video_muted
+            && (state.is_playing()
+                || (state.is_paused() && !self.rec_preview_playing && self.voice_msg_id.is_none()))
+        {
             self.audio_player.stop();
-            self.sync_video_audio();
+            if state.is_playing() {
+                self.sync_video_audio();
+            }
         }
         cx.notify();
     }
@@ -7103,6 +7109,21 @@ mod composer_tests {
                     .read(cx)
                     .messages_for(fixtures::PEER)
                     .is_empty()
+            );
+            v.video_player.pause();
+            let mut paused = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert!(v.video_player.state().is_paused());
+            assert_eq!(
+                paused.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            v.rec_preview_playing = true;
+            let mut voice = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert_eq!(
+                voice.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             );
         });
     }

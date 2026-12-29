@@ -352,18 +352,6 @@ impl VideoPlayer {
                     self.set_error(error);
                     return false;
                 }
-                if decoder
-                    .current_frame()
-                    .is_some_and(|frame| frame.index == rank)
-                {
-                    self.paused_seek = None;
-                } else if self
-                    .paused_seek
-                    .is_some_and(|(_, started)| started.elapsed() >= Duration::from_secs(10))
-                {
-                    self.set_error(crate::tr!(VideoSeekTimedOut).into());
-                    return false;
-                }
             }
             return self.update_current_frame();
         }
@@ -397,10 +385,17 @@ impl VideoPlayer {
             self.set_error(reason);
             return false;
         }
-        let Some(decoder) = &self.decoder else {
-            return false;
-        };
-        let Some(frame) = decoder.current_frame() else {
+        let frame = self.decoder.as_ref().and_then(|d| d.current_frame());
+        if let Some((rank, started)) = self.paused_seek {
+            if frame.is_none_or(|frame| frame.index != rank) {
+                if started.elapsed() >= Duration::from_secs(10) {
+                    self.set_error(crate::tr!(VideoSeekTimedOut).into());
+                }
+                return false;
+            }
+            self.paused_seek = None;
+        }
+        let Some(frame) = frame else {
             return false;
         };
 
@@ -482,9 +477,12 @@ mod tests {
         let mut player = VideoPlayer::new();
         player.load(StreamingVideoDecoder::new(&data).unwrap());
         let first = player.current_frame().unwrap();
-        player.paused_seek = Some((1, Instant::now()));
+        player.paused_seek = Some((3, Instant::now()));
         assert!(player.needs_frame());
-        player.decoder.as_mut().unwrap().seek_to_frame(1);
+        player.decoder.as_mut().unwrap().seek_to_frame(2);
+        assert!(!player.update_current_frame());
+        assert!(Arc::ptr_eq(&first, &player.current_frame().unwrap()));
+        player.decoder.as_mut().unwrap().seek_to_frame(3);
         assert!(player.update());
         assert!(player.state().is_paused());
         assert!(!player.needs_frame());
