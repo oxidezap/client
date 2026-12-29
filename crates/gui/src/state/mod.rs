@@ -2233,6 +2233,7 @@ impl WhatsAppApp {
     }
 
     pub fn open_create_channel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_discovery();
         let name_input = self
             .create_channel_name_input
             .get_or_insert_with(|| {
@@ -2272,6 +2273,7 @@ impl WhatsAppApp {
     }
 
     pub fn open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_discovery();
         let phone_input = self
             .new_chat_phone_input
             .get_or_insert_with(|| {
@@ -2353,8 +2355,12 @@ impl WhatsAppApp {
         self.discover_channels_loading
     }
 
-    pub fn discover_results(&self) -> &[Chat] {
-        &self.discover_results
+    pub fn discovery_rows(&self, query_active: bool) -> &[Chat] {
+        if query_active {
+            &self.discover_results
+        } else {
+            &self.recommended_channels
+        }
     }
 
     pub fn discover_search_input(&self) -> Option<&Entity<InputState>> {
@@ -5775,27 +5781,22 @@ impl WhatsAppApp {
         self.group_info = None;
         self.chat_info_generation = self.chat_info_generation.wrapping_add(1);
         self.channel_info_open = false;
-        self.new_community_open = false;
+        self.close_new_community(cx);
         self.new_list_modal_open = false;
         self.new_list_input = None;
         self.new_list_busy = false;
         self.new_list_generation = self.new_list_generation.wrapping_add(1);
-        self.new_community_generation = self.new_community_generation.wrapping_add(1);
-        self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.account_epoch = self.account_epoch.wrapping_add(1);
         self.recommended_generation = self.recommended_generation.wrapping_add(1);
-        self.reset_discovery();
+        self.close_sidebar_action_panel(cx);
         self.discover_search_input = None;
         self.discover_search_sub = None;
         self.close_status_privacy(cx);
-        self.sidebar_action_panel = None;
-        self.create_channel_status = None;
-        self.create_channel_busy = false;
-        self.create_channel_avatar = None;
-        self.create_channel_emoji_for = None;
-        self.create_channel_emoji_modal_open = false;
-        self.new_chat_status = None;
-        self.new_chat_busy = false;
+        self.create_channel_name_input = None;
+        self.create_channel_name_sub = None;
+        self.create_channel_desc_input = None;
+        self.create_channel_emoji_draft = (None, 0);
+        self.new_chat_phone_input = None;
         self.recommended_channels.clear();
         self.discover_channels_loading = false;
         self.preview_channel = None;
@@ -8084,6 +8085,11 @@ mod tests {
             app.close_sidebar_action_panel(cx);
             assert_ne!(app.discover_generation, generation);
             assert!(app.discover_results.is_empty());
+            app.recommended_channels
+                .push(fixtures::chat("suggestion@newsletter", 0));
+            assert!(app.discovery_rows(true).is_empty());
+            assert_eq!(app.discovery_rows(false).len(), 1);
+            let privacy_generation = app.status_privacy_generation;
             app.status_privacy_open = true;
             app.status_privacy = Some(oxidezap_ipc::StatusPrivacyDto {
                 mode: "allowlist".into(),
@@ -8092,9 +8098,57 @@ mod tests {
             });
             app.status_privacy_draft_jids.push(fixtures::PEER.into());
             app.close_status_privacy(cx);
+            assert_ne!(privacy_generation, app.status_privacy_generation);
             assert!(app.status_privacy.is_none());
             assert!(app.status_privacy_draft_jids.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn tab_changes_retire_sidebar_requests_and_close_member_search(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        let handle = cx.open_window(gpui::size(gpui::px(800.), gpui::px(600.)), |_, _| {
+            gpui::Empty
+        });
+        handle
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.open_group_info(fixtures::GROUP.into(), cx);
+                    app.open_group_members_modal(window, cx);
+                    assert!(
+                        app.group_info
+                            .as_ref()
+                            .unwrap()
+                            .members_search_sub
+                            .is_some()
+                    );
+                    app.close_group_members_modal(cx);
+                    assert!(
+                        app.group_info
+                            .as_ref()
+                            .unwrap()
+                            .members_search_sub
+                            .is_none()
+                    );
+                    app.sidebar_action_panel = Some(SidebarActionPanel::CreateChannel);
+                    app.create_channel_busy = true;
+                    let generation = app.sidebar_form_generation;
+                    app.set_destination(Destination::Calls, window, cx);
+                    assert_ne!(app.sidebar_form_generation, generation);
+                    assert!(app.sidebar_action_panel.is_none());
+                    assert!(!app.create_channel_busy);
+                    app.sidebar_action_panel = Some(SidebarActionPanel::NewChat);
+                    let generation = app.sidebar_form_generation;
+                    app.set_destination(Destination::Status, window, cx);
+                    assert_ne!(app.sidebar_form_generation, generation);
+                    assert!(app.sidebar_action_panel.is_none());
+                });
+            })
+            .unwrap();
     }
 
     #[gpui::test]

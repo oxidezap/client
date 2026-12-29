@@ -760,7 +760,7 @@ impl WhatsAppApp {
         self.channel_info_open = false;
         self.contact_info = None;
         self.group_info = None;
-        self.new_community_open = false;
+        self.close_new_community(cx);
         self.close_sidebar_action_panel(cx);
         if destination == Destination::Status {
             self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
@@ -808,11 +808,15 @@ impl WhatsAppApp {
         let Some(client) = &self.client else {
             return;
         };
+        let epoch = self.account_epoch;
         let answer = client.status_mutes();
         cx.spawn(async move |app, cx| {
             match answer.await {
                 Ok(Ok(jids)) => {
                     let _ = app.update(cx, |app, cx| {
+                        if app.account_epoch != epoch {
+                            return;
+                        }
                         app.status_muted = jids.into_iter().collect();
                         cx.notify();
                     });
