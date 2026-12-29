@@ -47,9 +47,10 @@ use super::geometry::{
 /// on the browser's own callback rather than on any call this side makes.
 #[derive(Default)]
 struct Slot {
-    // Calls publish immediately. Attachments can decode ahead of the clock,
-    // but those pictures must not invalidate an earlier outstanding copy.
-    through: Option<i32>,
+    // Calls publish immediately. For attachments, frames before this range
+    // are codec references only. Copying them can starve every seek retry.
+    // Frames after the range wait for the playback clock.
+    requested: Option<std::ops::RangeInclusive<i32>>,
     ahead: Vec<(u64, Picture)>,
     // Keep the earlier pictures playable until the clock reaches the gap.
     refused_rank: Option<i64>,
@@ -215,16 +216,21 @@ impl Decoder {
                     });
                     readback.report(false);
                 }
+                let timestamp = frame.timestamp() as i32;
                 let turn = turns
                     .borrow_mut()
-                    .take(frame.timestamp() as i32)
+                    .take(timestamp)
                     .unwrap_or_else(|| rotation.get());
-                // Dropped rather than queued, which is what every queue on
-                // this path does: the slot holds one picture, so a frame
-                // arriving while that many copies are still outstanding is
-                // one nobody was going to see. Closing it is not optional
-                // either, since an unclosed `VideoFrame` pins a decoder
-                // buffer and a decoder that runs out stops producing.
+                if slot
+                    .borrow()
+                    .requested
+                    .as_ref()
+                    .is_some_and(|range| timestamp < *range.start())
+                {
+                    readback.count(|s| s.dropped_obsolete = s.dropped_obsolete.saturating_add(1));
+                    frame.close();
+                    return;
+                }
                 if sink.is_none()
                     && in_flight.get() + slot.borrow().ahead.len() >= MAX_COPIES_IN_FLIGHT
                 {
@@ -391,7 +397,9 @@ impl Decoder {
     pub fn request_rank(&self, rank: i32) -> bool {
         let restart = {
             let slot = self.slot.borrow();
-            slot.through.is_some_and(|prior| rank < prior)
+            slot.requested
+                .as_ref()
+                .is_some_and(|range| rank < *range.end())
                 || slot
                     .refused_rank
                     .is_some_and(|missing| missing <= i64::from(rank))
@@ -400,7 +408,8 @@ impl Decoder {
             self.reset();
         }
         let mut slot = self.slot.borrow_mut();
-        slot.through = Some(rank);
+        let first = slot.requested.as_ref().map_or(rank, |range| *range.start());
+        slot.requested = Some(first..=rank);
         let Slot {
             ahead,
             newest,
@@ -422,6 +431,10 @@ impl Decoder {
 
     pub fn needs_input(&self) -> bool {
         self.in_flight.get() == 0 && self.queued() == 0
+    }
+
+    pub fn copies_full(&self) -> bool {
+        self.in_flight.get() >= MAX_COPIES_IN_FLIGHT
     }
 
     /// The newest picture, if one has arrived.
@@ -475,7 +488,7 @@ impl Decoder {
         self.turns.borrow_mut().clear();
         {
             let mut slot = self.slot.borrow_mut();
-            slot.through = None;
+            slot.requested = None;
             slot.refused_rank = None;
             slot.ahead.clear();
             slot.newest = None;
@@ -929,8 +942,9 @@ async fn read_frame(
             return;
         }
         if slot
-            .through
-            .is_some_and(|rank| timestamp_micros > i64::from(rank))
+            .requested
+            .as_ref()
+            .is_some_and(|range| timestamp_micros > i64::from(*range.end()))
         {
             slot.ahead.push((stamp.seq, picture.clone()));
         } else {

@@ -235,7 +235,7 @@ impl StreamingVideoDecoder {
             if self
                 .decoder
                 .as_ref()
-                .is_none_or(|decoder| decoder.queued() >= MAX_QUEUED_UNITS)
+                .is_none_or(|decoder| decoder.copies_full() || decoder.queued() >= MAX_QUEUED_UNITS)
             {
                 break;
             }

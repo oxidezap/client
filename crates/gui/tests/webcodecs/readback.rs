@@ -530,6 +530,30 @@ async fn preroll_keeps_each_due_rank_even_when_copies_finish_in_reverse() {
 }
 
 #[wasm_bindgen_test]
+async fn replay_decodes_dependencies_without_copying_them_over_the_requested_picture() {
+    let s = Scenario::new(false);
+    s.decoder().enable_diagnostics(|_, _| {});
+    assert!(!s.decoder().request_rank(30));
+    assert!(s.decoder().request_rank(23));
+    for rank in 0..=24 {
+        s.emit(rank);
+    }
+    s.browser.wait_for_copies(2).await.unwrap();
+    assert_eq!(s.browser.decode_count(), 25);
+    assert_eq!(s.browser.stamp(0), 23);
+    assert_eq!(s.browser.stamp(1), 24);
+    assert_eq!(s.browser.count(), 2);
+    for rank in 0..23 {
+        assert!(s.browser.closed(rank));
+    }
+    s.browser.settle(1, false).await.unwrap();
+    s.browser.settle(0, false).await.unwrap();
+    assert_eq!(s.picture_at(23).unwrap().timestamp_micros, 23);
+    assert_eq!(s.picture_at(24).unwrap().timestamp_micros, 24);
+    assert_eq!(s.decoder().diagnostics().unwrap().dropped_obsolete, 23);
+}
+
+#[wasm_bindgen_test]
 async fn full_preroll_replays_only_when_the_missing_rank_is_due() {
     let s = Scenario::new(false);
     assert!(!s.decoder().request_rank(0));
@@ -549,6 +573,39 @@ async fn full_preroll_replays_only_when_the_missing_rank_is_due() {
     }
     assert!(s.decoder().request_rank(9));
     assert!(s.decoder().newest().is_none());
+    for rank in 0..=9 {
+        s.emit(rank);
+    }
+    s.browser.wait_for_copies(9).await.unwrap();
+    assert_eq!(s.browser.stamp(8), 9);
+    s.browser.settle(8, false).await.unwrap();
+    assert_eq!(s.picture_at(9).unwrap().timestamp_micros, 9);
+    assert!(s.decoder().request_rank(0));
+    s.emit(0);
+    s.browser.wait_for_copies(10).await.unwrap();
+    s.browser.settle(9, false).await.unwrap();
+    assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
+}
+
+#[wasm_bindgen_test]
+async fn reset_waits_for_space_in_the_shared_copy_budget() {
+    let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(7));
+    for rank in 7..15 {
+        s.emit(rank);
+    }
+    s.browser.wait_for_copies(8).await.unwrap();
+    assert!(s.decoder().request_rank(0));
+    assert!(s.decoder().copies_full());
+    s.browser.settle(0, false).await.unwrap();
+    assert!(!s.decoder().copies_full());
+    s.emit(0);
+    s.browser.wait_for_copies(9).await.unwrap();
+    for index in (1..=8).rev() {
+        s.browser.settle(index, false).await.unwrap();
+    }
+    assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
+    assert_eq!(s.images(), 1);
 }
 
 #[wasm_bindgen_test]
