@@ -1165,9 +1165,9 @@ impl PhoneRequest {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum DialPhase {
     Placing,
+    Renamed(String),
     // CallsChanged can retire the placeholder before the session sends
     // its error. Release the controls but still accept the matching detail.
     Retired,
@@ -1180,13 +1180,21 @@ pub(super) struct PendingDial {
     jid: String,
 }
 
+impl PendingDial {
+    fn active_id(&self) -> Option<&str> {
+        match &self.phase {
+            DialPhase::Placing => Some(&self.placeholder),
+            DialPhase::Renamed(id) => Some(id),
+            DialPhase::Retired => None,
+        }
+    }
+}
+
 pub fn dial_in_progress(cx: &App) -> bool {
     cx.global::<HooksRuntime>()
         .pending_dial
         .as_ref()
-        .is_some_and(|d| {
-            d.phase == DialPhase::Placing && Some(d.request) == PhoneRequest::owner(cx)
-        })
+        .is_some_and(|d| d.active_id().is_some() && Some(d.request) == PhoneRequest::owner(cx))
 }
 
 pub(super) fn reconcile_dial(
@@ -1194,20 +1202,28 @@ pub(super) fn reconcile_dial(
     next: &oxidezap_core::CallState,
     cx: &mut App,
 ) {
-    let Some(stage) = previous.stage() else {
+    let Some(dial) = cx.global_mut::<HooksRuntime>().pending_dial.as_mut() else {
         return;
     };
-    if next.still_holds(stage) {
+    let Some(id) = dial.active_id() else {
+        return;
+    };
+    if !previous.holds(id) || next.holds(id) {
         return;
     }
-    if let Some(dial) = cx.global_mut::<HooksRuntime>().pending_dial.as_mut()
-        && dial.placeholder == stage.call_id()
+    // Renaming preserves the start time. A redial to the same peer does not.
+    if let (Some(old), Some(new)) = (previous.outgoing(), next.outgoing())
+        && old.call_id == id
+        && old.recipient_jid == new.recipient_jid
+        && old.initiated_at == new.initiated_at
     {
-        dial.phase = DialPhase::Retired;
-        let request = dial.request;
-        if Some(request) == PhoneRequest::owner(cx) {
-            stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
-        }
+        dial.phase = DialPhase::Renamed(new.call_id.clone());
+        return;
+    }
+    dial.phase = DialPhase::Retired;
+    let request = dial.request;
+    if Some(request) == PhoneRequest::owner(cx) {
+        stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
     }
 }
 
@@ -1216,7 +1232,7 @@ pub fn cancel_dial(id: &str, cx: &mut App) {
         .global::<HooksRuntime>()
         .pending_dial
         .as_ref()
-        .is_some_and(|d| d.placeholder == id)
+        .is_some_and(|d| d.placeholder == id || d.active_id() == Some(id))
     {
         reset_phone_request(cx);
     }
@@ -1230,7 +1246,7 @@ pub(super) fn complete_dial(placeholder: &str, outcome: Result<(), &str>, cx: &m
     if Some(dial.request) != PhoneRequest::owner(cx) {
         return;
     }
-    if dial.phase == DialPhase::Retired && outcome.is_ok() {
+    if dial.active_id().is_none() && outcome.is_ok() {
         return;
     }
     if outcome.is_ok() && Some(dial.request) != PhoneRequest::current(cx) {
@@ -2128,7 +2144,7 @@ mod phone_tests {
             renamed.update_outgoing_call_id("dial", "server".into(), false);
             reconcile_dial(&state, &renamed, cx);
             assert!(dial_in_progress(cx));
-            reconcile_dial(&state, &CallState::default(), cx);
+            reconcile_dial(&renamed, &CallState::default(), cx);
             assert!(!dial_in_progress(cx));
             assert_ne!(
                 chats.read(cx).phone_check_status(),
@@ -2139,6 +2155,43 @@ mod phone_tests {
                 chats.read(cx).phone_check_status(),
                 Some("device unavailable")
             );
+        });
+    }
+
+    #[gpui::test]
+    fn a_late_start_cannot_navigate_after_renamed_dial_cancellation(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{CallState, OutgoingCall};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            let mut initial = CallState::default();
+            initial.set_outgoing(OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            let mut renamed = initial.clone();
+            renamed.update_outgoing_call_id("dial", "server".into(), false);
+            for local in [false, true] {
+                request.await_call("dial".into(), fixtures::PEER.into(), cx);
+                reconcile_dial(&initial, &renamed, cx);
+                if local {
+                    cancel_dial("server", cx);
+                } else {
+                    reconcile_dial(&renamed, &CallState::default(), cx);
+                }
+                complete_dial("dial", Ok(()), cx);
+                assert_eq!(chats.read(cx).sub_page(), DialNumber);
+                assert_eq!(
+                    stores::nav(cx).read(cx).active_page(),
+                    stores::NavPage::Chats
+                );
+                assert!(!dial_in_progress(cx));
+            }
         });
     }
 
