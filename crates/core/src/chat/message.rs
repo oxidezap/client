@@ -68,6 +68,114 @@ pub struct ChatMessage {
     /// Display-only template, interactive card or business response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business: Option<crate::BusinessContent>,
+    /// Monotonic server id for posts in `@newsletter` channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_server_id: Option<u64>,
+    /// View count for channel posts when the viewer's role entitles them to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub views_count: Option<u64>,
+    /// Whether this message is starred.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
+    /// Whether this message was forwarded from another chat.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_forwarded: bool,
+    /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_until_ms: Option<i64>,
+    /// Parsed shared vCard contacts when this is a contact message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contacts: Vec<SharedContact>,
+    /// Parsed event metadata when this is an event message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<EventContent>,
+    /// Metadata for a sealed scheduled message envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<ScheduledContent>,
+    /// Album metadata when this is an album header or media child belonging to an album.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<AlbumContent>,
+    /// Sticker pack metadata when this is a `sticker_pack_message`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_pack: Option<StickerPackContent>,
+    /// Link preview metadata carried by an `ExtendedTextMessage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<LinkPreview>,
+}
+
+/// Link preview metadata carried by an `ExtendedTextMessage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkPreview {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<Vec<u8>>,
+}
+
+/// Album metadata carried by an `album_message` header or its child media items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlbumContent {
+    #[serde(default)]
+    pub expected_image_count: u32,
+    #[serde(default)]
+    pub expected_video_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_album_id: Option<String>,
+}
+
+/// Sticker pack metadata parsed from `sticker_pack_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPackContent {
+    pub pack_id: String,
+    pub name: String,
+    pub publisher: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    #[serde(default)]
+    pub sticker_count: u32,
+}
+
+/// Structured contact card parsed from `contact_message` / `contacts_array_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContact {
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub phones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub emails: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub vcard: String,
+}
+
+/// Structured metadata parsed from an `event_message`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventContent {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join_link: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_canceled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub extra_guests_allowed: bool,
+}
+
+/// Metadata for a sealed scheduled message envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_key_id: Option<String>,
 }
 
 /// What a failed message can be sent again as.
@@ -92,6 +200,16 @@ pub struct PollContent {
     /// How many options one vote may select. One on every creation this
     /// client has seen; carried because the protocol allows more.
     pub selectable_count: u32,
+    /// Whether this poll is a quiz (`PollType::QUIZ`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_quiz: bool,
+    /// Option indices selected by the current user, when decrypted locally.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub my_votes: Vec<u32>,
+    /// Whether the current user has voted in this poll (true even if the
+    /// encrypted ballot could not be decrypted locally).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub my_voted: bool,
 }
 
 impl ChatMessage {
@@ -132,6 +250,17 @@ impl ChatMessage {
             system: None,
             poll: None,
             business: None,
+            channel_server_id: None,
+            views_count: None,
+            starred: false,
+            is_forwarded: false,
+            pinned_until_ms: None,
+            contacts: Vec::new(),
+            event: None,
+            scheduled: None,
+            album: None,
+            sticker_pack: None,
+            link_preview: None,
         }
     }
 
@@ -165,6 +294,17 @@ impl ChatMessage {
             system: None,
             poll: None,
             business: None,
+            channel_server_id: None,
+            views_count: None,
+            starred: false,
+            is_forwarded: false,
+            pinned_until_ms: None,
+            contacts: Vec::new(),
+            event: None,
+            scheduled: None,
+            album: None,
+            sticker_pack: None,
+            link_preview: None,
         }
     }
 
@@ -202,6 +342,7 @@ impl ChatMessage {
     /// Apply an accepted deletion without retaining displayable original content.
     pub fn mark_revoked(&mut self) {
         self.revoked = true;
+        self.is_forwarded = false;
         self.content = "[Message deleted]".into();
         self.media = None;
         self.quoted = None;
@@ -366,6 +507,9 @@ mod tests {
             question: "Onde jantamos?".into(),
             options: vec!["Centro".into(), "Praia".into()],
             selectable_count: 1,
+            is_quiz: false,
+            my_votes: Vec::new(),
+            my_voted: false,
         });
         assert_eq!(message.preview_text(), "\u{1f4ca} Onde jantamos?");
     }

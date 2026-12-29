@@ -57,6 +57,17 @@ pub(super) fn externalize_messages(
     }
 }
 
+/// Externalize media previews/payloads carried by shared-media gallery items.
+pub(super) fn externalize_shared_media(
+    media: &AccountMedia,
+    epoch: usize,
+    items: &mut [oxidezap_core::SharedMediaItem],
+) {
+    for item in items {
+        cache_media(media, epoch, &item.message_id, &mut item.media);
+    }
+}
+
 fn cache_media(
     account_media: &AccountMedia,
     cache_epoch: usize,

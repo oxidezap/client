@@ -53,7 +53,7 @@ pub(crate) fn authors_match(
     };
     let left = left.to_non_ad_string();
     let right = right.to_non_ad_string();
-    if left == right {
+    if oxidezap_core::conversation_address(&left) == oxidezap_core::conversation_address(&right) {
         return Ok(true);
     }
     let left_alias = crate::lid::counterpart_chat_key(conn, device_id, &left)?;
@@ -367,6 +367,18 @@ pub(crate) fn reconcile_startup(
     if !device_exists(conn, device_id)? {
         return Ok(());
     }
+    // Bot rows predate the PN/LID repair ledger and can exist on a clean revision.
+    use schema::chats::dsl as chats;
+    let legacy = chats::chats
+        .filter(chats::device_id.eq(device_id))
+        .filter(chats::jid.eq_any(oxidezap_core::META_AI_ALIASES))
+        .select(chats::jid)
+        .load::<String>(conn)?;
+    for alias in legacy {
+        let dest =
+            crate::lid::route_chat_key(conn, device_id, oxidezap_core::META_AI_CHAT, changes)?;
+        crate::lid::merge_split_chat(conn, device_id, &alias, &dest, changes)?;
+    }
     let stored = schema::message_identity_repair_state::table
         .filter(schema::message_identity_repair_state::device_id.eq(device_id))
         .select((
@@ -496,6 +508,25 @@ pub(crate) fn own_participant_jids(
         }
     }
     Ok(jids)
+}
+
+/// This account's JID in the addressing mode `chat` uses: the LID identity
+/// for a `@lid` chat, the phone-number identity otherwise, falling back to
+/// whichever identity is known. Vote decryption and stub wording need the
+/// account named the way the conversation names it; an empty/default JID
+/// names nobody.
+pub(crate) fn own_jid_for_chat(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<Option<String>> {
+    let jids = own_participant_jids(conn, device_id)?;
+    let want_lid = chat.ends_with("@lid");
+    Ok(jids
+        .iter()
+        .find(|jid| jid.ends_with("@lid") == want_lid)
+        .or_else(|| jids.first())
+        .cloned())
 }
 
 pub(crate) fn mark_mapping_repair_current(

@@ -16,26 +16,25 @@
 // its console so `cargo run` still shows logs where they can be read.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
 mod assets;
-mod components;
 mod emoji;
+mod features;
 mod i18n;
 mod platform;
-mod responsive;
 mod retained_image;
 mod session;
+mod state;
 mod theme;
+mod ui;
 mod utils;
 mod video;
-mod views;
 
 use gpui::{
     App, AppContext, Bounds, Pixels, SharedString, Size, WindowBounds, WindowOptions, px, size,
 };
 use gpui_component::Root;
 
-use crate::app::{WhatsAppApp, init_app_bindings};
+use crate::state::{WhatsAppApp, init_app_bindings};
 
 /// The window, on whatever this was built for.
 ///
@@ -86,15 +85,23 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         // reports what it could not honour in Settings.
         theme::init(cx);
         init_app_bindings(cx);
+        crate::features::InputAreaView::init_bindings(cx);
+        crate::features::composer::register_composer_factory(cx);
         install_menus(cx);
 
         let bounds = Bounds::centered(None, opening_size(cx), cx);
 
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(min_window_size(cx)),
+            #[cfg(not(target_family = "wasm"))]
+            window_decorations: Some(gpui::WindowDecorations::Client),
+            #[cfg(not(target_family = "wasm"))]
+            window_background: gpui::WindowBackgroundAppearance::Transparent,
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some(SharedString::from("WhatsApp")),
-                ..Default::default()
+                title: Some(SharedString::from("OxideZap")),
+                appears_transparent: true,
+                traffic_light_position: Some(gpui::point(px(12.0), px(10.0))),
             }),
             // GPUI caps a window that is not focused at 30 frames a second.
             // A video is watched while typing elsewhere, and a phone records
@@ -106,6 +113,14 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         };
         crate::platform::window_identity::apply(&mut options, cx);
         if let Err(error) = cx.open_window(options, |window, cx| {
+            crate::theme::sync_window_appearance(window.appearance(), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    if crate::theme::sync_window_appearance(window.appearance(), cx) {
+                        window.refresh();
+                    }
+                })
+                .detach();
             let view = cx.new(WhatsAppApp::new);
             // However the app ends — close button, Cmd-Q, the menu — the
             // daemon goes with it unless the person chose otherwise.
@@ -186,6 +201,7 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         }
     };
 
+    assets::log_nav_icon_diagnostics();
     let application = crate::platform::application().with_assets(assets::Assets);
 
     // Who owns the run loop is a platform question, and it is answered
@@ -200,12 +216,12 @@ fn install_menus(cx: &mut App) {
     use gpui::{Menu, MenuItem, OsAction};
     use gpui_component::input::{Copy, Cut, Paste, SelectAll};
 
-    cx.on_action(|_: &crate::app::Quit, cx| cx.quit());
+    cx.on_action(|_: &crate::state::Quit, cx| cx.quit());
     // `load`, not `new`: only it resolves the `secondary` alias to Command on
     // macOS and Control elsewhere. See `init_app_bindings`.
     cx.bind_keys([gpui::KeyBinding::load(
         "secondary-q",
-        Box::new(crate::app::Quit),
+        Box::new(crate::state::Quit),
         None,
         false,
         None,
@@ -214,9 +230,9 @@ fn install_menus(cx: &mut App) {
     .expect("valid application shortcut")]);
     cx.set_menus(vec![
         Menu::new("OxideZap").items([
-            MenuItem::action("Settings…", crate::app::OpenSettings),
+            MenuItem::action("Settings…", crate::state::OpenSettings),
             MenuItem::separator(),
-            MenuItem::action("Quit OxideZap", crate::app::Quit),
+            MenuItem::action("Quit OxideZap", crate::state::Quit),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Cut", Cut, OsAction::Cut),
@@ -235,6 +251,15 @@ fn install_menus(cx: &mut App) {
 /// no keyboard shortcut to tile with, so it simply loses whatever fell off
 /// the edges. Nothing here decides how the interface *looks* at that size —
 /// that is `theme::fit_to_viewport`, from whatever size the window ends up.
+fn min_window_size(cx: &App) -> Size<Pixels> {
+    const MIN: Size<Pixels> = Size {
+        width: px(475.0),
+        height: px(800.0),
+    };
+    let opening = opening_size(cx);
+    size(MIN.width.min(opening.width), MIN.height.min(opening.height))
+}
+
 fn opening_size(cx: &App) -> Size<Pixels> {
     const DESIGN: Size<Pixels> = Size {
         width: px(1200.0),

@@ -5,6 +5,10 @@ use std::path::PathBuf;
 /// Bumped whenever a frame changes shape in a way an older peer would
 /// misread. The daemon refuses a mismatch rather than guessing.
 ///
+/// 53: `ClientRequest::ResolvePhones` and `DaemonMessage::PhonesResolved`,
+/// letting front ends resolve `@lid` group senders to their phone numbers
+/// from the session's local LID/PN cache.
+///
 /// 49: `ProtocolError::AccountUnavailable` refuses an attach to a local
 /// account that is absent from the daemon's store, naming the persisted
 /// accounts that do exist. A front end whose saved selection points at the
@@ -313,7 +317,34 @@ use std::path::PathBuf;
 /// through the second. A v47 daemon refuses both as malformed — the process
 /// holding the link then starts its window as usual, which is the pre-link
 /// behaviour — and a v47 client drops the relayed frame as unparsable.
-pub const PROTOCOL_VERSION: u32 = 49;
+///
+/// 50 adds R1 channel requests/responses (`DiscoverChannels`,
+/// `GetChannelByInvite`, `CreateChannel`, `DeleteChannel`, `JoinChannel`,
+/// `LeaveChannel`, `SetChannelMute`, `LoadChannelMessages`), R2 App State
+/// chat actions (`PinChat`, `MuteChat`, `ArchiveChat`, `MarkUnread`), R3
+/// pins/starred/info requests/responses (`PinMessage`, `UnpinMessage`,
+/// `StarMessage`, `LoadPinnedMessages`, `LoadStarredMessages`,
+/// `LoadSharedMedia`, `LoadChatInfo`, `LeaveGroup`), extended `ChatSummary`
+/// and `StateSnapshot` fields, and `DaemonEvent` updates for pins, stars,
+/// favorites, and labels.
+///
+/// 51 adds `CreateCommunity`, `ClearChat`, `DeleteChat` and
+/// `SendStickerReaction`, which an older daemon would refuse as malformed.
+///
+/// 52 pages starred messages: `LoadStarredMessages` carries a `before`
+/// cursor and its result hands back `next`, so a list longer than one
+/// page is reachable instead of truncated at the page size. Both fields
+/// are optional and an older frame parses as the newest page — but a
+/// v51 daemon would ignore `before` and answer every page with the
+/// first one, so the pair is refused at the hello instead of paging in
+/// a circle. The same case v34 was bumped for.
+///
+/// Version 54 checks the unread count captured by a deferred sidebar read.
+/// A v53 daemon would ignore that guard and clear a later arrival in the same second.
+///
+/// Version 55 carries shared media ownership independently of the sender label
+/// and the original group author on live reaction events.
+pub const PROTOCOL_VERSION: u32 = 55;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

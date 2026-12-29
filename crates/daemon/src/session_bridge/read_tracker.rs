@@ -534,7 +534,7 @@ mod tests {
         let (boundary, read) = bridge
             // The newest message is `mine`, so that is what a client's preview
             // names.
-            .read_plan("1@s.whatsapp.net", Some("mine"))
+            .read_plan("1@s.whatsapp.net", Some("mine"), None)
             .expect("a client that is up to date may read");
         let (secs, ids) = boundary.expect("a chat with messages has a boundary");
         assert_eq!((secs, read.secs), (20, 20));
@@ -581,12 +581,16 @@ mod tests {
         ));
 
         let refusal = bridge
-            .read_plan("1@s.whatsapp.net", Some("seen"))
+            .read_plan("1@s.whatsapp.net", Some("seen"), None)
             .expect_err("must not mark read what nobody has seen");
         assert!(refusal.contains("does not cover"), "{refusal}");
 
         // Caught up, and it goes through.
-        assert!(bridge.read_plan("1@s.whatsapp.net", Some("unseen")).is_ok());
+        assert!(
+            bridge
+                .read_plan("1@s.whatsapp.net", Some("unseen"), None)
+                .is_ok()
+        );
     }
 
     /// The two sides of a burst do not agree on which of it came last, and
@@ -626,10 +630,16 @@ mod tests {
         assert_eq!(daemon_newest.as_deref(), Some("pong"));
 
         assert!(
-            bridge.read_plan("1@s.whatsapp.net", Some("pong")).is_ok(),
+            bridge
+                .read_plan("1@s.whatsapp.net", Some("pong"), None)
+                .is_ok(),
             "the id a front end would echo has to be accepted"
         );
-        assert!(bridge.read_plan("1@s.whatsapp.net", Some("ping")).is_ok());
+        assert!(
+            bridge
+                .read_plan("1@s.whatsapp.net", Some("ping"), None)
+                .is_ok()
+        );
     }
 
     /// The daemon's hydrated messages and the store's preview columns are
@@ -651,7 +661,7 @@ mod tests {
 
         // The preview still names the hydrated message, so that is what a
         // client echoes; the guard is that the boundary must contain it.
-        let plan = bridge.read_plan("1@s.whatsapp.net", Some("hydrated"));
+        let plan = bridge.read_plan("1@s.whatsapp.net", Some("hydrated"), None);
         assert!(plan.is_ok(), "the boundary does contain it: {plan:?}");
 
         // Now the same chat with a preview naming nothing the daemon holds.
@@ -660,7 +670,7 @@ mod tests {
         chat.last_message_time = Some(chrono::DateTime::from_timestamp(20, 0).unwrap());
         bridge.observe(loaded(vec![chat]));
         let refusal = bridge
-            .read_plan("1@s.whatsapp.net", None)
+            .read_plan("1@s.whatsapp.net", None, None)
             .expect_err("nothing ties the preview to a message");
         assert!(refusal.contains("no message boundary"), "{refusal}");
     }
@@ -679,7 +689,7 @@ mod tests {
         bridge.observe(loaded(vec![chat]));
 
         let refusal = bridge
-            .read_plan("1@s.whatsapp.net", None)
+            .read_plan("1@s.whatsapp.net", None, None)
             .expect_err("must not run unbounded");
         assert!(refusal.contains("no message boundary"), "{refusal}");
     }
@@ -695,7 +705,7 @@ mod tests {
         bridge.observe(loaded(vec![chat]));
 
         let (boundary, read) = bridge
-            .read_plan("1@s.whatsapp.net", None)
+            .read_plan("1@s.whatsapp.net", None, None)
             .expect("a chat with nothing behind it needs no bound");
         assert!(boundary.is_none());
         assert_eq!(read.secs, NOTHING_BEHIND_IT);
@@ -708,7 +718,7 @@ mod tests {
         let bridge = bridge();
         assert!(
             bridge
-                .read_plan("nobody@s.whatsapp.net", None)
+                .read_plan("nobody@s.whatsapp.net", None, None)
                 .unwrap_err()
                 .contains("no such chat")
         );
@@ -930,7 +940,9 @@ mod tests {
         );
 
         assert!(
-            bridge.read_plan("1@s.whatsapp.net", Some(&id(0))).is_ok(),
+            bridge
+                .read_plan("1@s.whatsapp.net", Some(&id(0)), None)
+                .is_ok(),
             "the message a window at the end of the burst is looking at is \
              still one this read covers"
         );
@@ -939,7 +951,7 @@ mod tests {
         // naming it is refused exactly as one that has fallen behind is. It
         // heals on the next message, which empties the boundary.
         let refusal = bridge
-            .read_plan("1@s.whatsapp.net", Some(&id(burst - 1)))
+            .read_plan("1@s.whatsapp.net", Some(&id(burst - 1)), None)
             .expect_err("a dropped id is one the daemon cannot vouch for");
         assert!(refusal.contains("does not cover"), "{refusal}");
     }
@@ -959,7 +971,7 @@ mod tests {
         }
 
         let (_, read) = bridge
-            .read_plan("1@s.whatsapp.net", Some(&id(burst - 1)))
+            .read_plan("1@s.whatsapp.net", Some(&id(burst - 1)), None)
             .expect("the newest arrival is one the boundary still holds");
         bridge.reads().record_read("1@s.whatsapp.net", read);
 
@@ -1092,7 +1104,7 @@ mod tests {
         let mut bridge = bridge();
         bridge.observe(loaded(vec![chat.clone()]));
         let (boundary, read) = bridge
-            .read_plan(group, Some("unread"))
+            .read_plan(group, Some("unread"), None)
             .expect("the GUI's newest shared message remains a valid read boundary");
         let (secs, ids) = boundary.unwrap();
         assert_eq!(secs, 10);
@@ -1111,7 +1123,7 @@ mod tests {
         );
         bridge.observe(loaded(vec![notice_page]));
         assert!(
-            bridge.read_plan(group, Some("unread")).is_ok(),
+            bridge.read_plan(group, Some("unread"), None).is_ok(),
             "a notice-only page must preserve the shared boundary already observed"
         );
         assert_eq!(bridge.hub.chat(group).unwrap().unread, 0);

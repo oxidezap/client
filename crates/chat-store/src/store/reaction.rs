@@ -5,16 +5,118 @@ use diesel::prelude::*;
 
 use crate::schema;
 
+/// Empty names this account, as in messages.sender_jid. A missing author
+/// is distinct from that account, including on pre-migration rows.
+pub(crate) const UNSCOPED: &str = "*";
+
+pub(super) struct ReactionWrite<'a> {
+    pub target_id: &'a str,
+    pub target_author: Option<&'a str>,
+    pub sender: &'a str,
+    pub emoji: &'a str,
+    pub ts_ms: i64,
+    pub sticker_fallback: bool,
+}
+
+impl<'a> ReactionWrite<'a> {
+    pub(super) fn incoming(
+        message: &'a waproto::whatsapp::Message,
+        target_id: &'a str,
+        sender: &'a str,
+        from_me: bool,
+        emoji: &'a str,
+        ts_ms: i64,
+    ) -> Self {
+        let base = crate::normalized_message(message);
+        let reaction = base.reaction_message.as_option();
+        let key = reaction.and_then(|r| r.key.as_option()).or_else(|| {
+            crate::materialize::message_association(message)?
+                .parent_message_key
+                .as_option()
+        });
+        let sender = if from_me { "" } else { sender };
+        let target_author = key.and_then(|key| {
+            if key.from_me == Some(true) {
+                Some(sender)
+            } else {
+                key.participant.as_deref()
+            }
+        });
+        Self {
+            target_id,
+            target_author,
+            sender,
+            emoji,
+            ts_ms,
+            sticker_fallback: reaction.is_none(),
+        }
+    }
+}
+
+fn target_author(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    id: &str,
+    author: Option<&str>,
+) -> QueryResult<String> {
+    use super::message_identity::{matching_rows, stored_sender};
+    if !chat.ends_with("@g.us") {
+        return Ok(UNSCOPED.to_owned());
+    }
+    let Some(author) = author else {
+        let mut candidates = super::message_rows::message_row(device, chat, id)
+            .select(schema::messages::sender_jid)
+            .limit(2)
+            .load::<String>(conn)?;
+        return Ok(if candidates.len() == 1 {
+            candidates.remove(0)
+        } else {
+            UNSCOPED.to_owned()
+        });
+    };
+    if author.is_empty() {
+        return Ok(String::new());
+    }
+    let bare = stored_sender(author, false);
+    if let Some(row) = matching_rows(conn, device, chat, id, false, &bare)?
+        .into_iter()
+        .next()
+    {
+        return Ok(row.sender_jid);
+    }
+    if super::message_identity::own_participant_jids(conn, device)?.contains(&bare) {
+        return Ok(String::new());
+    }
+    Ok(bare)
+}
+
 pub(super) fn apply_reaction(
     conn: &mut SqliteConnection,
     device_id: i32,
     chat: &str,
-    target_id: &str,
-    sender: &str,
-    emoji: &str,
-    ts_ms: i64,
+    write: ReactionWrite<'_>,
 ) -> QueryResult<bool> {
     use schema::reactions::dsl;
+    let ReactionWrite {
+        target_id,
+        target_author: author,
+        sender,
+        emoji,
+        ts_ms,
+        sticker_fallback,
+    } = write;
+    let author = target_author(conn, device_id, chat, target_id, author)?;
+    // A reaction can predate both the message and its participant. Once
+    // there is a single possible owner, replacements use that same row.
+    if author != UNSCOPED {
+        diesel::sql_query("UPDATE OR IGNORE reactions SET target_author = ?1 WHERE device_id = ?2 AND chat_jid = ?3 \
+            AND msg_id = ?4 AND sender_jid = ?5 AND target_author = '*' AND NOT EXISTS \
+            (SELECT 1 FROM messages WHERE device_id = ?2 AND chat_jid = ?3 AND msg_id = ?4 AND sender_jid <> ?1)")
+            .bind::<diesel::sql_types::Text,_>(&author).bind::<diesel::sql_types::Integer,_>(device_id)
+            .bind::<diesel::sql_types::Text,_>(chat).bind::<diesel::sql_types::Text,_>(target_id)
+            .bind::<diesel::sql_types::Text,_>(sender).execute(conn)?;
+    }
     // What this sender already holds, so a redelivery says so rather than
     // buying a reload: an invalidation is a claim that something changed, and
     // the server repeats app-state mutations on every resync.
@@ -24,15 +126,18 @@ pub(super) fn apply_reaction(
                 .eq(device_id)
                 .and(dsl::chat_jid.eq(chat))
                 .and(dsl::msg_id.eq(target_id))
-                .and(dsl::sender_jid.eq(sender)),
+                .and(dsl::sender_jid.eq(sender))
+                .and(dsl::target_author.eq(&author)),
         )
         .select((dsl::emoji, dsl::ts_ms))
         .first(conn)
         .optional()?;
-    if held
-        .as_ref()
-        .is_some_and(|(held, held_ts)| held == emoji && *held_ts == ts_ms)
-    {
+    if held.as_ref().is_some_and(|(held, held_ts)| {
+        *held_ts == ts_ms
+            && (held == emoji
+                || (sticker_fallback && (held.is_empty() || held.starts_with("webp:")))
+                || (held.is_empty() && emoji.starts_with("webp:")))
+    }) {
         return Ok(false);
     }
     // Empty emoji is a removal tombstone, not a deletion: retaining its
@@ -44,6 +149,7 @@ pub(super) fn apply_reaction(
             dsl::chat_jid.eq(chat),
             dsl::msg_id.eq(target_id),
             dsl::sender_jid.eq(sender),
+            dsl::target_author.eq(&author),
             dsl::emoji.eq(emoji),
             dsl::ts_ms.eq(ts_ms),
         ))
@@ -58,10 +164,162 @@ pub(super) fn apply_reaction(
                 .and(dsl::chat_jid.eq(chat))
                 .and(dsl::msg_id.eq(target_id))
                 .and(dsl::sender_jid.eq(sender))
+                .and(dsl::target_author.eq(&author))
                 .and(dsl::ts_ms.le(ts_ms)),
         ),
     )
     .set((dsl::emoji.eq(emoji), dsl::ts_ms.eq(ts_ms)))
     .execute(conn)?;
-    Ok(inserted > 0 || updated > 0)
+    let changed = inserted > 0 || updated > 0;
+    if changed {
+        use schema::chats::dsl as chats;
+        let current: Option<(i64, Option<String>)> = super::chat_rows::chat_row(device_id, chat)
+            .select((chats::last_message_ts, chats::last_message_kind))
+            .first(conn)
+            .optional()?;
+        if let Some((activity, kind)) = current
+            && (kind.as_deref() == Some("reaction") || (!emoji.is_empty() && ts_ms >= activity))
+        {
+            super::chat_rows::recompute_chat_preview(conn, device_id, chat)?;
+        }
+    }
+    Ok(changed)
+}
+
+/// Missing targets can still arrive after an offline reaction. A known
+/// tombstone may only suppress a reaction to its own author.
+const VISIBLE_TARGET: &str = "NOT EXISTS (SELECT 1 FROM messages m WHERE m.device_id = reactions.device_id \
+     AND m.chat_jid = reactions.chat_jid AND m.msg_id = reactions.msg_id AND m.revoked \
+     AND (reactions.target_author = '*' OR m.sender_jid = reactions.target_author))";
+
+pub(super) fn latest_preview(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    since: i64,
+) -> QueryResult<Option<String>> {
+    use schema::reactions::dsl as reactions;
+    // Aggregate channel counts (`count:<N>:<emoji>`) are post metadata, not
+    // a person's reaction, and never owned the preview.
+    let newest: Option<(String, String, String, String)> = reactions::reactions
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(VISIBLE_TARGET))
+        .filter(
+            reactions::device_id
+                .eq(device_id)
+                .and(reactions::chat_jid.eq(chat))
+                .and(reactions::ts_ms.ge(since))
+                .and(reactions::emoji.ne(""))
+                .and(reactions::sender_jid.not_like("count:%")),
+        )
+        .order((
+            reactions::ts_ms.desc(),
+            reactions::sender_jid.desc(),
+            reactions::msg_id.desc(),
+        ))
+        .select((
+            reactions::msg_id,
+            reactions::sender_jid,
+            reactions::emoji,
+            reactions::target_author,
+        ))
+        .first(conn)
+        .optional()?;
+
+    newest
+        .map(|(target, sender, emoji, author)| {
+            reaction_preview_text(conn, device_id, chat, &target, &author, &sender, &emoji)
+        })
+        .transpose()
+}
+
+fn reaction_preview_text(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    target_id: &str,
+    author: &str,
+    sender: &str,
+    emoji: &str,
+) -> QueryResult<String> {
+    use schema::contacts::dsl as contacts;
+    use schema::messages::dsl as msgs;
+
+    let candidates = msgs::messages
+        .filter(
+            msgs::device_id
+                .eq(device_id)
+                .and(msgs::chat_jid.eq(chat))
+                .and(msgs::msg_id.eq(target_id))
+                .and(msgs::revoked.eq(false)),
+        )
+        .order(msgs::id.asc())
+        .select((msgs::text_content, msgs::kind));
+    let target: Option<(Option<String>, String)> = if author == UNSCOPED {
+        candidates.first(conn)
+    } else {
+        candidates.filter(msgs::sender_jid.eq(author)).first(conn)
+    }
+    .optional()?;
+
+    let snippet = target
+        .map(|(text, kind)| snippet_for_target(text.as_deref(), &kind))
+        .unwrap_or_default();
+
+    let canonical_sender = strip_device_suffix(sender);
+    let actor = if sender.is_empty() {
+        "You".to_string()
+    } else {
+        contacts::contacts
+            .filter(
+                contacts::device_id
+                    .eq(device_id)
+                    .and(contacts::jid.eq(canonical_sender.as_str())),
+            )
+            .select((
+                contacts::full_name,
+                contacts::push_name,
+                contacts::business_name,
+            ))
+            .first::<(Option<String>, Option<String>, Option<String>)>(conn)
+            .optional()?
+            .and_then(|(full, push, biz)| full.or(push).or(biz))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Someone".to_string())
+    };
+
+    let display_emoji = if emoji.starts_with("webp:") || emoji == "[sticker]" {
+        "🎭"
+    } else {
+        emoji
+    };
+    Ok(if snippet.is_empty() {
+        format!("{actor} reacted {display_emoji}")
+    } else {
+        format!("{actor} reacted {display_emoji} to: \"{snippet}\"")
+    })
+}
+
+fn snippet_for_target(text: Option<&str>, kind: &str) -> String {
+    if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        return t.to_string();
+    }
+    match kind {
+        "audio" | "ptt" => "🎤 Voice message".to_string(),
+        "image" => "📷 Photo".to_string(),
+        "video" => "🎥 Video".to_string(),
+        "sticker" => "🎭 Sticker".to_string(),
+        "document" => "📄 Document".to_string(),
+        "contact" => "👤 Contact".to_string(),
+        "location" => "📍 Location".to_string(),
+        "poll" => "📊 Poll".to_string(),
+        _ => String::new(),
+    }
+}
+
+fn strip_device_suffix(jid: &str) -> String {
+    let Some((user_part, server)) = jid.split_once('@') else {
+        return jid.to_string();
+    };
+    let user = user_part.split(':').next().unwrap_or(user_part);
+    format!("{user}@{server}")
 }

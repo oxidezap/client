@@ -2,7 +2,8 @@
 //!
 //! One contract for both: every command's result crosses this module, so
 //! `--json` never carries a human sentence and a failure never exits zero. The
-//! success envelope is `{"ok": true, "data": ...}` and the failure envelope is
+//! success envelope is `{"ok": true, "data": ...}` — a paged list adds a
+//! sibling `"next_cursor"` and keeps `data` the rows array — and the failure envelope is
 //! `{"ok": false, "error": {"code", "message"}}`; both go to the stream the
 //! reader expects (stdout for a result, stderr for an error). `--events` is the
 //! one exception, and deliberately so: it is a stream of `DaemonEvent` lines
@@ -23,6 +24,25 @@ pub enum OutputMode {
 pub fn print_result<T: Serialize>(mode: OutputMode, data: &T, human_formatter: impl FnOnce(&T)) {
     match mode {
         OutputMode::Json | OutputMode::Events => print_json_ok(data),
+        OutputMode::Human => human_formatter(data),
+    }
+}
+
+/// Print one page of a list result. The rows stay the `data` array a
+/// script already iterates (`.data[]`); the continuation cursor rides
+/// beside it as `next_cursor`, `null` at the end of the list, instead
+/// of wrapping the rows in an object that breaks those scripts.
+pub fn print_paged_result<T: Serialize>(
+    mode: OutputMode,
+    data: &T,
+    next_cursor: Option<&str>,
+    human_formatter: impl FnOnce(&T),
+) {
+    match mode {
+        OutputMode::Json | OutputMode::Events => match json_paged_ok(data, next_cursor) {
+            Ok(json) => println!("{json}"),
+            Err(err) => eprintln!("error: failed to serialize json output: {err}"),
+        },
         OutputMode::Human => human_formatter(data),
     }
 }
@@ -82,6 +102,24 @@ struct Success<'a, T: ?Sized> {
     ok: bool,
 }
 
+#[derive(Serialize)]
+struct PagedSuccess<'a, T: ?Sized> {
+    data: &'a T,
+    next_cursor: Option<&'a str>,
+    ok: bool,
+}
+
+pub(crate) fn json_paged_ok<T: Serialize>(
+    data: &T,
+    next_cursor: Option<&str>,
+) -> serde_json::Result<String> {
+    serde_json::to_string_pretty(&PagedSuccess {
+        data,
+        next_cursor,
+        ok: true,
+    })
+}
+
 pub(crate) fn json_ok<T: Serialize>(data: &T) -> serde_json::Result<String> {
     serde_json::to_string_pretty(&Success { data, ok: true }).or_else(|_| {
         // Preserve the previous fallback when a payload cannot be serialized.
@@ -102,6 +140,22 @@ mod tests {
         let envelope = serde_json::json!({ "ok": true, "data": value });
         assert_eq!(envelope["ok"], serde_json::json!(true));
         assert_eq!(envelope["data"]["id"], serde_json::json!("x"));
+    }
+
+    /// A paged list keeps `data` the array scripts iterate — with a
+    /// cursor and without one — and the cursor rides beside it.
+    #[test]
+    fn a_paged_envelope_keeps_data_an_array() {
+        let rows = vec![serde_json::json!({ "id": "a" })];
+        let page: serde_json::Value =
+            serde_json::from_str(&super::json_paged_ok(&rows, Some("cur-1")).unwrap()).unwrap();
+        assert_eq!(page["data"][0]["id"], serde_json::json!("a"));
+        assert_eq!(page["next_cursor"], serde_json::json!("cur-1"));
+
+        let last: serde_json::Value =
+            serde_json::from_str(&super::json_paged_ok(&rows, None).unwrap()).unwrap();
+        assert!(last["data"].is_array());
+        assert_eq!(last["next_cursor"], serde_json::Value::Null);
     }
 }
 
