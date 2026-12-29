@@ -2837,3 +2837,126 @@ async fn replay_edit_before_the_original_keeps_its_content_and_the_original_posi
         assert_eq!(store.unread_total().await.unwrap(), i64::from(!deleted));
     }
 }
+
+#[tokio::test]
+async fn correction_live_edit_moved_below_read_boundary_retires_its_badge() {
+    for history in [false, true] {
+        let (_, store) = test_store().await;
+        feed(
+            &store,
+            [
+                mark_read_event(PEER, true, 105),
+                message_event(
+                    history_edit_message("A", 110000),
+                    incoming_info(PEER, PEER, "E", 110),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+        let body = wa::Message::text("original");
+        let original = if history {
+            snapshot(None, 100, vec![("A", 100, body)])
+        } else {
+            message_event(body, incoming_info(PEER, PEER, "A", 100))
+        };
+        feed(&store, [original]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+        assert_eq!(
+            store
+                .message(&jid(PEER), "A")
+                .await
+                .unwrap()
+                .unwrap()
+                .text
+                .as_deref(),
+            Some("edited")
+        );
+    }
+}
+
+#[tokio::test]
+async fn correction_deleted_edit_below_cursor_releases_the_phone_slot() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![]),
+            snapshot(Some(0), 99, vec![]),
+            snapshot(
+                None,
+                103,
+                vec![
+                    ("R", 103, history_deletion("A")),
+                    ("E", 100, history_edit_message("A", 100000)),
+                ],
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    feed(
+        &store,
+        [
+            snapshot(None, 98, vec![("A", 98, wa::Message::text("deleted"))]),
+            snapshot(None, 101, vec![("B", 101, wa::Message::text("survivor"))]),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        !store
+            .message(&jid(PEER), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn correction_keyed_clear_never_marks_a_newer_collision_read() {
+    let (_, store) = test_store().await;
+    let mut clear = wa::sync_action_value::ClearChatAction::default();
+    clear.message_range = range_up_to(100);
+    let mut row = wa::sync_action_value::SyncActionMessage::default();
+    let key = row.key.get_or_insert_default();
+    key.id = Some("X".into());
+    key.participant = Some(PEER.into());
+    clear
+        .message_range
+        .get_or_insert_default()
+        .messages
+        .push(row);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("older"),
+                incoming_info(GROUP, PEER, "X", 100),
+            ),
+            message_event(
+                wa::Message::text("survivor"),
+                incoming_info(GROUP, "20002@lid", "X", 101),
+            ),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(102)))
+                    .action(Box::new(clear))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        !store
+            .message_is_read(&jid(GROUP), "X", ts(101))
+            .await
+            .unwrap()
+    );
+}

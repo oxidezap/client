@@ -123,6 +123,8 @@ pub(super) fn insert_with_source(
             revoked: bool,
             revoke_time: Option<i64>,
             edited_at: Option<i64>,
+            live: bool,
+            backfill: bool,
         }
         let Position {
             old_ts,
@@ -131,6 +133,8 @@ pub(super) fn insert_with_source(
             revoked,
             revoke_time,
             edited_at,
+            live,
+            backfill,
         } = dsl::messages
             .filter(dsl::id.eq(existing.id))
             .select((
@@ -140,6 +144,8 @@ pub(super) fn insert_with_source(
                 dsl::revoked,
                 dsl::seed_revoke_ms,
                 dsl::edited_at_ms,
+                dsl::unread_live,
+                dsl::unread_backfill,
             ))
             .first(conn)?;
         if old_parent.is_some() && old_parent.as_deref() != new.rendition_parent_id {
@@ -148,8 +154,41 @@ pub(super) fn insert_with_source(
         // An edit can supply a provisional position. A later original
         // corrects the time without restoring edited or revoked content.
         let repaired = if edited_at == Some(old_ts) && new.timestamp_ms < old_ts {
+            let state = super::read_state::read_state(conn, device_id, new.chat_jid)?;
+            let crossed = !new.from_me
+                && !backfill
+                && !state.covers(old_ts, new.msg_id)
+                && state.covers(new.timestamp_ms, new.msg_id);
+            if crossed && live {
+                changes.chats |= super::read_state::remove_row_badge(
+                    conn,
+                    device_id,
+                    new.chat_jid,
+                    existing.id,
+                )?;
+            } else if crossed
+                && revoked
+                && let Some(at) = revoke_time
+            {
+                // This provisional deletion had used a phone slot. Once
+                // the original is below the read cursor, return it before
+                // history ranks the remaining candidates.
+                use schema::chats as c;
+                changes.chats |= diesel::update(
+                    super::chat_rows::chat_row(device_id, new.chat_jid)
+                        .filter(c::unread_seed_ms.gt(state.watermark_ms))
+                        .filter(c::unread_seed_ms.le(at))
+                        .filter(c::unread_count.between(0, i32::MAX - 1)),
+                )
+                .set(c::unread_count.eq(c::unread_count + 1))
+                .execute(conn)?
+                    > 0;
+            }
             diesel::update(dsl::messages.filter(dsl::id.eq(existing.id)))
-                .set(dsl::timestamp_ms.eq(new.timestamp_ms))
+                .set((
+                    dsl::timestamp_ms.eq(new.timestamp_ms),
+                    crossed.then(|| dsl::unread_backfill.eq(true)),
+                ))
                 .execute(conn)?
         } else if revoked && revoke_time.is_none() && old_kind == "unknown" {
             diesel::update(

@@ -33,7 +33,7 @@ pub(super) struct HistoryBatch {
 }
 
 impl HistoryBatch {
-    fn load_deleted(
+    pub(super) fn load_deleted(
         &mut self,
         conn: &mut SqliteConnection,
         device: i32,

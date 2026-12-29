@@ -190,6 +190,7 @@ pub(super) fn apply(
     };
     let own = own_participant_jids(conn, device)?;
     let mut batch = super::history_sync::HistoryBatch::default();
+    batch.load_deleted(conn, device, &bundle.chat_jid)?;
     for original in &history.messages {
         let mut message = original.clone();
         let Some(key) = message.key.as_option_mut() else {

@@ -522,13 +522,15 @@ pub(super) fn delete_chat_rows(
         Some(range) if range.keys.is_some() => range.second_start_ms.saturating_sub(1),
         Some(range) => range.second_end_ms,
     };
-    if let Some(range) = bound {
+    if bound.is_some() {
+        // Only the scalar prefix remains read for future arrivals. The
+        // clear's keys apply to its boundary second, unlike ReadSelf IDs.
         super::read_state::advance_read_state(
             conn,
             device_id,
             chat,
             through.min(wacore::time::now_millis()),
-            range.keys.as_deref().unwrap_or_default(),
+            &[],
         )?;
     }
     diesel::update(
