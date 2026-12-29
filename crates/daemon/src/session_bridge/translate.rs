@@ -195,8 +195,16 @@ impl Bridge {
             // The stage empties for good here — nothing is about to replace
             // a call that never got placed — so a second caller parked behind
             // it comes forward, the same as when a call ends.
-            UiEvent::OutgoingCallFailed { recipient_jid, .. } => self.hub.calls(|s| {
-                s.fail_outgoing_to(recipient_jid);
+            UiEvent::OutgoingCallFailed {
+                placeholder_id,
+                recipient_jid,
+                ..
+            } => self.hub.calls(|s| {
+                if let Some(id) = placeholder_id {
+                    s.dismiss_outgoing(id);
+                } else {
+                    s.fail_outgoing_to(recipient_jid);
+                }
             }),
             _ => {}
         }
@@ -353,6 +361,12 @@ impl Bridge {
                     pinned_at_ms: None,
                     muted_until_ms: None,
                     group_hierarchy: None,
+                    archived: notification_archived.unwrap_or(false),
+                    is_saved_contact: false,
+                    is_favorite: false,
+                    label_ids: Vec::new(),
+                    ephemeral_expiration: None,
+                    channel_info: None,
                 });
                 if notification_archived.is_some() {
                     summary.muted_until_ms = chat_muted_until_ms;
@@ -423,6 +437,60 @@ impl Bridge {
                 let mut reads = self.reads();
                 changes.extend(chats.iter().map(|chat| chat_updated(chat, &mut reads)));
                 changes
+            }
+            UiEvent::ChatPinnedMessages { chat_jid, pins } => {
+                vec![Change::live(DaemonEvent::PinnedMessagesUpdated {
+                    chat_jid,
+                    pins,
+                })]
+            }
+            UiEvent::MessageStarred {
+                chat_jid,
+                message_id,
+                starred,
+            } => {
+                vec![Change::live(DaemonEvent::MessageStarred {
+                    chat_jid,
+                    message_id,
+                    starred,
+                })]
+            }
+            UiEvent::MessageEdited {
+                chat_jid,
+                message_id,
+                new_content,
+                ..
+            } => {
+                let Some(mut summary) = self.hub.chat(&chat_jid) else {
+                    return Vec::new();
+                };
+                if summary.archived {
+                    return Vec::new();
+                }
+                let matches_tail = summary
+                    .last_message
+                    .as_ref()
+                    .is_some_and(|lm| lm.id.as_deref() == Some(message_id.as_str()));
+                if matches_tail && let Some(lm) = summary.last_message.as_mut() {
+                    lm.text = new_content;
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                Vec::new()
+            }
+            UiEvent::FavoritesUpdated { jids } => {
+                vec![Change::live(DaemonEvent::FavoritesUpdated { jids })]
+            }
+            UiEvent::LabelsUpdated { labels } => {
+                vec![Change::live(DaemonEvent::LabelsUpdated { labels })]
+            }
+            UiEvent::ChatLabelsChanged {
+                chat_jid,
+                label_ids,
+            } => {
+                vec![Change::live(DaemonEvent::ChatLabelsChanged {
+                    chat_jid,
+                    label_ids,
+                })]
             }
             _ => Vec::new(),
         }
@@ -542,6 +610,12 @@ pub(super) fn chat_updated(chat: &Chat, reads: &mut ReadTracker) -> Change {
         pinned_at_ms: chat.pinned_at.map(|t| t.timestamp_millis()),
         muted_until_ms: chat.muted_until.map(|t| t.timestamp_millis()),
         group_hierarchy: chat.group_hierarchy.clone(),
+        archived: chat.archived,
+        is_saved_contact: chat.is_saved_contact,
+        is_favorite: chat.is_favorite,
+        label_ids: chat.label_ids.clone(),
+        ephemeral_expiration: chat.ephemeral_expiration,
+        channel_info: chat.channel_info.clone(),
         last_message: chat.last_message.as_ref().map(|text| MessagePreview {
             id: newest.map(|m| m.id.clone()),
             text: text.clone(),

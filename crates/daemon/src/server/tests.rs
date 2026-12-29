@@ -9,7 +9,9 @@
 use oxidezap_ipc::{ClientScope, PROTOCOL_VERSION};
 use tokio::io::AsyncBufReadExt as _;
 
-use super::accept::{acquire_startup_lock, prepare_state_dir, reject};
+#[cfg(unix)]
+use super::accept::prepare_state_dir;
+use super::accept::{acquire_startup_lock, reject};
 use super::handshake::{Attached, check_hello, handshake, read_frame};
 use super::requests::handle_request;
 use super::*;
@@ -727,6 +729,44 @@ fn a_daemon_before_manual_whatsapp_retry_is_rejected() {
     ));
 }
 
+/// The wire counterpart of the legacy v52 refusal: a v1 wire peer
+/// predates the starred `before` cursor and would ignore it, answering
+/// every page with the newest one. The hello refuses the pair instead,
+/// whichever side is the older one — an upgraded CLI against a daemon
+/// still running from before the cursor, or the reverse.
+#[test]
+fn a_wire_peer_before_starred_paging_is_rejected() {
+    use oxidezap_wire::envelope::{CURRENT_PROTOCOL_VERSION, RequestEnvelope};
+    use oxidezap_wire::request::ClientRequest as WireRequest;
+
+    let wire_hello = |protocol: u32| {
+        serde_json::to_string(&RequestEnvelope {
+            id: 1,
+            request: WireRequest::Hello {
+                protocol,
+                client_name: "test".into(),
+                local_account: None,
+                account_selection: false,
+                read_only: false,
+                session_events: false,
+            },
+        })
+        .unwrap()
+    };
+
+    assert_eq!(
+        check_hello(&wire_hello(CURRENT_PROTOCOL_VERSION)),
+        Ok(Attached::wire(false, false, Some(1), None, false))
+    );
+    let rejection = check_hello(&wire_hello(1)).expect_err("v1 cannot carry the starred cursor");
+    assert!(
+        rejection.unwrap().contains(&format!(
+            "protocol version mismatch: client 1, daemon {CURRENT_PROTOCOL_VERSION}"
+        )),
+        "the refusal names both wire versions"
+    );
+}
+
 #[tokio::test]
 async fn manual_whatsapp_retry_reaches_the_session_while_offline() {
     let hub = connected_hub();
@@ -873,6 +913,7 @@ async fn a_picked_file_reaches_the_session_as_it_was_described() {
             sender_name: "quem quer que seja".into(),
             preview: "a linha citada".into(),
             kind: None,
+            ..Default::default()
         }),
     };
     let answer = handle_request(
@@ -973,6 +1014,8 @@ async fn status_post_keeps_its_explicit_audience_until_the_session_confirms() {
             request: ClientRequest::PublishStatus {
                 text: "A status update".into(),
                 recipients: recipients.clone(),
+                background_argb: None,
+                font: None,
             },
         },
         &hub,
@@ -1131,6 +1174,7 @@ async fn a_refusal_at_execution_time_reaches_the_client() {
     let (commands, _taken) = bridge(CommandOutcome::Refused("has moved on".into()));
 
     let request = bare(ClientRequest::MarkRead(oxidezap_ipc::MarkRead {
+        expected_unread: None,
         jid: "a@s.whatsapp.net".into(),
         through_message_id: None,
     }));
@@ -1698,6 +1742,15 @@ fn the_local_actions_do_not_need_a_connection() {
         !Action::ForgetSession(crate::session_bridge::AccountDisposition::Reset).needs_network()
     );
     assert!(!Action::ReloadHistory.needs_network());
+    // A sender's number is read from the local LID/PN cache, so saved
+    // group history can name its senders while WhatsApp is unreachable.
+    assert!(
+        !Action::ResolvePhones {
+            jids: vec!["111000011112333@lid".into()],
+            answer_to: outbox(),
+        }
+        .needs_network()
+    );
     // A view is one local row and no stanza, over history a disconnected
     // window can still read — and the ring it watched is already drawn.
     assert!(
@@ -2476,6 +2529,7 @@ async fn wire_phase56_requests_reach_the_session() {
             question: "almoço?".into(),
             options: vec!["pizza".into(), "sushi".into()],
             selectable_count: 1,
+            correct_index: None,
         },
         WireRequest::VotePoll {
             chat_jid: chat.clone(),
@@ -2498,12 +2552,18 @@ async fn wire_phase56_requests_reach_the_session() {
         },
         WireRequest::SendStatus {
             text: "bom dia".into(),
+            group_jid: None,
+            media_path: None,
+            mentions: Vec::new(),
         },
         WireRequest::SendSticker {
             to: chat.clone(),
             file_path: "/tmp/fig.webp".into(),
         },
-        WireRequest::ListStarredMessages { limit: 10 },
+        WireRequest::ListStarredMessages {
+            limit: 10,
+            before: None,
+        },
         WireRequest::ListGroups,
         WireRequest::GetGroupInfo {
             group_jid: group.clone(),
@@ -2898,4 +2958,251 @@ fn close_request_belongs_to_the_departing_control_window() {
     assert!(windows.attach());
     assert!(windows.detach(true));
     assert!(!windows.attach());
+}
+
+#[tokio::test]
+async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
+    let connected = connected_hub();
+    let offline = StateHub::new();
+
+    let network_queries = [
+        ClientRequest::DiscoverChannels(Box::new(oxidezap_ipc::DiscoverChannels {
+            query: Some("rust".into()),
+            view: None,
+            limit: 10,
+            country_code: None,
+        })),
+        ClientRequest::GetChannelByInvite {
+            invite_code: "AbCdEf".into(),
+        },
+        ClientRequest::CreateChannel(Box::new(oxidezap_ipc::CreateChannel {
+            name: "Updates".into(),
+            description: Some("News".into()),
+            picture: None,
+        })),
+        ClientRequest::LoadChannelMessages(Box::new(oxidezap_ipc::LoadChannelMessages {
+            channel_jid: "120363000000000002@newsletter".into(),
+            count: 30,
+            before_server_id: None,
+        })),
+    ];
+
+    let local_queries = [
+        ClientRequest::LoadPinnedMessages {
+            chat_jid: "1@s.whatsapp.net".into(),
+        },
+        ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+            chat_jid: Some("1@s.whatsapp.net".into()),
+            before: None,
+            limit: 50,
+        })),
+        ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            tab: oxidezap_core::SharedMediaTab::Media,
+            before_ms: None,
+            before_id: None,
+            before_seq: None,
+            limit: 30,
+        })),
+        ClientRequest::LoadChatInfo {
+            chat_jid: "1@s.whatsapp.net".into(),
+        },
+    ];
+
+    for request in network_queries.iter().chain(local_queries.iter()) {
+        let (commands, _taken) = bridge(CommandOutcome::Accepted);
+        let missing_id = handle_request(
+            bare(request.clone()),
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(missing_id.frame),
+            DaemonMessage::Error {
+                id: None,
+                error: ProtocolError::Malformed { .. },
+            }
+        ));
+
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(77),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(
+            answer.frame.is_none(),
+            "out-of-band request {request:?} answers later"
+        );
+        assert!(taken.await.unwrap().is_some());
+    }
+
+    // Network channel queries are refused offline, while local R3 queries are allowed offline.
+    for request in network_queries {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(88),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(answer.frame),
+            DaemonMessage::Error {
+                id: Some(88),
+                error: ProtocolError::NoSession { .. },
+            }
+        ));
+        drop(commands);
+        assert!(taken.await.unwrap().is_none());
+    }
+
+    for request in local_queries {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let answer = handle_request(
+            Request {
+                id: Some(89),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(answer.frame.is_none());
+        let action = taken.await.unwrap().expect("dispatched offline");
+        assert!(!action.needs_network());
+    }
+}
+
+#[tokio::test]
+async fn r1_r2_r3_commands_await_outcome_and_gate_offline() {
+    let connected = connected_hub();
+    let offline = StateHub::new();
+
+    let commands_list = [
+        ClientRequest::DeleteChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::JoinChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::LeaveChannel {
+            jid: "120363000000000002@newsletter".into(),
+        },
+        ClientRequest::SetChannelMute {
+            jid: "120363000000000002@newsletter".into(),
+            muted: true,
+        },
+        ClientRequest::PinChat {
+            jid: "1@s.whatsapp.net".into(),
+            pin: true,
+        },
+        ClientRequest::MuteChat {
+            jid: "1@s.whatsapp.net".into(),
+            duration_secs: Some(28_800),
+        },
+        ClientRequest::ArchiveChat {
+            jid: "1@s.whatsapp.net".into(),
+            archive: true,
+        },
+        ClientRequest::MarkUnread {
+            jid: "1@s.whatsapp.net".into(),
+        },
+        ClientRequest::PinMessage(Box::new(oxidezap_ipc::PinMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+            duration: oxidezap_core::PinDuration::Days7,
+        })),
+        ClientRequest::UnpinMessage(Box::new(oxidezap_ipc::UnpinMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+        })),
+        ClientRequest::StarMessage(Box::new(oxidezap_ipc::StarMessageRequest {
+            chat_jid: "1@s.whatsapp.net".into(),
+            message_id: "m1".into(),
+            starred: true,
+        })),
+        ClientRequest::LeaveGroup {
+            chat_jid: "123@g.us".into(),
+        },
+    ];
+
+    for request in commands_list {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let ok_answer = handle_request(
+            Request {
+                id: Some(10),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(ok_answer.frame),
+            DaemonMessage::Accepted { id: Some(10) }
+        ));
+        let action = taken.await.unwrap().expect("dispatched");
+        assert!(action.needs_network());
+
+        let (commands, _taken) = bridge(CommandOutcome::Refused("remote error".into()));
+        let err_answer = handle_request(
+            Request {
+                id: Some(11),
+                request: request.clone(),
+            },
+            &connected,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(err_answer.frame),
+            DaemonMessage::Error {
+                id: Some(11),
+                error: ProtocolError::Refused { ref detail },
+            } if detail == "remote error"
+        ));
+
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let offline_answer = handle_request(
+            Request {
+                id: Some(12),
+                request,
+            },
+            &offline,
+            &no_plugins(),
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(matches!(
+            parse(offline_answer.frame),
+            DaemonMessage::Error {
+                id: Some(12),
+                error: ProtocolError::NoSession { .. },
+            }
+        ));
+        drop(commands);
+        assert!(taken.await.unwrap().is_none());
+    }
 }

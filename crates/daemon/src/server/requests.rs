@@ -119,6 +119,25 @@ pub(super) async fn handle_request(
             )
             .await
         }
+        ClientRequest::GetStatusPrivacy => {
+            let id = match addressed(id, "status privacy needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetStatusPrivacy {
+                    id,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::SetStatusPrivacy { mode, user_jids } => {
+            acted(dispatch(hub, commands, Action::SetStatusPrivacy { mode, user_jids }).await)
+        }
         ClientRequest::SyncedStickers { favorites } => {
             let id = match addressed(id, "sticker sync needs an id to answer under") {
                 Ok(id) => id,
@@ -191,7 +210,12 @@ pub(super) async fn handle_request(
             )
             .await
         }
-        ClientRequest::PublishStatus { text, recipients } => {
+        ClientRequest::PublishStatus {
+            text,
+            recipients,
+            background_argb,
+            font,
+        } => {
             let id = match addressed(id, "a status post needs an id to answer under") {
                 Ok(id) => id,
                 Err(refusal) => return refusal,
@@ -204,6 +228,50 @@ pub(super) async fn handle_request(
                     id,
                     text,
                     recipients,
+                    background_argb,
+                    font,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::ReshareStatus {
+            origin_jid,
+            status_id,
+        } => {
+            let id = match addressed(id, "a status reshare needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::ReshareStatus {
+                    id,
+                    origin_jid,
+                    status_id,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::GetMessageReceipts {
+            chat_jid,
+            message_id,
+        } => {
+            let id = match addressed(id, "a receipt lookup needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetMessageReceipts {
+                    id,
+                    chat_jid,
+                    message_id,
                     answer_to: outbox.clone(),
                 },
             )
@@ -558,6 +626,23 @@ pub(super) async fn handle_request(
             )
             .await
         }
+        ClientRequest::RequestPairCode { phone } => {
+            let id = match addressed(id, "a pair-code request needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::RequestPairCode {
+                    id,
+                    phone,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
         // Not dispatched to the session: a plugin action touches the account
         // only if the plugin decides it should, and what it decides is its
         // own business. Handing it over is the whole of the daemon's part,
@@ -712,6 +797,325 @@ pub(super) async fn handle_request(
             }
             acted(dispatch(hub, commands, Action::EnsureAvatars(request.items)).await)
         }
+        ClientRequest::ResolvePhones { jids } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::ResolvePhones {
+                    jids,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await,
+        ),
+        ClientRequest::DiscoverChannels(request) => {
+            let id = match addressed(id, "discovering channels needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::DiscoverChannels {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::GetChannelByInvite { invite_code } => {
+            let id = match addressed(id, "a channel invite lookup needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetChannelByInvite {
+                    id,
+                    invite_code,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::CreateChannel(request) => {
+            let id = match addressed(id, "creating a channel needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::CreateChannel {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::DeleteChannel { jid } => {
+            acted(dispatch(hub, commands, Action::DeleteChannel { jid }).await)
+        }
+        ClientRequest::JoinChannel { jid } => {
+            acted(dispatch(hub, commands, Action::JoinChannel { jid }).await)
+        }
+        ClientRequest::LeaveChannel { jid } => {
+            acted(dispatch(hub, commands, Action::LeaveChannel { jid }).await)
+        }
+        ClientRequest::SetChannelMute { jid, muted } => {
+            acted(dispatch(hub, commands, Action::SetChannelMute { jid, muted }).await)
+        }
+        ClientRequest::UpdateChannel {
+            jid,
+            name,
+            description,
+            reaction_codes,
+        } => {
+            let id = match addressed(id, "updating a channel needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::UpdateChannel {
+                    id,
+                    jid,
+                    name,
+                    description,
+                    reaction_codes,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::InviteChannelAdmin {
+            channel_jid,
+            user_jid,
+            caption,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::InviteChannelAdmin {
+                    channel_jid,
+                    user_jid,
+                    caption,
+                },
+            )
+            .await,
+        ),
+        ClientRequest::RevokeChannelAdminInvite {
+            channel_jid,
+            user_jid,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::RevokeChannelAdminInvite {
+                    channel_jid,
+                    user_jid,
+                },
+            )
+            .await,
+        ),
+        ClientRequest::GetChannelAdminInfo { channel_jid } => {
+            let id = match addressed(id, "loading channel admin info needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::GetChannelAdminInfo {
+                    id,
+                    channel_jid,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadChannelMessages(request) => {
+            let id = match addressed(id, "loading channel messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadChannelMessages {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::PinChat { jid, pin } => {
+            acted(dispatch(hub, commands, Action::PinChat { jid, pin }).await)
+        }
+        ClientRequest::MuteChat { jid, duration_secs } => {
+            acted(dispatch(hub, commands, Action::MuteChat { jid, duration_secs }).await)
+        }
+        ClientRequest::ArchiveChat { jid, archive } => {
+            acted(dispatch(hub, commands, Action::ArchiveChat { jid, archive }).await)
+        }
+        ClientRequest::MarkUnread { jid } => {
+            acted(dispatch(hub, commands, Action::MarkUnread { jid }).await)
+        }
+        ClientRequest::PinMessage(request) => {
+            acted(dispatch(hub, commands, Action::PinMessage(*request)).await)
+        }
+        ClientRequest::UnpinMessage(request) => {
+            acted(dispatch(hub, commands, Action::UnpinMessage(*request)).await)
+        }
+        ClientRequest::StarMessage(request) => {
+            acted(dispatch(hub, commands, Action::StarMessage(*request)).await)
+        }
+        ClientRequest::LoadPinnedMessages { chat_jid } => {
+            let id = match addressed(id, "loading pinned messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadPinnedMessages {
+                    id,
+                    chat_jid,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadStarredMessages(request) => {
+            let id = match addressed(id, "loading starred messages needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadStarredMessages {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadSharedMedia(request) => {
+            let id = match addressed(id, "loading shared media needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadSharedMedia {
+                    id,
+                    request: *request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadChatInfo { chat_jid } => {
+            let id = match addressed(id, "loading chat info needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadChatInfo {
+                    id,
+                    chat_jid,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LeaveGroup { chat_jid } => {
+            acted(dispatch(hub, commands, Action::LeaveGroup { chat_jid }).await)
+        }
+        ClientRequest::CreateCommunity { name, description } => {
+            acted(dispatch(hub, commands, Action::CreateCommunity { name, description }).await)
+        }
+        ClientRequest::ClearChat {
+            chat_jid,
+            delete_starred,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::ClearChat {
+                    chat_jid,
+                    delete_starred,
+                },
+            )
+            .await,
+        ),
+        ClientRequest::DeleteChat { chat_jid } => {
+            acted(dispatch(hub, commands, Action::DeleteChat { chat_jid }).await)
+        }
+        ClientRequest::SendStickerReaction {
+            chat_jid,
+            message_id,
+            webp_base64,
+        } => {
+            // Decode here so a malformed payload is refused before it
+            // occupies the session; the session bounds the size.
+            let Some(webp) = oxidezap_core::base64::decode(&webp_base64) else {
+                return acted(Err(ProtocolError::Malformed {
+                    detail: "sticker reaction payload is not base64".into(),
+                }));
+            };
+            acted(
+                dispatch(
+                    hub,
+                    commands,
+                    Action::SendStickerReaction {
+                        chat_jid,
+                        message_id,
+                        webp,
+                    },
+                )
+                .await,
+            )
+        }
+        ClientRequest::CreateChatList { name, color } => {
+            acted(dispatch(hub, commands, Action::CreateChatList { name, color }).await)
+        }
+        ClientRequest::SetChatListMember {
+            label_id,
+            chat_jid,
+            member,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::SetChatListMember {
+                    label_id,
+                    chat_jid,
+                    member,
+                },
+            )
+            .await,
+        ),
     }
 }
 
@@ -1050,14 +1454,35 @@ pub(super) async fn handle_wire_request(
         | WireRequest::RevokeMessage { .. }
         | WireRequest::ForwardMessage { .. }
         | WireRequest::SendPoll { .. }
+        | WireRequest::SendChannelQuestion { .. }
+        | WireRequest::SendStickerReaction { .. }
         | WireRequest::VotePoll { .. }
         | WireRequest::ListPolls { .. }
         | WireRequest::GetPoll { .. }
         | WireRequest::SendLocation { .. }
         | WireRequest::SendStatus { .. }
+        | WireRequest::ListStatuses { .. }
+        | WireRequest::ReshareStatus { .. }
+        | WireRequest::DeleteStatus { .. }
+        | WireRequest::ViewStatus { .. }
         | WireRequest::SendSticker { .. }
         | WireRequest::SendListResponse { .. }
         | WireRequest::ListStarredMessages { .. }
+        | WireRequest::StarMessage { .. }
+        | WireRequest::GetMessageReceipts { .. }
+        | WireRequest::PinMessage { .. }
+        | WireRequest::SetChatDisappearing { .. }
+        | WireRequest::ListChatLists
+        | WireRequest::ListBots
+        | WireRequest::CreateChatList { .. }
+        | WireRequest::DeleteChatList { .. }
+        | WireRequest::SetChatListMember { .. }
+        | WireRequest::GetPrivacySettings
+        | WireRequest::GetStatusPrivacy
+        | WireRequest::SetPrivacySetting { .. }
+        | WireRequest::SetStatusPrivacy { .. }
+        | WireRequest::ClearChat { .. }
+        | WireRequest::DeleteChat { .. }
         | WireRequest::ListGroups
         | WireRequest::GetGroupInfo { .. }
         | WireRequest::CreateGroup { .. }
@@ -1068,12 +1493,32 @@ pub(super) async fn handle_wire_request(
         | WireRequest::JoinGroup { .. }
         | WireRequest::LeaveGroup { .. }
         | WireRequest::SetGroupPermissions { .. }
+        | WireRequest::SetGroupSetting { .. }
+        | WireRequest::CreateCommunity { .. }
+        | WireRequest::ListCommunitySubgroups { .. }
+        | WireRequest::SetGroupPicture { .. }
+        | WireRequest::RemoveGroupPicture { .. }
+        | WireRequest::GetGroupInviteInfo { .. }
+        | WireRequest::AcceptGroupInviteV4 { .. }
+        | WireRequest::SetCommunityAllowSuggestions { .. }
+        | WireRequest::TransferCommunityOwnership { .. }
+        | WireRequest::LeaveCommunity { .. }
+        | WireRequest::DeactivateCommunity { .. }
+        | WireRequest::LinkCommunityGroup { .. }
+        | WireRequest::SendCommunityAnnouncement { .. }
         | WireRequest::ListGroupJoinRequests { .. }
         | WireRequest::ManageGroupJoinRequest { .. }
         | WireRequest::ListChannels
         | WireRequest::GetChannelInfo { .. }
+        | WireRequest::DiscoverChannels { .. }
+        | WireRequest::GetChannelByInvite { .. }
         | WireRequest::JoinChannel { .. }
         | WireRequest::LeaveChannel { .. }
+        | WireRequest::CreateChannel { .. }
+        | WireRequest::UpdateChannel { .. }
+        | WireRequest::DeleteChannel { .. }
+        | WireRequest::SetChannelMute { .. }
+        | WireRequest::LoadChannelMessages { .. }
         | WireRequest::GetProfile { .. }
         | WireRequest::GetBusinessProfile { .. }
         | WireRequest::SetProfileAbout { .. }
@@ -1094,7 +1539,18 @@ pub(super) async fn handle_wire_request(
         | WireRequest::ArchiveChat { .. }
         | WireRequest::SetPresence { .. }
         | WireRequest::RequestPairCode { .. }
-        | WireRequest::ListCalls { .. } => {
+        | WireRequest::ListCalls { .. }
+        | WireRequest::GetCallStatus
+        | WireRequest::SendContact { .. }
+        | WireRequest::SendEvent { .. }
+        | WireRequest::RespondEvent { .. }
+        | WireRequest::ScheduleMessage { .. }
+        | WireRequest::UnscheduleMessage { .. }
+        | WireRequest::SendAlbum { .. }
+        | WireRequest::SendStickerPack { .. }
+        | WireRequest::InviteChannelAdmin { .. }
+        | WireRequest::RevokeChannelAdminInvite { .. }
+        | WireRequest::GetChannelAdminInfo { .. } => {
             out_of_band_wire(hub, commands, outbox, id, request).await
         }
         WireRequest::HistoryBackfill { .. } => {

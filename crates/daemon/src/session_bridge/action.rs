@@ -28,6 +28,14 @@ pub enum Action {
         id: RequestId,
         answer_to: Outbox,
     },
+    GetStatusPrivacy {
+        id: RequestId,
+        answer_to: Outbox,
+    },
+    SetStatusPrivacy {
+        mode: String,
+        user_jids: Vec<String>,
+    },
     SyncedStickers {
         id: RequestId,
         favorites: bool,
@@ -51,6 +59,20 @@ pub enum Action {
         id: RequestId,
         text: String,
         recipients: Vec<String>,
+        background_argb: Option<u32>,
+        font: Option<i32>,
+        answer_to: Outbox,
+    },
+    ReshareStatus {
+        id: RequestId,
+        origin_jid: String,
+        status_id: String,
+        answer_to: Outbox,
+    },
+    GetMessageReceipts {
+        id: RequestId,
+        chat_jid: String,
+        message_id: String,
         answer_to: Outbox,
     },
     PublishStatusMedia {
@@ -138,6 +160,11 @@ pub enum Action {
     ForgetSession(AccountDisposition),
     /// Demand profile pictures for visible rows or overscan.
     EnsureAvatars(Vec<oxidezap_core::AvatarDemand>),
+    /// Resolve `@lid` JIDs to phone numbers from the local LID/PN cache.
+    ResolvePhones {
+        jids: Vec<String>,
+        answer_to: Outbox,
+    },
     /// Whether a phone number is on WhatsApp, answered on `answer_to`.
     ///
     /// The session's own `check_contact` under a legacy id: the wire
@@ -150,11 +177,164 @@ pub enum Action {
         phone: String,
         answer_to: Outbox,
     },
+    /// Ask WhatsApp for an 8-character phone linking code during pairing.
+    RequestPairCode {
+        id: RequestId,
+        phone: String,
+        answer_to: Outbox,
+    },
     /// Asynchronous request from the new wire protocol.
     Wire {
         id: u64,
         request: oxidezap_wire::request::ClientRequest,
         answer_to: Outbox,
+    },
+    /// Discover WhatsApp channels from directory or search.
+    DiscoverChannels {
+        id: RequestId,
+        request: oxidezap_ipc::DiscoverChannels,
+        answer_to: Outbox,
+    },
+    /// Look up a channel by invite code or URL.
+    GetChannelByInvite {
+        id: RequestId,
+        invite_code: String,
+        answer_to: Outbox,
+    },
+    /// Create a new WhatsApp channel.
+    CreateChannel {
+        id: RequestId,
+        request: oxidezap_ipc::CreateChannel,
+        answer_to: Outbox,
+    },
+    /// Delete an owned WhatsApp channel.
+    DeleteChannel {
+        jid: String,
+    },
+    /// Follow a WhatsApp channel.
+    JoinChannel {
+        jid: String,
+    },
+    /// Unfollow a WhatsApp channel.
+    LeaveChannel {
+        jid: String,
+    },
+    /// Mute or unmute a WhatsApp channel.
+    SetChannelMute {
+        jid: String,
+        muted: bool,
+    },
+    /// Update a channel's name, description, or reaction mode.
+    UpdateChannel {
+        id: RequestId,
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+        answer_to: Outbox,
+    },
+    /// Invite a contact to become a channel admin.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
+    /// Fetch channel admin count, admins, and pending invites.
+    GetChannelAdminInfo {
+        id: RequestId,
+        channel_jid: String,
+        answer_to: Outbox,
+    },
+    /// Load recent or older posts in a WhatsApp channel.
+    LoadChannelMessages {
+        id: RequestId,
+        request: oxidezap_ipc::LoadChannelMessages,
+        answer_to: Outbox,
+    },
+    /// Pin or unpin a chat via WhatsApp App State.
+    PinChat {
+        jid: String,
+        pin: bool,
+    },
+    /// Mute or unmute a chat via WhatsApp App State.
+    MuteChat {
+        jid: String,
+        duration_secs: Option<u64>,
+    },
+    /// Archive or unarchive a chat via WhatsApp App State.
+    ArchiveChat {
+        jid: String,
+        archive: bool,
+    },
+    /// Mark a chat unread via WhatsApp App State.
+    MarkUnread {
+        jid: String,
+    },
+    /// Pin a message inside a chat.
+    PinMessage(oxidezap_ipc::PinMessageRequest),
+    /// Unpin a message inside a chat.
+    UnpinMessage(oxidezap_ipc::UnpinMessageRequest),
+    /// Star or unstar a message.
+    StarMessage(oxidezap_ipc::StarMessageRequest),
+    /// Load active pinned messages for a chat from the local store.
+    LoadPinnedMessages {
+        id: RequestId,
+        chat_jid: String,
+        answer_to: Outbox,
+    },
+    /// Load starred messages globally or for a chat from the local store.
+    LoadStarredMessages {
+        id: RequestId,
+        request: oxidezap_ipc::LoadStarredRequest,
+        answer_to: Outbox,
+    },
+    /// Load shared media, docs, or links for a chat from the local store.
+    LoadSharedMedia {
+        id: RequestId,
+        request: oxidezap_ipc::LoadSharedMediaRequest,
+        answer_to: Outbox,
+    },
+    /// Load detailed metadata for a chat or group (falls back to local store offline).
+    LoadChatInfo {
+        id: RequestId,
+        chat_jid: String,
+        answer_to: Outbox,
+    },
+    /// Exit a group chat.
+    LeaveGroup {
+        chat_jid: String,
+    },
+    CreateCommunity {
+        name: String,
+        description: Option<String>,
+    },
+    ClearChat {
+        chat_jid: String,
+        delete_starred: bool,
+    },
+    DeleteChat {
+        chat_jid: String,
+    },
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        webp: Vec<u8>,
+    },
+    /// Create a custom WhatsApp App State chat list.
+    CreateChatList {
+        name: String,
+        color: Option<i32>,
+    },
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
     },
 }
 
@@ -291,6 +471,16 @@ impl Action {
                     | Self::RefreshAvatars
                     | Self::Download { .. }
                     | Self::GroupMembers { .. }
+                    | Self::LoadPinnedMessages { .. }
+                    | Self::LoadStarredMessages { .. }
+                    | Self::LoadSharedMedia { .. }
+                    | Self::LoadChatInfo { .. }
+                    // Pair-code requests run during pairing before `Connected`.
+                    | Self::RequestPairCode { .. }
+                    // The LID/PN pair is read from the local cache and
+                    // store, never asked of WhatsApp, so a number the
+                    // device already knows stays answerable offline.
+                    | Self::ResolvePhones { .. }
             ),
         }
     }
@@ -320,6 +510,8 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::GetMessageContext { .. }
         | R::SearchMessages { .. }
         | R::ListStarredMessages { .. }
+        | R::GetMessageReceipts { .. }
+        | R::ListStatuses { .. }
         | R::ListChats { .. }
         | R::GetChat { .. }
         | R::ListContacts { .. }
@@ -330,6 +522,7 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::ListPolls { .. }
         | R::GetPoll { .. }
         | R::ListCalls { .. }
+        | R::GetCallStatus
         | R::HistoryCoverage { .. }
         | R::CleanupChats
         | R::PurgeMessages { .. }
@@ -357,12 +550,32 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::JoinGroup { .. }
         | R::LeaveGroup { .. }
         | R::SetGroupPermissions { .. }
+        | R::SetGroupSetting { .. }
+        | R::CreateCommunity { .. }
+        | R::ListCommunitySubgroups { .. }
+        | R::LinkCommunityGroup { .. }
+        | R::SendCommunityAnnouncement { .. }
+        | R::SetGroupPicture { .. }
+        | R::RemoveGroupPicture { .. }
+        | R::GetGroupInviteInfo { .. }
+        | R::AcceptGroupInviteV4 { .. }
+        | R::SetCommunityAllowSuggestions { .. }
+        | R::TransferCommunityOwnership { .. }
+        | R::LeaveCommunity { .. }
+        | R::DeactivateCommunity { .. }
         | R::ListGroupJoinRequests { .. }
         | R::ManageGroupJoinRequest { .. }
         | R::ListChannels
         | R::GetChannelInfo { .. }
+        | R::DiscoverChannels { .. }
+        | R::GetChannelByInvite { .. }
         | R::JoinChannel { .. }
         | R::LeaveChannel { .. }
+        | R::CreateChannel { .. }
+        | R::UpdateChannel { .. }
+        | R::DeleteChannel { .. }
+        | R::SetChannelMute { .. }
+        | R::LoadChannelMessages { .. }
         | R::GetProfile { .. }
         | R::GetBusinessProfile { .. }
         | R::SetProfileAbout { .. }
@@ -373,6 +586,20 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::MarkRead { .. }
         | R::MarkUnread { .. }
         | R::PinChat { .. }
+        | R::StarMessage { .. }
+        | R::ClearChat { .. }
+        | R::DeleteChat { .. }
+        | R::PinMessage { .. }
+        | R::SetChatDisappearing { .. }
+        | R::ListChatLists
+        | R::ListBots
+        | R::CreateChatList { .. }
+        | R::DeleteChatList { .. }
+        | R::SetChatListMember { .. }
+        | R::GetPrivacySettings
+        | R::GetStatusPrivacy
+        | R::SetPrivacySetting { .. }
+        | R::SetStatusPrivacy { .. }
         | R::MuteChat { .. }
         | R::ArchiveChat { .. }
         | R::EditMessage { .. }
@@ -383,9 +610,24 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::SendAudio { .. }
         | R::SendReaction { .. }
         | R::SendPoll { .. }
+        | R::SendChannelQuestion { .. }
+        | R::SendStickerReaction { .. }
         | R::VotePoll { .. }
         | R::SendLocation { .. }
+        | R::SendContact { .. }
+        | R::SendEvent { .. }
+        | R::RespondEvent { .. }
+        | R::ScheduleMessage { .. }
+        | R::UnscheduleMessage { .. }
+        | R::SendAlbum { .. }
+        | R::SendStickerPack { .. }
+        | R::InviteChannelAdmin { .. }
+        | R::RevokeChannelAdminInvite { .. }
+        | R::GetChannelAdminInfo { .. }
         | R::SendStatus { .. }
+        | R::ReshareStatus { .. }
+        | R::DeleteStatus { .. }
+        | R::ViewStatus { .. }
         | R::SendSticker { .. }
         | R::SendListResponse { .. }
         | R::DownloadMedia { .. }

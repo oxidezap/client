@@ -508,6 +508,69 @@ async fn pagination_is_exact_across_a_same_second_run() {
     assert_eq!(seen, ["m5", "m4", "m3", "m2", "m1", "m0"]);
 }
 
+/// Starred lists page by the same exact cursor: more starred messages
+/// than one page holds — all inside one second, so the tiebreak is the
+/// only thing separating them — come back across pages with none
+/// skipped or repeated, globally and within one chat.
+#[tokio::test]
+async fn starred_pages_reach_past_the_first_page() {
+    let (store, chat_store) = test_store().await;
+
+    let mut events: Vec<Event> = (0..205)
+        .map(|n| {
+            message_event(
+                wa::Message::text(format!("starred {n}")),
+                incoming_info(PEER, PEER, &format!("STAR-{n:03}"), 1_700_000_000),
+            )
+        })
+        .collect();
+    events.push(message_event(
+        wa::Message::text("group starred"),
+        incoming_info(GROUP, PEER, "STAR-GROUP", 1_700_000_100),
+    ));
+    feed(&chat_store, events).await;
+    store
+        .shared()
+        .run(|conn| {
+            diesel::sql_query("UPDATE messages SET starred = 1")
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Globally: the group row leads (newest), then the same-second run.
+    let first = chat_store.starred_messages(None, 200).await.unwrap();
+    assert_eq!(first.len(), 200);
+    assert_eq!(first[0].id, "STAR-GROUP");
+    let cursor = MessageCursor::from(first.last().unwrap());
+    let rest = chat_store
+        .starred_messages(Some(cursor), 200)
+        .await
+        .unwrap();
+    assert_eq!(rest.len(), 6);
+    let seen: std::collections::HashSet<&str> =
+        first.iter().chain(&rest).map(|m| m.id.as_str()).collect();
+    assert_eq!(seen.len(), 206, "no starred row skipped or repeated");
+
+    // Within the chat: the same run without the group row.
+    let first = chat_store
+        .starred_messages_in_chat(PEER, None, 200)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 200);
+    let cursor = MessageCursor::from(first.last().unwrap());
+    let rest = chat_store
+        .starred_messages_in_chat(PEER, Some(cursor), 200)
+        .await
+        .unwrap();
+    assert_eq!(
+        rest.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["STAR-004", "STAR-003", "STAR-002", "STAR-001", "STAR-000"]
+    );
+}
+
 #[tokio::test]
 async fn chat_point_lookup_resolves_either_identity() {
     let (store, chat_store) = test_store().await;
@@ -569,7 +632,7 @@ async fn chat_list_pages_across_the_pinned_boundary() {
                     constructed.pinned = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ));
     }

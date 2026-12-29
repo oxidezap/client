@@ -9,8 +9,7 @@
 //! rest of the tree — `main.rs` calls two functions now and names no
 //! platform.
 
-/// Quiet the crates that narrate, and turn on whichever logger this platform
-/// has.
+/// Turn on whichever logger this platform has.
 pub fn logging() {
     imp::logging();
 }
@@ -67,6 +66,7 @@ mod imp {
         "zbus",
         "tracing",
         "gpui",
+        "gpui_windows",
         "cosmic_text",
         "wgpu_core",
         "wgpu_hal",

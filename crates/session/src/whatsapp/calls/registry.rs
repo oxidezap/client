@@ -2242,6 +2242,7 @@ impl WhatsAppClient {
                         error
                     );
                     let _ = ui_sender.send(UiEvent::OutgoingCallFailed {
+                        placeholder_id: Some(placeholder_id),
                         recipient_jid,
                         error,
                     });
@@ -3423,11 +3424,7 @@ mod tests {
             );
             assert!(matches!(
                 library.apply_peer_video_state("current", generation, state),
-                PeerVideoTransition::Applied {
-                    enable_plane: true,
-                    teardown_local: false,
-                    ..
-                }
+                PeerVideoTransition::Applied(action) if action.enables_plane() && !action.tears_down_local()
             ));
             assert_eq!(
                 library.video_states("current", generation),
@@ -3714,10 +3711,7 @@ mod tests {
                 .insert("current".into(), a);
             assert!(matches!(
                 library.apply_peer_video_state("current", generation, state),
-                PeerVideoTransition::Applied {
-                    teardown_local: true,
-                    ..
-                }
+                PeerVideoTransition::Applied(action) if action.tears_down_local()
             ));
             drop(endpoint_a);
 
@@ -4654,7 +4648,7 @@ mod tests {
         };
         assert!(matches!(
             library.apply_peer_video_state("current", generation, VideoState::Paused),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
         assert!(
             !library.peer_video_request_is_current("current", token),
@@ -4707,7 +4701,7 @@ mod tests {
         // only re-add signal an already-video call answers.
         assert!(matches!(
             library.apply_peer_video_state("current", generation, VideoState::Enabled),
-            PeerVideoTransition::Applied { .. }
+            PeerVideoTransition::Applied(_)
         ));
     }
 

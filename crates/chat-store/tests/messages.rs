@@ -119,7 +119,7 @@ async fn delete_for_me_targets_only_the_named_group_sender() {
                     .action(Box::new(
                         wa::sync_action_value::DeleteMessageForMeAction::default(),
                     ))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -418,5 +418,113 @@ fn unavailable_kind_labels_are_stable() {
         (MessageKind::Undecryptable, "undecryptable"),
     ] {
         assert_eq!(kind.as_str(), label);
+    }
+}
+
+/// Attachment paging must not skip same-timestamp items when the boundary
+/// message is deleted for you between pages, on any tab.
+#[tokio::test]
+async fn shared_media_pages_survive_deleted_boundary() {
+    use oxidezap_chat_store::SharedMediaFilter;
+    let (_store, chat_store) = test_store().await;
+    let at = 1_700_000_000;
+
+    let image = || {
+        let mut msg: wa::Message = Default::default();
+        msg.image_message = MessageField::some(wa::message::ImageMessage::default());
+        msg
+    };
+    let document = || {
+        let mut msg: wa::Message = Default::default();
+        msg.document_message = MessageField::some(wa::message::DocumentMessage::default());
+        msg
+    };
+    feed(
+        &chat_store,
+        [
+            message_event(image(), incoming_info(PEER, PEER, "IMG-1", at)),
+            message_event(image(), incoming_info(PEER, PEER, "IMG-2", at)),
+            message_event(image(), incoming_info(PEER, PEER, "IMG-3", at)),
+            message_event(document(), incoming_info(PEER, PEER, "DOC-1", at)),
+            message_event(document(), incoming_info(PEER, PEER, "DOC-2", at)),
+            message_event(
+                wa::Message::text("see https://example.com/a"),
+                incoming_info(PEER, PEER, "LINK-1", at),
+            ),
+            message_event(
+                wa::Message::text("see https://example.com/b"),
+                incoming_info(PEER, PEER, "LINK-2", at),
+            ),
+        ],
+    )
+    .await;
+
+    // First page of each tab (limit 1), then delete those boundaries.
+    let mut boundaries = Vec::new();
+    for tab in [
+        SharedMediaFilter::Media,
+        SharedMediaFilter::Docs,
+        SharedMediaFilter::Links,
+    ] {
+        let page = chat_store
+            .shared_media_before(PEER, tab, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(page.len(), 1);
+        boundaries.push((tab, page.into_iter().next().unwrap()));
+    }
+    for (_, boundary) in &boundaries {
+        feed(
+            &chat_store,
+            [Event::DeleteMessageForMeUpdate(
+                wacore::types::events::DeleteMessageForMeUpdate::builder()
+                    .chat_jid(jid(PEER))
+                    .maybe_participant_jid(Some(jid(PEER)))
+                    .message_id(boundary.id.clone())
+                    .from_me(false)
+                    .timestamp(sdk_timestamp(ts(at + 10)))
+                    .action(Box::new(
+                        wa::sync_action_value::DeleteMessageForMeAction::default(),
+                    ))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            )],
+        )
+        .await;
+    }
+
+    let expected: [(SharedMediaFilter, &[&str]); 3] = [
+        (SharedMediaFilter::Media, &["IMG-2", "IMG-1"]),
+        (SharedMediaFilter::Docs, &["DOC-1"]),
+        (SharedMediaFilter::Links, &["LINK-1"]),
+    ];
+    for ((tab, boundary), (_, want)) in boundaries.iter().zip(expected.iter()) {
+        // Exact cursor form: precisely the unseen remainder.
+        let page = chat_store
+            .shared_media_before(PEER, *tab, Some(MessageCursor::from(boundary)), 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            *want,
+            "{tab:?} cursor page"
+        );
+        // Legacy (before_ms, before_id) form: no skip either.
+        let legacy = chat_store
+            .shared_media(
+                PEER,
+                *tab,
+                Some(boundary.timestamp.timestamp_millis()),
+                Some(&boundary.id),
+                10,
+            )
+            .await
+            .unwrap();
+        for id in *want {
+            assert!(
+                legacy.iter().any(|m| m.id == *id),
+                "{tab:?} legacy page skipped {id}: {legacy:?}"
+            );
+        }
     }
 }

@@ -47,6 +47,7 @@ mod platform;
 pub use platform::StreamingVideoDecoder;
 
 // A live call's two directions, decoded off the IPC thread.
+#[allow(unused_imports)]
 pub use call::{CallFrame, CallVideo, FrameSink, LatestFrames};
 pub use recovery::RecoverySink;
 

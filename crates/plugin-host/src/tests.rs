@@ -1899,6 +1899,8 @@ fn every_converted_event_is_one_the_filter_admits() {
             receipt_type: oxidezap_core::ReceiptType::Read,
         },
         UiEvent::ReactionReceived {
+            target_author: None,
+            target_author_alt: None,
             chat_jid: "a@s.whatsapp.net".into(),
             message_id: "MSG1".into(),
             sender: "a@s.whatsapp.net".into(),

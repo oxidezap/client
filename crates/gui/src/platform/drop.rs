@@ -2,13 +2,27 @@
 
 use std::path::PathBuf;
 
-use crate::app::WhatsAppApp;
 use crate::platform::picker::Chosen;
 use gpui::WeakEntity;
 
+/// Decoupled target for drag-and-drop and clipboard file arrivals.
+#[allow(dead_code)]
+pub trait DropTarget: 'static {
+    fn incoming_files_busy(&self) -> bool;
+    fn warn_preview_busy(&mut self, cx: &mut gpui::App);
+    fn prepare_incoming_files(&mut self, cx: &mut gpui::App) -> Option<(String, u64)>;
+    fn finish_incoming_file_read(&mut self, epoch: u64) -> bool;
+    fn offer_dropped_files(&mut self, jid: String, chosen: Chosen, cx: &mut gpui::App);
+}
+
+#[allow(dead_code)]
 pub struct Listener(#[allow(dead_code)] imp::Listener);
 
-pub fn install(entity: WeakEntity<WhatsAppApp>, cx: gpui::AsyncApp) -> Result<Listener, String> {
+#[allow(dead_code)]
+pub fn install<T: DropTarget>(
+    entity: WeakEntity<T>,
+    cx: gpui::AsyncApp,
+) -> Result<Listener, String> {
     imp::install(entity, cx).map(Listener)
 }
 
@@ -22,8 +36,8 @@ mod imp {
 
     pub struct Listener;
 
-    pub fn install(
-        _entity: WeakEntity<WhatsAppApp>,
+    pub fn install<T: DropTarget>(
+        _entity: WeakEntity<T>,
         _cx: gpui::AsyncApp,
     ) -> Result<Listener, String> {
         Ok(Listener)
@@ -63,8 +77,8 @@ mod imp {
         }
     }
 
-    pub fn install(
-        entity: WeakEntity<WhatsAppApp>,
+    pub fn install<T: DropTarget>(
+        entity: WeakEntity<T>,
         cx: gpui::AsyncApp,
     ) -> Result<Listener, String> {
         let document = web_sys::window()
@@ -93,13 +107,14 @@ mod imp {
                 .filter_map(|index| files.get(index))
                 .collect::<Vec<_>>();
             let entity = drop_entity.clone();
-            let Some((jid, reply, epoch)) = entity
+            let Some((jid, epoch)) = entity
                 .update(&mut drop_app, |app, cx| app.prepare_incoming_files(cx))
                 .ok()
                 .flatten()
             else {
                 return;
             };
+            let entity = drop_entity.clone();
             let mut task_app = drop_app.clone();
             drop_app
                 .foreground_executor()
@@ -107,7 +122,7 @@ mod imp {
                     let chosen = read_files(files).await;
                     let _ = entity.update(&mut task_app, |app, cx| {
                         if app.finish_incoming_file_read(epoch) {
-                            app.offer_dropped_files(jid, reply, chosen, cx);
+                            app.offer_dropped_files(jid, chosen, cx);
                         }
                     });
                 })
@@ -145,7 +160,7 @@ mod imp {
             {
                 return;
             }
-            let Some((jid, reply, epoch)) = paste_entity
+            let Some((jid, epoch)) = paste_entity
                 .update(&mut paste_app, |app, cx| app.prepare_incoming_files(cx))
                 .ok()
                 .flatten()
@@ -160,7 +175,7 @@ mod imp {
                     let chosen = read_files(files).await;
                     let _ = entity.update(&mut task_app, |app, cx| {
                         if app.finish_incoming_file_read(epoch) {
-                            app.offer_dropped_files(jid, reply, chosen, cx);
+                            app.offer_dropped_files(jid, chosen, cx);
                         }
                     });
                 })

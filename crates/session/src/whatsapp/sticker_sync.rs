@@ -248,53 +248,6 @@ impl WhatsAppClient {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use whatsapp_rust::wacore::types::events::FavoriteStickerUpdate;
-
-    #[test]
-    fn favorites_keep_the_latest_account_event() {
-        let sync = StickerSync::default();
-        let hash = STANDARD.encode([3; 32]);
-        let event = |favorite, timestamp| {
-            let mut action = wa::sync_action_value::StickerAction::default();
-            action.is_favorite = Some(favorite);
-            action.direct_path = Some("/media/sticker".into());
-            action.media_key = Some(vec![5; 32]);
-            action.file_enc_sha256 = Some(vec![7; 32]);
-            action.file_length = Some(42);
-            Arc::new(Event::FavoriteStickerUpdate(
-                FavoriteStickerUpdate::builder()
-                    .filehash(hash.clone())
-                    .timestamp(whatsapp_rust::wacore::time::from_millis_or_now(timestamp))
-                    .action(Box::new(action))
-                    .from_full_sync(true)
-                    .build(),
-            ))
-        };
-
-        sync.handle_event(event(true, 1_700_000_000_000));
-        let message = sync.message(&hash).expect("synced favorite");
-        let sticker = message.sticker_message.as_option().unwrap();
-        assert_eq!(sticker.file_sha256.as_deref(), Some([3; 32].as_slice()));
-        sync.remember_animation(&hash, &[9; 32], true);
-        assert_eq!(
-            sync.message(&hash).unwrap().sticker_message.is_animated,
-            None
-        );
-        sync.remember_animation(&hash, &[7; 32], true);
-        sync.handle_event(event(true, 1_700_000_000_000));
-        assert_eq!(
-            sync.message(&hash).unwrap().sticker_message.is_animated,
-            Some(true)
-        );
-        sync.handle_event(event(false, 1_700_000_000_001));
-        sync.handle_event(event(true, 1_700_000_000_000));
-        assert!(sync.message(&hash).is_none());
-    }
-}
-
 /// Whose status updates this account has muted, as the phone said so.
 ///
 /// Learned from the `userStatusMute` app-state action, which arrives with a
@@ -366,5 +319,52 @@ impl WhatsAppClient {
             log::info!("{} addresses have their status updates muted", all.len());
             Ok(all.into_iter().collect())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use whatsapp_rust::wacore::types::events::FavoriteStickerUpdate;
+
+    #[test]
+    fn favorites_keep_the_latest_account_event() {
+        let sync = StickerSync::default();
+        let hash = STANDARD.encode([3; 32]);
+        let event = |favorite, timestamp| {
+            let mut action = wa::sync_action_value::StickerAction::default();
+            action.is_favorite = Some(favorite);
+            action.direct_path = Some("/media/sticker".into());
+            action.media_key = Some(vec![5; 32]);
+            action.file_enc_sha256 = Some(vec![7; 32]);
+            action.file_length = Some(42);
+            Arc::new(Event::FavoriteStickerUpdate(
+                FavoriteStickerUpdate::builder()
+                    .filehash(hash.clone())
+                    .timestamp(whatsapp_rust::wacore::time::from_millis_or_now(timestamp))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
+                    .build(),
+            ))
+        };
+
+        sync.handle_event(event(true, 1_700_000_000_000));
+        let message = sync.message(&hash).expect("synced favorite");
+        let sticker = message.sticker_message.as_option().unwrap();
+        assert_eq!(sticker.file_sha256.as_deref(), Some([3; 32].as_slice()));
+        sync.remember_animation(&hash, &[9; 32], true);
+        assert_eq!(
+            sync.message(&hash).unwrap().sticker_message.is_animated,
+            None
+        );
+        sync.remember_animation(&hash, &[7; 32], true);
+        sync.handle_event(event(true, 1_700_000_000_000));
+        assert_eq!(
+            sync.message(&hash).unwrap().sticker_message.is_animated,
+            Some(true)
+        );
+        sync.handle_event(event(false, 1_700_000_000_001));
+        sync.handle_event(event(true, 1_700_000_000_000));
+        assert!(sync.message(&hash).is_none());
     }
 }

@@ -112,6 +112,7 @@ pub(crate) fn chat_key_candidates(
 ) -> QueryResult<Vec<String>> {
     use schema::lid_pn_mapping::dsl;
 
+    let chat = oxidezap_core::conversation_address(chat);
     let Some(jid) = user_chat(chat) else {
         return Ok(vec![chat.to_string()]);
     };
@@ -162,7 +163,12 @@ pub(crate) fn chat_key_candidates_batch(
 
     let parsed: Vec<(String, Option<Jid>)> = chats
         .iter()
-        .map(|chat| (chat.clone(), user_chat(chat)))
+        .map(|chat| {
+            (
+                chat.clone(),
+                user_chat(oxidezap_core::conversation_address(chat)),
+            )
+        })
         .collect();
     let mut users: Vec<String> = parsed
         .iter()
@@ -269,6 +275,7 @@ pub(crate) fn route_chat_key(
     wire_chat: &str,
     cs: &mut ChangeSet,
 ) -> QueryResult<String> {
+    let wire_chat = oxidezap_core::conversation_address(wire_chat);
     let Some(jid) = user_chat(wire_chat) else {
         return Ok(wire_chat.to_string());
     };
@@ -473,6 +480,8 @@ pub(crate) fn merge_split_chat(
     let ts_a = newest_message_ts(conn, device_id, a)?;
     let ts_b = newest_message_ts(conn, device_id, b)?;
     let (src, dest) = match (ts_a, ts_b) {
+        _ if oxidezap_core::META_AI_ALIASES.contains(&a) => (a, b),
+        _ if oxidezap_core::META_AI_ALIASES.contains(&b) => (b, a),
         (Some(ta), Some(tb)) if ta > tb => (b, a),
         (Some(ta), Some(tb)) if ta < tb => (a, b),
         (Some(_), None) => (b, a),
@@ -495,6 +504,10 @@ pub(crate) fn merge_split_chat(
     // Nothing lives under the source key: already reconciled (or never split).
     if !src_has_chat_row && src_ts.is_none() {
         return Ok(dest.to_string());
+    }
+
+    if oxidezap_core::META_AI_ALIASES.contains(&src) {
+        crate::store::read_state::copy_bot_reads(conn, device_id, src, dest)?;
     }
 
     // Fold only copies with the same proven author. A stanza id reused by a
@@ -551,20 +564,21 @@ pub(crate) fn merge_split_chat(
     // receipt per (msg, user) win across the pair, matching their live-path
     // monotonic rules — drop the losing destination rows, then move.
     //
-    // Reaction timestamps are whole seconds, so adding and removing inside
-    // one second ties, and a strict comparison kept the emoji and threw the
-    // tombstone away: the removal came back undone. A tie goes to the
-    // tombstone instead.
-    //
-    // A heuristic, not a proof, and worth saying so. The live path settles a
-    // tie by arrival (`ts_ms <= ts_ms`), and across a split pair there is no
-    // arrival order to consult: a row is updated in place, so its id is
-    // when the row was created rather than when its value was applied. The
-    // case this gets wrong is a same-second add, remove and re-add split
-    // across the two identities, where the re-add is dropped. That needs
-    // three actions inside one second landing on both sides; the case it
-    // fixes needs two. Settling it properly means recording when a value was
-    // applied, which is a column this schema does not have.
+    // Preserve replay evidence even when the copy carrying it loses.
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO reaction_withdrawals
+        (device_id, chat_jid, msg_id, second_ms, event_id, sender_jid)
+        SELECT device_id, ?3, msg_id, second_ms, event_id, sender_jid
+        FROM reaction_withdrawals WHERE device_id=?1 AND chat_jid=?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM reaction_withdrawals WHERE device_id=? AND chat_jid=?")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
     diesel::sql_query(
         "DELETE FROM reactions WHERE device_id = ?1 AND chat_jid = ?3 AND EXISTS \
          (SELECT 1 FROM reactions s WHERE s.device_id = ?1 AND s.chat_jid = ?2 \
@@ -703,6 +717,95 @@ pub(crate) fn merge_split_chat(
     .bind::<Text, _>(dest)
     .execute(conn)?;
     diesel::sql_query("DELETE FROM message_receipts WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    // In-chat pins: keep the newer pinned_at_ms per target_msg_id.
+    diesel::sql_query(
+        "DELETE FROM pin_in_chat_message WHERE device_id = ?1 AND chat_jid = ?3 AND EXISTS \
+         (SELECT 1 FROM pin_in_chat_message s WHERE s.device_id = ?1 AND s.chat_jid = ?2 \
+          AND s.target_msg_id = pin_in_chat_message.target_msg_id \
+          AND s.pinned_at_ms > pin_in_chat_message.pinned_at_ms)",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE pin_in_chat_message SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM pin_in_chat_message WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    // Poll votes: the creation message moves with the merge, so its votes
+    // must too — left under the retiring key they survive a clear of the
+    // surviving chat and a later vote skips the monotonic timestamp check
+    // against them. Newest `sender_ts_ms` per (poll, voter) wins, with the
+    // peer's two identities counting as one voter, as with reactions.
+    // Unlike reactions, the voter itself is never renamed: the envelope is
+    // encrypted under a key the SDK derives from the voter JID it was cast
+    // with, so rewriting `voter_jid` to the surviving identity makes the
+    // stored vote undecryptable and it silently stops counting. The row
+    // keeps the identity it was cast under; the read side collapses the
+    // peer's two spellings to the newest vote.
+    // `?1` device_id, `?2` src, `?3` dest.
+    diesel::sql_query(
+        "DELETE FROM poll_votes \
+         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) \
+           AND EXISTS (SELECT 1 FROM poll_votes s \
+                        WHERE s.device_id = ?1 AND s.chat_jid IN (?2, ?3) \
+                          AND s.poll_msg_id = poll_votes.poll_msg_id \
+                          AND (CASE WHEN s.voter_jid IN (?2, ?3) THEN ?3 ELSE s.voter_jid END) \
+                              = (CASE WHEN poll_votes.voter_jid IN (?2, ?3) THEN ?3 \
+                                      ELSE poll_votes.voter_jid END) \
+                          AND (s.sender_ts_ms, s.chat_jid, s.voter_jid) \
+                              > (poll_votes.sender_ts_ms, poll_votes.chat_jid, \
+                                 poll_votes.voter_jid))",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE poll_votes SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM poll_votes WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    // Favorites & label associations: move without duplicating primary keys.
+    diesel::sql_query(
+        "UPDATE OR IGNORE app_favorites SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM app_favorites WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
+    diesel::sql_query(
+        "UPDATE OR IGNORE chat_label_associations SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM chat_label_associations WHERE device_id = ?1 AND chat_jid = ?2")
         .bind::<Integer, _>(device_id)
         .bind::<Text, _>(src)
         .execute(conn)?;

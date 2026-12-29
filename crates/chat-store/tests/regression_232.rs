@@ -72,7 +72,7 @@ async fn rejected_inbound_preserves_preceding_local_writes_and_causal_order() {
                 constructed.pinned = Some(true);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )));
     handler.handle_event(Arc::new(Event::ContactUpdate(
@@ -84,7 +84,7 @@ async fn rejected_inbound_preserves_preceding_local_writes_and_causal_order() {
                 constructed.full_name = Some("Synthetic Contact".into());
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )));
     assert!(
@@ -452,7 +452,7 @@ async fn ordinary_event_rollback_retains_mixed_writes_and_blocks_later_batches()
                 constructed.pinned = Some(true);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )));
     handler.handle_event(Arc::new(Event::ContactUpdate(
@@ -464,7 +464,7 @@ async fn ordinary_event_rollback_retains_mixed_writes_and_blocks_later_batches()
                 constructed.full_name = Some("Synthetic Retained Contact".into());
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     )));
     // Unlike the hook path, this event shares the preceding local transaction.

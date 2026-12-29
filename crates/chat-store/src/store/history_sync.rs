@@ -12,11 +12,123 @@ use crate::storage_proto::{PendingQuote, strip_pending_quotes};
 use crate::store::chat_rows::{chat_row, recompute_chat_preview};
 use crate::store::contacts::{apply_removal_tombstone_to_history, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
-use crate::store::message_rows::{NewMessage, StoredRow, insert_message};
-use crate::store::reaction::apply_reaction;
+use crate::store::message_rows::{NewMessage, RowSource, StoredRow, insert_with_source};
+use crate::store::reaction::{ReactionWrite, apply_reaction};
 use crate::store::read_state::UNREAD_MARKER;
 use crate::store::revoke::apply_revoke;
 use crate::store::writer::ChangeSet;
+
+struct PendingRevoke {
+    target: String,
+    author: String,
+    from_me: bool,
+    at: i64,
+}
+
+#[derive(Default)]
+pub(super) struct HistoryBatch {
+    quotes: Vec<PendingQuote>,
+    revokes: Vec<PendingRevoke>,
+    deleted: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl HistoryBatch {
+    pub(super) fn load_deleted(
+        &mut self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        chat: &str,
+    ) -> QueryResult<()> {
+        use diesel::sql_types::{Integer, Text};
+        #[derive(QueryableByName)]
+        struct Deleted {
+            #[diesel(sql_type = Text)]
+            msg_id: String,
+            #[diesel(sql_type = Text)]
+            sender_jid: String,
+        }
+        let rows = diesel::sql_query(
+            "SELECT msg_id,sender_jid FROM deleted_seed_slots WHERE device_id=? AND chat_jid=?",
+        )
+        .bind::<Integer, _>(device)
+        .bind::<Text, _>(chat)
+        .load::<Deleted>(conn)?;
+        for row in rows {
+            self.deleted
+                .entry(row.msg_id)
+                .or_default()
+                .push(row.sender_jid);
+        }
+        Ok(())
+    }
+
+    fn was_deleted(
+        &self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        id: &str,
+        author: &str,
+        from_me: bool,
+    ) -> QueryResult<bool> {
+        if !from_me && let Some(senders) = self.deleted.get(id) {
+            for held in senders {
+                if super::message_identity::authors_match(conn, device, false, held, false, author)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn finish(
+        self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        chat: &str,
+        source: RowSource,
+        cs: &mut ChangeSet,
+    ) -> QueryResult<()> {
+        // Only row deletion waits for originals. Contact and reaction updates
+        // follow the order in which the phone supplied them.
+        for revoke in self.revokes {
+            cs.chats |= apply_revoke(
+                conn,
+                device,
+                chat,
+                &revoke.target,
+                &revoke.author,
+                revoke.from_me,
+                revoke.at,
+                false,
+                source,
+                cs,
+            )?;
+        }
+        strip_pending_quotes(conn, device, chat, &self.quotes)
+    }
+}
+
+pub(super) fn sync_debug_log(msg: &str) {
+    log::info!(target: "oxidezap_sync_diag", "{msg}");
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use std::io::Write as _;
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::Path::new(&local)
+                .join("oxidezap")
+                .join("sync-debug.log");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let ts = wacore::time::now_millis();
+                let _ = writeln!(file, "[{ts}] {msg}");
+            }
+        }
+    }
+}
 
 pub(super) fn apply_history_sync(
     conn: &mut SqliteConnection,
@@ -25,6 +137,7 @@ pub(super) fn apply_history_sync(
     cs: &mut ChangeSet,
 ) -> QueryResult<()> {
     let mut stream = lazy.stream();
+    let mut conv_count = 0usize;
     loop {
         let conv = match stream.next_conversation() {
             Ok(Some(conv)) => conv,
@@ -34,26 +147,74 @@ pub(super) fn apply_history_sync(
                 // of this chunk is unreadable (per-conversation decode errors
                 // are skipped inside the stream, not surfaced here).
                 warn!("chat-store: history sync chunk framing broken, aborting chunk: {e}");
+                sync_debug_log(&format!(
+                    "HISTORY_SYNC device={device_id} framing_error={e} convs_before_err={conv_count}"
+                ));
                 return Ok(());
             }
         };
+        conv_count += 1;
         apply_history_conversation(conn, device_id, &conv, cs)?;
     }
-    if stream.skipped_conversations() > 0 {
-        warn!(
-            "chat-store: history sync skipped {} undecodable conversation(s)",
-            stream.skipped_conversations()
-        );
+    let skipped = stream.skipped_conversations();
+    if skipped > 0 {
+        warn!("chat-store: history sync skipped {skipped} undecodable conversation(s)");
     }
     match stream.remainder() {
         Ok(rest) => {
+            sync_debug_log(&format!(
+                "HISTORY_SYNC device={device_id} sync_type={:?} progress={:?} chunk_order={:?} convs={conv_count} skipped={skipped} pushnames={} status_v3_messages={}",
+                rest.sync_type,
+                rest.progress,
+                rest.chunk_order,
+                rest.pushnames.len(),
+                rest.status_v3_messages.len()
+            ));
             for pushname in &rest.pushnames {
                 if let (Some(jid), Some(name)) = (&pushname.id, &pushname.pushname) {
                     cs.contacts |= upsert_contact_push_name(conn, device_id, jid, name)?;
                 }
             }
+            if !rest.status_v3_messages.is_empty() {
+                log::info!(
+                    "chat-store: materializing {} status_v3_messages into status@broadcast",
+                    rest.status_v3_messages.len()
+                );
+                crate::store::chat_rows::ensure_chat(conn, device_id, "status@broadcast")?;
+                let mut batch = HistoryBatch::default();
+                for wmi in &rest.status_v3_messages {
+                    apply_history_message(
+                        conn,
+                        device_id,
+                        "status@broadcast",
+                        wmi,
+                        cs,
+                        &mut batch,
+                        RowSource::UncountedHistory,
+                    )?;
+                }
+                batch.finish(
+                    conn,
+                    device_id,
+                    "status@broadcast",
+                    RowSource::UncountedHistory,
+                    cs,
+                )?;
+                recompute_chat_preview(conn, device_id, "status@broadcast")?;
+                cs.chats = true;
+                cs.message_chats.insert("status@broadcast".to_string());
+                sync_debug_log(&format!(
+                    "STATUS_V3_MATERIALIZED device={device_id} count={}",
+                    rest.status_v3_messages.len()
+                ));
+            }
         }
-        Err(e) => warn!("chat-store: history sync remainder unreadable: {e}"),
+        Err(e) => {
+            warn!("chat-store: history sync remainder unreadable: {e}");
+            sync_debug_log(&format!(
+                "HISTORY_SYNC device={device_id} remainder_error={e} convs={conv_count}"
+            ));
+        }
     }
     Ok(())
 }
@@ -114,6 +275,7 @@ fn apply_history_conversation(
     let stored_last_ts_ms = stored_row.map_or(0, |(_, _, last, _)| last);
     let stored_seed_ms = stored_row.map_or(0, |(_, _, _, seed)| seed);
 
+    let bot_snapshot = oxidezap_core::META_AI_ALIASES.contains(&conv.id.as_str());
     {
         use schema::chats::dsl;
         let independent_name = conv
@@ -198,7 +360,11 @@ fn apply_history_conversation(
                 dsl::muted_until.eq(diesel::dsl::sql::<
                     diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
                 >(
-                    "CASE WHEN mute_appstate_seen THEN muted_until ELSE excluded.muted_until END",
+                    if bot_snapshot && conv.mute_end_time.is_none() {
+                        "muted_until"
+                    } else {
+                        "CASE WHEN mute_appstate_seen THEN muted_until ELSE excluded.muted_until END"
+                    },
                 )),
                 dsl::archived.eq(diesel::dsl::sql::<diesel::sql_types::Bool>(
                     if conv.archived.is_some() {
@@ -214,14 +380,35 @@ fn apply_history_conversation(
     // Replies whose parent lands later in this same conversation keep their
     // inline snapshot at insert time (the parent is not visible yet); the
     // post-pass strips them once everything is in.
-    let mut pending_quotes: Vec<PendingQuote> = Vec::new();
-    for hist_msg in &conv.messages {
-        let Some(wmi) = hist_msg.message.as_option() else {
-            continue;
-        };
-        apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, false)?;
+    let mut batch = HistoryBatch::default();
+    let frontier_ms = if stored_unread.is_none() && unread_count > 0 {
+        seed_frontier_ms
+    } else {
+        stored_seed_ms
+    };
+    let source = if frontier_ms > 0 {
+        RowSource::SeededHistory { frontier_ms }
+    } else if conv.unread_count == Some(0) && unread_count == 0 {
+        // An explicit zero supplies read evidence, including keyed coverage
+        // for future-dated rows above the clock-capped watermark.
+        RowSource::ReadHistory
+    } else {
+        RowSource::UncountedHistory
+    };
+    if frontier_ms > 0 && !conv.messages.is_empty() {
+        batch.load_deleted(conn, device_id, chat)?;
     }
-    strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
+    for wmi in conv
+        .messages
+        .iter()
+        .filter_map(|row| row.message.as_option())
+    {
+        apply_history_message(conn, device_id, chat, wmi, cs, &mut batch, source)?;
+    }
+    batch.finish(conn, device_id, chat, source, cs)?;
+    if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
+        super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
+    }
     // Backfill the denormalized preview from the newest materialized row, so a
     // freshly-paired client's chat list isn't blank until live traffic.
     recompute_chat_preview(conn, device_id, chat)?;
@@ -325,9 +512,10 @@ pub(super) fn apply_history_message(
     chat: &str,
     wmi: &wa::WebMessageInfo,
     cs: &mut ChangeSet,
-    pending_quotes: &mut Vec<PendingQuote>,
-    shared: bool,
+    batch: &mut HistoryBatch,
+    source: RowSource,
 ) -> QueryResult<()> {
+    let shared = source == RowSource::SharedHistory;
     let Some(key) = wmi.key.as_option() else {
         return Ok(());
     };
@@ -353,6 +541,9 @@ pub(super) fn apply_history_message(
         cs.contacts |= upsert_contact_push_name(conn, device_id, sender, name)?;
     }
 
+    if batch.was_deleted(conn, device_id, msg_id, sender, from_me)? {
+        return Ok(());
+    }
     if let Some(message) = wmi.message.as_option() {
         // Own-device history carries the reveal key inline for a scheduled
         // message, so its envelope opens here instead of sitting pending
@@ -381,7 +572,7 @@ pub(super) fn apply_history_message(
                     codec: proto_codec,
                     kept_quote,
                 } = stored;
-                let stored_row = insert_message(
+                let stored_row = insert_with_source(
                     conn,
                     device_id,
                     NewMessage {
@@ -406,22 +597,8 @@ pub(super) fn apply_history_message(
                         overwrite: false,
                     },
                     cs,
+                    source,
                 )?;
-                if shared && stored_row == StoredRow::Inserted {
-                    use schema::messages::dsl;
-                    diesel::update(
-                        dsl::messages
-                            .filter(dsl::device_id.eq(device_id))
-                            .filter(dsl::chat_jid.eq(chat))
-                            .filter(dsl::msg_id.eq(msg_id))
-                            .filter(dsl::sender_jid.eq(
-                                crate::store::message_identity::stored_sender(sender, from_me),
-                            ))
-                            .filter(dsl::from_me.eq(from_me)),
-                    )
-                    .set(dsl::received_as_shared_history.eq(true))
-                    .execute(conn)?;
-                }
                 // A reply whose parent lands LATER in this conversation kept
                 // its inline snapshot above (the parent was not visible yet).
                 // Record it for the post-pass rather than re-reading every
@@ -429,7 +606,7 @@ pub(super) fn apply_history_message(
                 if stored_row == StoredRow::Inserted
                     && let Some(target) = kept_quote
                 {
-                    pending_quotes.push(PendingQuote {
+                    batch.quotes.push(PendingQuote {
                         msg_id: msg_id.to_string(),
                         sender: crate::store::message_identity::stored_sender(sender, from_me),
                         target,
@@ -437,7 +614,54 @@ pub(super) fn apply_history_message(
                 }
             }
             MessageOp::Reaction { target_id, emoji } => {
-                apply_reaction(conn, device_id, chat, &target_id, sender, &emoji, ts_ms)?;
+                apply_reaction(
+                    conn,
+                    device_id,
+                    chat,
+                    ReactionWrite::incoming(
+                        message, &target_id, sender, from_me, &emoji, ts_ms, msg_id,
+                    ),
+                )?;
+            }
+            MessageOp::PinInChat(pin_op) => {
+                let pin_sender = if from_me { "" } else { sender };
+                super::pins::apply_pin_in_chat(
+                    conn,
+                    device_id,
+                    super::pins::PinInChatRowWrite {
+                        chat_jid: chat,
+                        pin_msg_id: msg_id,
+                        sender_jid: pin_sender,
+                        fallback_ts_ms: ts_ms,
+                        op: &pin_op,
+                    },
+                    cs,
+                )?;
+            }
+            MessageOp::PollVote {
+                poll_msg_id,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms,
+            } => {
+                let vote_ts = if sender_ts_ms > 0 {
+                    sender_ts_ms
+                } else {
+                    ts_ms
+                };
+                super::pins::apply_poll_vote(
+                    conn,
+                    device_id,
+                    super::pins::PollVoteRowWrite {
+                        chat_jid: chat,
+                        poll_msg_id: &poll_msg_id,
+                        voter_jid: sender,
+                        enc_payload: &enc_payload,
+                        enc_iv: &enc_iv,
+                        sender_ts_ms: vote_ts,
+                    },
+                    cs,
+                )?;
             }
             MessageOp::Edit {
                 target_id,
@@ -446,6 +670,9 @@ pub(super) fn apply_history_message(
                 new_proto,
                 sender_timestamp_ms,
             } => {
+                if batch.was_deleted(conn, device_id, &target_id, sender, from_me)? {
+                    return Ok(());
+                }
                 if apply_edit(
                     conn,
                     device_id,
@@ -457,7 +684,7 @@ pub(super) fn apply_history_message(
                     new_kind,
                     &new_proto,
                     sender_timestamp_ms.unwrap_or(ts_ms),
-                    shared,
+                    source,
                     cs,
                 )? {
                     cs.chats = true;
@@ -468,19 +695,14 @@ pub(super) fn apply_history_message(
                 target_from_me,
                 target_participant,
             } => {
-                if apply_revoke(
-                    conn,
-                    device_id,
-                    chat,
-                    &target_id,
-                    target_participant.as_deref().unwrap_or(sender),
-                    target_from_me,
-                    ts_ms,
-                    false,
-                    shared,
-                    cs,
-                )? {
-                    cs.chats = true;
+                let author = target_participant.unwrap_or_else(|| sender.to_owned());
+                if !batch.was_deleted(conn, device_id, &target_id, &author, target_from_me)? {
+                    batch.revokes.push(PendingRevoke {
+                        target: target_id,
+                        author,
+                        from_me: target_from_me,
+                        at: ts_ms,
+                    });
                 }
             }
             MessageOp::Unschedule {
@@ -505,6 +727,35 @@ pub(super) fn apply_history_message(
             }
             MessageOp::HistoryBundle | MessageOp::Ignore => {}
         }
+    } else if let Some((stub_kind, stub_text)) = format_stub_message(
+        wmi,
+        &super::message_identity::own_participant_jids(conn, device_id).unwrap_or_default(),
+    ) {
+        insert_with_source(
+            conn,
+            device_id,
+            NewMessage {
+                rendition_parent_id: None,
+                chat_jid: chat,
+                msg_id,
+                sender_jid: sender,
+                from_me,
+                timestamp_ms: ts_ms,
+                kind: stub_kind,
+                text: Some(&stub_text),
+                proto: None,
+                proto_codec: 0,
+                status: wmi
+                    .status
+                    .map(|s| s as i32)
+                    .unwrap_or(wa::web_message_info::Status::SERVER_ACK as i32),
+                history_status: wmi.status.map(|status| status as i32),
+                starred: wmi.starred.unwrap_or(false),
+                overwrite: false,
+            },
+            cs,
+            source,
+        )?;
     }
 
     // Reactions the server aggregated onto the target message.
@@ -523,8 +774,122 @@ pub(super) fn apply_history_message(
                 }
             })
             .unwrap_or("");
-        let reaction_ts = reaction.sender_timestamp_ms.unwrap_or(ts_ms);
-        apply_reaction(conn, device_id, chat, msg_id, reactor, text, reaction_ts)?;
+        let reaction_ts = super::reaction::ReactionTime::incoming(
+            reaction.sender_timestamp_ms,
+            ts_ms,
+            text.is_empty(),
+            reaction
+                .key
+                .as_option()
+                .and_then(|key| key.id.as_deref())
+                .unwrap_or(""),
+        );
+        apply_reaction(
+            conn,
+            device_id,
+            chat,
+            ReactionWrite {
+                target_id: msg_id,
+                target_author: Some(if from_me { "" } else { sender }),
+                sender: reactor,
+                emoji: text,
+                time: reaction_ts,
+                sticker_fallback: false,
+            },
+        )?;
     }
     Ok(())
+}
+
+/// Convert a `WebMessageInfo::message_stub_type` (system / call / group event
+/// carrying no `message` payload) into `(kind, human-readable preview text)`.
+fn format_stub_message(
+    wmi: &wa::WebMessageInfo,
+    own_jids: &[String],
+) -> Option<(&'static str, String)> {
+    use wa::web_message_info::StubType;
+    let stub = wmi.message_stub_type?;
+    let param0 = wmi.message_stub_parameters.first().map(String::as_str);
+    // Participant stubs name the affected members in their parameters; they
+    // describe whoever changed, not necessarily the person reading. Only a
+    // parameter matching this account earns second-person wording — with no
+    // parameter there is no proof it was us, so the neutral form wins.
+    let affects_me = wmi.message_stub_parameters.iter().any(|param| {
+        let normalized = super::message_identity::stored_sender(param, false);
+        own_jids.iter().any(|own| {
+            normalized == *own
+                || (!param.contains('@') && own.split('@').next() == Some(param.trim()))
+        })
+    });
+    let member = |you: &str, other: &str| {
+        if affects_me {
+            you.to_string()
+        } else {
+            other.to_string()
+        }
+    };
+    let (kind, text) = match stub {
+        StubType::REVOKE => ("system", "This message was deleted".to_string()),
+        StubType::GROUP_CREATE => (
+            "system",
+            match param0 {
+                Some(subject) if !subject.is_empty() => format!("Created group \"{subject}\""),
+                _ => "Created this group".to_string(),
+            },
+        ),
+        StubType::GROUP_CHANGE_SUBJECT => (
+            "system",
+            match param0 {
+                Some(subject) if !subject.is_empty() => {
+                    format!("Changed the subject to \"{subject}\"")
+                }
+                _ => "Changed the group subject".to_string(),
+            },
+        ),
+        StubType::GROUP_CHANGE_ICON => ("system", "Changed this group's icon".to_string()),
+        StubType::GROUP_CHANGE_DESCRIPTION => {
+            ("system", "Changed the group description".to_string())
+        }
+        StubType::GROUP_CHANGE_INVITE_LINK => {
+            ("system", "Reset this group's invite link".to_string())
+        }
+        StubType::GROUP_PARTICIPANT_ADD
+        | StubType::GROUP_PARTICIPANT_INVITE
+        | StubType::GROUP_PARTICIPANT_ADD_REQUEST_JOIN => {
+            ("system", member("You were added", "A member was added"))
+        }
+        StubType::GROUP_PARTICIPANT_REMOVE => {
+            ("system", member("You were removed", "A member was removed"))
+        }
+        StubType::GROUP_PARTICIPANT_LEAVE => (
+            "system",
+            member("You left the group", "A member left the group"),
+        ),
+        StubType::GROUP_PARTICIPANT_PROMOTE => (
+            "system",
+            member("You're now an admin", "A member is now an admin"),
+        ),
+        StubType::GROUP_PARTICIPANT_DEMOTE => (
+            "system",
+            member(
+                "You're no longer an admin",
+                "A member is no longer an admin",
+            ),
+        ),
+        StubType::CALL_MISSED_VOICE | StubType::CALL_MISSED_GROUP_VOICE => {
+            ("missed_call", "Missed voice call".to_string())
+        }
+        StubType::CALL_MISSED_VIDEO | StubType::CALL_MISSED_GROUP_VIDEO => {
+            ("missed_call", "Missed video call".to_string())
+        }
+        StubType::LINKED_GROUP_CALL_START => ("call", "Group call started".to_string()),
+        StubType::SCHEDULED_CALL_START_MESSAGE => ("call", "Scheduled call started".to_string()),
+        StubType::SCHEDULED_CALL_CANCEL => ("call", "Scheduled call cancelled".to_string()),
+        StubType::CHANGE_EPHEMERAL_SETTING => {
+            ("system", "Updated disappearing messages".to_string())
+        }
+        StubType::VIEWED_ONCE => ("system", "Opened view-once message".to_string()),
+        _ => return None,
+    };
+    Some((kind, text))
 }

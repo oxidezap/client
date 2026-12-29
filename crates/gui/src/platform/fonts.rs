@@ -71,6 +71,12 @@ pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
     imp::with_downloaded_fonts(start);
 }
 
+/// Primary UI family bundled on both desktop and web (Vercel Geist).
+pub const FONT_UI: &str = "Geist";
+
+/// Monospace family bundled on both desktop and web (Vercel Geist Mono).
+pub const FONT_MONO: &str = "Geist Mono";
+
 /// The name the web backend resolves `.SystemUIFont` to, and so the family
 /// the page has to be able to answer with.
 ///
@@ -79,10 +85,26 @@ pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
 #[cfg(test)]
 const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 
-/// Base UI families, registered before the first frame. Script fonts are assets
-/// loaded by `on_demand`, never bytes embedded in the production WASM.
-#[cfg(any(target_family = "wasm", test))]
+/// Base UI, prose-fallback, and monospace families registered before the
+/// first frame on both desktop and `wasm32-unknown-unknown`. Script fonts are
+/// assets loaded by `on_demand`, never bytes embedded in the production WASM.
 const BUNDLED: &[(&str, &[u8])] = &[
+    (
+        "Geist",
+        include_bytes!("../../assets/fonts/geist/Geist-Regular.ttf"),
+    ),
+    (
+        "GeistMono",
+        include_bytes!("../../assets/fonts/geist/GeistMono-Regular.ttf"),
+    ),
+    (
+        "OpenSans",
+        include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
+    ),
+    (
+        "OpenSans-Italic",
+        include_bytes!("../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
+    ),
     (
         "IBMPlexSans-Regular",
         include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
@@ -147,13 +169,19 @@ mod imp {
         ))
     }
 
-    /// Always supply the application's color artwork, independently of the
-    /// installed font set. Message runs explicitly select this family.
+    /// Supply the bundled UI, prose-fallback, monospace, and color emoji
+    /// faces on desktop identically to web so typography never depends on OS
+    /// font installation.
     pub(super) fn fonts(cx: &mut gpui::App) {
-        if let Err(error) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
-            include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf").as_slice(),
-        )]) {
-            log::warn!("emoji fallback could not be loaded: {error:#}");
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = super::BUNDLED
+            .iter()
+            .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
+            .chain(std::iter::once(std::borrow::Cow::Borrowed(
+                include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf").as_slice(),
+            )))
+            .collect();
+        if let Err(error) = cx.text_system().add_fonts(fonts) {
+            log::warn!("bundled fonts could not be loaded: {error:#}");
         }
     }
 
@@ -436,11 +464,76 @@ mod tests {
     #[test]
     fn the_families_a_page_asks_for_all_resolve() {
         let text_system = a_page_with_its_fonts();
-        for family in [".SystemUIFont", ".ZedSans", ".ZedMono", "DejaVu Sans Mono"] {
+        for family in [
+            ".SystemUIFont",
+            ".ZedSans",
+            ".ZedMono",
+            "DejaVu Sans Mono",
+            FONT_UI,
+            "IBM Plex Sans",
+            FONT_MONO,
+        ] {
             // `resolve_font` panics when nothing in the stack answers, which
             // is the production failure itself rather than a proxy for it.
             text_system.resolve_font(&gpui::font(family));
         }
+    }
+
+    #[test]
+    fn ui_and_mono_text_shape_with_zero_missing_glyphs() {
+        let text_system = a_page_with_downloaded_fonts();
+        let shape_with = |text: &str, mut font: gpui::Font| -> Vec<u32> {
+            font.fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+                "IBM Plex Sans".into(),
+                FONT_MONO.into(),
+                crate::emoji::FAMILY.into(),
+            ]));
+            let runs = [gpui::TextRun {
+                len: text.len(),
+                font,
+                color: gpui::Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            text_system
+                .layout_line(text, gpui::px(15.0), &runs, None)
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter().map(|glyph| glyph.id.0))
+                .collect()
+        };
+
+        let ui_sample = "Configurações · Conversas · Não lidas · Áudio & vídeo — … ×";
+        for weight in [
+            gpui::FontWeight::NORMAL,
+            gpui::FontWeight::MEDIUM,
+            gpui::FontWeight::SEMIBOLD,
+            gpui::FontWeight::BOLD,
+        ] {
+            let mut font = gpui::font(FONT_UI);
+            font.weight = weight;
+            let ids = shape_with(ui_sample, font);
+            assert!(
+                !ids.is_empty() && ids.iter().all(|&id| id != 0),
+                "Akatab ({weight:?}) had missing glyphs in {ui_sample:?}: {ids:?}"
+            );
+        }
+
+        let mut italic = gpui::font(FONT_UI);
+        italic.style = gpui::FontStyle::Italic;
+        let italic_ids = shape_with("Mensagem em itálico · 12:34", italic);
+        assert!(
+            !italic_ids.is_empty() && italic_ids.iter().all(|&id| id != 0),
+            "italic prose had missing glyphs: {italic_ids:?}"
+        );
+
+        let mono_sample = "12:34 · 99+ · Esc ↑ ↓ → · 16px";
+        let mono_ids = shape_with(mono_sample, gpui::font(FONT_MONO));
+        assert!(
+            !mono_ids.is_empty() && mono_ids.iter().all(|&id| id != 0),
+            "Lilex had missing glyphs in {mono_sample:?}: {mono_ids:?}"
+        );
     }
 
     /// The other half, and the reason the module exists: with nothing added,
@@ -599,7 +692,15 @@ mod tests {
             text_system
                 .add_fonts(vec![Cow::Borrowed(*bytes)])
                 .unwrap_or_else(|e| panic!("{name} did not load: {e}"));
-            let family = if name.starts_with("Lilex") {
+            let family = if name.starts_with("GeistMono") {
+                FONT_MONO
+            } else if name.starts_with("Geist") {
+                FONT_UI
+            } else if name.starts_with("OpenSans") {
+                "Open Sans"
+            } else if name.starts_with("Akatab") {
+                "Akatab"
+            } else if name.starts_with("Lilex") {
                 "Lilex"
             } else {
                 "IBM Plex Sans"
@@ -623,8 +724,16 @@ mod tests {
         ));
         backend.set_missing_glyph_sink(Some(sink.clone()));
         let system = gpui::TextSystem::new(backend);
+        // Load only non-OpenSans bundled faces so Persian glyphs are initially
+        // missing and we exercise the on-demand download refresh path.
         system
-            .add_fonts(BUNDLED.iter().map(|(_, b)| Cow::Borrowed(*b)).collect())
+            .add_fonts(
+                BUNDLED
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with("OpenSans"))
+                    .map(|(_, b)| Cow::Borrowed(*b))
+                    .collect(),
+            )
             .unwrap();
         let window = gpui::WindowTextSystem::new(Arc::new(system));
         let text = "سلام فارسی";

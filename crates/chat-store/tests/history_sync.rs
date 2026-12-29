@@ -80,7 +80,7 @@ async fn history_prefills_live_row_without_overwriting_appstate() {
                         constructed.muted = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -93,7 +93,7 @@ async fn history_prefills_live_row_without_overwriting_appstate() {
                         constructed.archived = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -139,7 +139,7 @@ async fn missing_preference_options_do_not_unmute_or_unarchive() {
                     .jid(jid(PEER))
                     .timestamp(sdk_timestamp(ts(1_700_000_100)))
                     .action(Box::new(wa::sync_action_value::MuteAction::default()))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -147,7 +147,7 @@ async fn missing_preference_options_do_not_unmute_or_unarchive() {
                     .jid(jid(PEER))
                     .timestamp(sdk_timestamp(ts(1_700_000_100)))
                     .action(Box::new(wa::sync_action_value::ArchiveChatAction::default()))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         ],
@@ -775,4 +775,71 @@ async fn seeded_unread_without_a_snapshot_timestamp_survives_an_older_zero() {
     )
     .await;
     assert_eq!(chat_store.unread_total().await.unwrap(), 5);
+}
+
+/// A backfilled participant stub names whoever changed: promoting another
+/// member must not read as "You're now an admin" for the local user.
+#[tokio::test]
+async fn history_participant_stub_names_the_affected_member() {
+    let (db, chat_store) = test_store().await;
+    let device = db.device_id();
+    db.shared()
+        .run(move |conn| {
+            diesel::sql_query("UPDATE device SET pn = ? WHERE id = ?")
+                .bind::<diesel::sql_types::Text, _>("559900000099@s.whatsapp.net")
+                .bind::<diesel::sql_types::Integer, _>(device)
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let stub = |id: &str, affected: &str, ts: u64| {
+        let mut wmi: wa::WebMessageInfo = Default::default();
+        wmi.key = MessageField::some({
+            let mut key: wa::MessageKey = Default::default();
+            key.remote_jid = Some(GROUP.into());
+            key.from_me = Some(false);
+            key.id = Some(id.into());
+            key.participant = Some(PEER.into());
+            key
+        });
+        wmi.message_timestamp = Some(ts);
+        wmi.message_stub_type = Some(wa::web_message_info::StubType::GROUP_PARTICIPANT_PROMOTE);
+        wmi.message_stub_parameters = vec![affected.into()];
+        let mut msg: wa::HistorySyncMsg = Default::default();
+        msg.message = MessageField::some(wmi);
+        msg
+    };
+
+    let history = {
+        let mut constructed: wa::HistorySync = Default::default();
+        constructed.sync_type = wa::history_sync::HistorySyncType::RECENT;
+        constructed.conversations = vec![{
+            let mut conv: wa::Conversation = Default::default();
+            conv.id = GROUP.into();
+            conv.conversation_timestamp = Some(1_700_000_100);
+            conv.messages = vec![
+                stub("STUB-OTHER", "559900000002@s.whatsapp.net", 1_700_000_000),
+                stub("STUB-ME", "559900000099@s.whatsapp.net", 1_700_000_050),
+            ];
+            conv
+        }];
+        constructed
+    };
+    feed(&chat_store, [history_sync_event(history)]).await;
+
+    let other = chat_store
+        .message(&jid(GROUP), "STUB-OTHER")
+        .await
+        .unwrap()
+        .expect("other member stub stored");
+    assert_eq!(other.text.as_deref(), Some("A member is now an admin"));
+    let me = chat_store
+        .message(&jid(GROUP), "STUB-ME")
+        .await
+        .unwrap()
+        .expect("own stub stored");
+    assert_eq!(me.text.as_deref(), Some("You're now an admin"));
 }

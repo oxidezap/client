@@ -4,7 +4,7 @@
 //! `Theme` and does not persist a custom one, so a product that wants its own
 //! scale has to own the snapshot and pass it to its components. [`Metrics`] is
 //! that snapshot: it is threaded through render code on
-//! [`crate::responsive::ResponsiveLayout`], next to the viewport facts, so a
+//! `crate::ui::responsive::ResponsiveLayout`, next to the viewport facts, so a
 //! component receives one value and reads both.
 //!
 //! Every dimension resolves from `rem`, never from a literal. The numbers in
@@ -290,32 +290,49 @@ tokens! {
     // Steps around the base rather than absolute sizes, so hierarchy survives
     // zoom.
 
+    /// Full-screen status / display headlines.
+    text_display = scaled(30.0);
     /// Screen and dialog titles.
-    text_title = scaled(19.0);
+    text_title = scaled(20.0);
     /// Section headings, a caller's name on the call card.
     text_heading = scaled(17.0);
     /// Names in a header.
-    text_strong = scaled(16.0);
+    text_strong = scaled(15.5);
     /// Body text.
-    text_body = scaled(15.0);
+    text_body = scaled(14.5);
     /// Secondary text: previews, subtitles.
-    text_secondary = scaled(13.5);
+    text_secondary = scaled(13.0);
     /// Chips and compact controls.
-    text_small = scaled(12.5);
+    text_small = scaled(12.0);
     /// Monospace metadata: timestamps, counters, shortcuts.
     text_meta = scaled(11.0);
     /// The smallest step: a tick's timestamp, a date divider.
-    text_micro = scaled(10.5);
+    text_micro = scaled(10.0);
+
+    // ---- line heights -------------------------------------------------
+
+    /// Line height for `text_display`.
+    line_height_display = scaled(38.0);
+    /// Line height for `text_title`.
+    line_height_title = scaled(26.0);
+    /// Line height for `text_heading`.
+    line_height_heading = scaled(22.0);
+    /// Line height for `text_body` in bubbles and prose.
+    line_height_body = scaled(20.5);
+    /// Line height for `text_secondary`.
+    #[allow(dead_code, reason = "typography scale step")]
+    line_height_secondary = scaled(18.0);
+    /// Line height for `text_meta` / `text_micro`.
+    line_height_meta = scaled(14.0);
 
     // ---- chat list ----------------------------------------------------
 
-    /// A conversation row. The design lifted this from 72 to 78 so the name,
-    /// preview and badge stop crowding each other.
-    chat_row_height = dense(78.0);
+    /// A conversation row: balanced so name, preview and badge breathe without crowding.
+    chat_row_height = dense(74.0);
     /// Gap between rows: rows read as cards, not as a ruled table.
-    chat_row_gap = dense(4.0);
+    chat_row_gap = dense(3.0);
     chat_row_padding_x = dense(12.0);
-    /// The teal bar that marks the selected row.
+    /// The accent bar that marks the selected row.
     selection_bar_width = scaled(3.0);
     avatar_row = dense(44.0);
     avatar_header = dense(38.0);
@@ -323,7 +340,7 @@ tokens! {
     avatar_inline = dense(28.0);
     avatar_call = dense(64.0);
     /// The presence dot on an avatar.
-    #[expect(
+    #[allow(
         dead_code,
         reason = "a step nothing draws today is still the step between the ones that do"
     )]
@@ -333,30 +350,44 @@ tokens! {
 
     /// The sidebar's own header, which holds the title and its actions.
     sidebar_header_height = dense(56.0);
+    /// Fixed left navigation bar width (10% slimmer than 68.4px).
+    nav_rail_width = dense(55.4);
+    /// Slightly larger glyph inside left navigation rail circular buttons.
+    nav_icon = scaled(21.0);
     /// The account row at the foot of the sidebar.
     sidebar_footer_height = dense(56.0);
     /// The conversation header: taller than the sidebar's, because it carries
     /// a subtitle under the name.
-    header_height = dense(60.0);
+    header_height = dense(58.0);
     mobile_header_height = dense(56.0);
     /// The composer's slot. `InputAreaView` is given this rather than owning a
     /// constant of its own, which is what used to clip it by 6px on mobile.
-    composer_height = dense(62.0);
+    composer_height = dense(60.0);
     /// Mobile keeps a full touch target plus its padding, and no more.
-    composer_height_mobile = dense(56.0);
+    composer_height_mobile = dense(54.0);
     /// The floor for a pointer target on touch.
     touch_target = dense(48.0);
-    #[expect(
-        dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
-    )]
-    search_field_height = dense(38.0);
-    filter_chip_height = dense(26.0);
+    search_field_height = dense(36.0);
+    filter_chip_height = dense(28.0);
     /// A quiet icon button in a header or toolbar.
     icon_button = dense(34.0);
+    /// Standard multi-select checkbox frame.
+    checkbox_size = dense(18.0);
+    /// Compact checkbox / radio indicator frame.
+    checkbox_size_sm = dense(16.0);
     /// The glyph inside an icon button.
     icon = scaled(17.0);
     icon_small = scaled(14.0);
+    /// Small checkmark / badge glyph inside compact controls.
+    icon_micro = scaled(12.0);
+    /// Inner dot of a radio indicator.
+    radio_dot = scaled(8.0);
+    /// Cursor offset for floating tooltips.
+    tooltip_offset = scaled(14.0);
+    /// Horizontal edge margin where tooltips flip leftward.
+    tooltip_flip_x = scaled(180.0);
+    /// Vertical edge margin where tooltips flip upward.
+    tooltip_flip_y = scaled(72.0);
     /// A glyph over media: bigger than a toolbar's, because the wash behind
     /// it is a picture rather than a surface.
     icon_media = scaled(20.0);
@@ -392,8 +423,8 @@ tokens! {
 
     // ---- timeline -----------------------------------------------------
 
-    bubble_padding_x = dense(13.0);
-    bubble_padding_y = dense(9.0);
+    bubble_padding_x = dense(11.98);
+    bubble_padding_y = dense(8.29);
     /// Between consecutive bubbles from the same author.
     bubble_gap_grouped = dense(2.0);
     /// Where authorship changes.
@@ -410,10 +441,6 @@ tokens! {
     typing_row_height = dense(46.0);
     /// Reactions overlap the bubble's lower edge by this much.
     reaction_overlap = dense(6.0);
-    #[expect(
-        dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
-    )]
     reaction_height = dense(22.0);
     /// How far beyond the viewport the timeline keeps rows laid out.
     ///
@@ -421,13 +448,6 @@ tokens! {
     /// about the glass: at double the base font a fixed 800px is no longer a
     /// screen, and a flick lands on rows nobody has measured.
     timeline_overdraw = scaled(800.0);
-
-    /// One line of body text in a bubble.
-    #[expect(
-        dead_code,
-        reason = "a step nothing draws today is still the step between the ones that do"
-    )]
-    line_height = scaled(22.0);
 
     /// How wide a column of prose is allowed to get.
     ///
@@ -495,6 +515,29 @@ tokens! {
     /// A round call control: mute, hang up, camera.
     call_control = dense(44.0);
 
+    // ---- status -------------------------------------------------------
+
+    /// Outer diameter of the segmented status ring around a sidebar avatar.
+    status_ring_size = scaled(48.0);
+    /// Maximum card width of the full-window Status Viewer.
+    status_viewer_card_max_w = scaled(448.0);
+    /// Maximum card height of the full-window Status Viewer.
+    status_viewer_card_max_h = scaled(760.0);
+    /// Height of each top progress segment inside the Status Viewer.
+    status_progress_bar_h = scaled(3.0);
+    /// Display text size inside a coloured text status slide.
+    status_text_display = scaled(33.6);
+    /// Editable text size inside the full-window text status composer.
+    status_composer_text = scaled(41.6);
+    /// Square thumbnail size in the media status composer strip.
+    status_thumb_size = scaled(52.0);
+    /// Compact status privacy / composer popover width.
+    status_menu_width = scaled(168.0);
+    /// Contact picker modal max width inside Status Privacy.
+    status_picker_max_w = scaled(420.0);
+    /// Contact picker modal max height inside Status Privacy.
+    status_picker_max_h = scaled(560.0);
+
     // ---- audio --------------------------------------------------------
 
     /// The scrubbable waveform's hit area, taller than the bars it draws so
@@ -524,19 +567,79 @@ tokens! {
     sidebar_width = scaled(340.0);
     sidebar_width_compact = scaled(280.0);
     sidebar_width_min = scaled(240.0);
+    /// How far the sidebar's drag handle may take it, either way. These
+    /// scale with the rest of the layout: stated in device pixels they
+    /// stopped agreeing with `sidebar_width_min` at a large base font,
+    /// where the scaled minimum passed the fixed ceiling and the clamp
+    /// between them panicked.
+    sidebar_width_drag_min = scaled(260.0);
+    sidebar_width_drag_max = scaled(520.0);
+    /// The least travel the drag handle keeps on a narrow window, where
+    /// the share of the viewport it may take would otherwise leave it
+    /// nowhere to go.
+    sidebar_width_drag_travel = scaled(60.0);
 
     /// How wide a bubble may get where there is a conversation pane to spare,
     /// and where the conversation is the whole window.
-    bubble_max_width = scaled(520.0);
-    bubble_max_width_compact = scaled(420.0);
-    bubble_max_width_phone = scaled(350.0);
+    bubble_max_width = scaled(479.18);
+    bubble_max_width_compact = scaled(387.03);
+    bubble_max_width_phone = scaled(322.53);
 
-    media_max_size = scaled(300.0);
-    media_max_size_compact = scaled(280.0);
+    media_max_size = scaled(276.45);
+    media_max_size_compact = scaled(258.02);
 
     /// A sticker's square canvas, independent of encoded or declared size.
-    /// Retains the existing 300px nominal media size at the reference rem.
-    sticker_size = scaled(300.0);
+    sticker_size = scaled(172.0);
+
+    // ---- thumbnails, cards, skeletons & modals ------------------------
+
+    /// Square cover thumbnail for sticker packs and compact media rows.
+    thumb_md = dense(56.0);
+    /// Square thumbnail for link previews.
+    thumb_lg = dense(76.0);
+    /// Preview thumbnail in paste/forward confirmation modals.
+    thumb_preview = dense(84.0);
+    /// Nominal width of a sticker pack card inside a message bubble.
+    sticker_pack_card_width = scaled(268.0);
+    /// Height of a media placeholder block inside a loading skeleton card.
+    skeleton_media_height = dense(180.0);
+    /// Repeat tile dimensions for the timeline doodle wallpaper.
+    wallpaper_tile_width = scaled(720.0);
+    wallpaper_tile_height = scaled(960.0);
+    /// Viewport-clamped bounds for centered modal dialogs.
+    modal_min_width = scaled(620.0);
+    modal_max_width = scaled(960.0);
+    modal_min_height = scaled(460.0);
+    modal_max_height = scaled(740.0);
+    status_card_min_width = scaled(320.0);
+    status_card_max_width = scaled(460.0);
+    status_card_min_height = scaled(420.0);
+    status_card_max_height = scaled(780.0);
+    /// Fixed table column widths in the Media Hub Docs/Links views.
+    gallery_col_chat = dense(210.0);
+    gallery_col_date = dense(150.0);
+    gallery_col_action = dense(68.0);
+    /// Width of the Media Hub filter & sort popover menu.
+    gallery_filter_menu_width = dense(192.0);
+
+    // ---- datetime picker & plugin panel -------------------------------
+
+    datetime_calendar_width = scaled(264.0);
+    datetime_time_col_width = scaled(176.0);
+    datetime_cell_height = scaled(20.8);
+    datetime_digit_width = scaled(28.8);
+    datetime_grid_gap = scaled(1.6);
+    datetime_card_radius = scaled(6.4);
+    composer_plugin_panel_width = scaled(496.0);
+
+    // ---- motion -------------------------------------------------------
+
+    /// Page-level directional slide displacement, scaled with base font only.
+    motion_page_offset = scaled(8.0);
+    /// Detail/pane directional slide displacement, scaled with base font only.
+    motion_detail_offset = scaled(10.0);
+    /// Drill-down drawer horizontal slide displacement, scaled with base font only.
+    motion_drill_offset = scaled(22.0);
 
     // ---- other --------------------------------------------------------
 
@@ -594,20 +697,65 @@ mod tests {
     }
 
     #[test]
+    fn every_line_height_is_valid_and_scales_with_rem() {
+        let base = Metrics::new(REFERENCE_REM, Density::Comfortable);
+        let compact = Metrics::new(REFERENCE_REM, Density::Compact);
+        let zoomed = Metrics::new(24.0, Density::Comfortable);
+
+        let pairs = [
+            ("title", base.line_height_title(), base.text_title()),
+            ("heading", base.line_height_heading(), base.text_heading()),
+            ("body", base.line_height_body(), base.text_body()),
+            (
+                "secondary",
+                base.line_height_secondary(),
+                base.text_secondary(),
+            ),
+            ("meta", base.line_height_meta(), base.text_meta()),
+        ];
+        for (name, lh, text) in pairs {
+            assert!(
+                lh > text,
+                "{name}: line_height ({lh:?}) must exceed text size ({text:?})"
+            );
+        }
+        for win in pairs.windows(2) {
+            assert!(
+                win[0].1 > win[1].1,
+                "{} ({:?}) must sit above {} ({:?})",
+                win[0].0,
+                win[0].1,
+                win[1].0,
+                win[1].1,
+            );
+        }
+
+        assert_eq!(compact.line_height_body(), base.line_height_body());
+        assert_eq!(zoomed.line_height_body(), px(20.5 * 1.5));
+        assert_eq!(zoomed.datetime_calendar_width(), px(264.0 * 1.5));
+        assert_eq!(
+            compact.composer_plugin_panel_width(),
+            base.composer_plugin_panel_width()
+        );
+    }
+
+    #[test]
     fn reference_base_reproduces_the_designed_measurements() {
         let metrics = Metrics::new(16.0, Density::Comfortable);
-        assert_eq!(metrics.chat_row_height(), px(78.0));
+        assert_eq!(metrics.chat_row_height(), px(74.0));
         assert_eq!(metrics.avatar_row(), px(44.0));
         assert_eq!(metrics.radius_lg(), px(12.0));
-        assert_eq!(metrics.text_body(), px(15.0));
+        assert_eq!(metrics.text_body(), px(14.5));
+        assert_eq!(metrics.header_height(), px(58.0));
+        assert_eq!(metrics.composer_height(), px(60.0));
     }
 
     #[test]
     fn a_larger_base_font_scales_every_dimension() {
         let base = Metrics::new(16.0, Density::Comfortable);
         let zoomed = Metrics::new(24.0, Density::Comfortable);
-        assert_eq!(zoomed.chat_row_height(), px(78.0 * 1.5));
-        assert_eq!(zoomed.text_body(), px(15.0 * 1.5));
+        assert_eq!(zoomed.chat_row_height(), px(74.0 * 1.5));
+        assert_eq!(zoomed.text_body(), px(14.5 * 1.5));
         assert!(zoomed.space_lg() > base.space_lg());
     }
 

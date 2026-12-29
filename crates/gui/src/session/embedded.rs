@@ -231,6 +231,25 @@ impl MediaCache for InProcess {
         oxidezap_daemon::media::read(key).ok_or_else(|| format!("media {key} is not cached"))
     }
 
+    /// The daemon's map is in this address space, so a refill
+    /// is the same read, under the caller's ceiling.
+    fn read_deferred(
+        &self,
+        key: &str,
+        most: usize,
+    ) -> tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let answer = self.read(key).and_then(|bytes| {
+            if bytes.len() > most {
+                Err(format!("media {key} is larger than the refill ceiling"))
+            } else {
+                Ok(bytes)
+            }
+        });
+        let _ = tx.send(answer);
+        rx
+    }
+
     /// Handed over, and the claim released with it.
     ///
     /// A requested download is pinned against the cache's sweep until

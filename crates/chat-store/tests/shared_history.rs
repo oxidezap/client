@@ -560,7 +560,7 @@ async fn review_245_deleted_pending_import(delete: bool) {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 1)))
                 .action(Box::new(wa::sync_action_value::DeleteChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     } else {
@@ -571,7 +571,7 @@ async fn review_245_deleted_pending_import(delete: bool) {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 1)))
                 .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     };
@@ -768,7 +768,7 @@ async fn review_245_ranged_clear_retires_only_covered_attachment_keys() {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(AT + 2)))
                 .action(Box::new(action))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )
@@ -821,4 +821,50 @@ async fn review_245_shared_amendment_keeps_existing_live_unread_eligibility() {
         store.chat(&jid(GROUP)).await.unwrap().unwrap().unread_count,
         1
     );
+}
+
+#[tokio::test]
+async fn correction_shared_bundle_cannot_restore_a_deleted_provisional_message() {
+    let (db, store) = test_store().await;
+    own(&db).await;
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    conv.conversation_timestamp = Some((AT - 50) as u64);
+    conv.unread_count = Some(1);
+    let mut hist = wa::HistorySyncMsg::default();
+    hist.message = MessageField::some(historical("A", Some(PEER), false, AT - 51));
+    conv.messages.push(hist);
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conv);
+    let Event::DeleteMessageForMeUpdate(mut delete) =
+        delete_for_me(jid(GROUP), "A", false, ts(AT - 45))
+    else {
+        unreachable!()
+    };
+    delete.participant_jid = Some(jid(PEER));
+    feed(
+        &store,
+        [
+            history_sync_event(sync),
+            message_event(revoke("A"), incoming_info(GROUP, PEER, "R", AT - 46)),
+            Event::DeleteMessageForMeUpdate(delete),
+        ],
+    )
+    .await;
+    assert!(store.message(&jid(GROUP), "A").await.unwrap().is_none());
+    receive(&store, bundle(&[OWN]), "bundle").await;
+    let pending = store.pending_history_bundles().await.unwrap().remove(0);
+    store
+        .apply_history_bundle(
+            &pending,
+            &compressed(vec![
+                historical("A", Some(PEER), false, AT - 51),
+                historical("other", Some(OTHER), false, AT - 52),
+            ]),
+        )
+        .unwrap();
+    store.flush().await.unwrap();
+    assert!(store.message(&jid(GROUP), "other").await.unwrap().is_some());
+    assert!(store.message(&jid(GROUP), "A").await.unwrap().is_none());
 }

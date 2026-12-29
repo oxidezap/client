@@ -32,25 +32,6 @@ pub(super) fn refresh_preview_if_latest(
     )
 }
 
-/// Refresh only when this stable row, including its author, is the newest.
-pub(super) fn refresh_preview_if_latest_row(
-    conn: &mut SqliteConnection,
-    device_id: i32,
-    chat: &str,
-    row_id: i64,
-    preview: Option<&str>,
-    kind: Option<&str>,
-) -> QueryResult<bool> {
-    refresh_preview(
-        conn,
-        device_id,
-        chat,
-        LatestTarget::RowId(row_id),
-        preview,
-        kind,
-    )
-}
-
 enum LatestTarget<'a> {
     MessageId(&'a str),
     RowId(i64),
@@ -66,7 +47,7 @@ fn refresh_preview(
 ) -> QueryResult<bool> {
     use schema::messages::dsl;
     let keys = crate::lid::chat_key_candidates(conn, device_id, chat)?;
-    let newest: Option<(i64, String)> = dsl::messages
+    let newest: Option<(i64, String, i64)> = dsl::messages
         .filter(dsl::rendition_parent_id.is_null())
         .filter(
             dsl::device_id
@@ -74,16 +55,44 @@ fn refresh_preview(
                 .and(dsl::chat_jid.eq_any(&keys)),
         )
         .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
-        .select((dsl::id, dsl::msg_id))
+        .select((dsl::id, dsl::msg_id, dsl::timestamp_ms))
         .first(conn)
         .optional()?;
-    let matches = newest.is_some_and(|(row_id, msg_id)| match target {
+    let Some((row_id, msg_id, ts)) = newest else {
+        return Ok(false);
+    };
+    let matches = match target {
         LatestTarget::MessageId(id) => msg_id == id,
         LatestTarget::RowId(id) => row_id == id,
-    });
+    };
     if !matches {
+        // An older target can supply a missing snippet for a newer reaction.
+        let id = match target {
+            LatestTarget::MessageId(id) => id,
+            LatestTarget::RowId(_) => return Ok(false),
+        };
+        use schema::reactions::dsl as r;
+        if r::reactions
+            .filter(r::device_id.eq(device_id))
+            .filter(r::chat_jid.eq(chat))
+            .filter(r::msg_id.eq(id))
+            .filter(r::emoji.ne(""))
+            .select(r::ts_ms)
+            .first::<i64>(conn)
+            .optional()?
+            .is_some()
+        {
+            recompute_chat_preview(conn, device_id, chat)?;
+            return Ok(true);
+        }
         return Ok(false);
     }
+    let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);
+    let reaction = super::reaction::latest_preview(conn, device_id, chat, since)?;
+    let (preview, kind) = match reaction.as_deref() {
+        Some(text) => (Some(text), Some("reaction")),
+        None => (preview, kind),
+    };
     diesel::update(chat_row(device_id, chat))
         .set((
             schema::chats::last_message_preview.eq(preview),
@@ -94,7 +103,7 @@ fn refresh_preview(
 }
 
 struct ChatHead {
-    timestamp_ms: i64,
+    activity: Option<i64>,
     preview: Option<String>,
     kind: Option<String>,
 }
@@ -126,31 +135,46 @@ fn newest_chat_head(
         ))
         .first(conn)
         .optional()?;
-    Ok(
-        newest.map(|(timestamp_ms, text, kind, revoked, membership)| {
-            // A tombstone previews as nothing at all — its pre-revoke kind must
-            // not leak back into the chat head.
-            let (preview, kind) = if revoked {
-                (None, None)
-            } else if kind == "group_membership" {
-                let preview = membership
-                    .as_deref()
-                    .and_then(|raw| {
-                        serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok()
-                    })
-                    .map(|event| event.summary())
-                    .unwrap_or_else(|| "Group membership changed".to_owned());
-                (Some(preview), Some(kind))
-            } else {
-                (text, Some(kind))
-            };
-            ChatHead {
-                timestamp_ms,
-                preview,
-                kind,
-            }
-        }),
-    )
+    let Some((timestamp_ms, text, kind, revoked, membership)) = newest else {
+        return Ok(None);
+    };
+    let activity = message_activity(conn, device_id, chat, Some(&kind), timestamp_ms)?;
+    let (preview, kind) = if let Some(text) =
+        super::reaction::latest_preview(conn, device_id, chat, activity.unwrap_or(i64::MIN))?
+    {
+        (Some(text), Some("reaction".into()))
+    } else if revoked {
+        (None, None)
+    } else if kind == "group_membership" {
+        let preview = membership
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<oxidezap_core::GroupMembership>(raw).ok())
+            .map(|event| event.summary())
+            .unwrap_or_else(|| "Group membership changed".to_owned());
+        (Some(preview), Some(kind))
+    } else {
+        (text, Some(kind))
+    };
+    Ok(Some(ChatHead {
+        activity,
+        preview,
+        kind,
+    }))
+}
+
+/// A notice can supply the fallback text but never sets the activity cutoff.
+fn message_activity(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    kind: Option<&str>,
+    timestamp_ms: i64,
+) -> QueryResult<Option<i64>> {
+    if kind.is_some_and(|kind| NOTICES.contains(&kind)) {
+        newest_activity(conn, device_id, chat)
+    } else {
+        Ok(Some(timestamp_ms))
+    }
 }
 
 /// Re-derive the chat-list preview from the newest remaining message (used
@@ -167,7 +191,10 @@ pub(super) fn recompute_chat_preview(
 ) -> QueryResult<()> {
     let (preview, kind) = match newest_chat_head(conn, device_id, chat)? {
         Some(head) => (head.preview, head.kind),
-        None => (None, None),
+        None => match super::reaction::latest_preview(conn, device_id, chat, i64::MIN)? {
+            Some(preview) => (Some(preview), Some("reaction".to_owned())),
+            None => (None, None),
+        },
     };
     diesel::update(chat_row(device_id, chat))
         .set((
@@ -176,6 +203,49 @@ pub(super) fn recompute_chat_preview(
         ))
         .execute(conn)?;
     Ok(())
+}
+
+const NOTICES: [&str; 2] = ["group_membership", "history_notice"];
+
+fn newest_activity(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<Option<i64>> {
+    use schema::messages::dsl;
+    let keys = crate::lid::chat_key_candidates(conn, device_id, chat)?;
+    dsl::messages
+        .filter(dsl::device_id.eq(device_id))
+        .filter(dsl::chat_jid.eq_any(keys))
+        .filter(dsl::rendition_parent_id.is_null())
+        .filter(dsl::kind.ne_all(NOTICES))
+        .order(dsl::timestamp_ms.desc())
+        .select(dsl::timestamp_ms)
+        .first(conn)
+        .optional()
+}
+
+/// Advance the activity timestamp to the newest stored message, never back.
+///
+/// Backfill paths that insert rows without a live `bump_chat` (channel posts,
+/// synced call logs) leave a preference-only chat row at `last_message_ts = 0`:
+/// the preview shows, but the chat sorts as if it never had activity and
+/// displays no time. Deletions deliberately do NOT call this — they keep the
+/// activity position WhatsApp keeps — so it only ever raises the timestamp.
+pub(super) fn advance_chat_activity_to_newest(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<bool> {
+    let Some(activity) = newest_activity(conn, device_id, chat)? else {
+        return Ok(false);
+    };
+    let updated = diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::last_message_ts.lt(activity)),
+    )
+    .set(schema::chats::last_message_ts.eq(activity))
+    .execute(conn)?;
+    Ok(updated > 0)
 }
 
 /// Re-derive the chat head when the server replaces an optimistic outgoing
@@ -207,9 +277,10 @@ pub(super) fn reconcile_chat_head_after_timestamp_change(
             ))
             .execute(conn)?
     } else {
+        let activity = head.activity.unwrap_or(current_head);
         diesel::update(chat_row(device_id, chat))
             .set((
-                chats::last_message_ts.eq(head.timestamp_ms),
+                chats::last_message_ts.eq(activity),
                 chats::last_message_preview.eq(head.preview),
                 chats::last_message_kind.eq(head.kind),
             ))
@@ -258,26 +329,32 @@ fn bump_chat_target(
     target: LatestTarget<'_>,
 ) -> QueryResult<()> {
     use schema::chats::dsl;
-    ensure_chat(conn, device_id, chat)?;
-    diesel::update(chat_row(device_id, chat).filter(dsl::unread_initialized.eq(false)))
-        .set(dsl::unread_initialized.eq(true))
-        .execute(conn)?;
-    // Ordering timestamp is monotonic on its own...
-    diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.le(bump.ts_ms)))
-        .set(dsl::last_message_ts.eq(bump.ts_ms))
-        .execute(conn)?;
-    // ...but the preview belongs to the newest row by the store's own order,
-    // (timestamp_ms, id): a same-millisecond sibling applied later must
-    // not win. Not msg_id, which is what the `message_arrival_order`
-    // migration removed for biasing the tie towards a `3EB0` prefix.
-    refresh_preview(conn, device_id, chat, target, bump.preview, bump.kind)?;
+    // Preview-only updates do not establish the account's unread count.
+    ensure_preference_chat(conn, device_id, chat)?;
+    // Ordering timestamp is monotonic on its own, except stub/system notices
+    // (`group_membership`, `history_notice`) must not lift a chat above other
+    // conversations in the chat list.
+    let bumps_order = !bump.kind.is_some_and(|kind| NOTICES.contains(&kind));
+    let advanced = bumps_order
+        && diesel::update(chat_row(device_id, chat).filter(dsl::last_message_ts.lt(bump.ts_ms)))
+            .set(dsl::last_message_ts.eq(bump.ts_ms))
+            .execute(conn)?
+            > 0;
+    // A later notice may own the timeline head even when this message
+    // advances activity past the reaction shown in the sidebar.
+    if !refresh_preview(conn, device_id, chat, target, bump.preview, bump.kind)? && advanced {
+        recompute_chat_preview(conn, device_id, chat)?;
+    }
     if bump.unread_delta != 0 {
         // An old row materialized late (offline drain) that a read already
         // covered must not badge.
         let state = read_state(conn, device_id, chat)?;
         if !state.covers(bump.ts_ms, bump.msg_id) {
             diesel::update(chat_row(device_id, chat).filter(dsl::unread_count.ge(0)))
-                .set(dsl::unread_count.eq(dsl::unread_count + bump.unread_delta))
+                .set((
+                    dsl::unread_count.eq(dsl::unread_count + bump.unread_delta),
+                    dsl::unread_initialized.eq(true),
+                ))
                 .execute(conn)?;
         }
     }
@@ -369,8 +446,14 @@ pub(crate) fn merge_chat_metadata(
     let Some(src_row) = prefs(conn, src)? else {
         return Ok(());
     };
-    let src_state = read_state(conn, device_id, src)?;
     let dest_before = prefs(conn, dest)?;
+    if dest_before.is_some() && oxidezap_core::META_AI_ALIASES.contains(&src) {
+        advance_chat_activity_to_newest(conn, device_id, dest)?;
+        recompute_chat_preview(conn, device_id, dest)?;
+        diesel::delete(chat_row(device_id, src)).execute(conn)?;
+        return Ok(());
+    }
+    let src_state = read_state(conn, device_id, src)?;
     ensure_chat(conn, device_id, dest)?;
     let dest_row = dest_before.unwrap_or((
         0, 0, None, None, false, None, None, false, false, false, None, 0, false,
@@ -451,7 +534,29 @@ pub(super) fn delete_chat_rows(
     bound: Option<&RangeBound>,
 ) -> QueryResult<()> {
     use schema::messages::dsl as m;
-    super::shared_history::retire_for_deletion(conn, device_id, chat, bound)?;
+    super::shared_history::retire_for_deletion(conn, device_id, chat, delete_starred, bound)?;
+    // A keyed boundary covers only selected rows in its final second.
+    let through = match bound {
+        None => i64::MAX,
+        Some(range) if range.keys.is_some() => range.second_start_ms.saturating_sub(1),
+        Some(range) => range.second_end_ms,
+    };
+    if bound.is_some() {
+        // Only the scalar prefix remains read for future arrivals. The
+        // clear's keys apply to its boundary second, unlike ReadSelf IDs.
+        super::read_state::advance_read_state(
+            conn,
+            device_id,
+            chat,
+            through.min(wacore::time::now_millis()),
+            &[],
+        )?;
+    }
+    diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::unread_seed_ms.between(1, through)),
+    )
+    .set(schema::chats::unread_seed_ms.eq(0))
+    .execute(conn)?;
     // Every branch below deletes from the same set — this chat's rows, minus
     // the starred ones when they are spared — and differs only in the time
     // window it adds. A boxed statement is consumed by `execute`, and the
@@ -465,6 +570,62 @@ pub(super) fn delete_chat_rows(
         match delete_starred {
             true => query,
             false => query.filter(m::starred.eq(false)),
+        }
+    };
+    // The ids this action actually deletes, captured first: satellite rows
+    // (reactions, receipts, pins, votes, channel post meta) are cleaned up
+    // for exactly these messages. A satellite whose message is merely
+    // absent is not proof the message was cleared — pins and votes sync
+    // ahead of the message body — so an orphan outside the action's range
+    // survives for the message that has not loaded yet.
+    let victim_ids: Vec<String> = {
+        let query = m::messages
+            .filter(m::device_id.eq(device_id).and(m::chat_jid.eq(chat)))
+            .into_boxed();
+        let query = match delete_starred {
+            true => query,
+            false => query.filter(m::starred.eq(false)),
+        };
+        let query = match bound {
+            None => query,
+            Some(bound) => match &bound.keys {
+                None => query.filter(m::timestamp_ms.le(bound.second_end_ms)),
+                Some(keys) => query.filter(
+                    m::timestamp_ms.lt(bound.second_start_ms).or(m::timestamp_ms
+                        .le(bound.second_end_ms)
+                        .and(m::msg_id.eq_any(keys.clone()))),
+                ),
+            },
+        };
+        if chat.ends_with("@g.us") && (bound.is_some() || !delete_starred) {
+            use diesel::sql_types::{Integer, Text};
+            // Clearing a sibling cannot establish the author of a pending reaction.
+            let victims = query
+                .select((m::msg_id, m::sender_jid))
+                .load::<(String, String)>(conn)?;
+            for chunk in victims.chunks(400) {
+                let ids: Vec<_> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+                super::reaction::preserve_unscoped_withdrawals(conn, device_id, chat, &ids)?;
+                let pairs = vec!["(?, ?)"; chunk.len()].join(",");
+                let mut remove = diesel::sql_query(format!(
+                    "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
+                     AND (target_author <> '*' OR emoji <> '')
+                     AND (msg_id,target_author) IN (
+                         WITH victims(id,author) AS (VALUES {pairs})
+                         SELECT id,author FROM victims UNION ALL SELECT id,'*' FROM victims
+                     )"
+                ))
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .into_boxed();
+                for (id, author) in chunk {
+                    remove = remove.bind::<Text, _>(id).bind::<Text, _>(author);
+                }
+                remove.execute(conn)?;
+            }
+            victims.into_iter().map(|(id, _)| id).collect()
+        } else {
+            query.select(m::msg_id).load(conn)?
         }
     };
     // A ranged action only covers messages up to its boundary; rows we
@@ -496,25 +657,169 @@ pub(super) fn delete_chat_rows(
     // Keep evidence for newer/starred outgoing rows that survived this action.
     // Unowned observations must not attach to a later redelivery of deleted rows.
     super::offline_receipts::forget_unowned(conn, device_id, chat)?;
-    // Satellites of messages that no longer exist.
-    diesel::sql_query(
-        "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ? AND msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
-    diesel::sql_query(
-        "DELETE FROM message_receipts WHERE device_id = ? AND chat_jid = ? AND msg_id NOT IN \
-         (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)",
-    )
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .bind::<diesel::sql_types::Integer, _>(device_id)
-    .bind::<diesel::sql_types::Text, _>(chat)
-    .execute(conn)?;
+    delete_message_satellites(conn, device_id, chat, &victim_ids, bound)?;
+    Ok(())
+}
+
+/// Satellite cleanup for [`delete_chat_rows`]: rows naming a deleted message
+/// go with it; orphan rows (message never materialized) go only when the
+/// action covers them — an unranged clear covers everything, a ranged one
+/// covers orphans timestamped inside its range or named by its boundary
+/// keys. Every branch is guarded by the same survivor check: a satellite
+/// whose message row is still in the chat — a starred row the clear spared,
+/// named at the range boundary or sharing an id with a deleted twin — keeps
+/// its reactions, receipts, pin and votes. Table and column names are
+/// static literals from this list.
+fn delete_message_satellites(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    victim_ids: &[String],
+    bound: Option<&RangeBound>,
+) -> QueryResult<()> {
+    use diesel::sql_types::{BigInt, Integer, Text};
+    // (table, target column, satellite timestamp column if it has one)
+    const SATELLITES: &[(&str, &str, Option<&str>)] = &[
+        ("reactions", "msg_id", Some("ts_ms")),
+        ("reaction_withdrawals", "msg_id", Some("second_ms")),
+        ("message_receipts", "msg_id", Some("ts_ms")),
+        ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
+        ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),
+        ("channel_post_meta", "message_id", None),
+    ];
+    for (table, target, ts_col) in SATELLITES {
+        for chunk in victim_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut query = diesel::sql_query(format!(
+                "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
+                 AND {target} IN ({placeholders}) AND {target} NOT IN \
+                 (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+            ))
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(chat)
+            .into_boxed();
+            for id in chunk {
+                query = query.bind::<Text, _>(id);
+            }
+            query
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .execute(conn)?;
+        }
+        // Orphans: the message row is absent, so only the action's own
+        // coverage can condemn the satellite.
+        let orphan = format!(
+            "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? AND {target} NOT IN \
+             (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+        );
+        match bound {
+            None => {
+                diesel::sql_query(orphan)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .bind::<Integer, _>(device_id)
+                    .bind::<Text, _>(chat)
+                    .execute(conn)?;
+            }
+            Some(bound) => {
+                let Some(ts_col) = ts_col else {
+                    // No timestamp to place the orphan inside the range;
+                    // keep it for a message that may still load.
+                    continue;
+                };
+                match &bound.keys {
+                    None => {
+                        diesel::sql_query(format!("{orphan} AND {ts_col} <= ?"))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<BigInt, _>(bound.second_end_ms)
+                            .execute(conn)?;
+                    }
+                    Some(keys) => {
+                        diesel::sql_query(format!("{orphan} AND {ts_col} < ?"))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .bind::<BigInt, _>(bound.second_start_ms)
+                            .execute(conn)?;
+                        // Orphans the boundary names explicitly are covered
+                        // whatever their own timestamp says; the survivor
+                        // guard keeps a spared starred row named there.
+                        for chunk in keys.chunks(500) {
+                            let placeholders = vec!["?"; chunk.len()].join(",");
+                            let mut query = diesel::sql_query(format!(
+                                "DELETE FROM {table} WHERE device_id = ? AND chat_jid = ? \
+                                 AND {target} IN ({placeholders}) AND {target} NOT IN \
+                                 (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)"
+                            ))
+                            .bind::<Integer, _>(device_id)
+                            .bind::<Text, _>(chat)
+                            .into_boxed();
+                            for id in chunk {
+                                query = query.bind::<Text, _>(id);
+                            }
+                            query
+                                .bind::<Integer, _>(device_id)
+                                .bind::<Text, _>(chat)
+                                .execute(conn)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for alias in crate::lid::chat_key_candidates(conn, device_id, chat)? {
+        delete_msg_secrets(conn, device_id, &alias, chat, victim_ids, bound)?;
+    }
+    Ok(())
+}
+
+/// Remove orphaned `msg_secrets` rows for messages deleted from `chat`.
+/// Separate from `SATELLITES` because `msg_secrets` names its chat column
+/// `chat` (not `chat_jid`) and stores `message_ts` in Unix seconds.
+fn delete_msg_secrets(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    alias: &str,
+    chat: &str,
+    victim_ids: &[String],
+    bound: Option<&RangeBound>,
+) -> QueryResult<()> {
+    use diesel::sql_types::{BigInt, Integer, Text};
+    let orphan = "DELETE FROM msg_secrets WHERE device_id = ? AND chat = ? AND msg_id NOT IN \
+                  (SELECT msg_id FROM messages WHERE device_id = ? AND chat_jid = ?)";
+    let query = |sql: String| {
+        diesel::sql_query(sql)
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(alias)
+            .bind::<Integer, _>(device_id)
+            .bind::<Text, _>(chat)
+    };
+    let Some(bound) = bound else {
+        query(orphan.to_owned()).execute(conn)?;
+        return Ok(());
+    };
+    let (op, timestamp) = if bound.keys.is_some() {
+        ("<", bound.second_start_ms)
+    } else {
+        ("<=", bound.second_end_ms)
+    };
+    query(format!("{orphan} AND message_ts {op} ?"))
+        .bind::<BigInt, _>(timestamp / 1000)
+        .execute(conn)?;
+    for ids in [victim_ids, bound.keys.as_deref().unwrap_or_default()] {
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(",");
+            let mut delete = query(format!("{orphan} AND msg_id IN ({placeholders})")).into_boxed();
+            for id in chunk {
+                delete = delete.bind::<Text, _>(id);
+            }
+            delete.execute(conn)?;
+        }
+    }
     Ok(())
 }
 

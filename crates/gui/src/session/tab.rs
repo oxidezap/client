@@ -238,6 +238,33 @@ impl MediaCache for Fetched {
         self.held.read(key)
     }
 
+    /// A refill asks the tab holding the account for the key
+    /// again, under the caller's ceiling.
+    fn read_deferred(
+        &self,
+        key: &str,
+        most: usize,
+    ) -> tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let media = self.media.clone();
+        let key = key.to_string();
+        spawn_local(async move {
+            let answer = media
+                .read(
+                    &key,
+                    Ask {
+                        once: false,
+                        most: most as u64,
+                        within_ms: 15_000,
+                    },
+                )
+                .await
+                .map(Arc::new);
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
     fn read_once(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
         self.held.read_once(key)
     }

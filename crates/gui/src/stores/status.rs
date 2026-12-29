@@ -1,0 +1,1060 @@
+//! Headless Status feed, privacy, mute, viewer, and composer state store.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use gpui::Context;
+use oxidezap_core::{
+    Chat, ChatMessage, MediaType, OutgoingMedia, STATUS_BROADCAST_JID, StatusFeed,
+};
+use oxidezap_ipc::StatusPrivacyDto;
+
+use super::chats::ChatsStore;
+
+/// Default auto-play duration for text and static image status slides.
+pub const DEFAULT_STATUS_DURATION_MS: u64 = 5_000;
+
+/// Sub-page displayed inside the Status left column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusSubPage {
+    #[default]
+    Main,
+    Privacy,
+}
+
+/// Audience privacy option on the Status Privacy sub-page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusPrivacyOption {
+    #[default]
+    MyContacts,
+    MyContactsExcept,
+    OnlyShareWith,
+    CloseFriends,
+}
+
+impl StatusPrivacyOption {
+    /// Map to the wire-protocol mode string expected by `set_status_privacy`.
+    pub fn daemon_mode(self) -> &'static str {
+        match self {
+            Self::MyContacts => "contacts",
+            Self::MyContactsExcept => "blacklist",
+            Self::OnlyShareWith => "allowlist",
+            Self::CloseFriends => "close_friends",
+        }
+    }
+
+    /// Parse a daemon `StatusPrivacyDto.mode` string.
+    pub fn from_daemon_mode(mode: &str) -> Self {
+        match mode {
+            "blacklist" => Self::MyContactsExcept,
+            "allowlist" => Self::OnlyShareWith,
+            "close_friends" => Self::CloseFriends,
+            _ => Self::MyContacts,
+        }
+    }
+}
+
+/// Filter preset inside the Photo & Video Status Composer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StatusMediaFilter {
+    #[default]
+    None,
+    Pop,
+    Bw,
+    Cool,
+    Chrome,
+    Film,
+}
+
+impl StatusMediaFilter {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Pop,
+        Self::Bw,
+        Self::Cool,
+        Self::Chrome,
+        Self::Film,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => crate::tr!(StatusFilterNone),
+            Self::Pop => crate::tr!(StatusFilterPop),
+            Self::Bw => crate::tr!(StatusFilterBw),
+            Self::Cool => crate::tr!(StatusFilterCool),
+            Self::Chrome => crate::tr!(StatusFilterChrome),
+            Self::Film => crate::tr!(StatusFilterFilm),
+        }
+    }
+}
+
+/// Active editing tool inside the Photo & Video Status Composer toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusMediaTool {
+    Crop,
+    Filters,
+    Draw,
+    Text,
+    Shapes,
+    Blur,
+    Emoji,
+    Sticker,
+}
+
+/// A picked photo or video queued inside the Status Media Composer.
+#[derive(Clone, Debug)]
+pub struct PickedStatusMedia {
+    pub file_name: String,
+    pub mime_type: String,
+    pub kind: OutgoingMedia,
+    pub bytes: Arc<Vec<u8>>,
+    pub filter: StatusMediaFilter,
+    pub rotation_quarters: u8,
+    pub text_overlay: String,
+    pub hd: bool,
+}
+
+impl PickedStatusMedia {
+    /// Short pixel dimension hint if this is a decodable image.
+    pub fn image_dimensions(&self) -> Option<(u32, u32)> {
+        if self.kind != OutgoingMedia::Image {
+            return None;
+        }
+        image::load_from_memory(&self.bytes)
+            .ok()
+            .map(|img| (img.width(), img.height()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostTarget {
+    Personal,
+    Channel(String),
+}
+
+impl PostTarget {
+    pub fn resolve(
+        for_channel: bool,
+        selected: Option<&str>,
+        admin_channels: &[Arc<Chat>],
+    ) -> Option<Self> {
+        match (for_channel, selected) {
+            (false, None) => Some(Self::Personal),
+            (true, Some(jid)) if admin_channels.iter().any(|c| c.jid == jid) => {
+                Some(Self::Channel(jid.into()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// State of the full-window Status Composer overlay.
+#[derive(Clone, Debug)]
+pub enum StatusComposerState {
+    Text {
+        for_channel: bool,
+        selected_channel_jid: Option<String>,
+        bg_index: usize,
+        font_index: usize,
+        channel_picker_open: bool,
+        emoji_open: bool,
+    },
+    Media {
+        for_channel: bool,
+        selected_channel_jid: Option<String>,
+        items: Vec<PickedStatusMedia>,
+        active_index: usize,
+        active_tool: Option<StatusMediaTool>,
+        hd_warning: Option<String>,
+        channel_picker_open: bool,
+        emoji_open: bool,
+    },
+}
+
+/// State of the full-window auto-playing Status Viewer overlay.
+#[derive(Clone, Debug)]
+pub struct StatusViewerState {
+    pub author_jid: String,
+    pub index: usize,
+    pub paused: bool,
+    pub muted: bool,
+    pub caption_expanded: bool,
+    pub menu_open: bool,
+    pub emoji_open: bool,
+    pub progress_ms: u64,
+    pub duration_ms: u64,
+    pub reply_toast: Option<String>,
+    pub viewing_mine: bool,
+    pub viewers_sheet_open: bool,
+    pub open_seq: u64,
+    pub slide_seq: u64,
+    pub slide_forward: bool,
+}
+
+/// Pure headless GPUI entity holding all Status-page state.
+pub struct StatusStore {
+    sub_page: StatusSubPage,
+    privacy_mode: StatusPrivacyOption,
+    excluded_jids: Vec<String>,
+    included_jids: Vec<String>,
+    close_friends_jids: Vec<String>,
+    privacy_loaded: bool,
+    privacy_requested: bool,
+    mutes_requested: bool,
+    muted_authors: HashSet<String>,
+    watched_ids: HashSet<String>,
+    liked_ids: HashSet<String>,
+    viewers_by_msg: HashMap<String, Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>>,
+    viewer: Option<StatusViewerState>,
+    viewer_open_seq: u64,
+    viewer_slide_seq: u64,
+    media_pick_seq: u64,
+    drafts_suspended: bool,
+    composer: Option<StatusComposerState>,
+    privacy_picker_mode: Option<StatusPrivacyOption>,
+    privacy_picker_draft: Vec<String>,
+    status_loaded: bool,
+    status_requested: bool,
+}
+
+impl StatusStore {
+    pub fn new() -> Self {
+        Self {
+            sub_page: StatusSubPage::Main,
+            privacy_mode: StatusPrivacyOption::MyContacts,
+            excluded_jids: Vec::new(),
+            included_jids: Vec::new(),
+            close_friends_jids: Vec::new(),
+            privacy_loaded: false,
+            privacy_requested: false,
+            mutes_requested: false,
+            muted_authors: HashSet::new(),
+            watched_ids: HashSet::new(),
+            liked_ids: HashSet::new(),
+            viewers_by_msg: HashMap::new(),
+            viewer: None,
+            viewer_open_seq: 0,
+            viewer_slide_seq: 0,
+            media_pick_seq: 0,
+            drafts_suspended: false,
+            composer: None,
+            privacy_picker_mode: None,
+            privacy_picker_draft: Vec::new(),
+            status_loaded: false,
+            status_requested: false,
+        }
+    }
+
+    /// True ONLY when `msg` carries audible media (`Video` or `Audio`).
+    /// Text statuses, static images, stickers, etc. are always muted & locked.
+    pub fn is_audible_media(msg: &ChatMessage) -> bool {
+        msg.media
+            .as_ref()
+            .is_some_and(|m| matches!(m.media_type, MediaType::Video | MediaType::Audio))
+    }
+
+    /// Playback duration in milliseconds for a status slide.
+    pub fn slide_duration_ms(msg: &ChatMessage) -> u64 {
+        if let Some(secs) = msg.media.as_ref().and_then(|m| m.duration_secs)
+            && secs > 0
+            && Self::is_audible_media(msg)
+        {
+            return (u64::from(secs) * 1000).clamp(3_000, 90_000);
+        }
+        DEFAULT_STATUS_DURATION_MS
+    }
+
+    pub fn sub_page(&self) -> StatusSubPage {
+        self.sub_page
+    }
+
+    pub fn set_sub_page(&mut self, page: StatusSubPage, cx: &mut Context<Self>) {
+        if self.sub_page != page {
+            self.sub_page = page;
+            cx.notify();
+        }
+    }
+
+    pub fn privacy_mode(&self) -> StatusPrivacyOption {
+        self.privacy_mode
+    }
+
+    pub fn excluded_jids(&self) -> &[String] {
+        &self.excluded_jids
+    }
+
+    pub fn included_jids(&self) -> &[String] {
+        &self.included_jids
+    }
+
+    pub fn close_friends_jids(&self) -> &[String] {
+        &self.close_friends_jids
+    }
+
+    pub fn privacy_loaded(&self) -> bool {
+        self.privacy_loaded
+    }
+
+    pub fn privacy_requested(&self) -> bool {
+        self.privacy_requested
+    }
+
+    pub fn mark_privacy_requested(&mut self) {
+        self.privacy_requested = true;
+    }
+
+    pub fn mutes_requested(&self) -> bool {
+        self.mutes_requested
+    }
+
+    pub fn mark_mutes_requested(&mut self) {
+        self.mutes_requested = true;
+    }
+
+    /// Match a chat list row (across `@lid` / `@s.whatsapp.net` aliases) to an active status author.
+    pub fn author_for_chat<'a>(
+        feed: &'a StatusFeed,
+        chat: &Chat,
+        chats: &ChatsStore,
+    ) -> Option<&'a oxidezap_core::StatusAuthor> {
+        let bare = super::chats::bare_jid(&chat.jid);
+        let pn_digits: Option<String> = chats
+            .resolved_phone_for(chat)
+            .map(|p| p.chars().filter(|c| c.is_ascii_digit()).collect());
+        feed.authors().iter().find(|author| {
+            let a_bare = super::chats::bare_jid(&author.jid);
+            if a_bare == bare {
+                return true;
+            }
+            if let Some(ref digits) = pn_digits
+                && !digits.is_empty()
+                && let Some(user) = a_bare.split('@').next()
+                && user == digits.as_str()
+            {
+                return true;
+            }
+            false
+        })
+    }
+
+    pub fn privacy_picker_mode(&self) -> Option<StatusPrivacyOption> {
+        if self.drafts_suspended {
+            None
+        } else {
+            self.privacy_picker_mode
+        }
+    }
+
+    pub fn privacy_picker_draft(&self) -> &[String] {
+        &self.privacy_picker_draft
+    }
+
+    pub fn status_requested(&self) -> bool {
+        self.status_requested
+    }
+
+    pub fn status_loaded(&self) -> bool {
+        self.status_loaded
+    }
+
+    pub fn mark_status_requested(&mut self) {
+        self.status_requested = true;
+    }
+
+    pub fn mark_status_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.status_loaded {
+            self.status_loaded = true;
+            cx.notify();
+        }
+    }
+
+    pub fn viewer(&self) -> Option<&StatusViewerState> {
+        self.viewer.as_ref()
+    }
+
+    pub fn composer(&self) -> Option<&StatusComposerState> {
+        if self.drafts_suspended {
+            None
+        } else {
+            self.composer.as_ref()
+        }
+    }
+
+    pub fn is_liked(&self, msg_id: &str) -> bool {
+        self.liked_ids.contains(msg_id)
+    }
+
+    pub fn viewers_for(&self, msg_id: &str) -> &[oxidezap_ipc::wire::dto::MessageReceiptDto] {
+        self.viewers_by_msg
+            .get(msg_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn apply_status_viewers(
+        &mut self,
+        msg_id: String,
+        receipts: Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewers_by_msg.insert(msg_id, receipts);
+        cx.notify();
+    }
+
+    pub fn is_watched(&self, msg_id: &str) -> bool {
+        self.watched_ids.contains(msg_id)
+    }
+
+    pub fn is_author_muted(&self, jid: &str) -> bool {
+        let bare = super::chats::bare_jid(jid);
+        self.muted_authors.contains(&bare)
+    }
+
+    /// Short privacy pill label shown in the Status Composers.
+    pub fn privacy_pill_label(&self) -> String {
+        match self.privacy_mode {
+            StatusPrivacyOption::MyContacts => crate::tr!(StatusPrivacyMyContactsPill).to_string(),
+            StatusPrivacyOption::MyContactsExcept => {
+                crate::tr!(status_privacy_excluded_pill, self.excluded_jids.len())
+            }
+            StatusPrivacyOption::OnlyShareWith => {
+                crate::tr!(status_privacy_included_pill, self.included_jids.len())
+            }
+            StatusPrivacyOption::CloseFriends => crate::tr!(CloseFriends).to_string(),
+        }
+    }
+
+    /// Build a live LID-free [`StatusFeed`] from `status@broadcast` messages.
+    pub fn build_feed(
+        &self,
+        status_messages: &[Arc<ChatMessage>],
+        chats: &ChatsStore,
+        own_jid: Option<&str>,
+        own_lid: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> StatusFeed {
+        let mut synthetic = Chat::new(STATUS_BROADCAST_JID.to_string());
+        synthetic.is_status = true;
+        synthetic.messages = status_messages
+            .iter()
+            .filter(|m| m.is_from_me || !self.is_author_muted(&m.sender))
+            .map(|arc_m| {
+                let mut m = (**arc_m).clone();
+                if self.watched_ids.contains(&m.id) {
+                    m.is_read = true;
+                }
+                m
+            })
+            .collect();
+
+        StatusFeed::from_chat_with_names(&synthetic, now, |jid| {
+            Some(
+                chats
+                    .sender_display_name(jid, None, false, own_jid, own_lid)
+                    .0,
+            )
+        })
+    }
+
+    /// Whether there are any unseen status updates from non-muted peers.
+    pub fn has_unseen(
+        &self,
+        status_messages: &[Arc<ChatMessage>],
+        chats: &ChatsStore,
+        own_jid: Option<&str>,
+        own_lid: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.build_feed(status_messages, chats, own_jid, own_lid, now)
+            .authors()
+            .iter()
+            .any(|a| a.unseen > 0)
+    }
+
+    pub fn apply_privacy_dto(&mut self, dto: StatusPrivacyDto, cx: &mut Context<Self>) {
+        if let Some(cf) = dto
+            .custom_lists
+            .iter()
+            .find(|l| l.list_id.as_deref() == Some("close_friends"))
+        {
+            self.close_friends_jids = cf.user_jids.clone();
+        }
+        let option = StatusPrivacyOption::from_daemon_mode(&dto.mode);
+        self.privacy_mode = option;
+        match option {
+            StatusPrivacyOption::MyContactsExcept => self.excluded_jids = dto.user_jids,
+            StatusPrivacyOption::OnlyShareWith => self.included_jids = dto.user_jids,
+            StatusPrivacyOption::CloseFriends => {
+                if !dto.user_jids.is_empty() {
+                    self.close_friends_jids = dto.user_jids;
+                }
+            }
+            StatusPrivacyOption::MyContacts => {}
+        }
+        self.privacy_loaded = true;
+        cx.notify();
+    }
+
+    pub fn set_privacy_selection(
+        &mut self,
+        option: StatusPrivacyOption,
+        user_jids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.privacy_mode = option;
+        match option {
+            StatusPrivacyOption::MyContactsExcept => self.excluded_jids = user_jids,
+            StatusPrivacyOption::OnlyShareWith => self.included_jids = user_jids,
+            StatusPrivacyOption::CloseFriends => self.close_friends_jids = user_jids,
+            StatusPrivacyOption::MyContacts => {}
+        }
+        self.privacy_loaded = true;
+        self.privacy_picker_mode = None;
+        self.privacy_picker_draft.clear();
+        cx.notify();
+    }
+
+    pub fn open_privacy_picker(&mut self, option: StatusPrivacyOption, cx: &mut Context<Self>) {
+        let seed = match option {
+            StatusPrivacyOption::MyContactsExcept => self.excluded_jids.clone(),
+            StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
+            StatusPrivacyOption::CloseFriends => self.close_friends_jids.clone(),
+            StatusPrivacyOption::MyContacts => Vec::new(),
+        };
+        self.begin_media_pick();
+        self.drafts_suspended = false;
+        self.privacy_picker_mode = Some(option);
+        self.privacy_picker_draft = seed;
+        cx.notify();
+    }
+
+    pub fn close_privacy_picker(&mut self, cx: &mut Context<Self>) {
+        if self.privacy_picker_mode.take().is_some() {
+            self.privacy_picker_draft.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_privacy_draft_jid(&mut self, jid: &str, cx: &mut Context<Self>) {
+        let bare = super::chats::bare_jid(jid);
+        if let Some(pos) = self
+            .privacy_picker_draft
+            .iter()
+            .position(|item| super::chats::bare_jid(item) == bare)
+        {
+            self.privacy_picker_draft.remove(pos);
+        } else {
+            self.privacy_picker_draft.push(bare);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_privacy_draft(&mut self, cx: &mut Context<Self>) {
+        if !self.privacy_picker_draft.is_empty() {
+            self.privacy_picker_draft.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_privacy_draft_all(&mut self, jids: Vec<String>, cx: &mut Context<Self>) {
+        self.privacy_picker_draft = jids;
+        cx.notify();
+    }
+
+    pub fn apply_mutes(&mut self, mutes: Vec<String>, cx: &mut Context<Self>) {
+        self.muted_authors = mutes
+            .into_iter()
+            .map(|j| super::chats::bare_jid(&j))
+            .collect();
+        cx.notify();
+    }
+
+    pub fn hide_author(&mut self, jid: &str, cx: &mut Context<Self>) {
+        self.muted_authors.insert(super::chats::bare_jid(jid));
+        cx.notify();
+    }
+
+    pub fn mark_watched(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            if self.watched_ids.insert(id.clone()) {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Roll back optimistically watched IDs when the daemon emits `StatusViewLost`.
+    pub fn revert_watched(&mut self, ids: &[String], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for id in ids {
+            if self.watched_ids.remove(id) {
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_like(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        if !self.liked_ids.remove(msg_id) {
+            self.liked_ids.insert(msg_id.to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn open_viewer(
+        &mut self,
+        author_jid: String,
+        index: usize,
+        duration_ms: u64,
+        viewing_mine: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_or_open_viewer(author_jid, index, duration_ms, viewing_mine, true, true, cx);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_or_open_viewer(
+        &mut self,
+        author_jid: String,
+        index: usize,
+        duration_ms: u64,
+        viewing_mine: bool,
+        is_new_open: bool,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_media_pick();
+        if is_new_open || self.viewer.is_none() {
+            self.viewer_open_seq = self.viewer_open_seq.wrapping_add(1);
+        }
+        self.viewer_slide_seq = self.viewer_slide_seq.wrapping_add(1);
+        let prev_muted = self.viewer.as_ref().is_some_and(|v| v.muted);
+        self.viewer = Some(StatusViewerState {
+            author_jid,
+            index,
+            paused: false,
+            muted: prev_muted,
+            caption_expanded: false,
+            menu_open: false,
+            emoji_open: false,
+            progress_ms: 0,
+            duration_ms: duration_ms.max(1_000),
+            reply_toast: None,
+            viewing_mine,
+            viewers_sheet_open: false,
+            open_seq: self.viewer_open_seq,
+            slide_seq: self.viewer_slide_seq,
+            slide_forward: forward,
+        });
+        cx.notify();
+    }
+
+    pub fn update_viewer(
+        &mut self,
+        f: impl FnOnce(&mut StatusViewerState),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut v) = self.viewer {
+            f(v);
+            cx.notify();
+        }
+    }
+
+    pub fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.viewer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn suspend_drafts(&mut self, cx: &mut Context<Self>) {
+        self.begin_media_pick();
+        if self.composer.is_some() || self.privacy_picker_mode.is_some() {
+            self.drafts_suspended = true;
+            cx.notify();
+        }
+    }
+
+    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.drafts_suspended {
+            self.drafts_suspended = false;
+            cx.notify();
+        }
+    }
+
+    pub fn begin_media_pick(&mut self) -> u64 {
+        self.media_pick_seq = self.media_pick_seq.wrapping_add(1);
+        self.media_pick_seq
+    }
+
+    pub fn accept_media_pick(&mut self, ticket: u64) -> bool {
+        if self.media_pick_seq != ticket {
+            return false;
+        }
+        self.begin_media_pick();
+        true
+    }
+
+    pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) {
+        self.begin_media_pick();
+        self.drafts_suspended = false;
+        self.composer = Some(StatusComposerState::Text {
+            for_channel,
+            selected_channel_jid: None,
+            bg_index: 1, // soft lavender default matching screenshot
+            font_index: 0,
+            channel_picker_open: for_channel,
+            emoji_open: false,
+        });
+        cx.notify();
+    }
+
+    pub fn open_media_composer(
+        &mut self,
+        for_channel: bool,
+        items: Vec<PickedStatusMedia>,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.drafts_suspended = false;
+        if let Some(StatusComposerState::Media {
+            for_channel: current_mode,
+            items: existing,
+            active_index,
+            ..
+        }) = &mut self.composer
+            && *current_mode == for_channel
+        {
+            let next_ix = existing.len();
+            existing.extend(items);
+            *active_index = next_ix;
+        } else {
+            self.composer = Some(StatusComposerState::Media {
+                for_channel,
+                selected_channel_jid: None,
+                items,
+                active_index: 0,
+                active_tool: None,
+                hd_warning: None,
+                channel_picker_open: for_channel,
+                emoji_open: false,
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn update_composer(
+        &mut self,
+        f: impl FnOnce(&mut StatusComposerState),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref mut c) = self.composer {
+            f(c);
+            cx.notify();
+        }
+    }
+
+    pub fn close_composer(&mut self, cx: &mut Context<Self>) {
+        self.begin_media_pick();
+        if self.composer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn active_recipient_jids(
+        &self,
+        chats: &ChatsStore,
+        own_jid: Option<&str>,
+        own_lid: Option<&str>,
+    ) -> Vec<String> {
+        let all_contacts: Vec<String> = chats
+            .contacts_for_new_chat(own_jid, own_lid, "")
+            .into_iter()
+            .map(|c| c.jid.clone())
+            .collect();
+        match self.privacy_mode {
+            StatusPrivacyOption::MyContacts => all_contacts,
+            StatusPrivacyOption::MyContactsExcept => {
+                let excluded: HashSet<String> = self
+                    .excluded_jids
+                    .iter()
+                    .map(|j| super::chats::bare_jid(j))
+                    .collect();
+                all_contacts
+                    .into_iter()
+                    .filter(|j| !excluded.contains(&super::chats::bare_jid(j)))
+                    .collect()
+            }
+            StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
+            StatusPrivacyOption::CloseFriends => self.close_friends_jids.clone(),
+        }
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        let media_pick_seq = self.begin_media_pick();
+        *self = Self {
+            media_pick_seq,
+            ..Self::new()
+        };
+        cx.notify();
+    }
+}
+
+impl Default for StatusStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AppContext as _;
+    use oxidezap_core::{MediaContent, fixtures};
+
+    #[test]
+    fn channel_mode_never_falls_back_to_personal_status() {
+        let channel = "123@newsletter";
+        assert_eq!(PostTarget::resolve(true, None, &[]), None);
+        assert_eq!(PostTarget::resolve(true, Some(channel), &[]), None);
+        assert_eq!(PostTarget::resolve(false, Some(channel), &[]), None);
+        assert_eq!(
+            PostTarget::resolve(false, None, &[]),
+            Some(PostTarget::Personal)
+        );
+        let channels = [Arc::new(Chat::new(channel.into()))];
+        assert_eq!(
+            PostTarget::resolve(true, Some(channel), &channels),
+            Some(PostTarget::Channel(channel.into()))
+        );
+    }
+
+    fn make_media(
+        media_type: MediaType,
+        mime_type: &str,
+        duration_secs: Option<u32>,
+    ) -> MediaContent {
+        MediaContent {
+            media_type,
+            data: Arc::new(Vec::new()),
+            cache_key: None,
+            preview_cache_key: None,
+            preview_downloadable: None,
+            data_is_server_preview: false,
+            mime_type: mime_type.into(),
+            width: None,
+            height: None,
+            caption: None,
+            file_name: None,
+            downloadable: None,
+            is_animated: false,
+            duration_secs,
+            data_is_preview: false,
+            waveform: None,
+        }
+    }
+
+    #[test]
+    fn is_audible_media_is_false_for_text_and_image_and_true_for_video_and_audio() {
+        let text = fixtures::message("T1", STATUS_BROADCAST_JID, "hello status");
+        assert!(!StatusStore::is_audible_media(&text));
+
+        let mut image = fixtures::message("I1", STATUS_BROADCAST_JID, "photo");
+        image.media = Some(make_media(MediaType::Image, "image/jpeg", None));
+        assert!(!StatusStore::is_audible_media(&image));
+
+        let mut video = fixtures::message("V1", STATUS_BROADCAST_JID, "clip");
+        video.media = Some(make_media(MediaType::Video, "video/mp4", Some(12)));
+        assert!(StatusStore::is_audible_media(&video));
+        assert_eq!(StatusStore::slide_duration_ms(&video), 12_000);
+
+        let mut audio = fixtures::message("A1", STATUS_BROADCAST_JID, "voice");
+        audio.media = Some(make_media(MediaType::Audio, "audio/ogg", None));
+        assert!(StatusStore::is_audible_media(&audio));
+    }
+
+    #[gpui::test]
+    fn suspended_post_keeps_edited_media_and_audience(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let photo = PickedStatusMedia {
+                file_name: "photo.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                kind: OutgoingMedia::Image,
+                bytes: Arc::new(vec![1, 2, 3]),
+                filter: StatusMediaFilter::None,
+                rotation_quarters: 1,
+                text_overlay: "caption".into(),
+                hd: true,
+            };
+            s.open_media_composer(true, vec![photo], cx);
+            s.update_composer(
+                |state| {
+                    if let StatusComposerState::Media {
+                        selected_channel_jid,
+                        ..
+                    } = state
+                    {
+                        *selected_channel_jid = Some("123@newsletter".into());
+                    }
+                },
+                cx,
+            );
+            s.suspend_drafts(cx);
+            assert!(s.composer().is_none());
+            s.resume_drafts(cx);
+            let Some(StatusComposerState::Media {
+                selected_channel_jid,
+                items,
+                ..
+            }) = s.composer()
+            else {
+                panic!("lost draft")
+            };
+            assert_eq!(selected_channel_jid.as_deref(), Some("123@newsletter"));
+            assert_eq!(items[0].rotation_quarters, 1);
+            assert_eq!(items[0].text_overlay, "caption");
+            assert_eq!(*items[0].bytes, [1, 2, 3]);
+        });
+    }
+
+    #[gpui::test]
+    fn stale_file_selection_cannot_replace_a_new_composer(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let old = s.begin_media_pick();
+            let new = s.begin_media_pick();
+            assert!(!s.accept_media_pick(old));
+            assert!(s.accept_media_pick(new));
+            assert!(!s.accept_media_pick(new));
+            let old = s.begin_media_pick();
+            s.open_text_composer(false, cx);
+            assert!(!s.accept_media_pick(old));
+            let old = s.begin_media_pick();
+            s.close_composer(cx);
+            assert!(!s.accept_media_pick(old));
+        });
+    }
+
+    #[gpui::test]
+    fn status_feed_groups_mine_recent_viewed_and_rolls_back_status_view_lost(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let chats = cx.new(|_| ChatsStore::new());
+        let status = cx.new(|_| StatusStore::new());
+        let now = oxidezap_core::time::now_utc();
+
+        let mut mine = fixtures::message("M_MINE", STATUS_BROADCAST_JID, "my update");
+        mine.is_from_me = true;
+        mine.timestamp = now - chrono::Duration::minutes(5);
+
+        let mut unseen = fixtures::message("M_UNSEEN", STATUS_BROADCAST_JID, "fresh update");
+        unseen.is_from_me = false;
+        unseen.sender = fixtures::PEER.into();
+        unseen.is_read = false;
+        unseen.timestamp = now - chrono::Duration::minutes(10);
+
+        let mut seen = fixtures::message("M_SEEN", STATUS_BROADCAST_JID, "old update");
+        seen.is_from_me = false;
+        seen.sender = "552100000002@s.whatsapp.net".into();
+        seen.is_read = true;
+        seen.timestamp = now - chrono::Duration::minutes(20);
+
+        let messages: Vec<Arc<ChatMessage>> =
+            vec![Arc::new(mine), Arc::new(unseen), Arc::new(seen)];
+
+        chats.update(cx, |c, cx| {
+            let mut peer = fixtures::chat(fixtures::PEER, 0);
+            peer.name = "Alice".into();
+            c.set_test_chats(vec![peer], cx);
+        });
+
+        let (mine_len, unseen_count, viewed_count) = cx.read(|cx| {
+            let feed = status
+                .read(cx)
+                .build_feed(&messages, chats.read(cx), None, None, now);
+            let authors = feed.authors();
+            let u = authors.iter().filter(|a| a.unseen > 0).count();
+            let v = authors.iter().filter(|a| a.unseen == 0).count();
+            (feed.mine().map_or(0, |m| m.updates.len()), u, v)
+        });
+        assert_eq!(mine_len, 1);
+        assert_eq!(unseen_count, 1);
+        assert_eq!(viewed_count, 1);
+
+        // Optimistically mark watched -> moves to viewed
+        status.update(cx, |s, cx| s.mark_watched(&["M_UNSEEN".into()], cx));
+        let unseen_after = cx.read(|cx| {
+            status
+                .read(cx)
+                .build_feed(&messages, chats.read(cx), None, None, now)
+                .authors()
+                .iter()
+                .filter(|a| a.unseen > 0)
+                .count()
+        });
+        assert_eq!(unseen_after, 0);
+
+        // Daemon emits StatusViewLost -> reverts back to unseen
+        status.update(cx, |s, cx| s.revert_watched(&["M_UNSEEN".into()], cx));
+        let unseen_reverted = cx.read(|cx| {
+            status
+                .read(cx)
+                .build_feed(&messages, chats.read(cx), None, None, now)
+                .authors()
+                .iter()
+                .filter(|a| a.unseen > 0)
+                .count()
+        });
+        assert_eq!(unseen_reverted, 1);
+    }
+
+    #[gpui::test]
+    fn close_friends_mode_round_trips_and_loads_custom_lists(cx: &mut gpui::TestAppContext) {
+        assert_eq!(
+            StatusPrivacyOption::CloseFriends.daemon_mode(),
+            "close_friends"
+        );
+        assert_eq!(
+            StatusPrivacyOption::from_daemon_mode("close_friends"),
+            StatusPrivacyOption::CloseFriends
+        );
+
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            assert!(!s.privacy_requested());
+            assert!(!s.mutes_requested());
+            s.mark_privacy_requested();
+            s.mark_mutes_requested();
+            assert!(s.privacy_requested());
+            assert!(s.mutes_requested());
+
+            s.apply_privacy_dto(
+                StatusPrivacyDto {
+                    mode: "close_friends".into(),
+                    user_jids: Vec::new(),
+                    custom_lists: vec![oxidezap_ipc::StatusPrivacyCustomListDto {
+                        list_id: Some("close_friends".into()),
+                        name: Some("Close friends".into()),
+                        emoji: None,
+                        user_jids: vec![fixtures::PEER.into()],
+                        is_selected: true,
+                    }],
+                },
+                cx,
+            );
+        });
+
+        status.read_with(cx, |s, _| {
+            assert_eq!(s.privacy_mode(), StatusPrivacyOption::CloseFriends);
+            assert_eq!(s.close_friends_jids(), &[fixtures::PEER.to_string()]);
+        });
+    }
+}

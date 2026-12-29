@@ -73,7 +73,7 @@ pub(crate) fn connection_status_of(state: &ConnectionState, hub: &StateHub) -> C
     }
 }
 
-/// A chat summary as the protocol's chat. Archive state still requires a full chat.
+/// A chat summary as the protocol's chat.
 pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
     let is_muted = summary.is_muted(wacore::time::now_millis());
     let is_group = summary.jid.parse::<Jid>().is_ok_and(|jid| jid.is_group());
@@ -85,9 +85,11 @@ pub(crate) fn chat_summary_to_dto(summary: ChatSummary) -> ChatDto {
         is_group,
         is_pinned: summary.pinned_at_ms.is_some(),
         is_muted,
-        is_archived: false,
+        is_archived: summary.archived,
         last_message_ts: summary.last_message.as_ref().map(|p| p.timestamp_ms),
         last_message_preview: summary.last_message.map(|p| p.text),
+        ephemeral_expiration: summary.ephemeral_expiration,
+        status_count: 0,
     }
 }
 
@@ -105,6 +107,8 @@ pub(crate) fn chat_to_dto(chat: oxidezap_core::Chat) -> ChatDto {
         is_archived: chat.archived,
         last_message_ts: chat.last_message_time.map(|t| t.timestamp_millis()),
         last_message_preview: chat.last_message,
+        ephemeral_expiration: chat.ephemeral_expiration,
+        status_count: chat.status_count,
     }
 }
 
@@ -158,6 +162,20 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         ("call", None)
     } else if msg.poll.is_some() {
         ("poll", None)
+    } else if !msg.contacts.is_empty() {
+        ("contact", None)
+    } else if msg.event.is_some() {
+        ("event", None)
+    } else if msg.scheduled.is_some() {
+        ("scheduled_message", None)
+    } else if msg
+        .album
+        .as_ref()
+        .is_some_and(|a| a.parent_album_id.is_none())
+    {
+        ("album", None)
+    } else if msg.sticker_pack.is_some() {
+        ("sticker_pack", None)
     } else {
         ("text", None)
     };
@@ -186,9 +204,14 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
     for (emoji, senders) in msg.reactions {
         for sender in senders {
             reactions.push(oxidezap_wire::dto::ReactionDto {
+                target_author: None,
                 sender_jid: sender,
+                sender_name: None,
+                is_contact: false,
                 emoji: emoji.clone(),
-                timestamp_ms: msg.timestamp.timestamp_millis(),
+                // The core reaction map carries no per-reaction time;
+                // the message time is not the reaction time.
+                timestamp_ms: None,
             });
         }
     }
@@ -208,7 +231,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         },
         kind: kind.to_string(),
         status: status.to_string(),
-        is_starred: false,
+        is_starred: msg.starred,
         reply_to_id: msg.quoted.map(|q| q.message_id),
         media,
         reactions,
@@ -216,6 +239,50 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             question: poll.question,
             options: poll.options,
             selectable_count: poll.selectable_count,
+            is_quiz: poll.is_quiz,
+        }),
+        channel_server_id: msg.channel_server_id,
+        contacts: msg
+            .contacts
+            .into_iter()
+            .map(|c| oxidezap_wire::dto::SharedContactDto {
+                display_name: c.display_name,
+                phones: c.phones,
+                emails: c.emails,
+                organization: c.organization,
+                vcard: c.vcard,
+            })
+            .collect(),
+        event: msg.event.map(|e| oxidezap_wire::dto::MessageEventDto {
+            name: e.name,
+            description: e.description,
+            start_time: e.start_time,
+            end_time: e.end_time,
+            join_link: e.join_link,
+            is_canceled: e.is_canceled,
+            extra_guests_allowed: e.extra_guests_allowed,
+        }),
+        scheduled: msg
+            .scheduled
+            .map(|s| oxidezap_wire::dto::MessageScheduledDto {
+                reveal_key_id: s.reveal_key_id,
+            }),
+        album: msg.album.map(|a| {
+            Box::new(oxidezap_wire::dto::MessageAlbumDto {
+                expected_image_count: a.expected_image_count,
+                expected_video_count: a.expected_video_count,
+                parent_album_id: a.parent_album_id,
+            })
+        }),
+        sticker_pack: msg.sticker_pack.map(|p| {
+            Box::new(oxidezap_wire::dto::MessageStickerPackDto {
+                pack_id: p.pack_id,
+                name: p.name,
+                publisher: p.publisher,
+                description: p.description,
+                caption: p.caption,
+                sticker_count: p.sticker_count,
+            })
         }),
     }
 }
@@ -354,6 +421,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: None,
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: Some(604_800),
+                channel_info: None,
             })),
         })
         .unwrap();
@@ -363,6 +436,9 @@ mod tests {
             DaemonEvent::ChatUpdated(chat) => {
                 assert_eq!(chat.name, "Maria");
                 assert_eq!(chat.unread_count, 2);
+                // An unrelated update must not read as disappearing
+                // messages having been turned off.
+                assert_eq!(chat.ephemeral_expiration, Some(604_800));
             }
             other => panic!("expected a chat update, got {other:?}"),
         }
@@ -435,5 +511,34 @@ mod tests {
             &hub,
         );
         assert_eq!(out.state, "logged_out");
+    }
+
+    #[test]
+    fn wire_dtos_preserve_archived_and_starred_flags() {
+        let archived_summary = ChatSummary {
+            jid: "559900000001@s.whatsapp.net".into(),
+            name: "Maria".into(),
+            unread: 0,
+            manually_unread: false,
+            last_message: None,
+            pinned_at_ms: None,
+            muted_until_ms: None,
+            group_hierarchy: None,
+            archived: true,
+            is_saved_contact: true,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
+        };
+        assert!(chat_summary_to_dto(archived_summary).is_archived);
+
+        let mut unarchived_msg = ChatMessage::new_incoming(
+            "m-star".into(),
+            "559900000001@s.whatsapp.net".into(),
+            "starred".into(),
+        );
+        unarchived_msg.starred = true;
+        assert!(chat_message_to_dto("559900000001@s.whatsapp.net", unarchived_msg).is_starred);
     }
 }

@@ -370,6 +370,12 @@ pub(super) async fn quoted_for_reply(
         .await
         .map_err(|e| format!("database query failed: {e}"))?
         .ok_or_else(|| format!("no message {message_id} to reply to"))?;
+    // The stored proto is the original: its thumbnail, duration and
+    // animation flag are the quote's, not defaults to invent.
+    let base = stored
+        .message
+        .as_deref()
+        .map(oxidezap_chat_store::normalized_message);
     Ok(oxidezap_core::QuotedMessage {
         remote_jid: None,
         message_id: stored.id,
@@ -377,6 +383,9 @@ pub(super) async fn quoted_for_reply(
         sender_name: String::new(),
         preview: stored.text.unwrap_or_default(),
         kind: quoted_kind_of(&stored.kind),
+        thumbnail: base.and_then(crate::quoting::quoted_thumbnail),
+        duration_secs: base.and_then(crate::quoting::quoted_duration_secs),
+        is_animated: base.is_some_and(crate::quoting::quoted_is_animated),
     })
 }
 

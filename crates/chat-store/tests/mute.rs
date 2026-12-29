@@ -100,7 +100,7 @@ async fn zero_unmutes_and_malformed_mute_does_not_replace_durable_state() {
                         action.mute_end_timestamp = timestamp;
                         action
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             )],
         )
@@ -240,7 +240,7 @@ async fn late_channel_metadata_rejects_aba_and_same_value_decisions() {
                                 action.mute_end_timestamp = Some(if muted { -1 } else { 0 });
                                 action
                             }))
-                            .from_full_sync(false)
+                            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                             .build(),
                     )],
                 )
@@ -365,7 +365,7 @@ async fn preference_only_rows_accept_initial_history_unread_and_manual_markers()
                                 action.mute_end_timestamp = Some(-1);
                                 action
                             }))
-                            .from_full_sync(false)
+                            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                             .build(),
                     )],
                 )
@@ -475,7 +475,7 @@ async fn self_receipts_establish_unread_ownership_before_initial_history() {
                             action.mute_end_timestamp = Some(-1);
                             action
                         }))
-                        .from_full_sync(false)
+                        .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                         .build(),
                 )],
             )
@@ -546,7 +546,7 @@ async fn late_metadata_does_not_resurrect_a_deleted_revision_zero_channel() {
                 .delete_media(false)
                 .timestamp(sdk_timestamp(ts(1_700_000_100)))
                 .action(Box::new(wa::sync_action_value::DeleteChatAction::default()))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )

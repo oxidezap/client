@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::dto::{ChatDto, ConnectionStatusDto, MessageDto, PresenceState};
 
 /// Lifecycle and state changes pushed to subscribed clients.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum DaemonEvent {

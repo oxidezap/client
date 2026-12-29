@@ -30,7 +30,10 @@ mod embedded;
 mod frames;
 mod media;
 pub use media::MediaCache;
-pub(crate) use media::{clear_image_sources, get_avatar_image};
+pub(crate) use media::{
+    avatar_cache_epoch, avatar_cache_stats, avatar_decode_queue_stats, get_avatar_image,
+    read_persistent_media_async, trim_avatar_cache, write_persistent_media_async,
+};
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
@@ -137,6 +140,12 @@ pub struct Attachment {
 /// one transport uses.
 pub use oxidezap_core::Fault;
 
+/// Download timeout in seconds for audio, video, and document transfers.
+pub(crate) const DOWNLOAD_TIMEOUT_SECS: u64 = 60;
+
+/// How many starred messages one page asks for.
+pub const STARRED_MESSAGE_LIMIT: u32 = 200;
+
 pub enum FromDaemon {
     AccountRetired {
         account: AccountId,
@@ -166,6 +175,15 @@ pub enum FromDaemon {
     AvatarLoaded,
     /// An avatar resolution, download, or materialization failed.
     AvatarFailed { jid: String, retryable: bool },
+    /// Live summary update for a chat (disappearing timer, pin, mute, labels, etc.).
+    ChatUpdated(Box<oxidezap_ipc::ChatSummary>),
+    /// Active pinned messages for a chat (initial fetch or live update).
+    PinnedMessages {
+        chat_jid: String,
+        pins: Vec<oxidezap_core::PinnedMessage>,
+    },
+    /// Resolved `@lid` -> phone number pairs from the daemon's LID/PN cache.
+    PhonesResolved { mappings: Vec<(String, String)> },
     /// Every plugin the daemon has loaded, and what each wants drawn.
     ///
     /// State, and whole every time: a plugin published its interface when it
@@ -191,6 +209,7 @@ pub enum FromDaemon {
     /// the two is the *window's* business, because the cursor it asked with
     /// is the position it is filling in.
     Messages {
+        generation: u64,
         jid: String,
         messages: Vec<ChatMessage>,
         /// Where to continue, or `None` at the start of the conversation.
@@ -219,6 +238,7 @@ pub enum FromDaemon {
     /// that keeps a request in flight forever is one that never asks again,
     /// which is worse than an empty page.
     PageLost {
+        generation: u64,
         /// The conversation, or `None` for a page of the chat list.
         jid: Option<String>,
         /// Which chat-list cursor owns the request; false for timelines.
@@ -335,12 +355,43 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
 /// drew is already able to render.
 type SyncedStickers = Vec<oxidezap_core::PickerSticker>;
 
+/// Admin & pending invite metadata returned by [`SessionHandle::get_channel_admin_info`].
+#[derive(Debug, Clone, Default)]
+pub struct ChannelAdminInfoPayload {
+    pub channel_jid: String,
+    pub admin_count: Option<u32>,
+    pub admin_profiles_enabled: Option<bool>,
+    pub admins: Vec<String>,
+    pub pending_invites: Vec<String>,
+}
+
 enum Awaiting {
     SyncedStickers(oneshot::Sender<Result<SyncedStickers, Failure>>),
     StatusMutes(oneshot::Sender<Result<Vec<String>, Failure>>),
+    StatusPrivacy(oneshot::Sender<Result<oxidezap_ipc::StatusPrivacyDto, Failure>>),
+    MessageReceipts(
+        oneshot::Sender<
+            Result<
+                (
+                    Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>,
+                    Vec<oxidezap_ipc::wire::dto::ReactionDto>,
+                ),
+                Failure,
+            >,
+        >,
+    ),
     /// Whether a click-to-chat number is on WhatsApp, for the window to
     /// choose between an empty conversation and a notice.
     ContactCheck(oneshot::Sender<Result<CheckedNumber, Failure>>),
+    PairCode(oneshot::Sender<Result<(String, u64), Failure>>),
+    Channel(oneshot::Sender<Result<Chat, Failure>>),
+    Channels(oneshot::Sender<Result<Vec<Chat>, Failure>>),
+    ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
+    ChannelAdminInfo(oneshot::Sender<Result<ChannelAdminInfoPayload, Failure>>),
+    ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
+    PinnedMessages(oneshot::Sender<Result<Vec<oxidezap_core::PinnedMessage>, Failure>>),
+    Starred(oneshot::Sender<Result<oxidezap_ipc::StarredMessagesResult, Failure>>),
+    SharedMedia(oneshot::Sender<Result<oxidezap_ipc::SharedMediaResult, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
@@ -412,6 +463,7 @@ enum Awaiting {
     /// A page of history. The timeline holds a request in flight so it does
     /// not ask twice for the same one, and a refusal is what releases it.
     Page {
+        generation: u64,
         /// The conversation, or `None` for a page of the chat list.
         jid: Option<String>,
         /// Which chat-list cursor owns the request; false for timelines.
@@ -428,7 +480,18 @@ impl Awaiting {
             Self::StagedMutation { tx, .. } => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
             Self::StatusMutes(tx) => tx.is_closed(),
+            Self::StatusPrivacy(tx) => tx.is_closed(),
+            Self::MessageReceipts(tx) => tx.is_closed(),
             Self::ContactCheck(tx) => tx.is_closed(),
+            Self::PairCode(tx) => tx.is_closed(),
+            Self::Channel(tx) => tx.is_closed(),
+            Self::Channels(tx) => tx.is_closed(),
+            Self::ChannelMessages(tx) => tx.is_closed(),
+            Self::ChannelAdminInfo(tx) => tx.is_closed(),
+            Self::ChatInfo(tx) => tx.is_closed(),
+            Self::PinnedMessages(tx) => tx.is_closed(),
+            Self::Starred(tx) => tx.is_closed(),
+            Self::SharedMedia(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
             Self::Storage(tx) => tx.is_closed(),
             Self::CallDevices(tx) => tx.is_closed(),
@@ -474,7 +537,37 @@ impl Awaiting {
             Self::StatusMutes(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
+            Self::StatusPrivacy(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
             Self::ContactCheck(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::PairCode(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::Channel(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::Channels(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::ChannelMessages(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::ChannelAdminInfo(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::ChatInfo(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::PinnedMessages(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::Starred(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::SharedMedia(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Mutation(tx) => {
@@ -533,10 +626,18 @@ impl Awaiting {
             }
             // The view that asked is waiting on this and will not ask again
             // until it hears something.
-            Self::Page { jid, archived } => {
+            Self::Page {
+                jid,
+                archived,
+                generation,
+            } => {
                 log::warn!("a page of history did not arrive: {detail}");
                 if let Some(events) = events {
-                    let _ = events.send(FromDaemon::PageLost { jid, archived });
+                    let _ = events.send(FromDaemon::PageLost {
+                        jid,
+                        archived,
+                        generation,
+                    });
                 }
             }
             // Same rule as a page, and the same consequence: a header that
@@ -555,6 +656,9 @@ impl Awaiting {
                 if let Some(events) = events {
                     let _ = events.send(FromDaemon::StatusViewLost(message_ids));
                 }
+            }
+            Self::MessageReceipts(tx) => {
+                let _ = tx.send(Err(failure.clone()));
             }
         }
     }
@@ -855,14 +959,6 @@ pub struct Session {
 }
 
 impl Session {
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn recording_test_session(endpoint: oxidezap_ipc::Endpoint) -> Self {
-        let (_, writer) = endpoint.split().expect("split test endpoint");
-        attach::begin(Link::over_stream(writer), Arc::new(media::Directory), false)
-            .expect("attach recording peer")
-            .session
-    }
-
     pub fn media_cache(&self) -> Arc<dyn MediaCache> {
         Arc::clone(&self.handle.conn.media)
     }
@@ -1104,6 +1200,13 @@ impl SessionHandle {
     /// a socket that has broken takes the whole session with it — there is no
     /// per-action recovery for the caller to perform.
     fn tell(&self, request: ClientRequest) {
+        let summary = format!("{request:?}");
+        let summary = if summary.len() > 240 {
+            &summary[..240]
+        } else {
+            &summary
+        };
+        log::debug!("ipc tell -> {summary}");
         if let Err(e) = self.send(request) {
             error!("could not reach the daemon: {e}");
         }
@@ -1112,6 +1215,13 @@ impl SessionHandle {
     /// Send a request and remember what its answer means.
     fn ask(&self, request: ClientRequest, waiting: Awaiting) -> RequestId {
         let id = self.reserve(waiting);
+        let summary = format!("{request:?}");
+        let summary = if summary.len() > 240 {
+            &summary[..240]
+        } else {
+            &summary
+        };
+        log::debug!("ipc ask #{id} -> {summary}");
         deliver(&self.conn, id, request, Delivery::Ordinary);
         id
     }
@@ -1209,10 +1319,493 @@ impl SessionHandle {
         rx
     }
 
+    /// Ask WhatsApp for an 8-character phone linking code for `phone` (digits
+    /// including country dial code, e.g. `"12025550123"`).
+    pub fn request_pair_code(
+        &self,
+        phone: String,
+    ) -> oneshot::Receiver<Result<(String, u64), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::RequestPairCode { phone },
+            Awaiting::PairCode(tx),
+        );
+        rx
+    }
+
+    /// Create a WhatsApp channel (newsletter), optionally uploading a picture.
+    pub fn create_channel(
+        &self,
+        name: String,
+        description: Option<String>,
+        picture: Option<Vec<u8>>,
+    ) -> oneshot::Receiver<Result<Chat, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CreateChannel(Box::new(oxidezap_ipc::CreateChannel {
+                name,
+                description,
+                picture: picture
+                    .filter(|b| !b.is_empty())
+                    .map(|b| oxidezap_core::base64::encode(&b)),
+            })),
+            Awaiting::Channel(tx),
+        );
+        rx
+    }
+
+    /// Discover recommended or matching WhatsApp channels.
+    pub fn discover_channels(
+        &self,
+        query: Option<String>,
+        view: Option<String>,
+        country_code: Option<String>,
+        limit: u32,
+    ) -> oneshot::Receiver<Result<Vec<Chat>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::DiscoverChannels(Box::new(oxidezap_ipc::DiscoverChannels {
+                query,
+                view,
+                country_code,
+                limit,
+            })),
+            Awaiting::Channels(tx),
+        );
+        rx
+    }
+
+    /// Follow/subscribe to a WhatsApp channel.
+    pub fn join_channel(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::JoinChannel { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Unfollow/unsubscribe from a WhatsApp channel.
+    pub fn leave_channel(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::LeaveChannel { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Mute or unmute a WhatsApp channel (`@newsletter`).
+    pub fn set_channel_mute(
+        &self,
+        jid: String,
+        muted: bool,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SetChannelMute { jid, muted },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Delete a WhatsApp channel owned by this account.
+    pub fn delete_channel(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::DeleteChannel { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Update a channel's name, description, or reaction mode (`ALL` | `BASIC` | `NONE`).
+    pub fn update_channel(
+        &self,
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+    ) -> oneshot::Receiver<Result<Chat, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::UpdateChannel {
+                jid,
+                name,
+                description,
+                reaction_codes,
+            },
+            Awaiting::Channel(tx),
+        );
+        rx
+    }
+
+    /// Invite a contact to become an admin of a channel.
+    pub fn invite_channel_admin(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::InviteChannelAdmin {
+                channel_jid,
+                user_jid,
+                caption,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Revoke a pending channel admin invite.
+    pub fn revoke_channel_admin_invite(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::RevokeChannelAdminInvite {
+                channel_jid,
+                user_jid,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Fetch admin count, admins, and pending invites for a channel.
+    pub fn get_channel_admin_info(
+        &self,
+        channel_jid: String,
+    ) -> oneshot::Receiver<Result<ChannelAdminInfoPayload, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::GetChannelAdminInfo { channel_jid },
+            Awaiting::ChannelAdminInfo(tx),
+        );
+        rx
+    }
+
+    /// Mute or unmute a chat via WhatsApp App State (`None` = forever, `Some(0)` = unmute).
+    pub fn mute_chat(
+        &self,
+        jid: String,
+        duration_secs: Option<u64>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::MuteChat { jid, duration_secs },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Pin or unpin a chat via WhatsApp App State.
+    pub fn pin_chat(&self, jid: String, pin: bool) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::PinChat { jid, pin }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Pin or unpin a message inside a chat (`PinInChatMessage`).
+    pub fn pin_message(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        pin: bool,
+        duration_seconds: Option<u32>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let req = if pin {
+            let duration = match duration_seconds {
+                Some(86_400) => oxidezap_core::PinDuration::Hours24,
+                Some(2_592_000) => oxidezap_core::PinDuration::Days30,
+                Some(0) | None => oxidezap_core::PinDuration::Always,
+                _ => oxidezap_core::PinDuration::Days7,
+            };
+            ClientRequest::PinMessage(Box::new(oxidezap_ipc::PinMessageRequest {
+                chat_jid,
+                message_id,
+                duration,
+            }))
+        } else {
+            ClientRequest::UnpinMessage(Box::new(oxidezap_ipc::UnpinMessageRequest {
+                chat_jid,
+                message_id,
+            }))
+        };
+        self.ask(req, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Archive or unarchive a chat via WhatsApp App State.
+    pub fn archive_chat(
+        &self,
+        jid: String,
+        archive: bool,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ArchiveChat { jid, archive },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Mark a chat unread via WhatsApp App State.
+    pub fn mark_chat_unread(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::MarkUnread { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Load active pinned messages for a chat.
+    pub fn load_pinned_messages(
+        &self,
+        chat_jid: String,
+    ) -> oneshot::Receiver<Result<Vec<oxidezap_core::PinnedMessage>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadPinnedMessages { chat_jid },
+            Awaiting::PinnedMessages(tx),
+        );
+        rx
+    }
+
+    /// Load detailed metadata for a chat or contact (name, phone, about, common groups).
+    pub fn load_chat_info(
+        &self,
+        chat_jid: String,
+    ) -> oneshot::Receiver<Result<oxidezap_core::ChatInfo, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadChatInfo { chat_jid },
+            Awaiting::ChatInfo(tx),
+        );
+        rx
+    }
+
+    /// One page of a chat's starred messages, newest first as the
+    /// daemon orders them, continuing before `before` — the `next`
+    /// cursor the previous page handed back — when paging older.
+    pub fn load_starred_messages(
+        &self,
+        chat_jid: String,
+        before: Option<PageCursor>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StarredMessagesResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+                chat_jid: Some(chat_jid),
+                before,
+                limit: STARRED_MESSAGE_LIMIT,
+            })),
+            Awaiting::Starred(tx),
+        );
+        rx
+    }
+
+    /// Load starred messages across all conversations, newest first.
+    pub fn load_all_starred_messages(
+        &self,
+        before: Option<PageCursor>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StarredMessagesResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+                chat_jid: None,
+                before,
+                limit: STARRED_MESSAGE_LIMIT,
+            })),
+            Awaiting::Starred(tx),
+        );
+        rx
+    }
+
+    /// One page of a chat's shared media, docs, or links, newest
+    /// first, continuing before `cursor` (the last item's
+    /// `(timestamp_ms, seq, message_id)`) when paging older.
+    pub fn load_shared_media(
+        &self,
+        chat_jid: String,
+        tab: oxidezap_core::SharedMediaTab,
+        cursor: Option<(i64, Option<i64>, String)>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::SharedMediaResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let (before_ms, before_seq, before_id) = match cursor {
+            Some((ms, seq, id)) => (Some(ms), seq, Some(id)),
+            None => (None, None, None),
+        };
+        self.ask(
+            ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
+                chat_jid,
+                tab,
+                before_ms,
+                before_id,
+                before_seq,
+                limit: 200,
+            })),
+            Awaiting::SharedMedia(tx),
+        );
+        rx
+    }
+
+    /// Exit a group chat.
+    pub fn leave_group(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LeaveGroup { chat_jid },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Create a community (parent group).
+    pub fn create_community(
+        &self,
+        name: String,
+        description: Option<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CreateCommunity { name, description },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Clear a chat's messages, keeping starred ones.
+    pub fn clear_chat(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ClearChat {
+                chat_jid,
+                delete_starred: false,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Delete a chat across linked devices.
+    pub fn delete_chat(&self, chat_jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::DeleteChat { chat_jid },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Join a sticker reaction with its WebP payload, base64-encoded.
+    pub fn send_sticker_reaction(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        webp_base64: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SendStickerReaction {
+                chat_jid,
+                message_id,
+                webp_base64,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Create a custom WhatsApp App State chat list.
+    pub fn create_chat_list(
+        &self,
+        name: String,
+        color: Option<i32>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::CreateChatList { name, color },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    pub fn set_chat_list_member(
+        &self,
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SetChatListMember {
+                label_id,
+                chat_jid,
+                member,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Star or unstar a message in the daemon.
+    pub fn star_message(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::StarMessage(Box::new(oxidezap_ipc::StarMessageRequest {
+                chat_jid,
+                message_id,
+                starred,
+            })),
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Fetch recent or older posts from any channel (including unfollowed).
+    pub fn load_channel_messages(
+        &self,
+        channel_jid: String,
+        count: u32,
+        before_server_id: Option<u64>,
+    ) -> oneshot::Receiver<Result<Vec<ChatMessage>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadChannelMessages(Box::new(oxidezap_ipc::LoadChannelMessages {
+                channel_jid,
+                count,
+                before_server_id,
+            })),
+            Awaiting::ChannelMessages(tx),
+        );
+        rx
+    }
+
     /// Whose status updates this account has muted.
     pub fn status_mutes(&self) -> oneshot::Receiver<Result<Vec<String>, Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(ClientRequest::StatusMutes, Awaiting::StatusMutes(tx));
+        rx
+    }
+
+    pub fn get_status_privacy(
+        &self,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StatusPrivacyDto, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::GetStatusPrivacy, Awaiting::StatusPrivacy(tx));
+        rx
+    }
+
+    pub fn set_status_privacy(
+        &self,
+        mode: String,
+        user_jids: Vec<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::SetStatusPrivacy { mode, user_jids },
+            Awaiting::Mutation(tx),
+        );
         rx
     }
 
@@ -1257,11 +1850,58 @@ impl SessionHandle {
         &self,
         text: String,
         recipients: Vec<String>,
+        background_argb: Option<u32>,
+        font: Option<i32>,
     ) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
-            ClientRequest::PublishStatus { text, recipients },
+            ClientRequest::PublishStatus {
+                text,
+                recipients,
+                background_argb,
+                font,
+            },
             Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    pub fn reshare_status(
+        &self,
+        origin_jid: String,
+        status_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ReshareStatus {
+                origin_jid,
+                status_id,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    pub fn get_message_receipts(
+        &self,
+        chat_jid: String,
+        message_id: String,
+    ) -> oneshot::Receiver<
+        Result<
+            (
+                Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>,
+                Vec<oxidezap_ipc::wire::dto::ReactionDto>,
+            ),
+            Failure,
+        >,
+    > {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::GetMessageReceipts {
+                chat_jid,
+                message_id,
+            },
+            Awaiting::MessageReceipts(tx),
         );
         rx
     }
@@ -1364,6 +2004,7 @@ impl SessionHandle {
         rx
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_audio_message(
         &self,
         jid: &str,
@@ -1372,6 +2013,7 @@ impl SessionHandle {
         waveform: Vec<u8>,
         local_id: String,
         quoted: Option<QuotedMessage>,
+        view_once: bool,
     ) {
         self.send_staged(jid, local_id, audio, "the recording", |upload, local_id| {
             ClientRequest::SendAudio(Box::new(SendAudio {
@@ -1381,6 +2023,7 @@ impl SessionHandle {
                 waveform,
                 local_id: Some(local_id),
                 quoted,
+                view_once,
             }))
         });
     }
@@ -1597,8 +2240,27 @@ impl SessionHandle {
     pub fn mark_chat_read(&self, jid: &str, through_message_id: Option<String>) {
         self.tell(ClientRequest::MarkRead(MarkRead {
             jid: jid.to_string(),
+            expected_unread: None,
             through_message_id,
         }));
+    }
+
+    pub fn mark_sidebar_read(
+        &self,
+        jid: &str,
+        id: String,
+        unread: u32,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::MarkRead(MarkRead {
+                jid: jid.to_owned(),
+                through_message_id: Some(id),
+                expected_unread: Some(unread),
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
     }
 
     /// Vote on a poll by option index.
@@ -1653,7 +2315,7 @@ impl SessionHandle {
     /// arrives as [`FromDaemon::Messages`], and a refusal as
     /// [`FromDaemon::PageLost`] — the view is holding a request open either
     /// way, and only an answer releases it.
-    pub fn load_messages(&self, jid: String, before: Option<PageCursor>) {
+    pub fn load_messages(&self, jid: String, before: Option<PageCursor>, generation: u64) {
         self.ask(
             ClientRequest::LoadMessages(LoadMessages {
                 jid: jid.clone(),
@@ -1664,6 +2326,7 @@ impl SessionHandle {
                 limit: None,
             }),
             Awaiting::Page {
+                generation,
                 jid: Some(jid),
                 archived: false,
             },
@@ -1679,6 +2342,7 @@ impl SessionHandle {
                 archived,
             }),
             Awaiting::Page {
+                generation: 0,
                 jid: None,
                 archived,
             },
@@ -1713,12 +2377,22 @@ impl SessionHandle {
         );
     }
 
-    pub fn start_call(&self, jid: &str, is_video: bool, placeholder_id: String) {
-        self.call(CallAction::Start {
-            jid: jid.to_string(),
-            video: is_video,
-            placeholder_id,
-        });
+    pub fn start_call(
+        &self,
+        jid: &str,
+        is_video: bool,
+        placeholder_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::Call(CallAction::Start {
+                jid: jid.to_string(),
+                video: is_video,
+                placeholder_id,
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
     }
 
     pub fn accept_call(&self, call_id: &str) {
@@ -2028,6 +2702,14 @@ impl SessionHandle {
         }));
     }
 
+    /// Resolve `@lid` JIDs to their phone numbers from the daemon's LID/PN cache.
+    pub fn resolve_phones(&self, jids: Vec<String>) {
+        if jids.is_empty() {
+            return;
+        }
+        self.tell(ClientRequest::ResolvePhones { jids });
+    }
+
     /// The account bound to this connection.
     pub fn account(&self) -> oxidezap_core::AccountId {
         self.conn.account
@@ -2284,9 +2966,17 @@ fn fail_reserved(conn: &Conn, id: RequestId, detail: String) {
         // waiting on a page asks for nothing until it hears, so a request
         // that never left has to say so — the reconnect keeps the chats and
         // the paging state, and a list left `Loading` never asks again.
-        Awaiting::Page { jid, archived } => {
+        Awaiting::Page {
+            jid,
+            archived,
+            generation,
+        } => {
             error!("a page request never left this process: {detail}");
-            let _ = conn.events.try_send(FromDaemon::PageLost { jid, archived });
+            let _ = conn.events.try_send(FromDaemon::PageLost {
+                jid,
+                archived,
+                generation,
+            });
         }
         // And again, for the header's line: it is holding this request open.
         Awaiting::Members { jid } => {

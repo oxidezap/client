@@ -189,7 +189,8 @@ pub(super) fn apply(
         return Ok(());
     };
     let own = own_participant_jids(conn, device)?;
-    let mut quotes = Vec::new();
+    let mut batch = super::history_sync::HistoryBatch::default();
+    batch.load_deleted(conn, device, &bundle.chat_jid)?;
     for original in &history.messages {
         let mut message = original.clone();
         let Some(key) = message.key.as_option_mut() else {
@@ -307,11 +308,17 @@ pub(super) fn apply(
             &bundle.chat_jid,
             &message,
             cs,
-            &mut quotes,
-            true,
+            &mut batch,
+            super::message_rows::RowSource::SharedHistory,
         )?;
     }
-    crate::storage_proto::strip_pending_quotes(conn, device, &bundle.chat_jid, &quotes)?;
+    batch.finish(
+        conn,
+        device,
+        &bundle.chat_jid,
+        super::message_rows::RowSource::SharedHistory,
+        cs,
+    )?;
     // History fills gaps without adding unread attention or overwriting a live head.
     super::chat_rows::bump_chat(
         conn,
@@ -440,6 +447,7 @@ pub(super) fn repair_legacy(
             dsl::from_me,
         ))
         .first(conn)?;
+    super::read_state::remove_row_badge(conn, device, chat, row_id)?;
     if base.message_history_notice.is_set() && notice_visible(conn, device, message, own)? {
         diesel::update(dsl::messages.filter(dsl::id.eq(row_id)))
             .set((
@@ -450,13 +458,6 @@ pub(super) fn repair_legacy(
     } else {
         persist(conn, device, chat, &id, &sender, ts, own, message)?;
         diesel::delete(dsl::messages.filter(dsl::id.eq(row_id))).execute(conn)?;
-    }
-    // Remove only the carrier's unread contribution, respecting a read cursor
-    // and the negative manual-unread marker.
-    let state = super::read_state::read_state(conn, device, chat)?;
-    if !own && !state.covers(ts, &id) {
-        diesel::sql_query("UPDATE chats SET unread_count = MAX(0, unread_count - 1) WHERE device_id = ? AND jid = ? AND unread_count > 0")
-            .bind::<Integer, _>(device).bind::<Text, _>(chat).execute(conn)?;
     }
     let head: Option<i64> = dsl::messages
         .filter(dsl::device_id.eq(device))
@@ -476,8 +477,10 @@ pub(super) fn retire_for_deletion(
     conn: &mut SqliteConnection,
     device: i32,
     chat: &str,
+    delete_starred: bool,
     bound: Option<&super::read_state::RangeBound>,
 ) -> QueryResult<()> {
+    use crate::schema::messages::dsl;
     let pending = diesel::sql_query("SELECT chat_jid, msg_id, sender_jid, timestamp_ms, proto FROM shared_group_history WHERE device_id = ? AND chat_jid = ? AND completed = FALSE")
         .bind::<Integer, _>(device).bind::<Text, _>(chat).load::<PendingHistoryBundle>(conn)?;
     for bundle in pending {
@@ -489,7 +492,19 @@ pub(super) fn retire_for_deletion(
                         .as_ref()
                         .is_none_or(|keys| keys.contains(&bundle.msg_id)))
         });
-        if covered {
+        // A starred bundle the clear spares keeps its pending import, the
+        // same survivor rule its satellites get.
+        let spared = covered
+            && !delete_starred
+            && diesel::select(diesel::dsl::exists(
+                dsl::messages
+                    .filter(dsl::device_id.eq(device))
+                    .filter(dsl::chat_jid.eq(chat))
+                    .filter(dsl::msg_id.eq(&bundle.msg_id))
+                    .filter(dsl::starred.eq(true)),
+            ))
+            .get_result::<bool>(conn)?;
+        if covered && !spared {
             complete(conn, device, &bundle)?;
         }
     }

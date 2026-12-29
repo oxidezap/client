@@ -208,7 +208,7 @@ async fn a_redelivered_pin_buys_no_reload() {
                     constructed.pinned = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )
     };
@@ -538,4 +538,84 @@ async fn status_revoke_uses_the_original_feed_key_across_proven_aliases() {
     assert!(!ordinary.revoked);
     assert_eq!(ordinary.text.as_deref(), Some("chat"));
     assert_eq!(store.unread_total().await.unwrap(), 1);
+}
+
+/// Filtered statuses must not be crowded out by newer rows the filter
+/// excludes: the per-source cap bounds returned statuses, not scanned rows.
+#[tokio::test]
+async fn filtered_group_status_survives_newer_crowd() {
+    let (_store, chat_store) = test_store().await;
+    let other_group = "120363000000000002@g.us";
+
+    let group_status = {
+        let mut msg: wa::Message = Default::default();
+        msg.group_status_message = MessageField::some({
+            let mut wrapper: wa::message::FutureProofMessage = Default::default();
+            wrapper.message = MessageField::from_box(Box::new(wa::Message::text("group status")));
+            wrapper
+        });
+        msg
+    };
+    chat_store
+        .record_outgoing(&jid(GROUP), "GS-1", &group_status, ts(1_700_000_000))
+        .unwrap();
+
+    // 201 newer proto-bearing ordinary messages in the same group and 201
+    // in another group: either crowd used to exhaust the scan limit.
+    let crowd: Vec<Event> = (0..201)
+        .flat_map(|i| {
+            [
+                message_event(
+                    wa::Message::text("crowd"),
+                    incoming_info(GROUP, PEER, &format!("CROWD-{i}"), 1_700_000_100 + i),
+                ),
+                message_event(
+                    wa::Message::text("elsewhere"),
+                    incoming_info(other_group, PEER, &format!("ELSE-{i}"), 1_700_000_100 + i),
+                ),
+            ]
+        })
+        .collect();
+    feed(&chat_store, crowd).await;
+
+    let rows = chat_store
+        .active_statuses(1_699_000_000_000, Some(GROUP.into()))
+        .await
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|(origin, msg)| origin == GROUP && msg.id == "GS-1"),
+        "filtered group status crowded out: {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn outgoing_channel_posts_are_not_statuses() {
+    let (_db, store) = test_store().await;
+    let channel = jid("100000000002@newsletter");
+    store
+        .record_outgoing(&channel, "POST", &wa::Message::text("ordinary"), ts(100))
+        .unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.messages(&channel, None, 10).await.unwrap().len(), 1);
+    assert!(store.active_statuses(0, None).await.unwrap().is_empty());
+    let mut attribution = wa::StatusAttribution::default();
+    attribution.r#type = Some(wa::status_attribution::Type::NewsletterStatus);
+    let mut context = wa::ContextInfo::default();
+    context.status_attributions.push(attribution);
+    let mut text = wa::message::ExtendedTextMessage::default();
+    text.text = Some("channel update".into());
+    text.context_info = MessageField::some(context);
+    let mut status = wa::Message::default();
+    status.extended_text_message = MessageField::some(text);
+    store
+        .record_outgoing(&channel, "STATUS", &status, ts(110))
+        .unwrap();
+    store.flush().await.unwrap();
+    let statuses = store
+        .active_statuses(0, Some(channel.to_string()))
+        .await
+        .unwrap();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].1.id, "STATUS");
 }

@@ -1,8 +1,10 @@
 //! Messages exchanged over the socket.
 
 use oxidezap_core::{
-    AccountId, CallState, CallVideoFrame, Chat, ChatMessage, DownloadableMedia, GroupHierarchy,
-    GroupRoster, LogLevel, OutgoingMedia, PluginAction, PluginSurface, QuotedMessage, UiEvent,
+    AccountId, CallState, CallVideoFrame, ChannelInfo, Chat, ChatInfo, ChatLabel, ChatMessage,
+    DownloadableMedia, GroupHierarchy, GroupRoster, LogLevel, OutgoingMedia, PinDuration,
+    PinnedMessage, PluginAction, PluginSurface, QuotedMessage, SharedMediaItem, SharedMediaTab,
+    UiEvent,
 };
 use serde::{Deserialize, Serialize};
 
@@ -164,6 +166,24 @@ pub struct ChatSummary {
     /// maximum representable domain timestamp. Actual unread state is separate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muted_until_ms: Option<i64>,
+    /// Whether WhatsApp keeps this conversation in the archived list.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    /// Whether this peer has a saved address-book contact (`full_name` or `first_name`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_saved_contact: bool,
+    /// Whether this conversation is in WhatsApp Favorites (App State).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_favorite: bool,
+    /// Synced WhatsApp App State label IDs assigned to this conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_ids: Vec<String>,
+    /// Disappearing messages timer in seconds (`None` or `0` = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    /// Channel metadata for `@newsletter` chats, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_info: Option<ChannelInfo>,
 }
 
 impl ChatSummary {
@@ -249,6 +269,12 @@ pub struct StateSnapshot {
     /// snapshot unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginSurface>,
+    /// Ordered list of favorite chat JIDs from WhatsApp App State.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub favorites: Vec<String>,
+    /// Synced WhatsApp App State label catalog.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<ChatLabel>,
 }
 
 /// The account this device is linked to.
@@ -359,6 +385,30 @@ pub enum DaemonEvent {
     PluginsChanged {
         plugins: Vec<PluginSurface>,
     },
+    /// Active pinned messages in a conversation changed.
+    PinnedMessagesUpdated {
+        chat_jid: String,
+        pins: Vec<PinnedMessage>,
+    },
+    /// A message's starred flag changed.
+    MessageStarred {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    /// The ordered list of favorite chat JIDs changed.
+    FavoritesUpdated {
+        jids: Vec<String>,
+    },
+    /// The synced WhatsApp App State label catalog changed.
+    LabelsUpdated {
+        labels: Vec<ChatLabel>,
+    },
+    /// The synced WhatsApp App State label IDs assigned to a chat changed.
+    ChatLabelsChanged {
+        chat_jid: String,
+        label_ids: Vec<String>,
+    },
 }
 
 /// Which daemon plane a frontend connection belongs to.
@@ -427,6 +477,17 @@ pub enum DaemonMessage {
     },
     /// The addresses whose status updates the account has muted.
     StatusMutes { id: RequestId, jids: Vec<String> },
+    /// Response to [`ClientRequest::GetStatusPrivacy`].
+    StatusPrivacy {
+        id: RequestId,
+        privacy: oxidezap_wire::dto::StatusPrivacyDto,
+    },
+    /// Response to [`ClientRequest::GetMessageReceipts`].
+    MessageReceipts {
+        id: RequestId,
+        receipts: Vec<oxidezap_wire::dto::MessageReceiptDto>,
+        reactions: Vec<oxidezap_wire::dto::ReactionDto>,
+    },
     /// Device work answered only to the front end that requested it.
     CallDevices {
         id: RequestId,
@@ -504,6 +565,30 @@ pub enum DaemonMessage {
     /// it. It is not state either — nothing here changes when it arrives, and
     /// a front end that never asks is never sent one.
     GroupMembers { id: RequestId, roster: GroupRoster },
+    /// Channel directory or search listing, answering [`ClientRequest::DiscoverChannels`].
+    Channels(Box<ChannelListResult>),
+    /// Single channel details, answering [`ClientRequest::GetChannelByInvite`],
+    /// [`ClientRequest::CreateChannel`], or [`ClientRequest::UpdateChannel`].
+    Channel { id: RequestId, channel: Box<Chat> },
+    /// Admin & pending invite metadata for a channel, answering [`ClientRequest::GetChannelAdminInfo`].
+    ChannelAdminInfo {
+        id: RequestId,
+        channel_jid: String,
+        admin_count: Option<u32>,
+        admin_profiles_enabled: Option<bool>,
+        admins: Vec<String>,
+        pending_invites: Vec<String>,
+    },
+    /// One page of channel posts, answering [`ClientRequest::LoadChannelMessages`].
+    ChannelMessages(Box<ChannelMessagesResult>),
+    /// Active pinned messages in a chat, answering [`ClientRequest::LoadPinnedMessages`].
+    PinnedMessages(Box<PinnedMessagesResult>),
+    /// Starred messages, answering [`ClientRequest::LoadStarredMessages`].
+    StarredMessages(Box<StarredMessagesResult>),
+    /// Shared media, docs, or links, answering [`ClientRequest::LoadSharedMedia`].
+    SharedMedia(Box<SharedMediaResult>),
+    /// Detailed chat or group info, answering [`ClientRequest::LoadChatInfo`].
+    ChatInfo { id: RequestId, info: Box<ChatInfo> },
     /// A module was installed, and the id it claimed.
     ///
     /// Addressed to the client that asked, like a page of history: the id is
@@ -593,6 +678,13 @@ pub enum DaemonMessage {
         is_registered: bool,
         jid: Option<String>,
     },
+    /// Answer to [`ClientRequest::RequestPairCode`] carrying the generated
+    /// linking code and its remaining lifetime in seconds.
+    PairCode {
+        id: RequestId,
+        code: String,
+        timeout_secs: u64,
+    },
     /// A message the daemon accepted could not be delivered.
     ///
     /// Also versionless, and for the same reason: nothing about the daemon's
@@ -605,6 +697,8 @@ pub enum DaemonMessage {
     AvatarReady { jid: String, key: String },
     /// An avatar resolution, download, or materialization failed.
     AvatarFailed { jid: String, retryable: bool },
+    /// Resolved `@lid` -> phone number pairs from the session's LID/PN cache.
+    PhonesResolved { mappings: Vec<(String, String)> },
     /// One encoded frame of a live call's video.
     ///
     /// The third kind of frame, beside state and news, and it obeys neither's
@@ -791,6 +885,9 @@ pub struct SendAudio {
     /// and worse, stayed armed and attached itself to whatever was typed next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted: Option<QuotedMessage>,
+    /// Whether this voice note should be sent as view-once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
 }
 
 /// Send a file the user chose. See [`ClientRequest::SendMedia`].
@@ -926,6 +1023,10 @@ pub struct Download {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkRead {
     pub jid: String,
+    /// A deferred sidebar read must still describe the badge the user clicked.
+    /// Another unread message can share the boundary second and its receipt batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_unread: Option<u32>,
     /// The preview the requester holds for this chat, by id. See
     /// [`ClientRequest::MarkRead`], which is where the checking is explained.
     pub through_message_id: Option<String>,
@@ -993,6 +1094,147 @@ pub use oxidezap_core::AvatarDemand;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnsureAvatars {
     pub items: Vec<AvatarDemand>,
+}
+
+/// Query the WhatsApp channel directory. See [`ClientRequest::DiscoverChannels`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverChannels {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
+    pub limit: u32,
+}
+
+/// Create a WhatsApp channel. See [`ClientRequest::CreateChannel`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChannel {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional base64-encoded image bytes to upload as the channel picture right after creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+}
+
+/// Load messages for a channel. See [`ClientRequest::LoadChannelMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadChannelMessages {
+    pub channel_jid: String,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_server_id: Option<u64>,
+}
+
+/// Channel directory or search listing. See [`DaemonMessage::Channels`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelListResult {
+    pub id: RequestId,
+    pub channels: Vec<Chat>,
+}
+
+/// One page of channel posts. See [`DaemonMessage::ChannelMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelMessagesResult {
+    pub id: RequestId,
+    pub channel_jid: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_server_id: Option<u64>,
+    pub has_more: bool,
+}
+
+/// Pin a message in a chat. See [`ClientRequest::PinMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinMessageRequest {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub duration: PinDuration,
+}
+
+/// Unpin a message in a chat. See [`ClientRequest::UnpinMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpinMessageRequest {
+    pub chat_jid: String,
+    pub message_id: String,
+}
+
+/// Star or unstar a message. See [`ClientRequest::StarMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarMessageRequest {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub starred: bool,
+}
+
+/// Load starred messages globally or for one chat. See [`ClientRequest::LoadStarredMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadStarredRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_jid: Option<String>,
+    /// Where the previous page stopped: the `next` cursor its
+    /// [`StarredMessagesResult`] handed back, or `None` for the newest
+    /// page. Opaque, like every page cursor — the daemon owns the order
+    /// starred messages sort by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<PageCursor>,
+    pub limit: u32,
+}
+
+/// Load shared media, docs, or links for a chat. See [`ClientRequest::LoadSharedMedia`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadSharedMediaRequest {
+    pub chat_jid: String,
+    pub tab: SharedMediaTab,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_id: Option<String>,
+    /// Boundary row's arrival sequence (from the last item's `seq`),
+    /// paired with `before_ms` for exact paging. Optional so older
+    /// clients keep the legacy `(before_ms, before_id)` boundary, which
+    /// re-includes rather than skips when that row was deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<i64>,
+    pub limit: u32,
+}
+
+/// Active pinned messages for a chat. See [`DaemonMessage::PinnedMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessagesResult {
+    pub id: RequestId,
+    pub chat_jid: String,
+    pub pins: Vec<PinnedMessage>,
+}
+
+/// One starred message paired with its owning conversation JID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarredMessage {
+    pub chat_jid: String,
+    pub message: ChatMessage,
+}
+
+/// Starred messages query response. See [`DaemonMessage::StarredMessages`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StarredMessagesResult {
+    pub id: RequestId,
+    pub messages: Vec<StarredMessage>,
+    /// Where to continue, or `None` at the end of the list. Hand it
+    /// back as [`LoadStarredRequest::before`] for the next page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<PageCursor>,
+}
+
+/// Shared media / docs / links query response. See [`DaemonMessage::SharedMedia`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMediaResult {
+    pub id: RequestId,
+    pub chat_jid: String,
+    pub tab: SharedMediaTab,
+    pub items: Vec<SharedMediaItem>,
+    pub has_more: bool,
 }
 
 /// What a client asks the daemon to do.
@@ -1075,6 +1317,14 @@ pub enum ClientRequest {
     /// Whose status updates the account has muted. Answered by
     /// [`DaemonMessage::StatusMutes`].
     StatusMutes,
+    /// Read the account's synced status privacy audience.
+    GetStatusPrivacy,
+    /// Update the account's synced status privacy audience.
+    SetStatusPrivacy {
+        mode: String,
+        #[serde(default)]
+        user_jids: Vec<String>,
+    },
     ReuseComposerMedia {
         source: Option<String>,
         message_id: String,
@@ -1090,6 +1340,20 @@ pub enum ClientRequest {
     PublishStatus {
         text: String,
         recipients: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_argb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<i32>,
+    },
+    /// Reshare an active status update to your own status with `RESHARED_FROM_POST`.
+    ReshareStatus {
+        origin_jid: String,
+        status_id: String,
+    },
+    /// Fetch per-user delivery/read receipts (status viewers) and reactions for a message.
+    GetMessageReceipts {
+        chat_jid: String,
+        message_id: String,
     },
     /// Publish a photo or video as a status. The bytes are staged through
     /// the media cache like [`SendMedia`]'s, and the answer is the daemon's
@@ -1282,6 +1546,11 @@ pub enum ClientRequest {
     CheckContact {
         phone: String,
     },
+    /// Ask WhatsApp for an 8-character phone linking code for `phone`
+    /// (country dial code + local digits, e.g. `"12025550123"`).
+    RequestPairCode {
+        phone: String,
+    },
     /// Somebody used a widget a plugin published.
     ///
     /// Named rather than addressed: the daemon routes it to the plugin by id,
@@ -1389,6 +1658,137 @@ pub enum ClientRequest {
     ShutdownUnlessOtherWindows,
     /// Demand avatar profile pictures for visible rows and overscan.
     EnsureAvatars(EnsureAvatars),
+    /// Resolve `@lid` JIDs to their phone-number strings from the local cache.
+    ResolvePhones {
+        jids: Vec<String>,
+    },
+    /// Discover WhatsApp channels from directory / search.
+    DiscoverChannels(Box<DiscoverChannels>),
+    /// Look up a channel by its invite code or invite URL.
+    GetChannelByInvite {
+        invite_code: String,
+    },
+    /// Create a new WhatsApp channel.
+    CreateChannel(Box<CreateChannel>),
+    /// Delete a channel owned by this account.
+    DeleteChannel {
+        jid: String,
+    },
+    /// Follow/subscribe to a channel.
+    JoinChannel {
+        jid: String,
+    },
+    /// Unfollow/unsubscribe from a channel.
+    LeaveChannel {
+        jid: String,
+    },
+    /// Mute or unmute a channel.
+    SetChannelMute {
+        jid: String,
+        muted: bool,
+    },
+    /// Update channel name, description, or reaction mode.
+    UpdateChannel {
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+    },
+    /// Invite a contact to become a channel admin.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
+    /// Fetch channel admin count, admins, and pending invites.
+    GetChannelAdminInfo {
+        channel_jid: String,
+    },
+    /// Load recent or older posts in a channel.
+    LoadChannelMessages(Box<LoadChannelMessages>),
+    /// Pin or unpin a chat via WhatsApp App State.
+    PinChat {
+        jid: String,
+        pin: bool,
+    },
+    /// Mute or unmute a chat via WhatsApp App State (`None` = forever, `Some(0)` = unmute).
+    MuteChat {
+        jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+    },
+    /// Archive or unarchive a chat via WhatsApp App State.
+    ArchiveChat {
+        jid: String,
+        archive: bool,
+    },
+    /// Mark a chat unread via WhatsApp App State.
+    MarkUnread {
+        jid: String,
+    },
+    /// Pin a message inside a chat.
+    PinMessage(Box<PinMessageRequest>),
+    /// Unpin a message inside a chat.
+    UnpinMessage(Box<UnpinMessageRequest>),
+    /// Star or unstar a message.
+    StarMessage(Box<StarMessageRequest>),
+    /// Load active pinned messages for a chat.
+    LoadPinnedMessages {
+        chat_jid: String,
+    },
+    /// Load starred messages globally or for a chat.
+    LoadStarredMessages(Box<LoadStarredRequest>),
+    /// Load shared media, docs, or links for a chat.
+    LoadSharedMedia(Box<LoadSharedMediaRequest>),
+    /// Load detailed metadata for a chat or group.
+    LoadChatInfo {
+        chat_jid: String,
+    },
+    /// Exit a group chat.
+    LeaveGroup {
+        chat_jid: String,
+    },
+    /// Create a community (parent group) with an announcement group.
+    CreateCommunity {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// Clear a chat's messages, keeping the chat row. Starred messages
+    /// are kept unless `delete_starred` says otherwise.
+    ClearChat {
+        chat_jid: String,
+        #[serde(default)]
+        delete_starred: bool,
+    },
+    /// Delete a chat across linked devices.
+    DeleteChat {
+        chat_jid: String,
+    },
+    /// Join a sticker reaction with the WebP payload the front end
+    /// already renders, base64-encoded. Bounded by the session (1 MiB).
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        webp_base64: String,
+    },
+    /// Create a custom WhatsApp App State chat list.
+    CreateChatList {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<i32>,
+    },
+    /// Add or remove a chat from a WhatsApp App State list (including `"favorites"`).
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    },
 }
 
 /// Correlates a request with the answer it gets back.
@@ -1752,6 +2152,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
         };
         let snapshot = StateSnapshot {
             version: StateVersion::INITIAL,
@@ -1763,6 +2169,8 @@ mod tests {
             calls: CallState::default(),
             account: None,
             plugins: Vec::new(),
+            favorites: Vec::new(),
+            labels: Vec::new(),
         };
 
         assert_eq!(snapshot.total_unread(), 2);
@@ -1814,6 +2222,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: None,
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
             }),
             DaemonEvent::ChatRemoved {
                 jid: "559900000001@s.whatsapp.net".into(),
@@ -1827,6 +2241,38 @@ mod tests {
             DaemonEvent::PluginsChanged {
                 plugins: vec![surface],
             },
+            DaemonEvent::PinnedMessagesUpdated {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                pins: vec![PinnedMessage {
+                    chat_jid: "559900000001@s.whatsapp.net".into(),
+                    message_id: "MSG-PIN-1".into(),
+                    sender_jid: "559900000001@s.whatsapp.net".into(),
+                    sender_name: Some("Alice".into()),
+                    preview: "pinned note".into(),
+                    pinned_at_ms: 1_700_000_000_000,
+                    expires_at_ms: Some(1_700_604_800_000),
+                }],
+            },
+            DaemonEvent::MessageStarred {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                message_id: "MSG-STAR-1".into(),
+                starred: true,
+            },
+            DaemonEvent::FavoritesUpdated {
+                jids: vec!["559900000001@s.whatsapp.net".into()],
+            },
+            DaemonEvent::LabelsUpdated {
+                labels: vec![ChatLabel {
+                    id: "1".into(),
+                    name: "Work".into(),
+                    color: 2,
+                    predefined_id: Some(1),
+                }],
+            },
+            DaemonEvent::ChatLabelsChanged {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                label_ids: vec!["1".into()],
+            },
         ];
 
         // And the exhaustiveness, so a variant added later cannot skip this.
@@ -1837,7 +2283,12 @@ mod tests {
                 | DaemonEvent::ChatRemoved { .. }
                 | DaemonEvent::CallsChanged(_)
                 | DaemonEvent::AccountChanged(_)
-                | DaemonEvent::PluginsChanged { .. } => {}
+                | DaemonEvent::PluginsChanged { .. }
+                | DaemonEvent::PinnedMessagesUpdated { .. }
+                | DaemonEvent::MessageStarred { .. }
+                | DaemonEvent::FavoritesUpdated { .. }
+                | DaemonEvent::LabelsUpdated { .. }
+                | DaemonEvent::ChatLabelsChanged { .. } => {}
             }
         }
 
@@ -1938,6 +2389,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
         };
         let snapshot = StateSnapshot {
             version: StateVersion::INITIAL,
@@ -1946,6 +2403,8 @@ mod tests {
             calls: CallState::default(),
             account: None,
             plugins: Vec::new(),
+            favorites: Vec::new(),
+            labels: Vec::new(),
         };
         assert_eq!(snapshot.total_unread(), u32::MAX);
     }
@@ -1964,6 +2423,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
         };
         assert!(chat.has_unread(), "it carries a badge");
 
@@ -1974,6 +2439,8 @@ mod tests {
             calls: CallState::default(),
             account: None,
             plugins: Vec::new(),
+            favorites: Vec::new(),
+            labels: Vec::new(),
         };
         assert_eq!(
             snapshot.total_unread(),
@@ -2012,6 +2479,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn deferred_reads_preserve_the_click_time_badge_on_the_wire() {
+        let request = ClientRequest::MarkRead(MarkRead {
+            jid: "1@lid".into(),
+            through_message_id: Some("first".into()),
+            expected_unread: Some(0),
+        });
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let ClientRequest::MarkRead(read) = serde_json::from_slice(&bytes).unwrap() else {
+            panic!("wrong request");
+        };
+        assert_eq!(read.expected_unread, Some(0));
+        let legacy: MarkRead =
+            serde_json::from_str(r#"{"jid":"1@lid","through_message_id":"first"}"#).unwrap();
+        assert_eq!(legacy.expected_unread, None);
+    }
+
     /// The envelope is flat on the wire: one object per frame, with the id
     /// beside the request rather than wrapping it.
     #[test]
@@ -2019,6 +2503,7 @@ mod tests {
         let line = serde_json::to_string(&Request {
             id: Some(7),
             request: ClientRequest::MarkRead(MarkRead {
+                expected_unread: None,
                 jid: "1@s.whatsapp.net".into(),
                 through_message_id: Some("3EB0".into()),
             }),
@@ -2144,6 +2629,12 @@ mod tests {
             pinned_at_ms: None,
             muted_until_ms: None,
             group_hierarchy: Some(hierarchy.clone()),
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            channel_info: None,
         };
         let json = serde_json::to_value(&summary).expect("serialize summary");
         assert_eq!(
@@ -2172,6 +2663,12 @@ mod tests {
                 pinned_at_ms: None,
                 muted_until_ms: None,
                 group_hierarchy: None,
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
                 last_message: Some(MessagePreview {
                     id: Some("3EB0".into()),
                     text: "hi".into(),
@@ -2211,6 +2708,7 @@ mod tests {
             sender_name: "quem quer que seja".into(),
             preview: "a linha citada".into(),
             kind: None,
+            ..Default::default()
         };
         // Read back rather than constructed: the download type is spelled in a
         // crate this one does not depend on, and the bytes are the subject
@@ -2269,6 +2767,7 @@ mod tests {
                     waveform: vec![7, 8],
                     local_id: Some("local-1".into()),
                     quoted: Some(quoted),
+                    view_once: false,
                 })),
                 r#"{"request":"send_audio","jid":"559900000001@s.whatsapp.net","upload":"staged-local-1","duration_secs":3,"waveform":[7,8],"local_id":"local-1","quoted":{"message_id":"3EB0A","sender":"559900000001@s.whatsapp.net","sender_name":"quem quer que seja","preview":"a linha citada","kind":null}}"#.to_string(),
             ),
@@ -2349,6 +2848,7 @@ mod tests {
             ),
             (
                 ClientRequest::MarkRead(MarkRead {
+            expected_unread: None,
                     jid: "559900000001@s.whatsapp.net".into(),
                     through_message_id: Some("3EB0".into()),
                 }),
@@ -2636,6 +3136,304 @@ mod tests {
         let parsed: DaemonMessage = serde_json::from_str(&line).expect("avatar failed is readable");
         assert_eq!(parsed, msg);
     }
+
+    #[test]
+    fn r1_r2_r3_requests_and_responses_survive_the_wire() {
+        let requests = [
+            ClientRequest::DiscoverChannels(Box::new(DiscoverChannels {
+                query: Some("rust".into()),
+                view: Some("RECOMMENDED".into()),
+                country_code: None,
+                limit: 20,
+            })),
+            ClientRequest::GetChannelByInvite {
+                invite_code: "0029VaExample".into(),
+            },
+            ClientRequest::CreateChannel(Box::new(CreateChannel {
+                name: "Release Notes".into(),
+                description: Some("Updates".into()),
+                picture: None,
+            })),
+            ClientRequest::DeleteChannel {
+                jid: "120363000000000001@newsletter".into(),
+            },
+            ClientRequest::JoinChannel {
+                jid: "120363000000000001@newsletter".into(),
+            },
+            ClientRequest::LeaveChannel {
+                jid: "120363000000000001@newsletter".into(),
+            },
+            ClientRequest::SetChannelMute {
+                jid: "120363000000000001@newsletter".into(),
+                muted: true,
+            },
+            ClientRequest::LoadChannelMessages(Box::new(LoadChannelMessages {
+                channel_jid: "120363000000000001@newsletter".into(),
+                count: 30,
+                before_server_id: Some(120),
+            })),
+            ClientRequest::PinChat {
+                jid: "559900000001@s.whatsapp.net".into(),
+                pin: true,
+            },
+            ClientRequest::MuteChat {
+                jid: "559900000001@s.whatsapp.net".into(),
+                duration_secs: None,
+            },
+            ClientRequest::MuteChat {
+                jid: "559900000001@s.whatsapp.net".into(),
+                duration_secs: Some(28_800),
+            },
+            ClientRequest::ArchiveChat {
+                jid: "559900000001@s.whatsapp.net".into(),
+                archive: true,
+            },
+            ClientRequest::MarkUnread {
+                jid: "559900000001@s.whatsapp.net".into(),
+            },
+            ClientRequest::PinMessage(Box::new(PinMessageRequest {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                message_id: "3EB0PIN".into(),
+                duration: PinDuration::Days7,
+            })),
+            ClientRequest::UnpinMessage(Box::new(UnpinMessageRequest {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                message_id: "3EB0PIN".into(),
+            })),
+            ClientRequest::StarMessage(Box::new(StarMessageRequest {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                message_id: "3EB0STAR".into(),
+                starred: true,
+            })),
+            ClientRequest::LoadPinnedMessages {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+            },
+            ClientRequest::LoadStarredMessages(Box::new(LoadStarredRequest {
+                chat_jid: Some("559900000001@s.whatsapp.net".into()),
+                before: Some(PageCursor::new("m1:1700000000123:4242")),
+                limit: 50,
+            })),
+            ClientRequest::LoadSharedMedia(Box::new(LoadSharedMediaRequest {
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                tab: SharedMediaTab::Links,
+                before_ms: Some(1_700_000_000_000),
+                before_id: Some("3EB0LINK".into()),
+                before_seq: Some(42),
+                limit: 40,
+            })),
+            ClientRequest::LoadChatInfo {
+                chat_jid: "120363000000000001@g.us".into(),
+            },
+            ClientRequest::LeaveGroup {
+                chat_jid: "120363000000000001@g.us".into(),
+            },
+        ];
+
+        for req in requests {
+            assert!(req.is_account_request(), "{req:?} must be account-scoped");
+            assert!(
+                !req.is_control_request(),
+                "{req:?} is not a control request"
+            );
+            let frame = Request {
+                id: Some(42),
+                request: req.clone(),
+            };
+            let line = serde_json::to_string(&frame).expect("request serializes");
+            let back: Request = serde_json::from_str(&line).expect("request parses");
+            assert_eq!(back, frame);
+        }
+
+        let mut channel = Chat::new("120363000000000001@newsletter".into());
+        channel.channel_info = Some(ChannelInfo {
+            role: oxidezap_core::ChannelRole::Subscriber,
+            verified: true,
+            subscriber_count: 1024,
+            description: Some("Official news".into()),
+            invite_code: Some("0029VaExample".into()),
+            picture_url: None,
+            following: true,
+            category: Some("Tech".into()),
+        });
+        let mut msg = ChatMessage::new_incoming(
+            "3EB0CH1".into(),
+            "120363000000000001@newsletter".into(),
+            "Hello channel".into(),
+        );
+        msg.channel_server_id = Some(99);
+        msg.views_count = Some(420);
+        msg.starred = true;
+
+        let responses = [
+            DaemonMessage::Channels(Box::new(ChannelListResult {
+                id: 1,
+                channels: vec![channel.clone()],
+            })),
+            DaemonMessage::Channel {
+                id: 2,
+                channel: Box::new(channel),
+            },
+            DaemonMessage::ChannelMessages(Box::new(ChannelMessagesResult {
+                id: 3,
+                channel_jid: "120363000000000001@newsletter".into(),
+                messages: vec![msg.clone()],
+                oldest_server_id: Some(99),
+                has_more: true,
+            })),
+            DaemonMessage::PinnedMessages(Box::new(PinnedMessagesResult {
+                id: 4,
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                pins: vec![PinnedMessage {
+                    chat_jid: "559900000001@s.whatsapp.net".into(),
+                    message_id: "3EB0PIN".into(),
+                    sender_jid: "559900000001@s.whatsapp.net".into(),
+                    sender_name: Some("Alice".into()),
+                    preview: "Pinned".into(),
+                    pinned_at_ms: 1_700_000_000_000,
+                    expires_at_ms: None,
+                }],
+            })),
+            DaemonMessage::StarredMessages(Box::new(StarredMessagesResult {
+                id: 5,
+                messages: vec![StarredMessage {
+                    chat_jid: "120363000000000001@newsletter".into(),
+                    message: msg,
+                }],
+                next: Some(PageCursor::new("m1:1699999999000:4100")),
+            })),
+            DaemonMessage::SharedMedia(Box::new(SharedMediaResult {
+                id: 6,
+                chat_jid: "559900000001@s.whatsapp.net".into(),
+                tab: SharedMediaTab::Links,
+                items: vec![SharedMediaItem {
+                    is_from_me: false,
+                    message_id: "3EB0LINK".into(),
+                    seq: Some(42),
+                    chat_jid: "559900000001@s.whatsapp.net".into(),
+                    sender_name: Some("Alice".into()),
+                    timestamp_ms: 1_700_000_000_000,
+                    kind: "text".into(),
+                    text: "https://example.invalid".into(),
+                    links: vec!["https://example.invalid".into()],
+                    media: None,
+                    starred: true,
+                }],
+                has_more: false,
+            })),
+            DaemonMessage::ChatInfo {
+                id: 7,
+                info: Box::new(ChatInfo {
+                    jid: "120363000000000001@g.us".into(),
+                    phone: None,
+                    about: None,
+                    description: Some("Group description".into()),
+                    is_business: false,
+                    ephemeral_expiration: Some(604_800),
+                    common_groups: vec![oxidezap_core::ChatInfoGroup {
+                        jid: "120363000000000002@g.us".into(),
+                        name: "Shared".into(),
+                        participant_count: Some(5),
+                    }],
+                    participant_count: Some(12),
+                }),
+            },
+        ];
+
+        for resp in responses {
+            let line = serde_json::to_string(&resp).expect("response serializes");
+            assert!(!line.contains('\n'), "frames are newline-delimited");
+            let back: DaemonMessage = serde_json::from_str(&line).expect("response parses");
+            assert_eq!(back, resp);
+        }
+
+        // A starred frame from before paging existed carries neither
+        // cursor: absent reads as the newest page, and as the end of
+        // the list, which is what those frames meant.
+        let legacy_request: Request = serde_json::from_str(
+            r#"{"id":42,"request":"load_starred_messages","chat_jid":"559900000001@s.whatsapp.net","limit":50}"#,
+        )
+        .expect("legacy starred request parses");
+        match legacy_request.request {
+            ClientRequest::LoadStarredMessages(request) => assert_eq!(request.before, None),
+            other => panic!("not a load_starred_messages: {other:?}"),
+        }
+        let legacy_response: DaemonMessage =
+            serde_json::from_str(r#"{"type":"starred_messages","id":5,"messages":[]}"#)
+                .expect("legacy starred response parses");
+        match legacy_response {
+            DaemonMessage::StarredMessages(result) => assert_eq!(result.next, None),
+            other => panic!("not a starred_messages: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn chat_summary_and_snapshot_new_fields_default_and_round_trip() {
+        let minimal_summary = r#"{"jid":"1@s.whatsapp.net","name":"Alice","unread":0,"manually_unread":false,"last_message":null}"#;
+        let parsed: ChatSummary = serde_json::from_str(minimal_summary).unwrap();
+        assert!(!parsed.archived);
+        assert!(!parsed.is_saved_contact);
+        assert!(!parsed.is_favorite);
+        assert!(parsed.label_ids.is_empty());
+        assert_eq!(parsed.ephemeral_expiration, None);
+        assert_eq!(parsed.channel_info, None);
+
+        let full_summary = ChatSummary {
+            jid: "120363000000000001@newsletter".into(),
+            name: "News".into(),
+            unread: 1,
+            manually_unread: false,
+            last_message: None,
+            pinned_at_ms: Some(1_700_000_000_000),
+            group_hierarchy: None,
+            muted_until_ms: None,
+            archived: true,
+            is_saved_contact: true,
+            is_favorite: true,
+            label_ids: vec!["lbl-1".into()],
+            ephemeral_expiration: Some(86_400),
+            channel_info: Some(ChannelInfo {
+                role: oxidezap_core::ChannelRole::Owner,
+                verified: true,
+                subscriber_count: 500,
+                description: None,
+                invite_code: None,
+                picture_url: None,
+                following: true,
+                category: None,
+            }),
+        };
+        let encoded = serde_json::to_string(&full_summary).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ChatSummary>(&encoded).unwrap(),
+            full_summary
+        );
+
+        let minimal_snapshot = r#"{"version":1,"connection":{"state":"connected"},"chats":[]}"#;
+        let snap: StateSnapshot = serde_json::from_str(minimal_snapshot).unwrap();
+        assert!(snap.favorites.is_empty());
+        assert!(snap.labels.is_empty());
+
+        let full_snapshot = StateSnapshot {
+            version: StateVersion::INITIAL.next(),
+            connection: ConnectionState::Connected,
+            chats: vec![full_summary],
+            calls: CallState::default(),
+            account: None,
+            plugins: Vec::new(),
+            favorites: vec!["1@s.whatsapp.net".into()],
+            labels: vec![ChatLabel {
+                id: "lbl-1".into(),
+                name: "VIP".into(),
+                color: 3,
+                predefined_id: None,
+            }],
+        };
+        let encoded_snap = serde_json::to_string(&full_snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StateSnapshot>(&encoded_snap).unwrap(),
+            full_snapshot
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2717,6 +3515,12 @@ mod audio_played_tests {
                 pinned_at_ms: None,
                 group_hierarchy: None,
                 muted_until_ms: Some(2000),
+                archived: false,
+                is_saved_contact: false,
+                is_favorite: false,
+                label_ids: Vec::new(),
+                ephemeral_expiration: None,
+                channel_info: None,
             };
             assert!(!chat.counts_toward_attention(1999));
             assert!(chat.has_unread());

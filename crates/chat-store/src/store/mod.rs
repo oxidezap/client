@@ -10,6 +10,7 @@
 mod ack;
 mod audio_played;
 mod avatar;
+pub(crate) mod channels;
 mod chat_names;
 mod chat_rows;
 mod contacts;
@@ -22,7 +23,8 @@ mod inbound;
 pub(crate) mod message_identity;
 mod message_rows;
 mod offline_receipts;
-mod reaction;
+mod pins;
+pub(crate) mod reaction;
 pub(crate) mod read_state;
 mod receipt;
 mod recovery;
@@ -30,6 +32,7 @@ mod renditions;
 pub(crate) mod retirement;
 mod revoke;
 mod scheduled;
+pub use scheduled::opened_inbound;
 pub(crate) mod shared_history;
 pub(crate) mod status_posts;
 mod writer;
@@ -235,7 +238,15 @@ pub(crate) enum WriterMsg {
         target_id: String,
         target_from_me: bool,
         target_participant: Option<String>,
+        /// Reactor key: empty for this account, else the sender JID
+        /// exactly as the inbound writer stores it.
+        sender: String,
         emoji: String,
+        timestamp_ms: i64,
+    },
+    Unschedule {
+        chat: Jid,
+        target_id: String,
         timestamp_ms: i64,
     },
     SharedHistoryAttempt(crate::PendingHistoryBundle),
@@ -254,6 +265,39 @@ pub(crate) enum WriterMsg {
     ChannelMutes {
         writes: Vec<(String, bool)>,
         expected: Option<crate::types::ChannelMuteSnapshot>,
+    },
+    ChannelMetadata {
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+        expected: Option<crate::types::ChannelFollowSnapshot>,
+    },
+    ChannelFollowing {
+        jid: String,
+        following: bool,
+    },
+    ReconcileSubscribedChannels {
+        subscribed_jids: Vec<String>,
+        expected: Option<crate::types::ChannelFollowSnapshot>,
+    },
+    ChannelMessages {
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
+    },
+    PinInChat {
+        chat: Jid,
+        target_msg_id: String,
+        pin_msg_id: String,
+        sender: String,
+        pinned: bool,
+        duration_secs: Option<u32>,
+        timestamp_ms: i64,
+    },
+    PollVote {
+        chat: Jid,
+        poll_msg_id: String,
+        voter: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
     },
     /// Authoritative, typed community relationships read from group overviews.
     GroupHierarchies(Vec<GroupHierarchyWrite>),
@@ -432,11 +476,16 @@ impl EventHandler for ChatStoreHandler {
             EventKind::ArchiveUpdate,
             EventKind::StarUpdate,
             EventKind::MarkChatAsReadUpdate,
+            EventKind::FavoritesUpdate,
+            EventKind::LabelEditUpdate,
+            EventKind::LabelAssociationUpdate,
             EventKind::DeleteChatUpdate,
             EventKind::ClearChatUpdate,
             EventKind::DeleteMessageForMeUpdate,
             EventKind::GroupUpdate,
             EventKind::ScheduledMessageRevealed,
+            EventKind::CallLogSync,
+            EventKind::CallLogHistory,
         ])
     }
 }
@@ -533,18 +582,6 @@ struct UnknownKindRow {
     proto: Vec<u8>,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     proto_codec: i32,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    msg_id: String,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    from_me: bool,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    timestamp_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    local_revoke_placeholder: bool,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    received_as_shared_history: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    rendition_parent_id: Option<String>,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -572,9 +609,7 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
         let mut after_id = 0_i64;
         loop {
             let rows = diesel::sql_query(
-                "SELECT id, device_id, chat_jid, proto, proto_codec, msg_id, from_me, \
-                 timestamp_ms, local_revoke_placeholder, received_as_shared_history, \
-                 rendition_parent_id FROM messages \
+                "SELECT id, device_id, chat_jid, proto, proto_codec FROM messages \
                  WHERE id > ? AND kind = 'unknown' AND revoked = 0 AND proto IS NOT NULL \
                  ORDER BY id LIMIT 256",
             )
@@ -605,6 +640,9 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 if kind == "unknown" {
                     continue;
                 }
+                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+                    read_state::remove_row_badge(conn, row.device_id, &row.chat_jid, row.id)?;
+                }
                 let text = crate::materialize::extract_text(
                     crate::materialize::normalized_message(&message),
                 );
@@ -616,24 +654,6 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 .bind::<Nullable<Text>, _>(text)
                 .bind::<BigInt, _>(row.id)
                 .execute(conn)?;
-                // A legacy envelope counted as unread under `unknown`;
-                // sealed rows contribute nothing, so the repair takes the
-                // old contribution back rather than leaving it for the
-                // reveal to count a second time.
-                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
-                    read_state::remove_unread_contribution(
-                        conn,
-                        row.device_id,
-                        &row.chat_jid,
-                        "unknown",
-                        row.from_me,
-                        row.timestamp_ms,
-                        &row.msg_id,
-                        row.local_revoke_placeholder,
-                        row.received_as_shared_history,
-                        row.rendition_parent_id.is_some(),
-                    )?;
-                }
                 affected_chats.insert((row.device_id, row.chat_jid));
             }
             for (device_id, chat) in affected_chats {
@@ -665,10 +685,10 @@ impl ChatStore {
         db.run(|conn| {
             adopt_renumbered(conn).map_err(crate::error::db_err)?;
             conn.run_pending_migrations(MIGRATIONS)
-                .map(|_| ())
                 .map_err(StoreError::Migration)?;
             repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
+            read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
             crate::fts::ensure_fts(conn).map_err(db_err)?;
             Ok(())
@@ -1104,7 +1124,7 @@ impl ChatStore {
                 constructed.message_timestamp = Some(message_timestamp_ms);
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build();
         self.tx
             .send(WriterMsg::Event(Arc::new(Event::DeleteMessageForMeUpdate(
@@ -1127,18 +1147,78 @@ impl ChatStore {
         emoji: &str,
         timestamp: DateTime<Utc>,
     ) -> Result<()> {
+        self.record_reaction_keyed(chat, target, String::new(), emoji, timestamp)
+    }
+
+    /// Record a reaction under its sender's key, upgrading what the
+    /// inbound writer stored for that sender (a sticker placeholder or
+    /// thumbnail) without touching this account's own reaction. `sender`
+    /// is the reactor exactly as the inbound event named them; an empty
+    /// `emoji` removes that sender's reaction.
+    pub fn record_reaction_from(
+        &self,
+        chat: &Jid,
+        target: &wa::MessageKey,
+        sender: &Jid,
+        emoji: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        self.record_reaction_keyed(chat, target, sender.to_string(), emoji, timestamp)
+    }
+
+    fn record_reaction_keyed(
+        &self,
+        chat: &Jid,
+        target: &wa::MessageKey,
+        sender: String,
+        emoji: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
         let target_id = target.id.clone().ok_or_else(|| {
             ChatStoreError::Store(StoreError::Validation(
                 "reaction target key missing id".into(),
             ))
         })?;
+        // An inbound parent key is relative to the reacting device.
+        let from_reactor = target.from_me == Some(true) && !sender.is_empty() && chat.is_group();
         self.tx
             .send(WriterMsg::Reaction {
                 chat: chat.clone(),
                 target_id,
-                target_from_me: target.from_me.unwrap_or(false),
-                target_participant: target.participant.clone(),
+                target_from_me: target.from_me.unwrap_or(false) && !from_reactor,
+                target_participant: if from_reactor {
+                    Some(sender.clone())
+                } else {
+                    target.participant.clone()
+                },
+                sender,
                 emoji: emoji.to_owned(),
+                timestamp_ms: timestamp.timestamp_millis(),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Record a scheduled-message cancel this client just sent for one of
+    /// its own envelopes: the pending row retires in place (or a tombstone
+    /// lands when it was never stored), so neither a redelivered envelope
+    /// nor its reveal can resurrect a cancelled schedule. A row already
+    /// revealed is a posted message and is left alone. Goes through the
+    /// writer queue; use [`flush`](Self::flush) to await completion.
+    pub fn record_unschedule(
+        &self,
+        chat: &Jid,
+        target_id: &str,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        if target_id.is_empty() {
+            return Err(ChatStoreError::Store(StoreError::Validation(
+                "unschedule target id missing".into(),
+            )));
+        }
+        self.tx
+            .send(WriterMsg::Unschedule {
+                chat: chat.clone(),
+                target_id: target_id.to_owned(),
                 timestamp_ms: timestamp.timestamp_millis(),
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
@@ -1254,6 +1334,300 @@ impl ChatStore {
                 writes,
                 expected: Some(expected),
             })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Upsert rich metadata for followed/owned channels and ensure each has a
+    /// `chats` row so the chat list includes them immediately.
+    ///
+    /// Unconditional: for writes that are themselves the follow decision
+    /// (join/create). A metadata *response* must go through
+    /// [`apply_channel_metadata`](Self::apply_channel_metadata) with a
+    /// snapshot taken before the request, or it can undo a follow/unfollow
+    /// made while the request was in flight.
+    pub fn upsert_channel_metadata(
+        &self,
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMetadata {
+                channels,
+                expected: None,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a metadata response only where the pre-request follow state
+    /// still matches `expected` (see
+    /// [`channel_follow_snapshot`](Self::channel_follow_snapshot)).
+    /// Descriptive metadata refreshes either way; a newer follow decision
+    /// is preserved.
+    pub fn apply_channel_metadata(
+        &self,
+        channels: Vec<(String, String, Option<bool>, oxidezap_core::ChannelInfo)>,
+        expected: crate::types::ChannelFollowSnapshot,
+    ) -> Result<()> {
+        if channels.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMetadata {
+                channels,
+                expected: Some(expected),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Update whether the user follows a stored channel.
+    pub fn set_channel_following(&self, jid: String, following: bool) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ChannelFollowing { jid, following })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Reconcile local channel follow state against a complete authoritative
+    /// `list_subscribed()` snapshot: any stored `@newsletter` currently marked
+    /// `following = 1` that is absent from `subscribed_jids` is marked `following = 0`.
+    ///
+    /// Unconditional: a response that was in flight while the user followed
+    /// a channel must use
+    /// [`apply_subscribed_channels`](Self::apply_subscribed_channels) with
+    /// a pre-request snapshot instead, or the new follow is undone.
+    pub fn reconcile_subscribed_channels(&self, subscribed_jids: Vec<String>) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ReconcileSubscribedChannels {
+                subscribed_jids,
+                expected: None,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// [`reconcile_subscribed_channels`](Self::reconcile_subscribed_channels)
+    /// against a pre-request follow snapshot: channels whose follow
+    /// decision is newer than the snapshot keep it.
+    pub fn apply_subscribed_channels(
+        &self,
+        subscribed_jids: Vec<String>,
+        expected: crate::types::ChannelFollowSnapshot,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::ReconcileSubscribedChannels {
+                subscribed_jids,
+                expected: Some(expected),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Persist backfilled channel posts and their `(server_id, views_count)` metadata.
+    pub fn store_channel_messages(
+        &self,
+        chat_jid: String,
+        posts: Vec<crate::types::StoredChannelPost>,
+    ) -> Result<()> {
+        if posts.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(WriterMsg::ChannelMessages { chat_jid, posts })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Record a local in-chat message pin or unpin so the store updates immediately
+    /// without waiting for a sync echo.
+    pub fn record_pin_in_chat(&self, write: crate::types::PinInChatWrite) -> Result<()> {
+        self.tx
+            .send(WriterMsg::PinInChat {
+                chat: write.chat,
+                target_msg_id: write.target_msg_id,
+                pin_msg_id: write.pin_msg_id,
+                sender: write.sender,
+                pinned: write.pinned,
+                duration_secs: write.duration_secs,
+                timestamp_ms: write.timestamp.timestamp_millis(),
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Persist an encrypted poll vote envelope locally (e.g. right after voting)
+    /// so `poll_votes` reflects it immediately without waiting for a sync echo.
+    pub fn record_poll_vote(
+        &self,
+        chat: Jid,
+        poll_msg_id: String,
+        voter: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::PollVote {
+                chat,
+                poll_msg_id,
+                voter,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested message star/unstar through the same materializer
+    /// as the app-state event that will later arrive from linked devices.
+    pub fn record_star_message(
+        &self,
+        chat: &Jid,
+        target_id: &str,
+        from_me: bool,
+        participant: Option<Jid>,
+        starred: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::StarUpdate;
+
+        let update = StarUpdate::builder()
+            .chat_jid(chat.clone())
+            .maybe_participant_jid(participant)
+            .message_id(target_id.to_owned())
+            .from_me(from_me)
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("star timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::StarAction = Default::default();
+                action.starred = Some(starred);
+                action
+            }))
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::StarUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat pin/unpin through the same materializer as App State.
+    pub fn record_pin_chat(
+        &self,
+        chat: &Jid,
+        pinned: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::PinUpdate;
+
+        let update = PinUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("pin timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::PinAction = Default::default();
+                action.pinned = Some(pinned);
+                action
+            }))
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::PinUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat mute/unmute through the same materializer as App State.
+    /// `mute_end_ms`: `None` = unmute, `Some(i64::MAX)` = indefinite, `Some(ms)` = deadline.
+    pub fn record_mute_chat(
+        &self,
+        chat: &Jid,
+        mute_end_ms: Option<i64>,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::MuteUpdate;
+
+        let muted = mute_end_ms.is_some();
+        let mute_end_timestamp = Some(match mute_end_ms {
+            None => 0,
+            Some(i64::MAX) => -1,
+            Some(ms) => ms,
+        });
+        let update = MuteUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("mute timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::MuteAction = Default::default();
+                action.muted = Some(muted);
+                action.mute_end_timestamp = mute_end_timestamp;
+                action
+            }))
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::MuteUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested chat archive/unarchive through the same materializer as App State.
+    pub fn record_archive_chat(
+        &self,
+        chat: &Jid,
+        archived: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::ArchiveUpdate;
+
+        let update = ArchiveUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("archive timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::ArchiveChatAction = Default::default();
+                action.archived = Some(archived);
+                action
+            }))
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::ArchiveUpdate(update))))
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Apply a locally requested mark-chat-unread/read through the same materializer as App State.
+    pub fn record_mark_chat_read(
+        &self,
+        chat: &Jid,
+        read: bool,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        use wacore::types::events::MarkChatAsReadUpdate;
+
+        let update = MarkChatAsReadUpdate::builder()
+            .jid(chat.clone())
+            .timestamp(
+                wacore::Timestamp::from_millis(timestamp.timestamp_millis()).ok_or_else(|| {
+                    StoreError::Validation("read timestamp is outside the SDK range".into())
+                })?,
+            )
+            .action(Box::new({
+                let mut action: wa::sync_action_value::MarkChatAsReadAction = Default::default();
+                action.read = Some(read);
+                action
+            }))
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+            .build();
+        self.tx
+            .send(WriterMsg::Event(Arc::new(Event::MarkChatAsReadUpdate(
+                update,
+            ))))
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 
@@ -1401,20 +1775,23 @@ mod migration_tests {
         result
     }
 
-    /// Isolate this migration's downgrade edge from later independent
-    /// migrations, rather than assuming a fixed latest version or count.
-    fn rewind_to_retirement_migration(
+    /// Isolate one migration's downgrade edge from later independent
+    /// migrations, rather than assuming a fixed latest version or count:
+    /// revert until `version` is the newest applied chat migration, so the
+    /// next single revert rewinds exactly that migration. `version` is the
+    /// ledger form (Diesel strips the directory date's hyphens).
+    fn rewind_to_migration(
         conn: &mut diesel::SqliteConnection,
+        version: &str,
     ) -> std::result::Result<(), StoreError> {
         use diesel::migration::{Migration, MigrationSource};
         use diesel::sqlite::Sqlite;
         let migrations: Vec<Box<dyn Migration<Sqlite>>> =
             MIGRATIONS.migrations().map_err(StoreError::Migration)?;
-        // Diesel strips the directory date's hyphens in the shared ledger.
         let target = migrations
             .iter()
-            .find(|migration| migration.name().version().to_string() == "20261026000001")
-            .expect("the account retirement migration is embedded")
+            .find(|migration| migration.name().version().to_string() == version)
+            .expect("the target migration is embedded")
             .name()
             .version()
             .as_owned();
@@ -1422,7 +1799,7 @@ mod migration_tests {
             let applied = conn.applied_migrations().map_err(StoreError::Migration)?;
             assert!(
                 applied.contains(&target),
-                "retirement migration must remain applied"
+                "target migration must remain applied"
             );
             let newer = migrations.iter().any(|migration| {
                 let version = migration.name().version();
@@ -1433,6 +1810,37 @@ mod migration_tests {
             }
             revert_last_chat_migration(conn)?;
         }
+    }
+
+    #[tokio::test]
+    async fn reaction_downgrade_keeps_the_latest_event_per_legacy_key() {
+        let db = SqliteStore::open("file:reaction-downgrade?mode=memory&cache=shared")
+            .await
+            .unwrap();
+        db.database()
+            .provision_device(db.device_id())
+            .await
+            .unwrap();
+        ChatStore::prepare(&db).await.unwrap();
+        db.shared().run(|conn| {
+            use crate::schema::reactions::dsl as r;
+            rewind_to_migration(conn,"20261228100001")?;
+            diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author) VALUES
+                (1,'group@g.us','first','reactor','a',10,'one'),(1,'group@g.us','first','reactor','b',11,'two'),
+                (1,'group@g.us','second','reactor','',12,'one'),(1,'group@g.us','second','reactor','c',12,'two')")
+                .execute(conn).map_err(crate::error::db_err)?;
+            revert_last_chat_migration(conn)?;
+            let values=r::reactions.order(r::msg_id).select(r::emoji).load::<String>(conn).map_err(crate::error::db_err)?;
+            assert_eq!(values,["b",""]);
+            conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+            Ok(())
+        }).await.unwrap();
+    }
+
+    fn rewind_to_retirement_migration(
+        conn: &mut diesel::SqliteConnection,
+    ) -> std::result::Result<(), StoreError> {
+        rewind_to_migration(conn, "20261026000001")
     }
 
     #[tokio::test]
@@ -1789,6 +2197,58 @@ mod migration_tests {
         }
     }
 
+    #[tokio::test]
+    async fn ownership_upgrade_keeps_survivors_and_retries_after_migration() {
+        for interrupted in [false, true] {
+            let db = SqliteStore::open(&format!(
+                "file:upgrade_revoke_seed_{interrupted}?mode=memory&cache=shared"
+            ))
+            .await
+            .unwrap();
+            db.database()
+                .provision_device(db.device_id())
+                .await
+                .unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            db.shared().run(move |conn| {
+                rewind_to_migration(conn, "20261223095959")?;
+                revert_last_chat_migration(conn)?;
+                for sql in [
+                    "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
+                    "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES
+                       (1,'survivor@lid',1,101000),(1,'old@lid',1,101000),(1,'partial@lid',4,101000),(1,'stub@lid',2,101000)",
+                    "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES
+                       (1,'survivor@lid','B','survivor@lid',100000,'text',0),
+                       (1,'survivor@lid','A','survivor@lid',101000,'text',1),
+                       (1,'old@lid','R','old@lid',101000,'unknown',1),
+                       (1,'partial@lid','R','partial@lid',101000,'unknown',1),
+                       (1,'stub@lid','M','stub@lid',100000,'text',0),
+                       (1,'stub@lid','S','stub@lid',101000,'system',0)",
+                ] {
+                    diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
+                }
+                if interrupted {
+                    conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+                }
+                Ok(())
+            }).await.unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            let counts = db
+                .shared()
+                .run(|conn| {
+                    use crate::schema::chats::dsl;
+                    dsl::chats
+                        .order(dsl::jid)
+                        .select(dsl::unread_count)
+                        .load::<i32>(conn)
+                        .map_err(crate::error::db_err)
+                })
+                .await
+                .unwrap();
+            assert_eq!(counts, [0, 4, 1, 1], "interrupted={interrupted}");
+        }
+    }
+
     /// A legacy positive badge without a chat timestamp must not keep the
     /// seed frontier 0 the first seed migration left it: 0 reads as "no
     /// seed", so recounts could clear a badge whose rows never
@@ -1815,6 +2275,10 @@ mod migration_tests {
         store
             .shared()
             .run(|conn| {
+                // The fallback migration is not the latest; rewind to it
+                // before reverting, or the re-migration below never reruns
+                // the fallback this test exercises.
+                rewind_to_migration(conn, "20261223110000")?;
                 revert_last_chat_migration(conn)?;
                 for sql in [
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'legacy@s.whatsapp.net', 7, 0, 0)",

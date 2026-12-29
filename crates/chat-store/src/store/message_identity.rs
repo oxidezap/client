@@ -53,7 +53,7 @@ pub(crate) fn authors_match(
     };
     let left = left.to_non_ad_string();
     let right = right.to_non_ad_string();
-    if left == right {
+    if oxidezap_core::conversation_address(&left) == oxidezap_core::conversation_address(&right) {
         return Ok(true);
     }
     let left_alias = crate::lid::counterpart_chat_key(conn, device_id, &left)?;
@@ -136,6 +136,12 @@ struct StoredMessage {
     local_revoke_placeholder: bool,
     #[diesel(sql_type = Bool)]
     received_as_shared_history: bool,
+    #[diesel(sql_type = Bool)]
+    unread_backfill: bool,
+    #[diesel(sql_type = Bool)]
+    unread_live: bool,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    seed_revoke_ms: Option<i64>,
     #[diesel(sql_type = Nullable<Text>)]
     rendition_parent_id: Option<String>,
 }
@@ -174,6 +180,9 @@ pub(crate) fn merge_rows(
             dsl::revoked,
             dsl::local_revoke_placeholder,
             dsl::received_as_shared_history,
+            dsl::unread_backfill,
+            dsl::unread_live,
+            dsl::seed_revoke_ms,
             dsl::rendition_parent_id,
         ))
         .load(conn)?;
@@ -209,13 +218,44 @@ pub(crate) fn merge_rows(
         .max_by_key(|row| MessageStatus::from_raw(row.status).precedence())
         .map_or(survivor.status, |row| row.status);
     let starred = rows.iter().any(|row| row.starred);
-    // Activity and page order follow the newest copy's timestamp while the
-    // stable row id remains the oldest persisted id.
-    let timestamp_ms = rows
+    // An unseen revoke is timestamped at deletion. It cannot move
+    // the original message or supply an unread contribution.
+    let placeholder =
+        |row: &StoredMessage| row.revoked && row.kind == "unknown" && row.seed_revoke_ms.is_none();
+    let positioned = rows
         .iter()
-        .map(|row| row.timestamp_ms)
-        .max()
-        .unwrap_or(survivor.timestamp_ms);
+        .filter(|row| !placeholder(row))
+        .max_by_key(|row| row.timestamp_ms);
+    let timestamp_ms = positioned.unwrap_or(survivor).timestamp_ms;
+    let history_position = rows
+        .iter()
+        .any(|row| !row.unread_live && !placeholder(row) && !row.received_as_shared_history);
+    let seed_revoke_ms = rows
+        .iter()
+        .filter_map(|row| {
+            row.seed_revoke_ms
+                .or_else(|| (history_position && placeholder(row)).then_some(row.timestamp_ms))
+        })
+        .min();
+    let backfill = if tombstone {
+        // Only the row that paid for a provisional deletion can refund it.
+        !rows.iter().any(|row| {
+            row.revoked
+                && row.seed_revoke_ms.is_some()
+                && !row.unread_live
+                && !row.unread_backfill
+                && !row.received_as_shared_history
+        })
+    } else {
+        rows.iter()
+            .all(|row| row.unread_backfill || row.received_as_shared_history)
+    };
+    let rendition = rows.iter().find_map(|r| r.rendition_parent_id.as_deref());
+    let kind = content.or(positioned).unwrap_or(survivor).kind.as_str();
+    let retains_live = !tombstone
+        && rendition.is_none()
+        && super::read_state::counts_incoming(kind)
+        && rows.iter().any(|row| row.unread_live);
     let edited_at_ms = if tombstone {
         rows.iter().filter_map(|row| row.edited_at_ms).max()
     } else {
@@ -231,6 +271,33 @@ pub(crate) fn merge_rows(
         .filter_map(|row| (row.id != survivor_id).then_some(row.id))
         .collect();
     if !duplicates.is_empty() {
+        // A live copy raised the counter independently. Retire that
+        // contribution before redistributing the phone's remaining slots.
+        if !from_me && rows.iter().any(|r| r.unread_live) {
+            use schema::chats as c;
+            let state = super::read_state::read_state(conn, device_id, destination_chat)?;
+            let active = dsl::messages
+                .filter(dsl::id.eq_any(row_ids))
+                .filter(dsl::chat_jid.eq(destination_chat))
+                .filter(dsl::unread_live.eq(true))
+                .filter(super::read_state::unread_candidate())
+                .select(dsl::timestamp_ms)
+                .load::<i64>(conn)?;
+            let counted = active
+                .into_iter()
+                .filter(|&ts| !state.covers(ts, msg_id))
+                .count();
+            let lost = counted.saturating_sub(usize::from(retains_live));
+            if lost > 0 {
+                let lost = i32::try_from(lost).unwrap_or(i32::MAX);
+                diesel::update(
+                    super::chat_rows::chat_row(device_id, destination_chat)
+                        .filter(c::unread_count.ge(lost)),
+                )
+                .set(c::unread_count.eq(c::unread_count - lost))
+                .execute(conn)?;
+            }
+        }
         // Submission follows the proven message identity when its duplicate row is removed.
         for duplicate in &duplicates {
             diesel::sql_query("INSERT OR IGNORE INTO audio_played_receipts (device_id, message_row_id) SELECT device_id, ? FROM audio_played_receipts WHERE device_id = ? AND message_row_id = ?")
@@ -245,8 +312,8 @@ pub(crate) fn merge_rows(
             dsl::chat_jid.eq(destination_chat),
             dsl::sender_jid.eq(&sender_jid),
             dsl::timestamp_ms.eq(timestamp_ms),
-            dsl::rendition_parent_id.eq(rows.iter().find_map(|r| r.rendition_parent_id.as_deref())),
-            dsl::kind.eq(content.map_or(survivor.kind.as_str(), |row| row.kind.as_str())),
+            dsl::rendition_parent_id.eq(rendition),
+            dsl::kind.eq(kind),
             dsl::text_content.eq(if tombstone {
                 None
             } else {
@@ -269,8 +336,12 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder.eq(rows.iter().any(|row| row.local_revoke_placeholder)),
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
+            dsl::unread_live.eq(retains_live),
+            dsl::seed_revoke_ms.eq(seed_revoke_ms),
+            dsl::unread_backfill.eq(backfill),
         ))
         .execute(conn)?;
+    super::reaction::bind_pending(conn, device_id, destination_chat, msg_id)?;
     Ok(MessageOwner {
         id: survivor_id,
         sender_jid,
@@ -367,6 +438,18 @@ pub(crate) fn reconcile_startup(
     if !device_exists(conn, device_id)? {
         return Ok(());
     }
+    // Bot rows predate the PN/LID repair ledger and can exist on a clean revision.
+    use schema::chats::dsl as chats;
+    let legacy = chats::chats
+        .filter(chats::device_id.eq(device_id))
+        .filter(chats::jid.eq_any(oxidezap_core::META_AI_ALIASES))
+        .select(chats::jid)
+        .load::<String>(conn)?;
+    for alias in legacy {
+        let dest =
+            crate::lid::route_chat_key(conn, device_id, oxidezap_core::META_AI_CHAT, changes)?;
+        crate::lid::merge_split_chat(conn, device_id, &alias, &dest, changes)?;
+    }
     let stored = schema::message_identity_repair_state::table
         .filter(schema::message_identity_repair_state::device_id.eq(device_id))
         .select((
@@ -419,7 +502,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
            AND c.read_boundary_ms = 0
            AND c.read_boundary_ids IS NULL
            AND m.from_me = FALSE
-           AND m.local_revoke_placeholder = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
+           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.unread_backfill = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'call' AND m.kind != 'system' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
            AND m.timestamp_ms > ?",
     )
     .bind::<Integer, _>(device_id)
@@ -438,7 +521,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'call' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
          )
          WHERE chats.device_id = ?
            AND chats.unread_count = 0
@@ -449,7 +532,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'call' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
            )
 ",
     )
@@ -496,6 +579,25 @@ pub(crate) fn own_participant_jids(
         }
     }
     Ok(jids)
+}
+
+/// This account's JID in the addressing mode `chat` uses: the LID identity
+/// for a `@lid` chat, the phone-number identity otherwise, falling back to
+/// whichever identity is known. Vote decryption and stub wording need the
+/// account named the way the conversation names it; an empty/default JID
+/// names nobody.
+pub(crate) fn own_jid_for_chat(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+) -> QueryResult<Option<String>> {
+    let jids = own_participant_jids(conn, device_id)?;
+    let want_lid = chat.ends_with("@lid");
+    Ok(jids
+        .iter()
+        .find(|jid| jid.ends_with("@lid") == want_lid)
+        .or_else(|| jids.first())
+        .cloned())
 }
 
 pub(crate) fn mark_mapping_repair_current(
@@ -754,7 +856,7 @@ fn reconcile_groups(
         changes.chats = true;
         changes.message_chats.insert(chat);
     }
-    Ok(())
+    super::reaction::reconcile_targets(conn, device_id, chat, senders, changes)
 }
 
 fn refresh_chat_after_merge(
@@ -773,12 +875,18 @@ fn refresh_chat_after_merge(
         // cannot be hiding unread live traffic). Recounting from the unset
         // boundary would only resurrect it — the legacy first-repair shape
         // the seed never ran for — so the stored count stands.
-        let stored: Option<i32> = crate::store::chat_rows::chat_row(device_id, chat)
-            .select(dsl::unread_count)
-            .first(conn)
+        let stored = crate::store::chat_rows::chat_row(device_id, chat)
+            .select((dsl::unread_count, dsl::unread_seed_ms))
+            .first::<(i32, i64)>(conn)
             .optional()?;
+        if let Some((count, seed)) = stored
+            && count >= 0
+            && seed > state.watermark_ms
+        {
+            return super::read_state::assign_history_unread(conn, device_id, chat, seed);
+        }
         let marker_unset = state.watermark_ms == 0 && state.extra_ids.is_empty();
-        if marker_unset && stored == Some(0) {
+        if marker_unset && matches!(stored, Some((0, _))) {
             // Make the preserved zero durable: backfill the same baseline
             // the startup sweep would have written, so a later merge after
             // genuine live traffic recounts against it instead of the
@@ -788,9 +896,7 @@ fn refresh_chat_after_merge(
                     schema::messages::device_id
                         .eq(device_id)
                         .and(schema::messages::chat_jid.eq(chat))
-                        .and(schema::messages::from_me.eq(false))
-                        .and(schema::messages::rendition_parent_id.is_null())
-                        .and(schema::messages::local_revoke_placeholder.eq(false)),
+                        .and(super::read_state::unread_candidate()),
                 )
                 .select(diesel::dsl::max(schema::messages::timestamp_ms))
                 .first(conn)?;

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use super::calls::CallRegistry;
 use super::history::{
     LoadedHistory, ReloadScope, apply_status_views, merge_alias_history_messages,
+    should_publish_catalog,
 };
 use super::paging::{
     ReadBoundary, chat_cursor, message_cursor, parse_chat_cursor, parse_message_cursor,
@@ -31,6 +32,9 @@ fn a_status_reply_preserves_the_broadcast_source_in_its_quote() {
         sender_name: String::new(),
         preview: "An update".to_owned(),
         kind: None,
+        thumbnail: None,
+        duration_secs: None,
+        is_animated: false,
     };
     let mut reply = wa::Message::default();
     let mut body = wa::message::ExtendedTextMessage::default();
@@ -39,6 +43,47 @@ fn a_status_reply_preserves_the_broadcast_source_in_its_quote() {
     reply.extended_text_message = MessageField::some(body);
 
     assert_eq!(crate::quoting::quoted_from(&reply), Some(quote));
+}
+
+/// A media quote's thumbnail, duration and animation flag survive the
+/// round trip through the outgoing context: they are the preview the
+/// recipient draws, and dropping them here is what left quoted voice
+/// notes and videos as bare labels.
+#[test]
+fn a_media_quote_keeps_its_preview_fields() {
+    for (kind, thumbnail, duration_secs, is_animated) in [
+        (
+            oxidezap_core::QuotedKind::Video,
+            Some(vec![1u8, 2, 3]),
+            Some(42),
+            false,
+        ),
+        (oxidezap_core::QuotedKind::Audio, None, Some(7), false),
+        (
+            oxidezap_core::QuotedKind::Sticker,
+            Some(vec![9u8]),
+            None,
+            true,
+        ),
+    ] {
+        let quote = oxidezap_core::QuotedMessage {
+            remote_jid: None,
+            message_id: "media-id".to_owned(),
+            sender: TEST_PEER.to_owned(),
+            sender_name: String::new(),
+            preview: String::new(),
+            kind: Some(kind),
+            thumbnail,
+            duration_secs,
+            is_animated,
+        };
+        let mut reply = wa::Message::default();
+        let mut body = wa::message::ExtendedTextMessage::default();
+        body.text = Some("olha isso".to_owned());
+        body.context_info = MessageField::some(super::convert::quote_context(&quote));
+        reply.extended_text_message = MessageField::some(body);
+        assert_eq!(crate::quoting::quoted_from(&reply), Some(quote), "{kind:?}");
+    }
 }
 
 #[tokio::test]
@@ -388,7 +433,7 @@ fn a_contact_sync_burst_is_not_dropped_at_identity_ingress() {
                 constructed.lid_jid = Some(TEST_AUTHOR.to_string());
                 constructed
             }))
-            .from_full_sync(true)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
             .build(),
     ));
 
@@ -592,6 +637,80 @@ async fn hydrated_preview_labels_a_revoked_newest_message() {
         .await
         .expect("history loads");
     assert_eq!(chats[0].last_message.as_deref(), Some("[Message deleted]"));
+}
+
+#[tokio::test]
+async fn parity_call_alerts_match_the_stored_unread_count() {
+    use wa::message::call_log_message::CallOutcome;
+    let (store, client) = test_session("live-call-alerts").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for (id, outcome) in [
+        ("done", CallOutcome::CONNECTED),
+        ("missed", CallOutcome::MISSED),
+    ] {
+        let mut msg = wa::Message::default();
+        msg.call_log_messsage.get_or_insert_default().call_outcome = Some(outcome);
+        feed(&store, incoming(msg.clone(), id, 100)).await;
+        let info = live_info(TEST_PEER, TEST_PEER, None, id, 100);
+        WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), true)
+            .await;
+        let Ok(oxidezap_core::UiEvent::MessageReceived {
+            message,
+            notification_allowed,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing call")
+        };
+        assert_eq!(notification_allowed, outcome == CallOutcome::MISSED);
+        assert_eq!(message.is_unread_incoming(), notification_allowed);
+    }
+}
+
+#[tokio::test]
+async fn replay_of_a_revoked_message_never_publishes_a_fresh_bubble() {
+    let (store, client) = test_session("revoked-replay").await;
+    let mut target = wa::MessageKey::default();
+    target.id = Some("GONE".into());
+    target.participant = Some(TEST_PEER.into());
+    let group = TEST_GROUP.parse().unwrap();
+    store
+        .record_revoke_target(
+            &group,
+            &target,
+            oxidezap_core::time::from_sdk(wacore::time::from_secs(101).unwrap()),
+        )
+        .unwrap();
+    store.flush().await.unwrap();
+    let names = book_with(&store);
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let body = wa::Message::text("late original");
+    for eager in [true, false] {
+        let info = live_info(TEST_GROUP, TEST_PEER, None, "GONE", 100);
+        WhatsAppClient::handle_inbound_message_with_read(
+            &body,
+            &info,
+            &client,
+            &tx,
+            &names,
+            eager,
+            (!eager).then_some(Some(false)),
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+    }
+    let other = live_info(TEST_GROUP, "559900000088@s.whatsapp.net", None, "GONE", 100);
+    WhatsAppClient::handle_inbound_message(&body, &other, &client, &tx, &names, true).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(oxidezap_core::UiEvent::MessageReceived { .. })
+    ));
 }
 
 /// The store's own text still wins where it has one.
@@ -1083,7 +1202,7 @@ async fn live_message_carries_store_notification_decision() {
                     constructed.mute_end_timestamp = Some(-1);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1124,7 +1243,7 @@ async fn live_message_carries_store_notification_decision() {
                     constructed.muted = Some(false);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1192,7 +1311,7 @@ async fn direct_group_mention_respects_mute_and_archive() {
                     constructed.mute_end_timestamp = Some(-1);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1209,7 +1328,7 @@ async fn direct_group_mention_respects_mute_and_archive() {
                     constructed.archived = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -1708,6 +1827,9 @@ async fn a_quote_of_your_own_message_is_left_for_the_chat_to_name() {
         sender: TEST_PEER.to_string(),
         preview: "ping".to_string(),
         kind: None,
+        thumbnail: None,
+        duration_secs: None,
+        is_animated: false,
     });
     WhatsAppClient::hydrate_quoted_authors(
         &client,
@@ -1903,7 +2025,7 @@ async fn starred_and_pending_media_reads_project_rehydrated_quotes() {
                     constructed.starred = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )));
     chat_store.flush().await.expect("star text reply");
@@ -1934,7 +2056,10 @@ async fn starred_and_pending_media_reads_project_rehydrated_quotes() {
     // secondary reads, as the session does after a process restart.
     drop(chat_store);
     let chat_store = ChatStore::new(&store).await.expect("reopened chat store");
-    let starred = chat_store.starred_messages(10).await.expect("starred read");
+    let starred = chat_store
+        .starred_messages(None, 10)
+        .await
+        .expect("starred read");
     let projected = super::convert::stored_to_chat_message(
         starred
             .into_iter()
@@ -2097,6 +2222,21 @@ fn list_level_invalidations_widen_the_reload() {
     }
 }
 
+/// The dedup remembers what the daemon published, not what an attaching
+/// front end holds: an explicit ask replays the catalog even unchanged or
+/// empty, while a store-driven reload publishes only a change.
+#[test]
+fn an_attach_replays_the_catalog_a_store_reload_would_dedup() {
+    let catalog = ["lbl-work"];
+    assert!(should_publish_catalog(true, Some(&catalog), &catalog));
+    assert!(should_publish_catalog::<&str>(true, Some(&[]), &[]));
+    assert!(should_publish_catalog(true, None, &catalog));
+    assert!(!should_publish_catalog(false, Some(&catalog), &catalog));
+    assert!(!should_publish_catalog::<&str>(false, None, &[]));
+    assert!(should_publish_catalog(false, None, &catalog));
+    assert!(should_publish_catalog(false, Some(&catalog), &[]));
+}
+
 /// A lagged receiver dropped changes it cannot name, so the reload has to
 /// assume the worst of them.
 #[test]
@@ -2164,6 +2304,20 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         system: None,
         poll: None,
         business: None,
+        channel_server_id: None,
+        views_count: None,
+        starred: false,
+        pinned_until_ms: None,
+        contacts: Vec::new(),
+        event: None,
+        scheduled: None,
+        album: None,
+        sticker_pack: None,
+        link_preview: None,
+        forwarded_channel: None,
+        status_background_argb: None,
+        status_font: None,
+        is_forwarded: false,
     };
     let mut chat = Chat::new("111222333444555@lid".to_string());
     chat.messages = vec![message("MSG-A"), message("MSG-B")];
@@ -2209,6 +2363,20 @@ fn watched_updates_come_back_watched() {
         system: None,
         poll: None,
         business: None,
+        channel_server_id: None,
+        views_count: None,
+        starred: false,
+        pinned_until_ms: None,
+        contacts: Vec::new(),
+        event: None,
+        scheduled: None,
+        album: None,
+        sticker_pack: None,
+        link_preview: None,
+        forwarded_channel: None,
+        status_background_argb: None,
+        status_font: None,
+        is_forwarded: false,
     };
     let mut broadcast = Chat::new(oxidezap_core::STATUS_BROADCAST_JID.to_string());
     broadcast.messages = vec![
@@ -2466,7 +2634,7 @@ async fn a_scoped_load_skips_an_archived_chat() {
                     constructed.archived = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -2524,6 +2692,11 @@ async fn history_hydration_carries_persisted_group_hierarchy_to_core_chat() {
         ephemeral_expiration: None,
         group_hierarchy: Some(hierarchy.clone()),
         group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
 
     let chats = WhatsAppClient::hydrate_entries(&chat_store, &client, &book(), vec![entry], |_| 0)
@@ -2560,6 +2733,11 @@ async fn alias_hydration_is_archived_only_when_both_rows_are_archived() {
         ephemeral_expiration: None,
         group_hierarchy: None,
         group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
     for (first, second, expected) in [
         (true, false, false),
@@ -2662,7 +2840,7 @@ async fn a_contact_update_repairs_an_already_seen_lid_chat() {
                 constructed.lid_jid = Some(lid.to_string());
                 constructed
             }))
-            .from_full_sync(false)
+            .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
             .build(),
     );
     feed(&chat_store, update.clone()).await;
@@ -2770,9 +2948,13 @@ fn a_message_cursor_survives_the_round_trip() {
         revoked: false,
         local_revoke_placeholder: false,
         received_as_shared_history: false,
+        unread_backfill: false,
         edited_at: None,
         starred: false,
         seq: 4242,
+        channel_server_id: None,
+        views_count: None,
+        pinned_until_ms: None,
     };
     let token = message_cursor(&row);
     assert_eq!(token, "m1:1700000000123:4242");
@@ -2819,7 +3001,11 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 revoked: false,
                 local_revoke_placeholder: false,
                 received_as_shared_history: false,
+                unread_backfill: false,
                 seq: 1,
+                channel_server_id: None,
+                views_count: None,
+                pinned_until_ms: None,
             };
             let mut plain = stored.clone();
             plain.edited_at = None;
@@ -2905,6 +3091,11 @@ fn a_chat_cursor_keeps_an_address_with_a_colon_in_it() {
         ephemeral_expiration: None,
         group_hierarchy: None,
         group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: false,
+        is_favorite: false,
+        label_ids: Vec::new(),
+        pinned_messages: Vec::new(),
     };
     let token = chat_cursor(&entry);
     assert_eq!(
@@ -2988,7 +3179,7 @@ async fn the_event_stream_is_handed_out_once() {
 #[tokio::test]
 async fn a_session_is_never_observed_half_open() {
     use std::future::Future;
-    use std::task::{Context, Poll, Waker};
+    use std::task::Poll;
 
     let (ui_tx, _ui_rx) = super::ui_queue::channel(
         Arc::new(tokio::sync::Notify::new()),
@@ -3005,26 +3196,24 @@ async fn a_session_is_never_observed_half_open() {
         super::chat_names::ChatNameResolveSignal::new(),
     );
     let mut opening = std::pin::pin!(opening);
-    let mut cx = Context::from_waker(Waker::noop());
-
     let mut polls = 0_u32;
-    let opened = loop {
-        // Re-polled rather than woken: the waker is a no-op, so nothing here
-        // depends on a notification arriving, and the loop is bounded so a
-        // future that genuinely cannot finish fails the test instead of
-        // hanging it.
-        if let Poll::Ready(opened) = opening.as_mut().poll(&mut cx) {
-            break opened;
+    let observed = std::future::poll_fn(|cx| {
+        let result = opening.as_mut().poll(cx);
+        if result.is_pending() {
+            let Poll::Ready(seen) = std::pin::pin!(super::parts_visible(&session)).poll(cx) else {
+                panic!("opening yielded while holding the session lock");
+            };
+            assert!(
+                seen == [true; 3] || seen == [false; 3],
+                "half a session was visible after {polls} polls: {seen:?}"
+            );
+            polls += 1;
         }
-        let seen = super::parts_visible(&session).await;
-        assert!(
-            seen == [true; 3] || seen == [false; 3],
-            "half a session was visible after {polls} polls: {seen:?}"
-        );
-        polls += 1;
-        assert!(polls < 500_000, "the session never finished opening");
-        tokio::task::yield_now().await;
-    };
+        result
+    });
+    let opened = crate::exec::with_timeout(observed, std::time::Duration::from_secs(30))
+        .await
+        .expect("the session never finished opening");
 
     assert!(opened.is_some(), "the session opens offline");
     assert!(polls > 0, "the opening was observed while it ran");
@@ -3219,7 +3408,7 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -3257,6 +3446,85 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
 }
 
 #[tokio::test]
+async fn inline_scheduled_content_is_published_only_with_the_matching_key() {
+    use wacore::scheduled::{ScheduledMessageMetadata, ScheduledRevealKey};
+    use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    // Same synthetic envelope as the store's scheduled delivery tests.
+    fn envelope() -> wa::Message {
+        use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+        let mut constructed: wa::Message = Default::default();
+        constructed.conditional_reveal_message = MessageField::some({
+            let mut reveal: wa::message::ConditionalRevealMessage = Default::default();
+            reveal.conditional_reveal_message_type =
+                Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
+            reveal.reveal_key_id = Some("vector-key".into());
+            reveal.enc_iv = Some(vec![0x5a; 12]);
+            reveal.enc_payload = Some(vec![
+                0x8d, 0x33, 0x8c, 0x3b, 0xcb, 0x28, 0x6b, 0x3e, 0x8b, 0xa2, 0xda, 0x1a, 0x3e, 0x1a,
+                0x8e, 0xa7, 0xf4, 0x69, 0x99, 0x6d, 0xd3,
+            ]);
+            reveal
+        });
+        constructed
+    }
+
+    let (store, client) = test_session("inline-scheduled").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for key in ["different", "vector-key"] {
+        let mut info = live_info(TEST_PEER, TEST_PEER, None, key, 1_700_000_100);
+        info.source.is_from_me = true;
+        info.meta_info.get_or_insert_default().scheduled =
+            Some(Box::new(ScheduledMessageMetadata::new(
+                key,
+                1_700_000_200,
+                ScheduledRevealKey::from_bytes(std::array::from_fn(|i| i as u8)),
+            )));
+        let inbound = InboundMessage::builder()
+            .info(Arc::new(info))
+            .message(Arc::new(envelope()))
+            .build();
+        store
+            .commit_inbound_batch(std::slice::from_ref(&inbound))
+            .await
+            .unwrap();
+        let batch = MessageBatch::builder()
+            .messages(Arc::from([inbound]))
+            .origin(BatchOrigin::Live)
+            .hook_committed(true)
+            .build();
+        WhatsAppClient::handle_event(
+            Arc::new(Event::Messages(batch)),
+            client.clone(),
+            tx.clone(),
+            CallRegistry::default(),
+            Arc::new(book_with(&store)),
+            None,
+            None,
+            None,
+            0,
+        )
+        .await;
+        if key == "different" {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    let Ok(oxidezap_core::UiEvent::MessageReceived {
+        message,
+        notification_allowed,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("missing opened scheduled message");
+    };
+    assert_eq!(message.content, "hey");
+    assert!(message.is_from_me);
+    assert!(!notification_allowed);
+}
+
+#[tokio::test]
 async fn offline_replays_keep_phone_read_flags_without_alerting() {
     use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
     let (chat_store, client) = test_session("offline-read-replay").await;
@@ -3286,7 +3554,7 @@ async fn offline_replays_keep_phone_read_flags_without_alerting() {
                     constructed.read = Some(true);
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         ),
     )
@@ -3426,6 +3694,299 @@ fn read_ranges_skip_invalid_references_and_preserve_boundary() {
     assert_eq!(outgoing.id.as_deref(), Some("outgoing"));
     assert_eq!(outgoing.from_me, Some(true));
     assert_eq!(outgoing.participant, None);
+}
+
+/// A keyed range spares same-second siblings it does not name — that is
+/// what keeps a message arriving during a clear. The range a clear is
+/// built from must therefore name *every* sibling already stored in the
+/// boundary second, past one page of them, or the unnamed ones survive
+/// the clear they were part of.
+#[tokio::test]
+async fn clearing_names_every_same_second_sibling() {
+    use whatsapp_rust::wacore::types::events::{
+        BatchOrigin, ClearChatUpdate, Event, InboundMessage, MessageBatch,
+    };
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (chat_store, _client) = test_session("clear-same-second-siblings").await;
+    let chat: Jid = TEST_PEER.parse().expect("test JID");
+    feed(
+        &chat_store,
+        incoming(wa::Message::text("older"), "MSG-OLD", 1_700_000_000),
+    )
+    .await;
+    // More siblings in the boundary second than one enumeration page.
+    let siblings: Vec<InboundMessage> = (0..300)
+        .map(|n| {
+            InboundMessage::builder()
+                .message(Arc::new(wa::Message::text("sibling")))
+                .info(Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: chat.clone(),
+                        sender: chat.clone(),
+                        ..Default::default()
+                    },
+                    id: format!("SIB-{n:03}").into(),
+                    timestamp: whatsapp_rust::wacore::time::from_secs(1_700_000_100)
+                        .expect("test timestamp"),
+                    ..Default::default()
+                }))
+                .build()
+        })
+        .collect();
+    feed(
+        &chat_store,
+        Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from(siblings))
+                .origin(BatchOrigin::Live)
+                .build(),
+        ),
+    )
+    .await;
+
+    let range = super::ops::latest_message_range(&chat_store, &chat, &chat).await;
+    assert_eq!(range.last_message_timestamp, Some(1_700_000_100));
+    let named: std::collections::HashSet<&str> = range
+        .messages
+        .iter()
+        .filter_map(|m| m.key.as_option().and_then(|k| k.id.as_deref()))
+        .collect();
+    assert_eq!(named.len(), 300, "every stored sibling is named");
+    assert!(named.contains("SIB-000") && named.contains("SIB-299"));
+
+    // Arrives after the range was built, inside the same second: the
+    // clear never covered it, so it alone survives.
+    feed(
+        &chat_store,
+        incoming(wa::Message::text("late"), "MSG-LATE", 1_700_000_100),
+    )
+    .await;
+    feed(
+        &chat_store,
+        Event::ClearChatUpdate(
+            ClearChatUpdate::builder()
+                .jid(chat.clone())
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(
+                    whatsapp_rust::wacore::time::from_secs(1_700_000_200).expect("test timestamp"),
+                )
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::ClearChatAction =
+                        Default::default();
+                    constructed.message_range = MessageField::some(range);
+                    constructed
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    let remaining = chat_store.messages(&chat, None, 10).await.unwrap();
+    assert_eq!(
+        remaining.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["MSG-LATE"]
+    );
+}
+
+/// The delete-chat twin, in a group: both same-second siblings are
+/// named with their participants, so neither survives the delete.
+#[tokio::test]
+async fn deleting_names_every_same_second_sibling() {
+    use whatsapp_rust::wacore::types::events::{DeleteChatUpdate, Event};
+
+    let (chat_store, _client) = test_session("delete-same-second-siblings").await;
+    let group: Jid = TEST_GROUP.parse().expect("test JID");
+    for (sender, id) in [
+        ("559900000002@s.whatsapp.net", "GRP-A"),
+        ("559900000003@s.whatsapp.net", "GRP-B"),
+    ] {
+        feed(
+            &chat_store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("sibling"),
+                id,
+                1_700_000_100,
+            ),
+        )
+        .await;
+    }
+
+    let range = super::ops::latest_message_range(&chat_store, &group, &group).await;
+    let named: std::collections::HashSet<(&str, Option<&str>)> = range
+        .messages
+        .iter()
+        .filter_map(|m| m.key.as_option())
+        .filter_map(|k| Some((k.id.as_deref()?, k.participant.as_deref())))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            ("GRP-A", Some("559900000002@s.whatsapp.net")),
+            ("GRP-B", Some("559900000003@s.whatsapp.net")),
+        ]
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>()
+    );
+
+    feed(
+        &chat_store,
+        Event::DeleteChatUpdate(
+            DeleteChatUpdate::builder()
+                .jid(group.clone())
+                .delete_media(false)
+                .timestamp(
+                    whatsapp_rust::wacore::time::from_secs(1_700_000_200).expect("test timestamp"),
+                )
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::DeleteChatAction =
+                        Default::default();
+                    constructed.message_range = MessageField::some(range);
+                    constructed
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    assert!(
+        chat_store
+            .messages(&group, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// More starred messages than a page holds are reachable by cursor,
+/// not hidden behind the page size: the first page hands back where
+/// it stopped, the page after it holds the rest and no cursor.
+#[tokio::test]
+async fn starred_pages_reach_past_the_first_page() {
+    use whatsapp_rust::wacore::types::events::{BatchOrigin, Event, InboundMessage, MessageBatch};
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (chat_store, client) = test_session("starred-paging").await;
+    let chat: Jid = TEST_PEER.parse().expect("test JID");
+    let messages: Vec<InboundMessage> = (0..205)
+        .map(|n| {
+            InboundMessage::builder()
+                .message(Arc::new(wa::Message::text("starred")))
+                .info(Arc::new(MessageInfo {
+                    source: MessageSource {
+                        chat: chat.clone(),
+                        sender: chat.clone(),
+                        ..Default::default()
+                    },
+                    id: format!("STAR-{n:03}").into(),
+                    timestamp: whatsapp_rust::wacore::time::from_secs(1_700_000_000)
+                        .expect("test timestamp"),
+                    ..Default::default()
+                }))
+                .build()
+        })
+        .collect();
+    feed(
+        &chat_store,
+        Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from(messages))
+                .origin(BatchOrigin::Live)
+                .build(),
+        ),
+    )
+    .await;
+    let now = oxidezap_core::time::now_utc();
+    for n in 0..205 {
+        chat_store
+            .record_star_message(&chat, &format!("STAR-{n:03}"), false, None, true, now)
+            .expect("star");
+    }
+    chat_store.flush().await.expect("flush stars");
+
+    let names = Arc::new(book_with(&chat_store));
+    let first = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some(TEST_PEER.into()),
+        None,
+        200,
+    )
+    .await
+    .expect("first starred page");
+    assert_eq!(first.items.len(), 200);
+    assert_eq!(first.items[0].1.id, "STAR-204");
+    let next = first.next.expect("a cursor past the first page");
+
+    let rest = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some(TEST_PEER.into()),
+        Some(next),
+        200,
+    )
+    .await
+    .expect("second starred page");
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|(_, m)| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["STAR-004", "STAR-003", "STAR-002", "STAR-001", "STAR-000"]
+    );
+    assert_eq!(rest.next, None, "the end of the list hands back no cursor");
+
+    // A zero maximum is honoured on a nonempty account, globally and
+    // per chat: the empty page, not one row and not a cursor.
+    for chat_jid in [None, Some(TEST_PEER.into())] {
+        let empty = WhatsAppClient::starred_page(&chat_store, &client, &names, chat_jid, None, 0)
+            .await
+            .expect("zero-limit starred page");
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.next, None);
+    }
+
+    // A cursor this side did not write is refused, not read as the top.
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        None,
+        Some("not-a-cursor".into()),
+        200,
+    )
+    .await;
+    assert!(refused.is_err());
+
+    // Validation precedes the zero-limit empty page: a malformed chat
+    // or cursor is refused at limit 0 exactly as at any other limit,
+    // instead of succeeding as an empty list.
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        Some("not-a-chat".into()),
+        None,
+        0,
+    )
+    .await;
+    assert_eq!(refused.err().as_deref(), Some("not a chat address"));
+    let refused = WhatsAppClient::starred_page(
+        &chat_store,
+        &client,
+        &names,
+        None,
+        Some("not-a-cursor".into()),
+        0,
+    )
+    .await;
+    assert_eq!(refused.err().as_deref(), Some("unreadable cursor"));
 }
 
 /// Business mention contexts may be on the template or its interactive body.
@@ -3572,7 +4133,7 @@ async fn membership_labels_refresh_from_contacts_after_persistence_and_history_r
         .notification_id("MEMBERSHIP".to_owned())
         .participant("559900000002@s.whatsapp.net".parse().unwrap())
         .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
-        .is_lid_addressing_mode(true)
+        .addressing_mode(wacore::types::message::AddressingMode::Lid)
         .action(Box::new(
             GroupNotificationAction::add()
                 .participants(vec![
@@ -3618,7 +4179,7 @@ async fn membership_labels_refresh_from_contacts_after_persistence_and_history_r
                         action.full_name = Some(name.to_owned());
                         action
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
         )
@@ -3871,6 +4432,51 @@ async fn a_saturated_control_lane_triggers_recovery_without_waiting_for_its_hand
     ));
 }
 
+// A reload queues history first, but the receiver drains control events first.
+async fn receive_reloaded_chats(
+    rx: &mut super::UiEventReceiver,
+    timeout: std::time::Duration,
+) -> Vec<Chat> {
+    use oxidezap_core::UiEvent;
+
+    crate::exec::with_timeout(
+        async {
+            loop {
+                match rx.recv().await.expect("history queue closed") {
+                    UiEvent::HistoryLoaded { chats, .. } => return chats,
+                    UiEvent::FavoritesUpdated { jids } if jids.is_empty() => {}
+                    UiEvent::LabelsUpdated { labels } if labels.is_empty() => {}
+                    event => panic!("unexpected event during history reload: {event:?}"),
+                }
+            }
+        },
+        timeout,
+    )
+    .await
+    .expect("timed out waiting for history")
+}
+
+#[tokio::test]
+async fn history_reload_accepts_catalogs_that_overtake_the_snapshot() {
+    use oxidezap_core::UiEvent;
+
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    tx.send(UiEvent::HistoryLoaded {
+        chats: vec![],
+        complete: true,
+        next: None,
+    })
+    .unwrap();
+    tx.send(UiEvent::FavoritesUpdated { jids: vec![] }).unwrap();
+    tx.send(UiEvent::LabelsUpdated { labels: vec![] }).unwrap();
+
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(3)).await;
+    assert!(chats.is_empty());
+}
+
 /// A full control queue must not make its recovery notification spin the
 /// reloader, and freeing capacity must allow the pending reload to complete.
 #[tokio::test]
@@ -3919,10 +4525,8 @@ async fn history_reloader_backs_off_when_control_queue_is_full() {
             Ok(oxidezap_core::UiEvent::Error(_))
         ));
     }
-    assert!(matches!(
-        crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(3)).await,
-        Some(Some(oxidezap_core::UiEvent::HistoryLoaded { .. }))
-    ));
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(3)).await;
+    assert!(chats.is_empty());
     let _ = stop.send(());
 }
 
@@ -3977,16 +4581,101 @@ async fn history_reloader_survives_oversized_pages_and_later_store_changes() {
     )
     .await;
     reload.notify_one();
-    let event = crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(5)).await;
-    let Some(Some(oxidezap_core::UiEvent::HistoryLoaded { chats, .. })) = event else {
-        panic!("history reloader stopped after admission rejection");
-    };
+    let chats = receive_reloaded_chats(&mut rx, std::time::Duration::from_secs(5)).await;
     assert!(
         chats
             .iter()
             .flat_map(|chat| &chat.messages)
             .any(|message| message.id == "FITS")
     );
+}
+
+/// A second window attaching to a daemon that already published the label
+/// catalog and the favorites holds neither: the explicit reload it asks for
+/// replays both, unchanged, instead of the dedup answering for a front end
+/// that was never told.
+#[tokio::test]
+async fn an_attach_reload_replays_the_label_catalog_and_favorites() {
+    use whatsapp_rust::wacore::types::events::{FavoritesUpdate, LabelEditUpdate};
+
+    let (store, bot) = test_bot("reloader-attach-catalog-replay").await;
+    let ts = whatsapp_rust::wacore::Timestamp::from_millis(1_700_000_000_000).unwrap();
+    feed(
+        &store,
+        Event::FavoritesUpdate(
+            FavoritesUpdate::builder()
+                .timestamp(ts)
+                .action(Box::new({
+                    let mut a = wa::sync_action_value::FavoritesAction::default();
+                    a.favorites = vec![{
+                        let mut f = wa::sync_action_value::favorites_action::Favorite::default();
+                        f.id = Some(TEST_PEER.into());
+                        f
+                    }];
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::LabelEditUpdate(
+            LabelEditUpdate::builder()
+                .label_id("lbl-work".into())
+                .timestamp(ts)
+                .action(Box::new({
+                    let mut a = wa::sync_action_value::LabelEditAction::default();
+                    a.name = Some("Work".into());
+                    a.color = Some(3);
+                    a.deleted = Some(false);
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+
+    let reload = Arc::new(tokio::sync::Notify::new());
+    let budget = Arc::new(super::ui_queue::HistoryBudget::new());
+    let (tx, mut rx) = super::ui_queue::channel(reload.clone(), budget.clone());
+    let (stop, stopping) = tokio::sync::watch::channel(());
+    WhatsAppClient::spawn_history_reloader(
+        store.subscribe(),
+        store.clone(),
+        &bot,
+        &tx,
+        reload.clone(),
+        budget,
+        Arc::new(book_with(&store)),
+        stopping,
+    );
+
+    // Each attach is owed both catalogs; the second is the regression, since
+    // nothing changed between the two asks.
+    for attach in 1..=2 {
+        reload.notify_one();
+        let (mut favorites, mut labels) = (None, None);
+        while favorites.is_none() || labels.is_none() {
+            let event = crate::exec::with_timeout(rx.recv(), std::time::Duration::from_secs(3))
+                .await
+                .flatten()
+                .unwrap_or_else(|| panic!("attach {attach} was not replayed both catalogs"));
+            match event {
+                oxidezap_core::UiEvent::FavoritesUpdated { jids } => favorites = Some(jids),
+                oxidezap_core::UiEvent::LabelsUpdated { labels: catalog } => labels = Some(catalog),
+                _ => {}
+            }
+        }
+        assert_eq!(favorites.unwrap(), [TEST_PEER], "attach {attach}");
+        let labels = labels.unwrap();
+        assert_eq!(labels.len(), 1, "attach {attach}");
+        assert_eq!(labels[0].id, "lbl-work", "attach {attach}");
+        assert_eq!(labels[0].name, "Work", "attach {attach}");
+    }
+    let _ = stop.send(());
 }
 
 #[tokio::test]
@@ -4001,7 +4690,7 @@ async fn history_backfill_wait_uses_coverage_even_when_notice_predates_anchor() 
         .notification_id("BASELINE-NOTICE".to_owned())
         .participant(TEST_PEER.parse().unwrap())
         .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
-        .is_lid_addressing_mode(false)
+        .addressing_mode(wacore::types::message::AddressingMode::Pn)
         .action(Box::new(
             GroupNotificationAction::add()
                 .participants(vec![
@@ -4077,4 +4766,950 @@ fn history_backfill_wait_detects_older_rows_without_count_growth() {
             ..before
         }
     ));
+}
+
+#[test]
+fn stored_to_chat_message_preserves_starred_and_pinned_until_ms() {
+    use super::convert::stored_to_chat_message;
+
+    let timestamp =
+        oxidezap_core::time::from_sdk(wacore::Timestamp::from_millis(1_700_000_000_000).unwrap());
+    let stored = oxidezap_chat_store::StoredMessage {
+        group_membership: None,
+        chat_jid: "559900000001@s.whatsapp.net".parse().unwrap(),
+        id: "MSG-STAR-PIN".to_string(),
+        sender_jid: "559900000001@s.whatsapp.net".parse().unwrap(),
+        from_me: false,
+        timestamp,
+        kind: oxidezap_chat_store::MessageKind::Text,
+        text: Some("important".into()),
+        message: None,
+        status: oxidezap_chat_store::MessageStatus::Delivered,
+        starred: true,
+        edited_at: None,
+        revoked: false,
+        local_revoke_placeholder: false,
+        received_as_shared_history: false,
+        unread_backfill: false,
+        seq: 1,
+        channel_server_id: None,
+        views_count: None,
+        pinned_until_ms: Some(1_700_086_400_000),
+    };
+    let msg = stored_to_chat_message(stored);
+    assert!(msg.starred);
+    assert_eq!(msg.pinned_until_ms, Some(1_700_086_400_000));
+}
+
+#[test]
+fn channel_view_into_chat_preserves_muted_and_metadata() {
+    use super::ops::ChannelView;
+
+    let view = ChannelView {
+        jid: "120363000000000077@newsletter".into(),
+        muted: Some(true),
+        name: "News".into(),
+        description: Some("Updates".into()),
+        subscriber_count: 1234,
+        picture_url: None,
+        role: oxidezap_core::ChannelRole::Owner,
+        verified: true,
+        invite_code: Some("abc".into()),
+        following: true,
+        category: Some("Tech".into()),
+        reaction_codes: None,
+    };
+    let chat = super::channel_view_to_chat(view);
+    assert_eq!(chat.jid, "120363000000000077@newsletter");
+    assert_eq!(chat.name, "News");
+    assert_eq!(
+        chat.muted_until.map(|t| t.timestamp_millis()),
+        Some(wacore::Timestamp::MAX_MILLIS)
+    );
+    let info = chat.channel_info.expect("channel_info preserved");
+    assert_eq!(info.role, oxidezap_core::ChannelRole::Owner);
+    assert!(info.verified);
+    assert_eq!(info.subscriber_count, 1234);
+    assert!(info.following);
+    assert_eq!(info.invite_code.as_deref(), Some("abc"));
+}
+
+#[tokio::test]
+async fn history_hydration_carries_app_state_and_pins_across_aliases() {
+    let (chat_store, client) = test_session("app-state-alias-hydration").await;
+    let pn = "559900000018@s.whatsapp.net";
+    let lid = "111000011119999@lid";
+    client
+        .add_lid_pn_mapping(
+            "111000011119999",
+            "559900000018",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .expect("synthetic alias mapping");
+
+    let pin_older = oxidezap_core::PinnedMessage {
+        chat_jid: pn.into(),
+        message_id: "MSG-1".into(),
+        sender_jid: pn.into(),
+        sender_name: Some("Ana".into()),
+        preview: "first".into(),
+        pinned_at_ms: 1_700_000_010_000,
+        expires_at_ms: Some(1_700_086_410_000),
+    };
+    let pin_newer = oxidezap_core::PinnedMessage {
+        chat_jid: lid.into(),
+        message_id: "MSG-1".into(),
+        sender_jid: lid.into(),
+        sender_name: Some("Ana".into()),
+        preview: "first".into(),
+        pinned_at_ms: 1_700_000_020_000,
+        expires_at_ms: None,
+    };
+    let pin_second = oxidezap_core::PinnedMessage {
+        chat_jid: pn.into(),
+        message_id: "MSG-2".into(),
+        sender_jid: pn.into(),
+        sender_name: None,
+        preview: "second".into(),
+        pinned_at_ms: 1_700_000_015_000,
+        expires_at_ms: None,
+    };
+
+    let lid_entry = ChatEntry {
+        jid: lid.parse().unwrap(),
+        name: Some("Ana".into()),
+        last_message_at: None,
+        last_message_preview: None,
+        last_message_kind: None,
+        unread_count: 0,
+        pinned_at: None,
+        muted_until: None,
+        archived: false,
+        ephemeral_expiration: Some(86_400),
+        group_hierarchy: None,
+        group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: false,
+        is_favorite: true,
+        label_ids: vec!["lbl-1".into()],
+        pinned_messages: vec![pin_newer.clone()],
+    };
+    let pn_entry = ChatEntry {
+        jid: pn.parse().unwrap(),
+        name: None,
+        last_message_at: None,
+        last_message_preview: None,
+        last_message_kind: None,
+        unread_count: 0,
+        pinned_at: None,
+        muted_until: None,
+        archived: false,
+        ephemeral_expiration: None,
+        group_hierarchy: None,
+        group_hierarchy_json: None,
+        channel_info: None,
+        is_saved_contact: true,
+        is_favorite: false,
+        label_ids: vec!["lbl-1".into(), "lbl-2".into()],
+        pinned_messages: vec![pin_older, pin_second],
+    };
+
+    let chats = WhatsAppClient::hydrate_entries(
+        &chat_store,
+        &client,
+        &book(),
+        vec![lid_entry, pn_entry],
+        |_| 0,
+    )
+    .await
+    .expect("alias rows hydrate");
+    assert_eq!(chats.len(), 1);
+    let chat = &chats[0];
+    assert_eq!(chat.jid, lid);
+    assert!(chat.is_saved_contact);
+    assert!(chat.is_favorite);
+    assert_eq!(
+        chat.label_ids,
+        vec!["lbl-1".to_string(), "lbl-2".to_string()]
+    );
+    assert_eq!(chat.ephemeral_expiration, Some(86_400));
+    assert_eq!(chat.pinned_messages.len(), 2);
+    assert_eq!(chat.pinned_messages[0].message_id, "MSG-1");
+    assert_eq!(chat.pinned_messages[0].pinned_at_ms, 1_700_000_020_000);
+    assert_eq!(chat.pinned_messages[0].chat_jid, lid);
+    assert_eq!(chat.pinned_messages[1].message_id, "MSG-2");
+    assert_eq!(chat.pinned_messages[1].chat_jid, lid);
+}
+
+#[tokio::test]
+async fn optimistic_local_commits_reconcile_idempotently_with_syncd_echo() {
+    use whatsapp_rust::wacore::types::events::{
+        ArchiveUpdate, BatchOrigin, InboundMessage, MessageBatch, MuteUpdate, PinUpdate, StarUpdate,
+    };
+    use whatsapp_rust::waproto::whatsapp::sync_action_value::{
+        ArchiveChatAction, MuteAction, PinAction, StarAction,
+    };
+
+    let base_secs = wacore::time::now_millis() / 1000 - 100;
+    let op_ms = (base_secs + 50) * 1000;
+    let mute_until_ms = op_ms + 86_400_000;
+
+    let (store, client) = test_session("optimistic-syncd-reconcile").await;
+    let peer: Jid = TEST_PEER.parse().unwrap();
+    feed(
+        &store,
+        from(
+            TEST_PEER,
+            TEST_PEER,
+            Some("Ana"),
+            wa::Message::text("hi"),
+            "M-OPT",
+            base_secs,
+        ),
+    )
+    .await;
+
+    let now = oxidezap_core::time::from_sdk(wacore::Timestamp::from_millis(op_ms).unwrap());
+    // 1. Optimistic local commits
+    store.record_pin_chat(&peer, true, now).unwrap();
+    store
+        .record_mute_chat(&peer, Some(mute_until_ms), now)
+        .unwrap();
+    store.record_archive_chat(&peer, true, now).unwrap();
+    store.record_mark_chat_read(&peer, false, now).unwrap();
+    store
+        .record_star_message(&peer, "M-OPT", false, None, true, now)
+        .unwrap();
+    store
+        .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+            chat: peer.clone(),
+            target_msg_id: "M-OPT".into(),
+            pin_msg_id: "PIN-OPT".into(),
+            sender: "559900000099@s.whatsapp.net".into(),
+            pinned: true,
+            duration_secs: Some(604_800),
+            timestamp: now,
+        })
+        .unwrap();
+    store.flush().await.unwrap();
+
+    let entry_before = store.chat(&peer).await.unwrap().unwrap();
+    assert!(entry_before.pinned_at.is_some());
+    assert_eq!(
+        entry_before.muted_until.map(|t| t.timestamp_millis()),
+        Some(mute_until_ms)
+    );
+    assert!(entry_before.archived);
+    assert_eq!(entry_before.unread_count, -1);
+    assert_eq!(entry_before.pinned_messages.len(), 1);
+    assert_eq!(entry_before.pinned_messages[0].message_id, "M-OPT");
+    let msg_before = store.message(&peer, "M-OPT").await.unwrap().unwrap();
+    assert!(msg_before.starred);
+    assert_eq!(msg_before.pinned_until_ms, Some(op_ms + 604_800_000));
+
+    // 2. Replayed syncd echo with the same state/timestamp (and an older pin
+    //    replay) must reconcile idempotently without duplicating or reverting.
+    let sdk_ts = wacore::Timestamp::from_millis(op_ms).unwrap();
+    feed(
+        &store,
+        Event::PinUpdate(
+            PinUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = PinAction::default();
+                    a.pinned = Some(true);
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::MuteUpdate(
+            MuteUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = MuteAction::default();
+                    a.muted = Some(true);
+                    a.mute_end_timestamp = Some(mute_until_ms);
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::ArchiveUpdate(
+            ArchiveUpdate::builder()
+                .jid(peer.clone())
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = ArchiveChatAction::default();
+                    a.archived = Some(true);
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    feed(
+        &store,
+        Event::StarUpdate(
+            StarUpdate::builder()
+                .chat_jid(peer.clone())
+                .message_id("M-OPT".into())
+                .from_me(false)
+                .timestamp(sdk_ts)
+                .action(Box::new({
+                    let mut a = StarAction::default();
+                    a.starred = Some(true);
+                    a
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        ),
+    )
+    .await;
+    let mut pin_msg = wa::Message::default();
+    pin_msg.pin_in_chat_message = MessageField::some({
+        let mut p = wa::message::PinInChatMessage::default();
+        p.r#type = Some(wa::message::pin_in_chat_message::Type::PIN_FOR_ALL);
+        p.sender_timestamp_ms = Some(op_ms - 10_000); // older replay
+        p.key = MessageField::some({
+            let mut k = wa::MessageKey::default();
+            k.id = Some("M-OPT".into());
+            k
+        });
+        p
+    });
+    let info = whatsapp_rust::wacore::types::message::MessageInfo {
+        id: "PIN-OLD".into(),
+        source: whatsapp_rust::wacore::types::message::MessageSource {
+            chat: peer.clone(),
+            sender: peer.clone(),
+            ..Default::default()
+        },
+        timestamp: wacore::Timestamp::from_secs(base_secs + 40).unwrap(),
+        ..Default::default()
+    };
+    feed(
+        &store,
+        Event::Messages(
+            MessageBatch::builder()
+                .origin(BatchOrigin::Live)
+                .messages(Arc::from(vec![
+                    InboundMessage::builder()
+                        .info(Arc::new(info))
+                        .message(Arc::new(pin_msg))
+                        .build(),
+                ]))
+                .build(),
+        ),
+    )
+    .await;
+
+    let chats = WhatsAppClient::hydrate_entries(
+        &store,
+        &client,
+        &book(),
+        vec![store.chat(&peer).await.unwrap().unwrap()],
+        |_| 8,
+    )
+    .await
+    .unwrap();
+    assert_eq!(chats.len(), 1);
+    let chat = &chats[0];
+    assert!(chat.pinned_at.is_some());
+    assert!(chat.archived);
+    assert!(chat.manually_unread);
+    assert_eq!(chat.pinned_messages.len(), 1);
+    assert_eq!(chat.pinned_messages[0].pinned_at_ms, op_ms);
+    assert_eq!(chat.messages.len(), 1);
+    assert!(chat.messages[0].starred);
+    assert_eq!(chat.messages[0].pinned_until_ms, Some(op_ms + 604_800_000));
+}
+
+#[tokio::test]
+async fn channel_media_statuses_survive_both_list_filters_and_reshare_lookup() {
+    let (store, _client) = test_session("channel-status-media").await;
+    let channel: whatsapp_rust::wacore_binary::Jid = "100000000001@newsletter".parse().unwrap();
+    for id in ["image", "video", "audio"] {
+        let mut message = wa::Message::default();
+        match id {
+            "image" => message.image_message = MessageField::some(Default::default()),
+            "audio" => message.audio_message = MessageField::some(Default::default()),
+            _ => message.video_message = MessageField::some(Default::default()),
+        }
+        super::ops::attribute_channel_status(&mut message).unwrap();
+        super::ops::cache_channel_status(
+            &store,
+            &channel,
+            id,
+            &message,
+            whatsapp_rust::wacore::time::now_utc(),
+        )
+        .await
+        .unwrap();
+    }
+    for filter in [None, Some(channel.to_string())] {
+        let rows = store.active_statuses(0, filter).await.unwrap();
+        assert_eq!(rows.len(), 3);
+        for id in ["image", "video", "audio"] {
+            let (origin, row) = rows.iter().find(|(_, row)| row.id == id).unwrap();
+            assert_eq!(origin, &channel.to_string());
+            assert!(row.message.is_some());
+        }
+    }
+    assert!(store.messages(&channel, None, 10).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn viewing_a_personal_status_commits_the_watch_before_returning() {
+    let (store, _client) = test_session("view-status-committed").await;
+    let chat = "status@broadcast";
+    feed(
+        &store,
+        from(
+            chat,
+            TEST_PEER,
+            None,
+            wa::Message::text("status"),
+            "VIEW",
+            1_700_000_000,
+        ),
+    )
+    .await;
+    let (origin, row) = store
+        .active_statuses(0, Some(TEST_PEER.into()))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_ne!(row.status, oxidezap_chat_store::MessageStatus::Read);
+    super::ops::persist_status_view(&store, &origin, &row)
+        .await
+        .unwrap();
+    let (_, row) = store.active_statuses(0, None).await.unwrap().pop().unwrap();
+    assert_eq!(row.status, oxidezap_chat_store::MessageStatus::Read);
+}
+
+#[tokio::test]
+async fn group_status_view_resolves_a_device_sender_without_a_phone_mapping() {
+    use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+    let (store, _client) = test_session("group-status-device").await;
+    let group = "120363000000000001@g.us";
+    let info = MessageInfo {
+        source: MessageSource {
+            chat: group.parse().unwrap(),
+            sender: "3456:17@lid".parse().unwrap(),
+            ..Default::default()
+        },
+        id: "POST".to_owned().into(),
+        timestamp: whatsapp_rust::wacore::time::from_secs(1_700_000_001).unwrap(),
+        is_status_stanza: true,
+        ..Default::default()
+    };
+    feed(
+        &store,
+        Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from([InboundMessage::builder()
+                    .message(Arc::new(wa::Message::text("post")))
+                    .info(Arc::new(info))
+                    .build()]))
+                .origin(BatchOrigin::Live)
+                .build(),
+        ),
+    )
+    .await;
+    let (origin, mut row) = store
+        .active_statuses(0, Some(group.into()))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.sender_jid.to_string(), "3456@lid");
+    row.sender_jid = "3456:17@lid".parse().unwrap();
+    assert_ne!(row.status, oxidezap_chat_store::MessageStatus::Read);
+    super::ops::persist_status_view(&store, &origin, &row)
+        .await
+        .unwrap();
+    let (_, viewed) = store
+        .active_statuses(0, Some(group.into()))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(viewed.status, oxidezap_chat_store::MessageStatus::Read);
+}
+
+#[tokio::test]
+async fn pin_and_unpin_commit_and_publish_the_same_list() {
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let session: super::SessionSlot = Arc::new(super::Mutex::new(None));
+    let stores = StoreRegistry::new("file:oxidezap-pin-publication?mode=memory&cache=shared");
+    let (_bot, live, _) = WhatsAppClient::open_session(
+        &stores,
+        oxidezap_core::AccountId::LEGACY,
+        &tx,
+        &session,
+        super::chat_names::ChatNameResolveSignal::new(),
+    )
+    .await
+    .unwrap();
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    feed(
+        &live.chat_store,
+        incoming(wa::Message::text("target"), "target", 1_700_000_000),
+    )
+    .await;
+    for (operation, duration) in [
+        ("pin", Some(oxidezap_core::PinDuration::Always)),
+        ("unpin", None),
+    ] {
+        super::mutations::commit_message_pin(
+            &live,
+            &tx,
+            &chat,
+            "target".into(),
+            operation.into(),
+            duration,
+        )
+        .await;
+        let stored = live
+            .chat_store
+            .pinned_messages(TEST_PEER, whatsapp_rust::wacore::time::now_millis())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), usize::from(duration.is_some()));
+        let mut published = None;
+        while let Ok(event) = rx.try_recv() {
+            if let oxidezap_core::UiEvent::ChatPinnedMessages { chat_jid, pins } = event {
+                assert_eq!(chat_jid, TEST_PEER);
+                published = Some(pins);
+            }
+        }
+        assert_eq!(published.unwrap().len(), stored.len());
+    }
+    live.chat_store.close().await.unwrap();
+    super::mutations::commit_message_pin(
+        &live,
+        &tx,
+        &chat,
+        "target".into(),
+        "accepted".into(),
+        Some(oxidezap_core::PinDuration::Days7),
+    )
+    .await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn linked_device_sticker_enrichment_and_removal_share_the_self_key() {
+    let (store, client) = test_session("own-sticker-upgrade").await;
+    client
+        .persistence_manager()
+        .modify_device(|device| device.lid = Some("321:1@lid".parse().unwrap()))
+        .await;
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    feed(&store, incoming(wa::Message::text("target"), "target", 100)).await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("target".into());
+    key.from_me = Some(false);
+    key.remote_jid = Some(TEST_PEER.into());
+    let now = oxidezap_core::time::now_utc();
+    store
+        .record_reaction(&chat, &key, "[sticker]", now)
+        .unwrap();
+    let source = whatsapp_rust::wacore::types::message::MessageSource {
+        sender: "321:4@lid".parse().unwrap(),
+        is_from_me: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        super::history::reaction_sender(
+            &client,
+            &book_with(&store),
+            &source.sender,
+            source.is_from_me
+        )
+        .await,
+        "321:1@lid"
+    );
+    super::record_sticker_upgrade(
+        &store,
+        &chat,
+        &key,
+        &source,
+        "webp:UklGRg==",
+        whatsapp_rust::wacore::Timestamp::from_millis(now.timestamp_millis()).unwrap(),
+    )
+    .unwrap();
+    store.flush().await.unwrap();
+    let rows = store.reactions(&chat, "target").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].sender_jid, Jid::default());
+    assert_eq!(rows[0].emoji, "webp:UklGRg==");
+    let mut page = [ChatMessage::new_incoming(
+        "target".into(),
+        TEST_PEER.into(),
+        "target".into(),
+    )];
+    WhatsAppClient::hydrate_reactions(&store, &client, &book_with(&store), &chat, &mut page).await;
+    assert_eq!(page[0].reactions["webp:UklGRg=="], ["321:1@lid"]);
+    store.record_reaction(&chat, &key, "", now).unwrap();
+    store.flush().await.unwrap();
+    assert!(store.reactions(&chat, "target").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hydrated_reaction_uses_the_original_author_even_when_ids_collide() {
+    let (store, client) = test_session("reaction-group-target").await;
+    let chat: Jid = TEST_GROUP.parse().unwrap();
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            TEST_PEER,
+            None,
+            wa::Message::text("original"),
+            "shared",
+            100,
+        ),
+    )
+    .await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("shared".into());
+    key.participant = Some(TEST_PEER.to_owned());
+    key.from_me = Some(false);
+    store
+        .record_reaction(&chat, &key, "👍", oxidezap_core::time::now_utc())
+        .unwrap();
+    store.flush().await.unwrap();
+    let mut messages = [
+        ChatMessage::new_incoming("shared".into(), "900@lid".into(), "sibling".into()),
+        ChatMessage::new_incoming("shared".into(), TEST_PEER.into(), "original".into()),
+    ];
+    WhatsAppClient::hydrate_reactions(&store, &client, &book_with(&store), &chat, &mut messages)
+        .await;
+    assert!(messages[0].reactions.is_empty());
+    assert!(messages[1].reactions.contains_key("👍"));
+}
+
+#[tokio::test]
+async fn offline_sticker_reaction_reaches_an_older_loaded_bubble() {
+    let (store, client) = test_session("offline-sticker-reaction").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1, 2, 3]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("older".into());
+    let info = live_info(TEST_PEER, TEST_PEER, None, "sticker", 105);
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{message_id,emoji,..}) if message_id=="older" && emoji=="webp:AQID")
+    );
+    let mut remove = wa::Message::default();
+    let reaction = remove.reaction_message.get_or_insert_default();
+    reaction.key.get_or_insert_default().id = Some("older".into());
+    reaction.text = Some(String::new());
+    feed(&store, incoming(remove, "removed", 110)).await;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{emoji,..}) if emoji.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn live_reaction_alias_matches_the_loaded_group_sender() {
+    let (store, client) = test_session("live-reaction-alias").await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let lid = "111000011112222@lid";
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            lid,
+            None,
+            wa::Message::text("target"),
+            "older",
+            100,
+        ),
+    )
+    .await;
+    let names = book_with(&store);
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for text in ["x", ""] {
+        let mut msg = wa::Message::default();
+        let reaction = msg.reaction_message.get_or_insert_default();
+        reaction.text = Some(text.to_string());
+        let key = reaction.key.get_or_insert_default();
+        key.id = Some("older".into());
+        key.participant = Some(TEST_PEER.into());
+        let mut info = live_info(TEST_GROUP, "30003@lid", None, "reaction", 105);
+        info.source.is_group = true;
+        WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &names, false).await;
+        let Ok(oxidezap_core::UiEvent::ReactionReceived {
+            target_author,
+            emoji,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing reaction");
+        };
+        assert_eq!(target_author.as_deref(), Some(lid));
+        assert_eq!(emoji, text);
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_group_sticker_never_guesses_a_bubble() {
+    let (store, client) = test_session("ambiguous-sticker").await;
+    for sender in [TEST_PEER, "30003@lid"] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1, 2, 3]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("same".into());
+    let mut info = live_info(TEST_GROUP, "40004@lid", None, "sticker", 105);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn authorless_removal_follows_the_reactors_only_target() {
+    let (store, client) = test_session("removal-target").await;
+    for sender in [TEST_PEER, "30003@lid"] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    let reaction = msg.reaction_message.get_or_insert_default();
+    reaction.text = Some("x".into());
+    let key = reaction.key.get_or_insert_default();
+    key.id = Some("same".into());
+    key.participant = Some("30003@lid".into());
+    feed(
+        &store,
+        from(TEST_GROUP, "40004@lid", None, msg.clone(), "added", 105),
+    )
+    .await;
+    let reaction = msg.reaction_message.get_or_insert_default();
+    reaction.text = Some(String::new());
+    reaction.key.get_or_insert_default().participant = None;
+    let mut info = live_info(TEST_GROUP, "40004@lid", None, "removed", 106);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{target_author,..}) if target_author.as_deref()==Some("30003@lid"))
+    );
+}
+
+#[tokio::test]
+async fn redelivered_group_message_and_reactions_use_the_presence_identity() {
+    let (store, client) = test_session("live-message-alias").await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let lid = "111000011112222@lid";
+    for sender in [TEST_PEER, lid] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut info = live_info(TEST_GROUP, lid, None, "same", 100);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(
+        &wa::Message::text("target"),
+        &info,
+        &client,
+        &tx,
+        &book_with(&store),
+        false,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::MessageReceived { message, .. }) = rx.try_recv() else {
+        panic!("missing message")
+    };
+    assert_eq!(message.sender, lid);
+    let names = book_with(&store);
+    let mut target = wa::MessageKey::default();
+    target.id = Some("same".into());
+    target.participant = Some(TEST_PEER.into());
+    let (author, alt) = super::reaction_target_author(
+        &client,
+        &names,
+        &info.source.chat,
+        &info.source,
+        &target,
+        false,
+    )
+    .await;
+    assert_eq!(author.as_deref(), Some(lid));
+    assert_eq!(alt.as_deref(), Some(TEST_PEER));
+    assert!(message.accepts_reaction(author.as_deref()));
+    let mut rows = [
+        ChatMessage::new_incoming("album".into(), TEST_PEER.into(), "parent".into()),
+        ChatMessage::new_incoming(
+            "child".into(),
+            "111000011112222:4@lid".into(),
+            "child".into(),
+        ),
+    ];
+    WhatsAppClient::hydrate_sender_names(&store, &client, &mut rows, &names, true).await;
+    assert!(rows.iter().all(|row| row.sender == lid));
+}
+
+#[tokio::test]
+async fn stale_group_withdrawal_publishes_the_committed_reaction() {
+    let (store, client) = test_session("reaction-replay-order").await;
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            TEST_PEER,
+            None,
+            wa::Message::text("older"),
+            "target",
+            100,
+        ),
+    )
+    .await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let msg = |text: &str| {
+        let mut body = wa::Message::default();
+        let reaction = body.reaction_message.get_or_insert_default();
+        reaction.text = Some(text.into());
+        let key = reaction.key.get_or_insert_default();
+        key.id = Some("target".into());
+        key.participant = Some(TEST_PEER.into());
+        body
+    };
+    let reactor = "30003@lid";
+    feed(
+        &store,
+        from(TEST_GROUP, reactor, None, msg("current"), "new", 105),
+    )
+    .await;
+    feed(&store, from(TEST_GROUP, reactor, None, msg(""), "old", 104)).await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut info = live_info(TEST_GROUP, reactor, None, "old", 104);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(
+        &msg(""),
+        &info,
+        &client,
+        &tx,
+        &book_with(&store),
+        false,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::ReactionReceived {
+        emoji,
+        target_author_alt,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("missing reaction")
+    };
+    assert_eq!(target_author_alt.as_deref(), Some(TEST_PEER));
+    assert_eq!(emoji, "current");
 }

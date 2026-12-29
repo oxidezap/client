@@ -211,8 +211,21 @@ impl<'a> Frames<'a> {
                 mut messages,
                 next,
             } => {
-                if take_pending(self.pending, id).is_none() {
+                let Some(Awaiting::Page {
+                    jid: Some(asked),
+                    generation,
+                    ..
+                }) = take_pending(self.pending, id)
+                else {
                     debug!("a page arrived for {id}, which nobody is waiting on");
+                    return ControlFlow::Continue(());
+                };
+                if asked != jid {
+                    self.publish(FromDaemon::PageLost {
+                        jid: Some(asked),
+                        archived: false,
+                        generation,
+                    })?;
                     return ControlFlow::Continue(());
                 }
                 // Here rather than on the window's side, for the same reason
@@ -223,6 +236,7 @@ impl<'a> Frames<'a> {
                     self.media,
                 );
                 self.publish(FromDaemon::Messages {
+                    generation,
                     jid,
                     messages,
                     next,
@@ -236,6 +250,7 @@ impl<'a> Frames<'a> {
                 let Some(Awaiting::Page {
                     jid: None,
                     archived,
+                    ..
                 }) = take_pending(self.pending, id)
                 else {
                     debug!("a chat page arrived for {id}, which nobody is waiting on");
@@ -367,6 +382,9 @@ impl<'a> Frames<'a> {
             DaemonMessage::AvatarFailed { jid, retryable } => {
                 self.publish(FromDaemon::AvatarFailed { jid, retryable })?;
             }
+            DaemonMessage::PhonesResolved { mappings } => {
+                self.publish(FromDaemon::PhonesResolved { mappings })?;
+            }
             // The daemon truncated our stream, so arbitrary events are gone.
             // Asking for the history back would restore the chats and nothing
             // else: a `LoggedOut`, a `CallEnded`, a `SendFailed` cannot be
@@ -426,12 +444,151 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("a contact check arrived for a cancelled request"),
             },
+            DaemonMessage::PairCode {
+                id,
+                code,
+                timeout_secs,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::PairCode(tx)) => {
+                    let _ = tx.send(Ok((code, timeout_secs)));
+                }
+                Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected pair code")),
+                None => debug!("a pair code arrived for a cancelled request"),
+            },
+            DaemonMessage::Channel { id, channel } => match take_pending(self.pending, id) {
+                Some(Awaiting::Channel(tx)) => {
+                    let _ = tx.send(Ok(*channel));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channel answer"))
+                }
+                None => debug!("a channel answer arrived for a cancelled request"),
+            },
+            DaemonMessage::ChannelAdminInfo {
+                id,
+                channel_jid,
+                admin_count,
+                admin_profiles_enabled,
+                admins,
+                pending_invites,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::ChannelAdminInfo(tx)) => {
+                    let _ = tx.send(Ok(super::ChannelAdminInfoPayload {
+                        channel_jid,
+                        admin_count,
+                        admin_profiles_enabled,
+                        admins,
+                        pending_invites,
+                    }));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected channel admin info answer"),
+                ),
+                None => debug!("channel admin info arrived for a cancelled request"),
+            },
+            DaemonMessage::Channels(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::Channels(tx)) => {
+                    let _ = tx.send(Ok(result.channels));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channels listing"))
+                }
+                None => debug!("a channels listing arrived for a cancelled request"),
+            },
+            DaemonMessage::ChannelMessages(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::ChannelMessages(tx)) => {
+                    let _ = tx.send(Ok(result.messages));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected channel messages"))
+                }
+                None => debug!("channel messages arrived for a cancelled request"),
+            },
+            DaemonMessage::ChatInfo { id, info } => match take_pending(self.pending, id) {
+                Some(Awaiting::ChatInfo(tx)) => {
+                    let _ = tx.send(Ok(*info));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected chat info answer"))
+                }
+                None => debug!("chat info arrived for a cancelled request"),
+            },
+            DaemonMessage::PinnedMessages(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::PinnedMessages(tx)) => {
+                    let _ = tx.send(Ok(result.pins));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected pinned messages answer"),
+                ),
+                None => debug!("pinned messages arrived for a cancelled request"),
+            },
+            DaemonMessage::StarredMessages(result) => {
+                match take_pending(self.pending, result.id) {
+                    Some(Awaiting::Starred(tx)) => {
+                        // Not filled: the starred modal draws text
+                        // and a sender, never the media, and the
+                        // rows are retained page after page.
+                        // Filling them fetched every starred photo
+                        // and video into memory until the modal
+                        // closed, outside every budget. The keys
+                        // stay on the rows; the surface that draws
+                        // the media owns its bytes.
+                        let _ = tx.send(Ok(*result));
+                    }
+                    Some(waiting) => {
+                        self.fail(waiting, &Failure::permanent("unexpected starred answer"))
+                    }
+                    None => debug!("starred messages arrived for a cancelled request"),
+                }
+            }
+            DaemonMessage::SharedMedia(mut result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::SharedMedia(tx)) => {
+                    // Same as starred above: older gallery items are
+                    // exactly the ones the timeline does not hold,
+                    // so passing them through left cached photos and
+                    // posters as placeholders.
+                    fill_many(
+                        result.items.iter_mut().map(|item| &mut item.media),
+                        self.media,
+                    );
+                    let _ = tx.send(Ok(*result));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected shared media answer"),
+                ),
+                None => debug!("shared media arrived for a cancelled request"),
+            },
             DaemonMessage::StatusMutes { id, jids } => match take_pending(self.pending, id) {
                 Some(Awaiting::StatusMutes(tx)) => {
                     let _ = tx.send(Ok(jids));
                 }
                 Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected status mutes")),
                 None => debug!("status mutes arrived for a cancelled request"),
+            },
+            DaemonMessage::StatusPrivacy { id, privacy } => match take_pending(self.pending, id) {
+                Some(Awaiting::StatusPrivacy(tx)) => {
+                    let _ = tx.send(Ok(privacy));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected status privacy"))
+                }
+                None => debug!("status privacy arrived for a cancelled request"),
+            },
+            DaemonMessage::MessageReceipts {
+                id,
+                receipts,
+                reactions,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::MessageReceipts(tx)) => {
+                    let _ = tx.send(Ok((receipts, reactions)));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected message receipts"))
+                }
+                None => debug!("message receipts arrived for a cancelled request"),
             },
             DaemonMessage::SyncedStickers { id, items } => match take_pending(self.pending, id) {
                 Some(Awaiting::SyncedStickers(tx)) => {
@@ -491,6 +648,14 @@ impl<'a> Frames<'a> {
                     self.applied = version;
                     self.follow_calls(&calls);
                     self.publish(FromDaemon::Calls(Box::new(calls)))?;
+                }
+                DaemonEvent::ChatUpdated(summary) => {
+                    self.applied = version;
+                    self.publish(FromDaemon::ChatUpdated(Box::new(summary)))?;
+                }
+                DaemonEvent::PinnedMessagesUpdated { chat_jid, pins } => {
+                    self.applied = version;
+                    self.publish(FromDaemon::PinnedMessages { chat_jid, pins })?;
                 }
                 _ => {
                     self.applied = version;
@@ -692,6 +857,17 @@ pub(super) fn media_keys(message: &DaemonMessage, pending: &Pending) -> Vec<Stri
             }
         }
         DaemonMessage::AvatarReady { key, .. } => keys.push(key.clone()),
+        // A shared-media answer carries message media the same
+        // way a page does; without its keys the gallery draws
+        // placeholders on the web. A starred answer deliberately
+        // does not: `apply` never fills its rows, because the
+        // modal draws text, so gathering their keys here spent
+        // the frame budget downloading attachments nobody reads.
+        DaemonMessage::SharedMedia(result) => {
+            for item in &result.items {
+                key_of(&item.media, &mut keys);
+            }
+        }
         _ => {}
     }
     // A download key is the media's *content*, so one photo forwarded into
@@ -998,25 +1174,47 @@ fn fill_many<'a>(
 
 fn fill_with(
     media: &mut Option<MediaContent>,
-    read: impl FnOnce(&str) -> Result<Arc<Vec<u8>>, String>,
+    mut read: impl FnMut(&str) -> Result<Arc<Vec<u8>>, String>,
 ) {
     let Some(media) = media else { return };
-    let reference = media
-        .cache_key
-        .take()
-        .map(|key| (key, false))
-        .or_else(|| media.preview_cache_key.take().map(|key| (key, true)));
-    let Some((key, preview)) = reference else {
-        return;
-    };
-    match read(&key) {
-        // Inline fallback bytes have a separate reference. Only a full-media
-        // key may change the preview flag or restore the original MIME type.
-        Ok(bytes) if preview => media.data = bytes,
-        Ok(bytes) => media.adopt_full_bytes(bytes),
-        // The renderer falls back to offering the download, which is the same
-        // thing it does for media that was never cached.
-        Err(e) => debug!("media {key} is not available: {e}"),
+    // The key stays with the bytes: it is what makes releasing
+    // them under memory pressure reversible, by reading the
+    // key again when a surface returns. Taking it left web
+    // gallery pages holding media nothing could release,
+    // because nothing could bring it back.
+    //
+    // Both references are tried, full first: a preview entry
+    // can be evicted while the full file is still cached (and
+    // the reverse), and asking only one left the row blank
+    // beside bytes the cache was holding.
+    let mut references: Vec<(String, bool)> = Vec::new();
+    for reference in [
+        media.cache_key.clone().map(|key| (key, false)),
+        media.preview_cache_key.clone().map(|key| (key, true)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !references.iter().any(|(key, _)| key == &reference.0) {
+            references.push(reference);
+        }
+    }
+    for (key, preview) in references {
+        match read(&key) {
+            // Inline fallback bytes have a separate reference. Only a full-media
+            // key may change the preview flag or restore the original MIME type.
+            Ok(bytes) if preview => {
+                media.data = bytes;
+                return;
+            }
+            Ok(bytes) => {
+                media.adopt_full_bytes(bytes);
+                return;
+            }
+            // The renderer falls back to offering the download, which is the same
+            // thing it does for media that was never cached.
+            Err(e) => debug!("media {key} is not available: {e}"),
+        }
     }
 }
 
@@ -1115,7 +1313,9 @@ mod tests {
             assert!(Arc::ptr_eq(bytes, &media.data));
             assert!(media.data_is_preview);
             assert_eq!(media.mime_type, "image/jpeg");
-            assert!(media.preview_cache_key.is_none());
+            // The key stays: releasing these bytes under memory
+            // pressure reads it back instead of losing them.
+            assert_eq!(media.preview_cache_key.as_deref(), Some("same-preview"));
         }
         let mut next = rows();
         fill_many(&mut next, &cache);
@@ -1217,7 +1417,189 @@ mod tests {
         assert_eq!(event, before);
     }
 
+    /// Shared and starred answers are media-bearing like a page:
+    /// IPC omits the bytes and names cache keys, so the frame
+    /// fills them before answering. Passing them through left
+    /// older gallery photos as placeholders on the web, where the
+    /// keys had been fetched for exactly this frame.
+    #[test]
+    fn shared_answers_fill_and_starred_answers_do_not() {
+        struct Cache;
+        impl MediaCache for Cache {
+            fn read(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
+                match key {
+                    "photo" => Ok(Arc::new(vec![1, 2, 3])),
+                    "poster" => Ok(Arc::new(vec![4, 5])),
+                    _ => Err("missing".into()),
+                }
+            }
+            fn stage(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn discard(&self, _: &str) {
+                unreachable!()
+            }
+        }
+        let media = |key: &str| {
+            let mut media = MediaContent::image(Arc::new(Vec::new()), "image/jpeg".into(), true);
+            media.preview_cache_key = Some(key.into());
+            Some(media)
+        };
+        let (sink, _events) = super::super::sink::channel();
+        let pending = Pending::default();
+        let pictures = crate::video::LatestFrames::default();
+        let mut frames = Frames::new(&sink, &pending, &Cache, &pictures, Arc::new(|_, _| true));
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().unwrap().insert(7, Awaiting::SharedMedia(tx));
+        let item = oxidezap_core::SharedMediaItem {
+            is_from_me: false,
+            message_id: "m1".into(),
+            seq: Some(1),
+            chat_jid: "peer@example.invalid".into(),
+            sender_name: None,
+            timestamp_ms: 1_000,
+            kind: "image".into(),
+            text: String::new(),
+            links: Vec::new(),
+            media: media("photo"),
+            starred: false,
+        };
+        assert!(
+            frames
+                .apply(DaemonMessage::SharedMedia(Box::new(
+                    oxidezap_ipc::SharedMediaResult {
+                        id: 7,
+                        chat_jid: "peer@example.invalid".into(),
+                        tab: oxidezap_core::SharedMediaTab::Media,
+                        items: vec![item],
+                        has_more: false,
+                    }
+                )))
+                .is_continue()
+        );
+        let result = rx.try_recv().unwrap().unwrap();
+        assert_eq!(
+            result.items[0].media.as_ref().unwrap().data.as_slice(),
+            [1, 2, 3]
+        );
+        // The key survives the fill, so the bytes can be
+        // released and read back instead of held for the life
+        // of the page.
+        assert_eq!(
+            result.items[0]
+                .media
+                .as_ref()
+                .unwrap()
+                .preview_cache_key
+                .as_deref(),
+            Some("photo")
+        );
+
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        pending.lock().unwrap().insert(8, Awaiting::Starred(tx));
+        let mut message = oxidezap_core::ChatMessage::new_incoming(
+            "m2".into(),
+            "peer@example.invalid".into(),
+            String::new(),
+        );
+        message.media = media("poster");
+        assert!(
+            frames
+                .apply(DaemonMessage::StarredMessages(Box::new(
+                    oxidezap_ipc::StarredMessagesResult {
+                        id: 8,
+                        messages: vec![oxidezap_ipc::StarredMessage {
+                            chat_jid: "peer@example.invalid".into(),
+                            message,
+                        }],
+                        next: Some(oxidezap_ipc::PageCursor::new("m2:1000:7")),
+                    }
+                )))
+                .is_continue()
+        );
+        let result = rx.try_recv().unwrap().unwrap();
+        // Starred rows are not filled: the modal draws text,
+        // and filling retained every starred photo and video
+        // until it closed. The key stays for the surface that
+        // actually draws the media.
+        let starred_media = result.messages[0].message.media.as_ref().unwrap();
+        assert!(starred_media.data.is_empty());
+        assert_eq!(starred_media.preview_cache_key.as_deref(), Some("poster"));
+        // The page cursor rides through with the rows: dropping it
+        // here is what would strand the modal on page one.
+        assert_eq!(
+            result.next,
+            Some(oxidezap_ipc::PageCursor::new("m2:1000:7"))
+        );
+    }
+
+    /// Gathering a frame's media on the web must not fetch what
+    /// applying it will not read: a starred page's attachments
+    /// are never filled, so their keys are not gathered, while
+    /// a shared page's still are.
+    #[cfg(target_family = "wasm")]
+    #[test]
+    fn starred_answers_gather_no_media_keys() {
+        let media = |key: &str| {
+            let mut media = MediaContent::image(Arc::new(Vec::new()), "image/jpeg".into(), true);
+            media.cache_key = Some(key.into());
+            Some(media)
+        };
+        let pending = Pending::default();
+        let mut message = oxidezap_core::ChatMessage::new_incoming(
+            "m1".into(),
+            "peer@example.invalid".into(),
+            String::new(),
+        );
+        message.media = media("starred-photo");
+        let starred =
+            DaemonMessage::StarredMessages(Box::new(oxidezap_ipc::StarredMessagesResult {
+                id: 1,
+                messages: vec![oxidezap_ipc::StarredMessage {
+                    chat_jid: "peer@example.invalid".into(),
+                    message,
+                }],
+                next: None,
+            }));
+        assert!(super::media_keys(&starred, &pending).is_empty());
+
+        let shared = DaemonMessage::SharedMedia(Box::new(oxidezap_ipc::SharedMediaResult {
+            id: 2,
+            chat_jid: "peer@example.invalid".into(),
+            tab: oxidezap_core::SharedMediaTab::Media,
+            items: vec![oxidezap_core::SharedMediaItem {
+                is_from_me: false,
+                message_id: "m1".into(),
+                seq: Some(1),
+                chat_jid: "peer@example.invalid".into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: media("shared-photo"),
+                starred: false,
+            }],
+            has_more: false,
+        }));
+        assert_eq!(super::media_keys(&shared, &pending), ["shared-photo"]);
+    }
+
     struct NoMedia;
+
+    #[cfg(unix)]
+    impl super::super::Session {
+        pub(crate) fn with_test_writer(writer: oxidezap_ipc::Writer) -> Self {
+            let (sink, _events) = super::super::sink::channel();
+            Self::new(
+                oxidezap_ipc::Link::over_stream(writer),
+                sink.ui(),
+                Arc::new(NoMedia),
+                oxidezap_core::AccountId::LEGACY,
+            )
+        }
+    }
 
     /// The typed refusal reaches the window with the accounts that remain,
     /// and ends this connection with that reason instead of the generic
@@ -1607,20 +1989,50 @@ mod tests {
             let first = picture("current", VideoStream::Remote);
             let image = Arc::clone(&first.image);
             decoded(first);
-            let drawn = crate::app::exercise_call_frame_adoption(client, &mut events, ui, || {
-                if let Some(next) = replacement.as_ref() {
-                    assert!(
-                        frames
-                            .apply(DaemonMessage::Update {
-                                version: StateVersion::INITIAL.next().next(),
-                                event: Box::new(DaemonEvent::CallsChanged(next.clone())),
-                            })
-                            .is_continue()
-                    );
-                    decoded(picture("current", VideoStream::Remote));
+            let drawn = {
+                let mut current_calls = ui.clone();
+                let mut current_picture: Option<Arc<gpui::RenderImage>> = None;
+                let mut after_readiness = Some(|| {
+                    if let Some(next) = replacement.as_ref() {
+                        assert!(
+                            frames
+                                .apply(DaemonMessage::Update {
+                                    version: StateVersion::INITIAL.next().next(),
+                                    event: Box::new(DaemonEvent::CallsChanged(next.clone())),
+                                })
+                                .is_continue()
+                        );
+                        decoded(picture("current", VideoStream::Remote));
+                    }
+                    replacement.is_some()
+                });
+                let mut retired = false;
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        FromDaemon::ShowWindow => {}
+                        FromDaemon::CallFrames => {
+                            assert!(client.call_frames().take_for(&current_calls).is_empty());
+                            assert!(current_picture.is_none());
+                            retired = after_readiness.take().expect("only one readiness wake")();
+                        }
+                        FromDaemon::Calls(calls) => {
+                            current_calls = *calls;
+                            current_picture = client
+                                .call_frames()
+                                .take_for(&current_calls)
+                                .into_iter()
+                                .find(|frame| frame.stream == VideoStream::Remote)
+                                .map(|frame| frame.image);
+                            if retired {
+                                assert!(current_picture.is_none());
+                            }
+                        }
+                        _ => panic!("unexpected event"),
+                    }
                 }
-                replacement.is_some()
-            });
+                assert!(after_readiness.is_none());
+                current_picture
+            };
             if replacement.is_none() {
                 assert!(
                     drawn.is_some_and(|drawn| Arc::ptr_eq(&drawn, &image)),
@@ -1955,6 +2367,8 @@ mod tests {
             calls: CallState::default(),
             account: None,
             plugins: Vec::new(),
+            favorites: Vec::new(),
+            labels: Vec::new(),
         }
     }
 
@@ -1979,7 +2393,13 @@ mod tests {
             manually_unread: false,
             pinned_at_ms: None,
             muted_until_ms: None,
+            archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
             group_hierarchy: None,
+            channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 id: Some("3EB0".into()),
                 text: "olá".into(),

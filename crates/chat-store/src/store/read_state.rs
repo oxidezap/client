@@ -6,9 +6,11 @@
 //! after rows appear or disappear.
 
 use diesel::prelude::*;
+use diesel::sql_types::{BigInt, Integer, Text};
 use waproto::whatsapp as wa;
 
 use crate::schema;
+use crate::schema::messages as m;
 use crate::store::chat_rows::chat_row;
 use crate::store::writer::ChangeSet;
 
@@ -53,6 +55,40 @@ pub(super) fn range_bound(
     })
 }
 
+pub(super) fn counts_incoming(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "history_notice"
+            | "group_membership"
+            | "system"
+            | "call"
+            | crate::materialize::KIND_SCHEDULED_MESSAGE
+    )
+}
+
+/// A row can occupy a slot in the unread tail only while it represents
+/// incoming content. The cursor and explicitly covered ids apply separately.
+#[diesel::dsl::auto_type(no_type_alias)]
+pub(crate) fn unread_candidate() -> _ {
+    incoming_content()
+        .and(m::revoked.eq(false))
+        .and(m::unread_backfill.eq(false))
+}
+
+#[diesel::dsl::auto_type]
+fn incoming_content() -> _ {
+    m::from_me
+        .eq(false)
+        .and(m::local_revoke_placeholder.eq(false))
+        .and(m::received_as_shared_history.eq(false))
+        .and(m::rendition_parent_id.is_null())
+        .and(m::kind.ne("history_notice"))
+        .and(m::kind.ne("group_membership"))
+        .and(m::kind.ne("system"))
+        .and(m::kind.ne("call"))
+        .and(m::kind.ne("scheduled_message"))
+}
+
 /// Distinct incoming ids timestamped above `frontier_ms`: rows a capped
 /// scalar frontier cannot cover but an explicit read verdict still reaches.
 /// Every one is retained: a read covering more ids than some fixed list
@@ -70,10 +106,8 @@ pub(super) fn coverable_future_ids(
             msgs::device_id
                 .eq(device_id)
                 .and(msgs::chat_jid.eq(chat))
-                .and(msgs::from_me.eq(false))
-                .and(msgs::rendition_parent_id.is_null())
-                .and(msgs::local_revoke_placeholder.eq(false))
-                .and(msgs::kind.ne("scheduled_message"))
+                .and(incoming_content())
+                .and(msgs::revoked.eq(false))
                 .and(msgs::timestamp_ms.gt(frontier_ms)),
         )
         .select(msgs::msg_id)
@@ -193,13 +227,8 @@ pub(super) fn advance_read_state(
                                 .eq(device_id)
                                 .and(dsl::chat_jid.eq(chat))
                                 .and(dsl::msg_id.eq_any(chunk))
-                                .and(dsl::from_me.eq(false))
-                                .and(dsl::local_revoke_placeholder.eq(false))
-                                .and(dsl::received_as_shared_history.eq(false))
-                                .and(dsl::rendition_parent_id.is_null())
-                                .and(dsl::kind.ne("history_notice"))
-                                .and(dsl::kind.ne("group_membership"))
-                                .and(dsl::kind.ne("scheduled_message"))
+                                .and(incoming_content())
+                                .and(dsl::revoked.eq(false))
                                 .and(dsl::timestamp_ms.gt(state.watermark_ms)),
                         )
                         .select(dsl::msg_id)
@@ -258,45 +287,271 @@ pub(super) fn clear_unread_marker(
     Ok(())
 }
 
-/// Drop the one unread contribution a row made under its old kind, for the
-/// paths that rewrite a counted row into a kind the recounts exclude (a
-/// sealed `scheduled_message` envelope replacing an `undecryptable`
-/// placeholder, or the startup repair reclassifying a legacy `unknown`
-/// envelope). The predicate is the recount's own, so a row that never
-/// counted — own, shared, rendition, already excluded, or already covered
-/// by a read — subtracts nothing, and the manual-unread marker (`-1`) is
-/// left for the recount that clears it.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn remove_unread_contribution(
+pub(super) fn preserve_deleted_slot(conn: &mut SqliteConnection, row: i64) -> QueryResult<()> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO deleted_seed_slots
+        (device_id,chat_jid,msg_id,sender_jid,timestamp_ms,seq,revoke_ms)
+        SELECT m.device_id,m.chat_jid,m.msg_id,m.sender_jid,m.timestamp_ms,m.id,m.seed_revoke_ms
+        FROM messages m JOIN chats c ON c.device_id=m.device_id AND c.jid=m.chat_jid
+        WHERE m.id=? AND m.revoked AND NOT m.from_me AND NOT m.unread_live
+        AND NOT m.unread_backfill AND NOT m.received_as_shared_history
+        AND c.unread_seed_ms>c.read_boundary_ms AND m.timestamp_ms>c.read_boundary_ms
+        AND m.seed_revoke_ms>=c.unread_seed_ms",
+    )
+    .bind::<BigInt, _>(row)
+    .execute(conn)?;
+    Ok(())
+}
+
+#[derive(QueryableByName)]
+struct DeletedSlot {
+    #[diesel(sql_type = BigInt)]
+    slot_id: i64,
+    #[diesel(sql_type = Text)]
+    msg_id: String,
+    #[diesel(sql_type = BigInt)]
+    timestamp_ms: i64,
+    #[diesel(sql_type = BigInt)]
+    seq: i64,
+    #[diesel(sql_type = BigInt)]
+    revoke_ms: i64,
+}
+
+/// The seed describes the phone's final snapshot, even if its rows arrive
+/// across several chunks. Live arrivals already own their individual slots.
+pub(super) fn assign_history_unread(
     conn: &mut SqliteConnection,
-    device_id: i32,
+    device: i32,
     chat: &str,
-    old_kind: &str,
-    from_me: bool,
-    ts_ms: i64,
-    msg_id: &str,
-    local_revoke_placeholder: bool,
-    shared_history: bool,
-    has_rendition_parent: bool,
-) -> QueryResult<bool> {
-    if from_me
-        || local_revoke_placeholder
-        || shared_history
-        || has_rendition_parent
-        || old_kind == "history_notice"
-        || old_kind == "group_membership"
-        || old_kind == "scheduled_message"
-    {
-        return Ok(false);
+    frontier_ms: i64,
+) -> QueryResult<()> {
+    use schema::chats as c;
+    let count: i32 = chat_row(device, chat).select(c::unread_count).first(conn)?;
+    let state = read_state(conn, device, chat)?;
+    if count < 0 || state.watermark_ms >= frontier_ms {
+        return Ok(());
     }
-    if read_state(conn, device_id, chat)?.covers(ts_ms, msg_id) {
-        return Ok(false);
+    let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
+    // Merge sparse delete-for-me positions with the descending message
+    // cursor. Keep ambiguous boundary deletions behind all surviving rows.
+    let mut deleted_slots = diesel::sql_query(
+        "SELECT rowid AS slot_id,msg_id,timestamp_ms,seq,revoke_ms
+        FROM deleted_seed_slots WHERE device_id=? AND chat_jid=? AND timestamp_ms>?
+        ORDER BY (revoke_ms=?) DESC,timestamp_ms,seq",
+    )
+    .bind::<Integer, _>(device)
+    .bind::<Text, _>(chat)
+    .bind::<BigInt, _>(state.watermark_ms)
+    .bind::<BigInt, _>(frontier_ms)
+    .load::<DeletedSlot>(conn)?;
+    deleted_slots.retain(|slot| !covered.contains(&slot.msg_id));
+    let mut budget = count.saturating_add(i32::try_from(deleted_slots.len()).unwrap_or(i32::MAX));
+    let mut live_slots = 0_i32;
+    let mut previous = std::collections::HashSet::new();
+    let active = m::table
+        .filter(m::device_id.eq(device))
+        .filter(m::chat_jid.eq(chat))
+        .filter(incoming_content())
+        .filter(m::unread_backfill.eq(false))
+        .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
+        .filter(m::timestamp_ms.gt(state.watermark_ms))
+        .select((m::id, m::msg_id, m::unread_live, m::revoked))
+        .load_iter::<(i64, String, bool, bool), diesel::connection::DefaultLoadingMode>(conn)?;
+    for row in active {
+        let (row, id, live, revoked) = row?;
+        let unread = !covered.contains(&id);
+        if live {
+            live_slots = live_slots.saturating_add(i32::from(unread && !revoked));
+        } else {
+            // Rebuild the original slot budget, even when the last chunk
+            // temporarily assigned every slot to a deleted message.
+            budget = budget.saturating_add(i32::from(unread && revoked));
+            // A keyed read must also lose its previous assignment so it
+            // cannot displace a sibling during page hydration.
+            previous.insert(row);
+        }
     }
-    let removed =
-        diesel::update(chat_row(device_id, chat).filter(schema::chats::unread_count.gt(0)))
-            .set(schema::chats::unread_count.eq(schema::chats::unread_count - 1))
+
+    // Walk the chat-time index only as far as the remaining phone count.
+    // An older chunk usually leaves both sets of changes empty.
+    let mut slots = budget.saturating_sub(live_slots);
+    let mut promote = Vec::new();
+    let mut boundary = Vec::new();
+    let mut retired = 0;
+    if slots > 0 {
+        let history = m::table
+            .filter(m::device_id.eq(device))
+            .filter(m::chat_jid.eq(chat))
+            .filter(incoming_content())
+            .filter(m::unread_live.eq(false))
+            .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
+            .filter(m::timestamp_ms.gt(state.watermark_ms))
+            // Edit envelopes can carry millisecond precision inside a
+            // WebMessageInfo whose frontier only identifies a second.
+            .filter(
+                m::timestamp_ms.le(frontier_ms.saturating_add(999 - frontier_ms.rem_euclid(1000))),
+            )
+            .order((m::timestamp_ms.desc(), m::id.desc()))
+            .select((m::id, m::msg_id, m::timestamp_ms, m::seed_revoke_ms))
+            .load_iter::<(i64, String, i64, Option<i64>), diesel::connection::DefaultLoadingMode>(
+                conn,
+            )?;
+        for row in history {
+            let (row, id, at, deleted) = row?;
+            if covered.contains(&id) {
+                continue;
+            }
+            if deleted == Some(frontier_ms) {
+                // The clock cannot order two events in the same second.
+                // Let surviving rows claim the phone's slots first.
+                if at.div_euclid(1000) == frontier_ms.div_euclid(1000)
+                    && boundary.len() < slots as usize
+                {
+                    boundary.push(row);
+                }
+                continue;
+            }
+            while slots > 0
+                && deleted_slots.last().is_some_and(|slot| {
+                    slot.revoke_ms > frontier_ms && (slot.timestamp_ms, slot.seq) > (at, row)
+                })
+            {
+                deleted_slots.pop();
+                slots -= 1;
+                retired += 1;
+            }
+            if slots == 0 {
+                break;
+            }
+            retired += i32::from(deleted.is_some());
+            if !previous.remove(&row) {
+                promote.push(row);
+            }
+            slots -= 1;
+            if slots == 0 {
+                break;
+            }
+        }
+    }
+    // Each displaced deletion has returned its slot exactly once.
+    let keep = deleted_slots.len().min(slots.max(0) as usize);
+    retired += keep as i32;
+    slots -= keep as i32;
+    for slot in &deleted_slots[..deleted_slots.len() - keep] {
+        diesel::sql_query("DELETE FROM deleted_seed_slots WHERE rowid=?")
+            .bind::<BigInt, _>(slot.slot_id)
             .execute(conn)?;
-    Ok(removed > 0)
+    }
+    for row in boundary.into_iter().take(slots.max(0) as usize) {
+        retired += 1;
+        if !previous.remove(&row) {
+            promote.push(row);
+        }
+    }
+    if budget - retired != count {
+        diesel::update(chat_row(device, chat))
+            .set(c::unread_count.eq(budget - retired))
+            .execute(conn)?;
+    }
+    for (ids, backfill) in [(promote, false), (previous.into_iter().collect(), true)] {
+        for chunk in ids.chunks(ID_QUERY_CHUNK) {
+            diesel::update(m::table.filter(m::id.eq_any(chunk)))
+                .set(m::unread_backfill.eq(backfill))
+                .execute(conn)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn remove_row_badge(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    row: i64,
+) -> QueryResult<bool> {
+    Ok(remove_badge_before_revoke(conn, device, chat, row, None)?.is_some())
+}
+
+pub(super) enum RemovedBadge {
+    Local,
+    Seeded(i64),
+}
+
+/// A history revoke covered by the phone snapshot is already reflected
+/// in its count. It can still retire a separately counted live message.
+pub(super) fn remove_badge_before_revoke(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    row: i64,
+    history_revoke: Option<(i64, i64)>,
+) -> QueryResult<Option<RemovedBadge>> {
+    use schema::chats as c;
+    let Some((ts, id, live)) = m::table
+        .filter(m::id.eq(row))
+        .filter(unread_candidate())
+        .select((m::timestamp_ms, m::msg_id, m::unread_live))
+        .first::<(i64, String, bool)>(conn)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    // Timestamps on the wire have second precision. A later chunk can
+    // revoke a message that was itself counted in the boundary second.
+    if let Some((revoke_ms, frontier_ms)) = history_revoke
+        && !live
+        && (revoke_ms < frontier_ms
+            || (revoke_ms == frontier_ms && ts.div_euclid(1000) < frontier_ms.div_euclid(1000)))
+    {
+        return Ok(None);
+    }
+    let Some((count, seed)) = chat_row(device, chat)
+        .filter(c::unread_count.gt(0))
+        .select((c::unread_count, c::unread_seed_ms))
+        .first::<(i32, i64)>(conn)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let state = read_state(conn, device, chat)?;
+    if state.covers(ts, &id) {
+        return Ok(None);
+    }
+    if !live {
+        // Legacy rows have no reliable origin. Reserve the slots of proven
+        // live arrivals and newer candidates, excluding keyed self-reads.
+        let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
+        let others = m::table
+            .filter(m::device_id.eq(device))
+            .filter(m::chat_jid.eq(chat))
+            .filter(unread_candidate())
+            .filter(m::timestamp_ms.gt(state.watermark_ms))
+            .filter(
+                m::unread_live
+                    .eq(true)
+                    .or(m::timestamp_ms.gt(ts))
+                    .or(m::timestamp_ms.eq(ts).and(m::id.gt(row))),
+            )
+            .select(m::msg_id)
+            .load_iter::<String, diesel::connection::DefaultLoadingMode>(conn)?;
+        let mut remaining = count;
+        for other in others {
+            if !covered.contains(&other?) {
+                remaining -= 1;
+                if remaining == 0 {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+    diesel::update(chat_row(device, chat))
+        .set(c::unread_count.eq(count - 1))
+        .execute(conn)?;
+    Ok(Some(if !live && seed > state.watermark_ms {
+        RemovedBadge::Seeded(seed)
+    } else {
+        RemovedBadge::Local
+    }))
 }
 
 /// Incoming rows not covered by the read state.
@@ -313,13 +568,7 @@ pub(super) fn count_unread(
                 dsl::device_id
                     .eq(device_id)
                     .and(dsl::chat_jid.eq(chat))
-                    .and(dsl::from_me.eq(false))
-                    .and(dsl::local_revoke_placeholder.eq(false))
-                    .and(dsl::received_as_shared_history.eq(false))
-                    .and(dsl::rendition_parent_id.is_null())
-                    .and(dsl::kind.ne("history_notice"))
-                    .and(dsl::kind.ne("group_membership"))
-                    .and(dsl::kind.ne("scheduled_message"))
+                    .and(unread_candidate())
                     .and(dsl::timestamp_ms.gt(state.watermark_ms)),
             )
             .into_boxed();
@@ -356,13 +605,7 @@ pub(super) fn count_uncovered_incoming(
                 dsl::device_id
                     .eq(device_id)
                     .and(dsl::chat_jid.eq(chat))
-                    .and(dsl::from_me.eq(false))
-                    .and(dsl::local_revoke_placeholder.eq(false))
-                    .and(dsl::received_as_shared_history.eq(false))
-                    .and(dsl::rendition_parent_id.is_null())
-                    .and(dsl::kind.ne("history_notice"))
-                    .and(dsl::kind.ne("group_membership"))
-                    .and(dsl::kind.ne("scheduled_message"))
+                    .and(unread_candidate())
                     .and(dsl::timestamp_ms.gt(state.watermark_ms)),
             )
             .into_boxed();
@@ -389,13 +632,7 @@ pub(super) fn count_uncovered_incoming(
                             dsl::device_id
                                 .eq(device_id)
                                 .and(dsl::chat_jid.eq(chat))
-                                .and(dsl::from_me.eq(false))
-                                .and(dsl::local_revoke_placeholder.eq(false))
-                                .and(dsl::received_as_shared_history.eq(false))
-                                .and(dsl::rendition_parent_id.is_null())
-                                .and(dsl::kind.ne("history_notice"))
-                                .and(dsl::kind.ne("group_membership"))
-                                .and(dsl::kind.ne("scheduled_message"))
+                                .and(unread_candidate())
                                 .and(dsl::timestamp_ms.gt(state.watermark_ms))
                                 .and(dsl::timestamp_ms.gt(bound.second_start_ms - 1))
                                 .and(dsl::timestamp_ms.le(bound.second_end_ms))
@@ -412,13 +649,7 @@ pub(super) fn count_uncovered_incoming(
                         dsl::device_id
                             .eq(device_id)
                             .and(dsl::chat_jid.eq(chat))
-                            .and(dsl::from_me.eq(false))
-                            .and(dsl::local_revoke_placeholder.eq(false))
-                            .and(dsl::received_as_shared_history.eq(false))
-                            .and(dsl::rendition_parent_id.is_null())
-                            .and(dsl::kind.ne("history_notice"))
-                            .and(dsl::kind.ne("group_membership"))
-                            .and(dsl::kind.ne("scheduled_message"))
+                            .and(unread_candidate())
                             .and(dsl::timestamp_ms.gt(state.watermark_ms))
                             .and(dsl::timestamp_ms.gt(bound.second_start_ms - 1))
                             .and(dsl::timestamp_ms.le(bound.second_end_ms)),
@@ -470,6 +701,105 @@ pub(super) fn set_unread_count(
     Ok(())
 }
 
+/// Older clients counted incoming tombstones. Only lower a local count
+/// that exceeds the eligible rows. The phone may know about unsynced rows.
+pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryResult<()> {
+    use schema::chats as c;
+    conn.transaction(|conn| {
+        let upgraded_seeds = diesel::sql_query(
+            "DELETE FROM chat_store_meta WHERE key = 'before_unread_seed'",
+        ).execute(conn)? > 0;
+        if diesel::sql_query(
+            "INSERT OR IGNORE INTO chat_store_meta(key,value) VALUES ('unread_non_messages','1')",
+        )
+        .execute(conn)?
+            == 0
+        {
+            return Ok(());
+        }
+        // Pre-split missed-call stubs have no proto. Their labels were
+        // written by format_stub_message. Synthetic call logs are read.
+        diesel::sql_query("UPDATE messages SET kind='missed_call'
+            WHERE kind='call' AND revoked=0 AND from_me=0
+            AND text_content IN ('Missed voice call','Missed video call')
+            AND NOT (msg_id LIKE 'call:%' AND status=?)")
+            .bind::<diesel::sql_types::Integer,_>(wa::web_message_info::Status::READ as i32)
+            .execute(conn)?;
+        let mut affected = c::table.filter(c::unread_count.gt(0)).into_boxed();
+        if !upgraded_seeds {
+            affected = affected.filter(c::unread_seed_ms.eq(0)).filter(diesel::dsl::exists(
+                m::table
+                    .filter(m::device_id.eq(c::device_id))
+                    .filter(m::chat_jid.eq(c::jid))
+                    .filter(m::from_me.eq(false))
+                    .filter(
+                        m::revoked
+                            .eq(true)
+                            .or(m::kind.eq_any(["group_membership", "history_notice", "system", "call"])),
+                    ),
+            ));
+        }
+        let affected = affected.select((c::device_id, c::jid, c::unread_count))
+            .load::<(i32, String, i32)>(conn)?;
+        for (device, chat, count) in affected {
+            let state = read_state(conn, device, &chat)?;
+            // Old databases did not record ownership. Preserve surviving
+            // candidates first. Neither a revoke placeholder nor a deleted
+            // live row should transfer a badge to pending history.
+            let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
+            let mut eligible = 0_i64;
+            let mut removed = 0_i64;
+            let mut newest_incoming = None;
+            let mut delivered = 0_i64;
+            let mut seen = 0_i64;
+            let count = i64::from(count);
+            let rows = m::table.filter(m::device_id.eq(device))
+                .filter(m::chat_jid.eq(&chat))
+                .filter(incoming_content().or(m::from_me.eq(false).and(m::kind.eq_any(["system","call"]))))
+                .filter(m::timestamp_ms.gt(state.watermark_ms))
+                .order((m::timestamp_ms.desc(), m::id.desc()))
+                .select((m::msg_id,m::revoked,m::kind,m::status,m::unread_backfill,m::timestamp_ms))
+                .load_iter::<(String,bool,String,i32,bool,i64),diesel::connection::DefaultLoadingMode>(conn)?;
+            for row in rows {
+                let (id, revoked, kind, status, backfill, at) = row?;
+                if covered.contains(&id) || backfill
+                    || (kind == "call" && status == wa::web_message_info::Status::READ as i32)
+                {
+                    continue;
+                }
+                let was_delivered = status == wa::web_message_info::Status::DELIVERY_ACK as i32;
+                if !revoked && !matches!(kind.as_str(), "system" | "call") {
+                    newest_incoming.get_or_insert(at);
+                    eligible += 1;
+                    delivered += i64::from(was_delivered);
+                } else if seen < count && (kind == "unknown" || was_delivered) {
+                    removed += 1;
+                }
+                seen += 1;
+                if eligible == count && (removed == 0 || upgraded_seeds) { break; }
+            }
+            if upgraded_seeds && seen < count {
+                continue;
+            }
+            if upgraded_seeds && let Some(newest) = newest_incoming {
+                // The old migration used chat activity, which may belong to
+                // an outgoing row later than the actual incoming snapshot.
+                diesel::update(chat_row(device, &chat).filter(c::unread_seed_ms.gt(newest)))
+                    .set(c::unread_seed_ms.eq(newest)).execute(conn)?;
+            }
+            if !upgraded_seeds && removed > 0 {
+                eligible = eligible.min((count - removed).max(delivered));
+            }
+            if count > eligible {
+                diesel::update(chat_row(device, &chat))
+                    .set(c::unread_count.eq(eligible as i32))
+                    .execute(conn)?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// Recount every badge the read evidence can settle. The offline drain's
 /// end is the one point where all read evidence that survived is in: a
 /// denormalized count that drifted from it (a read folded before its
@@ -512,6 +842,44 @@ pub(super) fn reconcile_unread_counts(
         }
         let unread = count_unread(conn, device_id, &chat, &state)?;
         set_unread_count(conn, device_id, &chat, unread, cs)?;
+    }
+    Ok(())
+}
+
+/// A legacy bot watermark covers only the bot rows. Raising the phone watermark
+/// to it would also clear earlier, unread phone messages.
+pub(crate) fn copy_bot_reads(
+    conn: &mut SqliteConnection,
+    device: i32,
+    source: &str,
+    phone: &str,
+) -> QueryResult<()> {
+    use schema::messages::dsl;
+    if chat_row(device, phone)
+        .select(schema::chats::jid)
+        .first::<String>(conn)
+        .optional()?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let state = read_state(conn, device, source)?;
+    let mut ids = state.extra_ids;
+    if state.watermark_ms > 0 {
+        let phone_state = read_state(conn, device, phone)?;
+        ids.extend(
+            dsl::messages
+                .filter(dsl::device_id.eq(device))
+                .filter(dsl::chat_jid.eq(source))
+                .filter(dsl::from_me.eq(false))
+                .filter(dsl::timestamp_ms.gt(phone_state.watermark_ms))
+                .filter(dsl::timestamp_ms.le(state.watermark_ms))
+                .select(dsl::msg_id)
+                .load::<String>(conn)?,
+        );
+    }
+    if !ids.is_empty() {
+        advance_read_state(conn, device, phone, 0, &ids)?;
     }
     Ok(())
 }

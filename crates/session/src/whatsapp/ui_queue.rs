@@ -433,6 +433,7 @@ fn coalesce_index(state: &State, event: &UiEvent, class: Class) -> Option<usize>
 enum CoalesceKey {
     ChatPresence(String, String),
     Presence(String),
+    MessageEdit(String, String),
 }
 
 fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
@@ -446,6 +447,14 @@ fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
             sender_jid.clone(),
         )),
         UiEvent::PresenceUpdated { jid, .. } => Some(CoalesceKey::Presence(jid.clone())),
+        UiEvent::MessageEdited {
+            chat_jid,
+            message_id,
+            ..
+        } => Some(CoalesceKey::MessageEdit(
+            chat_jid.clone(),
+            message_id.clone(),
+        )),
         _ => None,
     }
 }
@@ -455,7 +464,9 @@ fn class_of(event: &UiEvent) -> Class {
         UiEvent::MessageReceived { .. }
         | UiEvent::HistoryLoaded { .. }
         | UiEvent::ReceiptReceived { .. }
-        | UiEvent::ReactionReceived { .. } => Class::Recoverable,
+        | UiEvent::ReactionReceived { .. }
+        | UiEvent::MessageEdited { .. }
+        | UiEvent::PollVotesUpdated { .. } => Class::Recoverable,
         UiEvent::ChatPresence { .. } | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
         // A batch of resolved pictures is control, not data. It is bounded by
         // the chunk the resolver publishes (a handful of small strings), and
@@ -568,7 +579,15 @@ fn chat_bytes(chat: &oxidezap_core::Chat) -> usize {
         + chat.messages.iter().map(message_bytes).sum::<usize>()
 }
 
+fn opt_string_bytes(value: Option<&str>) -> usize {
+    value.map(string_bytes).unwrap_or_default()
+}
+
 fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
+    // Every variable-sized field counts: a field left out here is a field
+    // that can carry the queue past its byte budget without the oversized
+    // recovery ever seeing it (a vCard's embedded photo, a pack's
+    // description, a link preview's thumbnail).
     let media = message.media.as_ref().map_or(0, |media| {
         media.data.len()
             + media
@@ -576,22 +595,11 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
                 .as_ref()
                 .map(|waveform| waveform.len())
                 .unwrap_or_default()
-            + media
-                .cache_key
-                .as_deref()
-                .map(string_bytes)
-                .unwrap_or_default()
+            + opt_string_bytes(media.cache_key.as_deref())
+            + opt_string_bytes(media.preview_cache_key.as_deref())
             + string_bytes(&media.mime_type)
-            + media
-                .caption
-                .as_deref()
-                .map(string_bytes)
-                .unwrap_or_default()
-            + media
-                .file_name
-                .as_deref()
-                .map(string_bytes)
-                .unwrap_or_default()
+            + opt_string_bytes(media.caption.as_deref())
+            + opt_string_bytes(media.file_name.as_deref())
             + media.downloadable.as_ref().map_or(0, |download| {
                 string_bytes(&download.direct_path)
                     + download.media_key.len()
@@ -602,21 +610,13 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
     std::mem::size_of_val(message)
         + string_bytes(&message.id)
         + string_bytes(&message.sender)
-        + message
-            .sender_name
-            .as_deref()
-            .map(string_bytes)
-            .unwrap_or_default()
+        + opt_string_bytes(message.sender_name.as_deref())
         + string_bytes(&message.content)
         + message.business.as_ref().map_or(0, |business| {
             string_bytes(&business.header)
                 + string_bytes(&business.body)
                 + string_bytes(&business.footer)
-                + business
-                    .notice
-                    .as_deref()
-                    .map(string_bytes)
-                    .unwrap_or_default()
+                + opt_string_bytes(business.notice.as_deref())
                 + business.buttons.capacity() * std::mem::size_of::<oxidezap_core::BusinessButton>()
                 + business
                     .buttons
@@ -637,10 +637,78 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
             })
             .sum::<usize>()
         + message.quoted.as_ref().map_or(0, |quoted| {
-            string_bytes(&quoted.message_id)
+            opt_string_bytes(quoted.remote_jid.as_deref())
+                + string_bytes(&quoted.message_id)
                 + string_bytes(&quoted.sender)
                 + string_bytes(&quoted.sender_name)
                 + string_bytes(&quoted.preview)
+                + quoted.thumbnail.as_ref().map_or(0, Vec::len)
+        })
+        + message.poll.as_ref().map_or(0, |poll| {
+            string_bytes(&poll.question)
+                + poll.options.capacity() * std::mem::size_of::<String>()
+                + poll.options.iter().map(|o| string_bytes(o)).sum::<usize>()
+                + poll.my_votes.capacity() * std::mem::size_of::<u32>()
+        })
+        + message.contacts.capacity() * std::mem::size_of::<oxidezap_core::SharedContact>()
+        + message
+            .contacts
+            .iter()
+            .map(|contact| {
+                string_bytes(&contact.display_name)
+                    + contact
+                        .phones
+                        .iter()
+                        .map(|v| string_bytes(v))
+                        .sum::<usize>()
+                    + contact
+                        .emails
+                        .iter()
+                        .map(|v| string_bytes(v))
+                        .sum::<usize>()
+                    + opt_string_bytes(contact.organization.as_deref())
+                    + string_bytes(&contact.vcard)
+            })
+            .sum::<usize>()
+        + message.event.as_ref().map_or(0, |event| {
+            string_bytes(&event.name)
+                + opt_string_bytes(event.description.as_deref())
+                + opt_string_bytes(event.join_link.as_deref())
+        })
+        + message.scheduled.as_ref().map_or(0, |scheduled| {
+            opt_string_bytes(scheduled.reveal_key_id.as_deref())
+        })
+        + message.album.as_ref().map_or(0, |album| {
+            opt_string_bytes(album.parent_album_id.as_deref())
+        })
+        + message.sticker_pack.as_ref().map_or(0, |pack| {
+            string_bytes(&pack.pack_id)
+                + string_bytes(&pack.name)
+                + string_bytes(&pack.publisher)
+                + opt_string_bytes(pack.description.as_deref())
+                + opt_string_bytes(pack.caption.as_deref())
+        })
+        + message.link_preview.as_ref().map_or(0, |preview| {
+            string_bytes(&preview.url)
+                + opt_string_bytes(preview.title.as_deref())
+                + opt_string_bytes(preview.description.as_deref())
+                + preview.thumbnail.as_ref().map_or(0, Vec::len)
+        })
+        + message.system.as_ref().map_or(0, |system| match system {
+            oxidezap_core::SystemNotice::Call(_) => 0,
+            oxidezap_core::SystemNotice::GroupChanged(text) => string_bytes(text),
+            oxidezap_core::SystemNotice::GroupMembership(event) => event
+                .actor
+                .iter()
+                .chain(event.participants.iter())
+                .map(|participant| {
+                    string_bytes(&participant.jid)
+                        + opt_string_bytes(participant.phone_jid.as_deref())
+                        + opt_string_bytes(participant.lid.as_deref())
+                        + opt_string_bytes(participant.offered_name.as_deref())
+                        + opt_string_bytes(participant.label.as_deref())
+                })
+                .sum::<usize>(),
         })
 }
 
@@ -657,6 +725,12 @@ fn event_strings(event: &UiEvent) -> usize {
             local_id,
             message_id,
         } => string_bytes(chat_jid) + string_bytes(local_id) + string_bytes(message_id),
+        UiEvent::MessageEdited {
+            chat_jid,
+            message_id,
+            new_content,
+            ..
+        } => string_bytes(chat_jid) + string_bytes(message_id) + string_bytes(new_content),
         UiEvent::SendFailed {
             chat_jid,
             message_id,
@@ -682,17 +756,33 @@ fn event_strings(event: &UiEvent) -> usize {
                 + message_ids.iter().map(|id| id.capacity()).sum::<usize>()
         }
         UiEvent::ReactionReceived {
+            target_author,
+            target_author_alt,
             chat_jid,
             message_id,
             sender,
             emoji,
         } => {
             string_bytes(chat_jid)
+                + target_author.as_deref().map_or(0, string_bytes)
+                + target_author_alt.as_deref().map_or(0, string_bytes)
                 + string_bytes(message_id)
                 + string_bytes(sender)
                 + string_bytes(emoji)
         }
         UiEvent::PresenceUpdated { jid, .. } => string_bytes(jid),
+        UiEvent::PollVotesUpdated {
+            chat_jid,
+            poll_id,
+            option_votes,
+            my_votes,
+            ..
+        } => {
+            string_bytes(chat_jid)
+                + string_bytes(poll_id)
+                + option_votes.len() * std::mem::size_of::<oxidezap_core::PollOptionVotes>()
+                + my_votes.len() * std::mem::size_of::<u32>()
+        }
         UiEvent::IncomingCall(call) => {
             string_bytes(&call.call_id)
                 + string_bytes(&call.caller_name)
@@ -705,9 +795,14 @@ fn event_strings(event: &UiEvent) -> usize {
             ..
         } => string_bytes(call_id) + string_bytes(recipient_jid) + string_bytes(placeholder_id),
         UiEvent::OutgoingCallFailed {
+            placeholder_id,
             recipient_jid,
             error,
-        } => string_bytes(recipient_jid) + string_bytes(error),
+        } => {
+            opt_string_bytes(placeholder_id.as_deref())
+                + string_bytes(recipient_jid)
+                + string_bytes(error)
+        }
         UiEvent::CallAccepted(call_id)
         | UiEvent::CallEnded(call_id)
         | UiEvent::CallEndedElsewhere(call_id)
@@ -861,6 +956,8 @@ mod tests {
                 receipt_type: oxidezap_core::ReceiptType::Read,
             },
             UiEvent::ReactionReceived {
+                target_author: None,
+                target_author_alt: None,
                 chat_jid: "test@s.whatsapp.net".into(),
                 message_id: "id".into(),
                 sender: "test@s.whatsapp.net".into(),
@@ -962,6 +1059,53 @@ mod tests {
             .unwrap();
         assert_eq!(sender.stats().dropped_recoverable, 1);
         futures_lite::future::block_on(recovered);
+    }
+
+    /// The byte budget only bounds what it counts: a vCard photo, an
+    /// event description, a pack caption and a link thumbnail are all
+    /// heap the queue holds, so all of them are in the estimate.
+    #[test]
+    fn message_bytes_counts_every_variable_sized_field() {
+        let mut message = oxidezap_core::ChatMessage::new_incoming(
+            "m1".into(),
+            "1@s.whatsapp.net".into(),
+            "body".into(),
+        );
+        let plain = message_bytes(&message);
+        message.contacts = vec![oxidezap_core::SharedContact {
+            display_name: "Ana".into(),
+            phones: vec!["+1".into()],
+            emails: Vec::new(),
+            organization: None,
+            vcard: "x".repeat(100_000),
+        }];
+        message.event = Some(oxidezap_core::EventContent {
+            name: "Party".into(),
+            description: Some("y".repeat(50_000)),
+            start_time: None,
+            end_time: None,
+            join_link: None,
+            is_canceled: false,
+            extra_guests_allowed: false,
+        });
+        message.sticker_pack = Some(oxidezap_core::StickerPackContent {
+            pack_id: "p".into(),
+            name: "Pack".into(),
+            publisher: "Pub".into(),
+            description: Some("z".repeat(50_000)),
+            caption: None,
+            sticker_count: 1,
+        });
+        message.link_preview = Some(oxidezap_core::LinkPreview {
+            url: "https://example.invalid".into(),
+            title: None,
+            description: None,
+            thumbnail: Some(vec![0u8; 50_000]),
+        });
+        assert!(
+            message_bytes(&message) >= plain + 250_000,
+            "every payload field is counted"
+        );
     }
 
     #[test]
@@ -1113,10 +1257,10 @@ mod tests {
                 complete: true,
                 next: None,
             };
-            assert!(
-                estimated_bytes(&event) < 2048,
-                "small body fits before adding {field}"
-            );
+            // The limit derives from the small event's own estimate:
+            // struct growth must not silently turn this into a test of
+            // a magic threshold instead of the field accounting.
+            let limit = estimated_bytes(&event) + 2048;
             let mut business = BusinessContent {
                 kind: BusinessKind::Template,
                 header: String::new(),
@@ -1147,7 +1291,7 @@ mod tests {
             let recovery = Arc::new(Notify::new());
             let budget = Arc::new(HistoryBudget::new());
             let (sender, mut receiver) =
-                channel_with_limits(recovery, budget.clone(), 4, 4, 2048, MAX_DATA_AGE);
+                channel_with_limits(recovery, budget.clone(), 4, 4, limit, MAX_DATA_AGE);
             assert!(
                 sender.send(event).is_err(),
                 "{field} must count towards the queue budget"

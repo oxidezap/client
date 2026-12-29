@@ -149,6 +149,10 @@ impl NameBook {
         self.chat_store.as_deref()
     }
 
+    pub(crate) fn chat_store_arc(&self) -> Option<Arc<ChatStore>> {
+        self.chat_store.clone()
+    }
+
     /// Drop everything learned. Called where the address book is being
     /// re-read anyway, so a contact renamed on the phone appears under its
     /// new name without a restart.
@@ -165,7 +169,15 @@ impl NameBook {
         client: &S,
         jid: &Jid,
     ) -> Arc<ChatIdentity> {
-        let key = jid.to_non_ad_string();
+        let mut key = jid.to_non_ad_string();
+        let phone;
+        let source = if oxidezap_core::META_AI_ALIASES.contains(&key.as_str()) {
+            key = oxidezap_core::META_AI_CHAT.to_owned();
+            phone = key.parse().expect("Meta AI phone JID");
+            &phone
+        } else {
+            jid
+        };
         let generation = {
             let cache = lock(&self.cache);
             if let Some(known) = cache.identities.get(&key) {
@@ -173,7 +185,7 @@ impl NameBook {
             }
             cache.generation
         };
-        let identity = Arc::new(build_identity(client, jid).await);
+        let identity = Arc::new(build_identity(client, source).await);
         // A lookup that failed answers the source JID, which is the same
         // answer as "no mapping" and is wrong in a way nothing later
         // corrects: memoized, a transient store error files one person under
@@ -579,6 +591,23 @@ mod tests {
 
     fn jid(text: &str) -> Jid {
         text.parse().expect("test JID")
+    }
+
+    #[tokio::test]
+    async fn bot_receipts_and_replies_follow_the_outgoing_chat() {
+        let mut pairs = Pairs::knowing("111000011112222", "559900000001");
+        pairs.entry = None;
+        let names = book();
+        for wire in ["867051314767696@bot", "13135550002@bot"] {
+            assert_eq!(
+                names.chat_key(&pairs, &jid(wire)).await.as_deref(),
+                Some("13135550002@s.whatsapp.net")
+            );
+        }
+        assert_eq!(
+            names.chat_key(&pairs, &jid("777@bot")).await.as_deref(),
+            Some("777@bot")
+        );
     }
 
     /// The bug this module answers. A message arrives, its chat is keyed by

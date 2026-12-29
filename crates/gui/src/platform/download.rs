@@ -15,11 +15,9 @@
 /// does not disclose a local path to the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadOutcome {
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
     NativeFile(std::path::PathBuf),
-    #[cfg_attr(
-        not(any(target_family = "wasm", test)),
-        expect(dead_code, reason = "constructed by the browser implementation")
-    )]
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     BrowserDownloadRequested(String),
 }
 
@@ -30,6 +28,17 @@ pub enum DownloadOutcome {
 /// Nowhere to write, or writing failed.
 pub fn save(file_name: &str, data: &[u8]) -> Result<DownloadOutcome, String> {
     imp::save(file_name, data)
+}
+
+/// Ask the user where to save these bytes using the platform's Save-As dialog.
+///
+/// Returns `Ok(None)` when the user cancels the dialog without saving.
+pub fn save_with_dialog(
+    cx: &gpui::App,
+    file_name: &str,
+    data: Vec<u8>,
+) -> impl Future<Output = Result<Option<DownloadOutcome>, String>> + use<> {
+    imp::save_with_dialog(cx, file_name, data)
 }
 
 /// Whether saving happens somewhere other than the calling thread.
@@ -58,6 +67,45 @@ mod imp {
         write(file_name, data)
             .map(super::DownloadOutcome::NativeFile)
             .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn save_with_dialog(
+        cx: &gpui::App,
+        file_name: &str,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<super::DownloadOutcome>, String>> + use<> {
+        let dir = downloads_dir();
+        let suggested = safe_name(file_name);
+        let prompt = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let executor = cx.background_executor().clone();
+        async move {
+            let path = match prompt.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Ok(None)) => return Ok(None),
+                Ok(Err(e)) => return Err(format!("the save dialog could not be opened: {e}")),
+                Err(_) => return Err("the save dialog closed without answering".to_string()),
+            };
+            executor
+                .spawn(async move {
+                    std::fs::write(&path, &data)
+                        .map(|()| Some(super::DownloadOutcome::NativeFile(path)))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+        }
+    }
+
+    fn downloads_dir() -> PathBuf {
+        let not_empty = |v: std::ffi::OsString| (!v.is_empty()).then_some(PathBuf::from(v));
+        std::env::var_os("XDG_DOWNLOAD_DIR")
+            .and_then(not_empty)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .and_then(not_empty)
+                    .or_else(|| std::env::var_os("USERPROFILE").and_then(not_empty))
+                    .map(|home| home.join("Downloads"))
+            })
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// A file name that cannot leave the directory it is joined to.
@@ -103,17 +151,7 @@ mod imp {
     }
 
     fn write(file_name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
-        let not_empty = |v: std::ffi::OsString| (!v.is_empty()).then_some(PathBuf::from(v));
-        let dir = std::env::var_os("XDG_DOWNLOAD_DIR")
-            .and_then(not_empty)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .and_then(not_empty)
-                    .or_else(|| std::env::var_os("USERPROFILE").and_then(not_empty))
-                    .map(|home| home.join("Downloads"))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        write_in(&dir, file_name, data)
+        write_in(&downloads_dir(), file_name, data)
     }
 
     pub(super) fn write_in(
@@ -257,6 +295,15 @@ mod imp {
     /// browser to its own blob and loses often enough to land a zero-byte
     /// file. The timer is the whole fix, and a leaked URL costs one blob until
     /// the tab goes.
+    pub(super) fn save_with_dialog(
+        _cx: &gpui::App,
+        file_name: &str,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<Option<super::DownloadOutcome>, String>> + use<> {
+        let name = file_name.to_string();
+        async move { save(&name, &data).map(Some) }
+    }
+
     pub(super) fn save(file_name: &str, data: &[u8]) -> Result<super::DownloadOutcome, String> {
         let window = web_sys::window().ok_or("no window to save from")?;
         let document = window.document().ok_or("no document to save from")?;

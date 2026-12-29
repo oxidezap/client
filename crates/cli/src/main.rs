@@ -22,7 +22,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use args::{Commands, OxidezapCli};
-use output::{OutputMode, print_action, print_error, print_event, print_result};
+use output::{
+    OutputMode, print_action, print_error, print_event, print_paged_result, print_result,
+};
 use oxidezap_ipc::IpcClient;
 use oxidezap_wire::envelope::CURRENT_PROTOCOL_VERSION;
 use oxidezap_wire::request::ClientRequest;
@@ -603,21 +605,8 @@ fn execute_command(
         }
         Commands::Chats(chats) => match chats.command {
             Some(args::ChatsSubcommand::List(list)) => {
-                let resp = client.request(ClientRequest::ListChats {
-                    limit: list.limit,
-                    offset: None,
-                    query: list.query,
-                    archived: list.archived,
-                })?;
-                if let DaemonResponse::Chats { chats, .. } = resp {
-                    print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} NAME", "JID", "UNREAD");
-                        println!("{:-<32} {:-<6} {:-<20}", "", "", "");
-                        for c in items {
-                            println!("{:<32} {:<6} {}", c.jid, c.unread_count, c.name);
-                        }
-                    });
-                }
+                let chats = fetch_chats(client, list.limit, list.query, list.archived)?;
+                print_result(output_mode, &chats, |items| print_chats(items));
                 Ok(())
             }
             Some(args::ChatsSubcommand::Show(show)) => {
@@ -634,9 +623,20 @@ fn execute_command(
                 Ok(())
             }
             Some(args::ChatsSubcommand::MarkRead(arg)) => {
+                let through_message_id = match client.request(ClientRequest::ListMessages {
+                    chat_jid: arg.jid.clone(),
+                    limit: 1,
+                    before: None,
+                    after: None,
+                }) {
+                    Ok(DaemonResponse::Messages { messages, .. }) => {
+                        messages.first().map(|m| m.id.clone())
+                    }
+                    _ => None,
+                };
                 client.request(ClientRequest::MarkRead {
                     chat_jid: arg.jid,
-                    through_message_id: None,
+                    through_message_id,
                 })?;
                 print_action(output_mode, "chat_marked_read", || {
                     println!("Chat marked as read.");
@@ -656,6 +656,19 @@ fn execute_command(
                     pin: true,
                 })?;
                 print_action(output_mode, "chat_pinned", || println!("Chat pinned."));
+                Ok(())
+            }
+            Some(args::ChatsSubcommand::Clear(arg)) => {
+                client.request(ClientRequest::ClearChat {
+                    chat_jid: arg.jid,
+                    delete_starred: false,
+                })?;
+                print_action(output_mode, "chat_cleared", || println!("Chat cleared."));
+                Ok(())
+            }
+            Some(args::ChatsSubcommand::Delete(arg)) => {
+                client.request(ClientRequest::DeleteChat { chat_jid: arg.jid })?;
+                print_action(output_mode, "chat_deleted", || println!("Chat deleted."));
                 Ok(())
             }
             Some(args::ChatsSubcommand::Unpin(arg)) => {
@@ -711,22 +724,19 @@ fn execute_command(
                 }
                 Ok(())
             }
-            None => {
-                let resp = client.request(ClientRequest::ListChats {
-                    limit: 50,
-                    offset: None,
-                    query: None,
-                    archived: false,
+            Some(args::ChatsSubcommand::Disappearing(arg)) => {
+                client.request(ClientRequest::SetChatDisappearing {
+                    chat_jid: arg.jid,
+                    duration_seconds: arg.seconds,
                 })?;
-                if let DaemonResponse::Chats { chats, .. } = resp {
-                    print_result(output_mode, &chats, |items| {
-                        println!("{:<32} {:<6} NAME", "JID", "UNREAD");
-                        println!("{:-<32} {:-<6} {:-<20}", "", "", "");
-                        for c in items {
-                            println!("{:<32} {:<6} {}", c.jid, c.unread_count, c.name);
-                        }
-                    });
-                }
+                print_action(output_mode, "chat_disappearing_updated", || {
+                    println!("Chat disappearing timer updated.");
+                });
+                Ok(())
+            }
+            None => {
+                let chats = fetch_chats(client, 50, None, false)?;
+                print_result(output_mode, &chats, |items| print_chats(items));
                 Ok(())
             }
         },
@@ -741,9 +751,7 @@ fn execute_command(
                 if let DaemonResponse::Messages { messages, .. } = resp {
                     print_result(output_mode, &messages, |items| {
                         for m in items {
-                            let text = m.text.as_deref().unwrap_or(&m.kind);
-                            let prefix = if m.from_me { "You: " } else { "" };
-                            println!("[{}] {prefix}{text}", m.id);
+                            println!("{}", message_line(m));
                         }
                     });
                 }
@@ -774,9 +782,7 @@ fn execute_command(
                 if let DaemonResponse::Messages { messages, .. } = resp {
                     print_result(output_mode, &messages, |items| {
                         for m in items {
-                            let text = m.text.as_deref().unwrap_or(&m.kind);
-                            let prefix = if m.from_me { "You: " } else { "" };
-                            println!("[{}] {prefix}{text}", m.id);
+                            println!("{}", message_line(m));
                         }
                     });
                 }
@@ -801,14 +807,114 @@ fn execute_command(
                 Ok(())
             }
             Some(args::MessagesSubcommand::Starred(s)) => {
-                let resp = client.request(ClientRequest::ListStarredMessages { limit: s.limit })?;
-                if let DaemonResponse::Messages { messages, .. } = resp {
-                    print_result(output_mode, &messages, |items| {
-                        for m in items {
-                            let text = m.text.as_deref().unwrap_or(&m.kind);
-                            println!("[{}] in {}: {text}", m.id, m.chat_jid);
-                        }
-                    });
+                let resp = client.request(ClientRequest::ListStarredMessages {
+                    limit: s.limit,
+                    before: s.before,
+                })?;
+                if let DaemonResponse::Messages {
+                    messages,
+                    next_cursor,
+                } = resp
+                {
+                    print_paged_result(
+                        output_mode,
+                        &messages,
+                        next_cursor.as_ref().map(|cursor| cursor.as_str()),
+                        |items| {
+                            for m in items {
+                                let text = m.text.as_deref().unwrap_or(&m.kind);
+                                println!("[{}] in {}: {text}", m.id, m.chat_jid);
+                            }
+                            if let Some(cursor) = &next_cursor {
+                                println!("Next cursor (--before): {}", cursor.0);
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::MessagesSubcommand::Star(s)) => {
+                client.request(ClientRequest::StarMessage {
+                    chat_jid: s.chat,
+                    message_id: s.id,
+                    starred: true,
+                })?;
+                print_action(output_mode, "message_starred", || {
+                    println!("Message starred.");
+                });
+                Ok(())
+            }
+            Some(args::MessagesSubcommand::Unstar(s)) => {
+                client.request(ClientRequest::StarMessage {
+                    chat_jid: s.chat,
+                    message_id: s.id,
+                    starred: false,
+                })?;
+                print_action(output_mode, "message_unstarred", || {
+                    println!("Message unstarred.");
+                });
+                Ok(())
+            }
+            Some(args::MessagesSubcommand::Pin(p)) => {
+                let duration_seconds = pin_duration(p.duration.as_deref())?;
+                client.request(ClientRequest::PinMessage {
+                    chat_jid: p.chat,
+                    message_id: p.id,
+                    pin: true,
+                    duration_seconds,
+                })?;
+                print_action(output_mode, "message_pinned", || {
+                    println!("Message pinned.");
+                });
+                Ok(())
+            }
+            Some(args::MessagesSubcommand::Unpin(p)) => {
+                client.request(ClientRequest::PinMessage {
+                    chat_jid: p.chat,
+                    message_id: p.id,
+                    pin: false,
+                    duration_seconds: None,
+                })?;
+                print_action(output_mode, "message_unpinned", || {
+                    println!("Message unpinned.");
+                });
+                Ok(())
+            }
+            Some(args::MessagesSubcommand::Receipts(r)) => {
+                let resp = client.request(ClientRequest::GetMessageReceipts {
+                    chat_jid: r.chat,
+                    message_id: r.id,
+                })?;
+                if let DaemonResponse::MessageReceipts {
+                    receipts,
+                    reactions,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({ "receipts": receipts, "reactions": reactions }),
+                        |_| {
+                            println!("Receipts ({}):", receipts.len());
+                            for item in &receipts {
+                                let label = item.name.as_deref().unwrap_or(&item.user_jid);
+                                println!("  [{:<9}] {} ({})", item.status, label, item.user_jid);
+                            }
+                            if !reactions.is_empty() {
+                                println!("Reactions ({}):", reactions.len());
+                                for rx in &reactions {
+                                    if let Some(author) = rx.target_author.as_deref() {
+                                        let label = if author.is_empty() { "you" } else { author };
+                                        println!(
+                                            "  {} from {} on message by {label}",
+                                            rx.emoji, rx.sender_jid
+                                        );
+                                    } else {
+                                        println!("  {} from {}", rx.emoji, rx.sender_jid);
+                                    }
+                                }
+                            }
+                        },
+                    );
                 }
                 Ok(())
             }
@@ -838,7 +944,7 @@ fn execute_command(
                 let resp = client.request(ClientRequest::ForwardMessage {
                     source_chat_jid: f.from,
                     message_id: f.id,
-                    target_chat_jid: f.to,
+                    target_chat_jid: recipient_jid(f.to),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -904,6 +1010,19 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::MessagesSubcommand::Unschedule(u)) => {
+                let resp = client.request(ClientRequest::UnscheduleMessage {
+                    chat_jid: u.chat,
+                    message_id: u.id,
+                    reveal_key_id: u.reveal_key_id,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Scheduled message cancelled (ID: {id})");
+                    });
+                }
+                Ok(())
+            }
             Some(args::MessagesSubcommand::Purge(p)) => {
                 let resp = client.request(ClientRequest::PurgeMessages { chat_jid: p.chat })?;
                 if let DaemonResponse::MessagesPurged { purged } = resp {
@@ -920,10 +1039,10 @@ fn execute_command(
         Commands::Send(send) => match send.command {
             Some(args::SendSubcommand::Text(t)) => {
                 let resp = client.request(ClientRequest::SendText {
-                    to: t.to,
+                    to: recipient_jid(t.to),
                     message: t.message,
                     reply_to: t.reply_to,
-                    mentions: t.mentions,
+                    mentions: t.mentions.into_iter().map(recipient_jid).collect(),
                     enqueue_only: t.enqueue,
                 })?;
                 if let DaemonResponse::MessageSent { id, enqueued, .. } = resp {
@@ -943,8 +1062,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::File(f)) => {
                 let resp = client.request(ClientRequest::SendMedia {
-                    to: f.to,
-                    file_path: f.file,
+                    to: recipient_jid(f.to),
+                    file_path: absolutize_path(f.file),
                     caption: f.caption,
                     mime_type: None,
                     as_document: f.as_document,
@@ -958,8 +1077,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Voice(v)) => {
                 let resp = client.request(ClientRequest::SendAudio {
-                    to: v.to,
-                    file_path: v.file,
+                    to: recipient_jid(v.to),
+                    file_path: absolutize_path(v.file),
                     ptt: true,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
@@ -984,10 +1103,11 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Poll(p)) => {
                 let resp = client.request(ClientRequest::SendPoll {
-                    to: p.to,
+                    to: recipient_jid(p.to),
                     question: p.question,
                     options: p.options,
                     selectable_count: p.selectable,
+                    correct_index: p.correct,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -996,9 +1116,22 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::SendSubcommand::StickerReact(sr)) => {
+                let resp = client.request(ClientRequest::SendStickerReaction {
+                    chat_jid: sr.chat,
+                    message_id: sr.id,
+                    file_path: absolutize_path(sr.file),
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Sticker reaction sent with ID: {id}")
+                    });
+                }
+                Ok(())
+            }
             Some(args::SendSubcommand::Location(loc)) => {
                 let resp = client.request(ClientRequest::SendLocation {
-                    to: loc.to,
+                    to: recipient_jid(loc.to),
                     latitude: loc.lat,
                     longitude: loc.lng,
                     name: loc.name,
@@ -1010,8 +1143,77 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::SendSubcommand::Contact(c)) => {
+                let resp = client.request(ClientRequest::SendContact {
+                    to: recipient_jid(c.to),
+                    name: c.name,
+                    phone: c.phone,
+                    org: c.org,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Contact sent with ID: {id}")
+                    });
+                }
+                Ok(())
+            }
+            Some(args::SendSubcommand::Event(e)) => {
+                let resp = client.request(ClientRequest::SendEvent {
+                    to: recipient_jid(e.to),
+                    name: e.name,
+                    description: e.description,
+                    start_time: e.start_time,
+                    end_time: e.end_time,
+                    join_link: e.join_link,
+                    extra_guests_allowed: e.extra_guests,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Event sent with ID: {id}")
+                    });
+                }
+                Ok(())
+            }
+            Some(args::SendSubcommand::Scheduled(s)) => {
+                let resp = client.request(ClientRequest::ScheduleMessage {
+                    to: recipient_jid(s.to),
+                    text: s.text,
+                    send_at: s.at,
+                })?;
+                if let DaemonResponse::ScheduledMessage {
+                    id,
+                    chat_jid,
+                    scheduled_at,
+                    reveal_key_id,
+                    acknowledgement,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({
+                            "id": id,
+                            "chat_jid": chat_jid,
+                            "scheduled_at": scheduled_at,
+                            "reveal_key_id": reveal_key_id,
+                            "acknowledgement": acknowledgement,
+                        }),
+                        |_| {
+                            println!("Scheduled message ID: {id}");
+                            println!("Reveal key ID: {reveal_key_id}");
+                            println!("Scheduled at:  {scheduled_at}");
+                            println!("Ack:           {acknowledgement}");
+                        },
+                    );
+                }
+                Ok(())
+            }
             Some(args::SendSubcommand::Status(st)) => {
-                let resp = client.request(ClientRequest::SendStatus { text: st.text })?;
+                let resp = client.request(ClientRequest::SendStatus {
+                    text: st.text,
+                    group_jid: st.channel.or(st.group),
+                    media_path: st.media.map(absolutize_path),
+                    mentions: st.mention.into_iter().map(recipient_jid).collect(),
+                })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
                         println!("Status broadcast sent with ID: {id}")
@@ -1021,8 +1223,8 @@ fn execute_command(
             }
             Some(args::SendSubcommand::Sticker(s)) => {
                 let resp = client.request(ClientRequest::SendSticker {
-                    to: s.to,
-                    file_path: s.file,
+                    to: recipient_jid(s.to),
+                    file_path: absolutize_path(s.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
                     print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
@@ -1031,9 +1233,38 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::SendSubcommand::Album(a)) => {
+                let resp = client.request(ClientRequest::SendAlbum {
+                    to: recipient_jid(a.to),
+                    file_paths: a.files.into_iter().map(absolutize_path).collect(),
+                    caption: a.caption,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Album sent with parent ID: {id}")
+                    });
+                }
+                Ok(())
+            }
+            Some(args::SendSubcommand::StickerPack(p)) => {
+                let resp = client.request(ClientRequest::SendStickerPack {
+                    to: recipient_jid(p.to),
+                    name: p.name,
+                    publisher: p.publisher,
+                    files: p.files.into_iter().map(absolutize_path).collect(),
+                    description: p.description,
+                    caption: p.caption,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Sticker pack sent with ID: {id}")
+                    });
+                }
+                Ok(())
+            }
             Some(args::SendSubcommand::Select(s)) => {
                 let resp = client.request(ClientRequest::SendListResponse {
-                    to: s.to,
+                    to: recipient_jid(s.to),
                     title: s.title,
                     row_id: s.row_id,
                     reply_to: s.reply_to,
@@ -1246,6 +1477,17 @@ fn execute_command(
                 });
                 Ok(())
             }
+            Some(args::GroupsSubcommand::Setting(s)) => {
+                client.request(ClientRequest::SetGroupSetting {
+                    group_jid: s.jid,
+                    setting: s.setting,
+                    value: s.value,
+                })?;
+                print_action(output_mode, "group_setting_updated", || {
+                    println!("Group setting updated.");
+                });
+                Ok(())
+            }
             Some(args::GroupsSubcommand::Invite(i)) => {
                 let resp = client.request(ClientRequest::GetGroupInviteLink {
                     group_jid: i.jid,
@@ -1256,6 +1498,80 @@ fn execute_command(
                         println!("{link}")
                     });
                 }
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::InviteInfo(info)) => {
+                let resp = client.request(ClientRequest::GetGroupInviteInfo {
+                    invite_code: info.code,
+                })?;
+                if let DaemonResponse::Group(g) = resp {
+                    print_result(output_mode, &g, |group| {
+                        println!("Subject:      {}", group.subject);
+                        println!("JID:          {}", group.jid);
+                        println!("Participants: {}", group.participant_count);
+                        println!(
+                            "Admins:       {}",
+                            group
+                                .admin_count
+                                .map_or_else(|| "unknown".to_string(), |c| c.to_string())
+                        );
+                        println!(
+                            "Owner:        {}",
+                            group.owner_jid.as_deref().unwrap_or("(unknown)")
+                        );
+                        println!(
+                            "Description:  {}",
+                            group.description.as_deref().unwrap_or("")
+                        );
+                        println!("Community:    {}", group.is_community);
+                        println!("Approval:     {}", group.membership_approval);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::AcceptInviteV4(a)) => {
+                let resp = client.request(ClientRequest::AcceptGroupInviteV4 {
+                    chat_jid: a.chat,
+                    message_id: a.id,
+                    group_jid: a.group,
+                    invite_code: a.code,
+                    expiration: a.expiration,
+                    admin_jid: a.admin,
+                })?;
+                if let DaemonResponse::GroupJoined {
+                    jid,
+                    pending_approval,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({ "jid": jid, "pending_approval": pending_approval }),
+                        |_| {
+                            if pending_approval {
+                                println!("V4 invite accepted for {jid}, awaiting admin approval.");
+                            } else {
+                                println!("Joined group via V4 invite: {jid}");
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::SetPicture(p)) => {
+                client.request(ClientRequest::SetGroupPicture {
+                    group_jid: p.jid,
+                    file_path: absolutize_path(p.file),
+                })?;
+                print_action(output_mode, "group_picture_set", || {
+                    println!("Group picture updated.");
+                });
+                Ok(())
+            }
+            Some(args::GroupsSubcommand::RemovePicture(r)) => {
+                client.request(ClientRequest::RemoveGroupPicture { group_jid: r.jid })?;
+                print_action(output_mode, "group_picture_removed", || {
+                    println!("Group picture removed.");
+                });
                 Ok(())
             }
             Some(args::GroupsSubcommand::Join(j)) => {
@@ -1361,9 +1677,33 @@ fn execute_command(
                 })?;
                 if let DaemonResponse::Poll(p) = resp {
                     print_result(output_mode, &p, |poll| {
-                        println!("Question: {}", poll.question);
+                        println!(
+                            "Question: {}{}",
+                            poll.question,
+                            if poll.is_quiz { " [quiz]" } else { "" }
+                        );
                         for opt in &poll.options {
-                            println!("  [{}] {} ({} votes)", opt.index, opt.name, opt.vote_count);
+                            // Unknown tallies print as unknown, never as
+                            // zero votes or zero anonymous voters.
+                            let votes = opt.vote_count.map_or_else(
+                                || "votes unknown".to_string(),
+                                |c| format!("{c} votes"),
+                            );
+                            let mut detail = votes;
+                            if !opt.voters.is_empty() {
+                                detail.push_str(": ");
+                                detail.push_str(&opt.voters.join(", "));
+                            }
+                            match opt.anonymous_votes {
+                                Some(anon) if anon > 0 => {
+                                    detail.push_str(&format!(", +{anon} anonymous"));
+                                }
+                                None if opt.vote_count.is_some() => {
+                                    detail.push_str(", anonymous unknown");
+                                }
+                                _ => {}
+                            }
+                            println!("  [{}] {} ({detail})", opt.index, opt.name);
                         }
                     });
                 }
@@ -1377,6 +1717,400 @@ fn execute_command(
                 })?;
                 print_action(output_mode, "vote_registered", || {
                     println!("Vote registered.");
+                });
+                Ok(())
+            }
+            None => Ok(()),
+        },
+        Commands::Lists(lists) => match lists.command {
+            Some(args::ListsSubcommand::List(_)) | None => {
+                let resp = client.request(ClientRequest::ListChatLists)?;
+                if let DaemonResponse::ChatLists { lists } = resp {
+                    print_result(output_mode, &lists, |items| {
+                        println!(
+                            "{:<6} {:<14} {:<8} {:<24} CHATS",
+                            "ID", "TYPE", "CUSTOM", "NAME"
+                        );
+                        println!("{:-<6} {:-<14} {:-<8} {:-<24} {:-<10}", "", "", "", "", "");
+                        for l in items {
+                            println!(
+                                "{:<6} {:<14} {:<8} {:<24} {}",
+                                l.id,
+                                l.list_type,
+                                l.is_custom,
+                                l.name,
+                                l.chat_jids.len()
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ListsSubcommand::Create(c)) => {
+                let resp = client.request(ClientRequest::CreateChatList {
+                    name: c.name,
+                    color: c.color,
+                })?;
+                if let DaemonResponse::ChatList(list) = resp {
+                    print_result(output_mode, &list, |l| {
+                        println!("Created list [{}] {}", l.id, l.name);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ListsSubcommand::Delete(d)) => {
+                client.request(ClientRequest::DeleteChatList { label_id: d.id })?;
+                print_action(output_mode, "list_deleted", || println!("List deleted."));
+                Ok(())
+            }
+            Some(args::ListsSubcommand::Add(m)) => {
+                client.request(ClientRequest::SetChatListMember {
+                    label_id: m.label,
+                    chat_jid: m.chat,
+                    member: true,
+                })?;
+                print_action(output_mode, "list_member_added", || {
+                    println!("Chat added to list.");
+                });
+                Ok(())
+            }
+            Some(args::ListsSubcommand::Remove(m)) => {
+                client.request(ClientRequest::SetChatListMember {
+                    label_id: m.label,
+                    chat_jid: m.chat,
+                    member: false,
+                })?;
+                print_action(output_mode, "list_member_removed", || {
+                    println!("Chat removed from list.");
+                });
+                Ok(())
+            }
+        },
+        Commands::Privacy(privacy) => match privacy.command {
+            Some(args::PrivacySubcommand::Get(_)) | None => {
+                let resp = client.request(ClientRequest::GetPrivacySettings)?;
+                if let DaemonResponse::PrivacySettings(p) = resp {
+                    print_result(output_mode, &p, |s| {
+                        println!(
+                            "Last seen:             {}",
+                            s.last_seen.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Online:                {}",
+                            s.online.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Profile photo:         {}",
+                            s.profile_photo.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "About:                 {}",
+                            s.about.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Groups:                {}",
+                            s.groups.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Read receipts:         {}",
+                            s.read_receipts.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Call add:              {}",
+                            s.call_add.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Messages:              {}",
+                            s.messages.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Defense (unknown):     {}",
+                            s.defense.as_deref().unwrap_or("unknown")
+                        );
+                        println!(
+                            "Disable link previews: {}",
+                            s.disable_link_previews
+                                .map(|b| b.to_string())
+                                .unwrap_or_else(|| "unset".into())
+                        );
+                    });
+                }
+                Ok(())
+            }
+            Some(args::PrivacySubcommand::Set(s)) => {
+                client.request(ClientRequest::SetPrivacySetting {
+                    category: s.category,
+                    value: s.value,
+                })?;
+                print_action(output_mode, "privacy_updated", || {
+                    println!("Privacy setting updated.");
+                });
+                Ok(())
+            }
+        },
+        Commands::Statuses(statuses) => match statuses.command {
+            Some(args::StatusesSubcommand::Privacy(_)) => {
+                let resp = client.request(ClientRequest::GetStatusPrivacy)?;
+                if let DaemonResponse::StatusPrivacy(p) = resp {
+                    print_result(output_mode, &p, |s| {
+                        println!("Mode:         {}", s.mode);
+                        println!(
+                            "Recipients:   {} ({})",
+                            s.user_jids.len(),
+                            s.user_jids.join(", ")
+                        );
+                        for list in &s.custom_lists {
+                            println!(
+                                "Custom list:  {} {} ({}) selected={} members={}",
+                                list.emoji.as_deref().unwrap_or(""),
+                                list.name.as_deref().unwrap_or(""),
+                                list.list_id.as_deref().unwrap_or(""),
+                                list.is_selected,
+                                list.user_jids.len()
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::SetPrivacy(s)) => {
+                let user_jids = s
+                    .jids
+                    .map(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .map(ToOwned::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                client.request(ClientRequest::SetStatusPrivacy {
+                    mode: s.mode,
+                    user_jids,
+                })?;
+                print_action(output_mode, "status_privacy_updated", || {
+                    println!("Status privacy updated.");
+                });
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::List(l)) => {
+                let resp = client.request(ClientRequest::ListStatuses {
+                    origin_jid: l.origin,
+                    reshared_only: l.reshared,
+                })?;
+                if let DaemonResponse::Statuses { statuses } = resp {
+                    print_result(output_mode, &statuses, |items| {
+                        for s in items {
+                            let who = s.sender_name.as_deref().unwrap_or(&s.sender_jid);
+                            let tag = if s.is_reshared { " [reshared]" } else { "" };
+                            let music = s
+                                .music
+                                .as_ref()
+                                .map(|m| {
+                                    format!(
+                                        " [music: {} - {}]",
+                                        m.title.as_deref().unwrap_or("?"),
+                                        m.artist.as_deref().unwrap_or("?")
+                                    )
+                                })
+                                .unwrap_or_default();
+                            println!(
+                                "[{}] {} ({}) {}: {}{}{}",
+                                s.id,
+                                s.origin_jid,
+                                s.kind,
+                                who,
+                                s.text.as_deref().unwrap_or(""),
+                                tag,
+                                music
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::Reshare(r)) => {
+                let resp = client.request(ClientRequest::ReshareStatus {
+                    origin_jid: r.origin,
+                    status_id: r.id,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Status reshared with ID: {id}");
+                    });
+                }
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::Delete(d)) => {
+                client.request(ClientRequest::DeleteStatus { status_id: d.id })?;
+                print_action(output_mode, "status_deleted", || {
+                    println!("Status deleted.");
+                });
+                Ok(())
+            }
+            Some(args::StatusesSubcommand::View(v)) => {
+                client.request(ClientRequest::ViewStatus {
+                    origin_jid: v.origin,
+                    status_id: v.id,
+                })?;
+                print_action(output_mode, "status_viewed", || {
+                    println!("Status marked as viewed.");
+                });
+                Ok(())
+            }
+            None => Ok(()),
+        },
+        Commands::Bots(bots) => match bots.command {
+            Some(args::BotsSubcommand::List(_)) | None => {
+                let resp = client.request(ClientRequest::ListBots)?;
+                if let DaemonResponse::Bots { bots } = resp {
+                    print_result(output_mode, &bots, |items| {
+                        println!("{:<28} {:<10} {:<16} TITLE", "JID", "DEFAULT", "PERSONA");
+                        println!("{:-<28} {:-<10} {:-<16} {:-<20}", "", "", "", "");
+                        for b in items {
+                            println!(
+                                "{:<28} {:<10} {:<16} {}",
+                                b.jid,
+                                b.is_default,
+                                b.persona_id,
+                                b.card_title.as_deref().unwrap_or("")
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+        },
+        Commands::Communities(comm) => match comm.command {
+            Some(args::CommunitiesSubcommand::Create(c)) => {
+                let resp = client.request(ClientRequest::CreateCommunity {
+                    name: c.name,
+                    description: c.description,
+                })?;
+                if let DaemonResponse::GroupCreated { jid } = resp {
+                    print_result(output_mode, &serde_json::json!({ "jid": jid }), |_| {
+                        println!("Community created: {jid}");
+                    });
+                }
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Subgroups(s)) => {
+                let resp = client.request(ClientRequest::ListCommunitySubgroups {
+                    community_jid: s.jid,
+                })?;
+                if let DaemonResponse::CommunitySubgroups { subgroups } = resp {
+                    print_result(output_mode, &subgroups, |items| {
+                        for sg in items {
+                            let role = if sg.is_announcement {
+                                " [announcement]"
+                            } else if sg.is_general_chat {
+                                " [general]"
+                            } else {
+                                ""
+                            };
+                            println!(
+                                "{:<32} {} ({} members){}",
+                                sg.jid, sg.subject, sg.participant_count, role
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Link(l)) => {
+                client.request(ClientRequest::LinkCommunityGroup {
+                    community_jid: l.community,
+                    group_jid: l.group,
+                    unlink: l.unlink,
+                })?;
+                let action = if l.unlink {
+                    "community_group_unlinked"
+                } else {
+                    "community_group_linked"
+                };
+                print_action(output_mode, action, || {
+                    println!(
+                        "{}",
+                        if l.unlink {
+                            "Group unlinked from community."
+                        } else {
+                            "Group linked to community."
+                        }
+                    );
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Announce(a)) => {
+                let resp = client.request(ClientRequest::SendCommunityAnnouncement {
+                    community_jid: a.community,
+                    text: a.text,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Community announcement sent with ID: {id}");
+                    });
+                }
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::AllowSuggestions(a)) => {
+                let enabled = match a.enabled.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "yes" | "all" => true,
+                    "off" | "false" | "0" | "no" | "admins" => false,
+                    other => {
+                        return Err(oxidezap_wire::ApiError::invalid_argument(format!(
+                            "expected on/off or true/false, got {other:?}"
+                        )));
+                    }
+                };
+                client.request(ClientRequest::SetCommunityAllowSuggestions {
+                    community_jid: a.jid,
+                    enabled,
+                })?;
+                print_action(output_mode, "community_suggestions_updated", || {
+                    println!(
+                        "Community subgroup suggestions: {}.",
+                        if enabled { "enabled" } else { "disabled" }
+                    );
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::TransferOwner(t)) => {
+                client.request(ClientRequest::TransferCommunityOwnership {
+                    community_jid: t.community,
+                    new_owner_jid: t.new_owner,
+                })?;
+                print_action(output_mode, "community_ownership_transferred", || {
+                    println!("Community ownership transferred.");
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Leave(l)) => {
+                client.request(ClientRequest::LeaveCommunity {
+                    community_jid: l.jid,
+                })?;
+                print_action(output_mode, "community_left", || {
+                    println!("Left community.");
+                });
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Invite(i)) => {
+                let resp = client.request(ClientRequest::GetGroupInviteLink {
+                    group_jid: i.jid,
+                    reset: i.reset,
+                })?;
+                if let DaemonResponse::GroupInviteLink { link } = resp {
+                    print_result(output_mode, &serde_json::json!({ "link": link }), |_| {
+                        println!("{link}");
+                    });
+                }
+                Ok(())
+            }
+            Some(args::CommunitiesSubcommand::Deactivate(d)) => {
+                client.request(ClientRequest::DeactivateCommunity {
+                    community_jid: d.jid,
+                })?;
+                print_action(output_mode, "community_deactivated", || {
+                    println!("Community deactivated.");
                 });
                 Ok(())
             }
@@ -1407,7 +2141,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::ProfileSubcommand::SetPicture(p)) => {
-                client.request(ClientRequest::SetProfilePicture { file_path: p.file })?;
+                client.request(ClientRequest::SetProfilePicture {
+                    file_path: absolutize_path(p.file),
+                })?;
                 print_action(output_mode, "profile_picture_updated", || {
                     println!("Profile picture updated.");
                 });
@@ -1561,6 +2297,56 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::ChannelsSubcommand::Discover(d)) => {
+                let resp = client.request(ClientRequest::DiscoverChannels {
+                    query: d.query,
+                    view: d.view,
+                    limit: Some(d.limit as u32),
+                })?;
+                if let DaemonResponse::Channels { channels } = resp {
+                    print_result(output_mode, &channels, |items| {
+                        for c in items {
+                            println!(
+                                "{:<32} {} ({} followers)",
+                                c.jid, c.name, c.subscriber_count
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Pin(p)) => {
+                client.request(ClientRequest::PinChat {
+                    chat_jid: p.jid,
+                    pin: true,
+                })?;
+                print_action(output_mode, "channel_pinned", || {
+                    println!("Channel pinned.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Unpin(p)) => {
+                client.request(ClientRequest::PinChat {
+                    chat_jid: p.jid,
+                    pin: false,
+                })?;
+                print_action(output_mode, "channel_unpinned", || {
+                    println!("Channel unpinned.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Question(q)) => {
+                let resp = client.request(ClientRequest::SendChannelQuestion {
+                    channel_jid: q.jid,
+                    question: q.question,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("Channel question posted with ID: {id}");
+                    });
+                }
+                Ok(())
+            }
             Some(args::ChannelsSubcommand::Show(s)) => {
                 let resp = client.request(ClientRequest::GetChannelInfo { channel_jid: s.jid })?;
                 if let DaemonResponse::Channel(c) = resp {
@@ -1572,6 +2358,9 @@ fn execute_command(
                             "Description: {}",
                             channel.description.as_deref().unwrap_or("")
                         );
+                        if let Some(rc) = channel.reaction_codes.as_deref() {
+                            println!("Reactions:   {rc}");
+                        }
                     });
                 }
                 Ok(())
@@ -1592,6 +2381,181 @@ fn execute_command(
                 print_action(output_mode, "channel_unfollowed", || {
                     println!("Unfollowed channel.");
                 });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Create(c)) => {
+                let resp = client.request(ClientRequest::CreateChannel {
+                    name: c.name,
+                    description: c.description,
+                    picture: None,
+                })?;
+                if let DaemonResponse::Channel(ch) = resp {
+                    print_result(output_mode, &ch, |channel| {
+                        println!("Created channel: {} ({})", channel.name, channel.jid);
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Edit(e)) => {
+                let resp = client.request(ClientRequest::UpdateChannel {
+                    channel_jid: e.jid,
+                    name: e.name,
+                    description: e.description,
+                    reaction_codes: e.reactions,
+                })?;
+                if let DaemonResponse::Channel(ch) = resp {
+                    print_result(output_mode, &ch, |channel| {
+                        println!("Updated channel: {} ({})", channel.name, channel.jid);
+                        if let Some(desc) = channel.description.as_deref() {
+                            println!("Description: {desc}");
+                        }
+                        if let Some(rc) = channel.reaction_codes.as_deref() {
+                            println!("Reactions:   {rc}");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Delete(d)) => {
+                client.request(ClientRequest::DeleteChannel { channel_jid: d.jid })?;
+                print_action(output_mode, "channel_deleted", || {
+                    println!("Channel deleted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::InviteAdmin(i)) => {
+                let resp = client.request(ClientRequest::InviteChannelAdmin {
+                    channel_jid: i.channel,
+                    user_jid: i.user,
+                    caption: i.caption,
+                })?;
+                if let DaemonResponse::ChannelAdminInvite {
+                    channel_jid,
+                    user_jid,
+                    message_id,
+                    invite_expiration,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({
+                            "channel_jid": channel_jid,
+                            "user_jid": user_jid,
+                            "message_id": message_id,
+                            "invite_expiration": invite_expiration,
+                        }),
+                        |_| {
+                            println!("Admin invite sent to {user_jid} (ID: {message_id})");
+                            if let Some(exp) = invite_expiration {
+                                println!("Expires at: {exp}");
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::RevokeAdminInvite(r)) => {
+                client.request(ClientRequest::RevokeChannelAdminInvite {
+                    channel_jid: r.channel,
+                    user_jid: r.user,
+                })?;
+                print_action(output_mode, "channel_admin_invite_revoked", || {
+                    println!("Channel admin invite revoked.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Admins(a)) => {
+                let resp =
+                    client.request(ClientRequest::GetChannelAdminInfo { channel_jid: a.jid })?;
+                if let DaemonResponse::ChannelAdminInfo {
+                    channel_jid,
+                    admin_count,
+                    admin_profiles_enabled,
+                    admins,
+                    pending_invites,
+                } = resp
+                {
+                    print_result(
+                        output_mode,
+                        &serde_json::json!({
+                            "channel_jid": channel_jid,
+                            "admin_count": admin_count,
+                            "admin_profiles_enabled": admin_profiles_enabled,
+                            "admins": admins,
+                            "pending_invites": pending_invites,
+                        }),
+                        |_| {
+                            println!("Channel:     {channel_jid}");
+                            println!(
+                                "Admin count: {}",
+                                admin_count.map_or_else(|| "unknown".into(), |c| c.to_string())
+                            );
+                            if !admins.is_empty() {
+                                println!("Admins:");
+                                for adm in &admins {
+                                    println!("  - {adm}");
+                                }
+                            }
+                            if !pending_invites.is_empty() {
+                                println!("Pending invites:");
+                                for p in &pending_invites {
+                                    println!("  - {p}");
+                                }
+                            }
+                        },
+                    );
+                }
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Mute(m)) => {
+                client.request(ClientRequest::SetChannelMute {
+                    channel_jid: m.jid,
+                    muted: true,
+                })?;
+                print_action(output_mode, "channel_muted", || {
+                    println!("Channel muted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Unmute(u)) => {
+                client.request(ClientRequest::SetChannelMute {
+                    channel_jid: u.jid,
+                    muted: false,
+                })?;
+                print_action(output_mode, "channel_unmuted", || {
+                    println!("Channel unmuted.");
+                });
+                Ok(())
+            }
+            Some(args::ChannelsSubcommand::Messages(m)) => {
+                let resp = client.request(ClientRequest::LoadChannelMessages {
+                    channel_jid: m.jid,
+                    count: m.limit.clamp(1, 50),
+                    before_server_id: m.before,
+                })?;
+                if let DaemonResponse::Messages {
+                    messages,
+                    next_cursor,
+                } = resp
+                {
+                    let payload = serde_json::json!({
+                        "messages": messages,
+                        "next_cursor": next_cursor,
+                    });
+                    print_result(output_mode, &payload, |_| {
+                        for msg in &messages {
+                            let sid = msg
+                                .channel_server_id
+                                .map(|s| format!("#{s}"))
+                                .unwrap_or_else(|| "-".into());
+                            let text = msg.text.as_deref().unwrap_or("");
+                            println!("{:<8} {:<24} [{}] {}", sid, msg.id, msg.kind, text);
+                        }
+                        if let Some(cursor) = &next_cursor {
+                            println!("Next cursor (--before): {}", cursor.0);
+                        }
+                    });
+                }
                 Ok(())
             }
             None => Ok(()),
@@ -1621,29 +2585,86 @@ fn execute_command(
             }
             None => Ok(()),
         },
-        Commands::Calls(c) => {
-            let resp = client.request(ClientRequest::ListCalls { limit: c.limit })?;
-            if let DaemonResponse::Calls { calls } = resp {
-                print_result(output_mode, &calls, |items| {
-                    println!("{:<24} {:<10} DURATION", "CALLER", "OUTCOME");
-                    for call in items {
-                        println!(
-                            "{:<24} {:<10} {}s",
-                            call.caller_jid,
-                            call.outcome,
-                            call.duration_seconds.unwrap_or(0)
-                        );
-                    }
-                });
+        Commands::Events(ev) => match ev.command {
+            Some(args::EventsSubcommand::Rsvp(r)) => {
+                let resp = client.request(ClientRequest::RespondEvent {
+                    chat_jid: r.chat,
+                    event_id: r.event_id,
+                    response: r.response,
+                    extra_guests: r.extra_guests,
+                })?;
+                if let DaemonResponse::MessageSent { id, .. } = resp {
+                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
+                        println!("RSVP sent with ID: {id}");
+                    });
+                }
+                Ok(())
             }
-            Ok(())
-        }
+            None => Ok(()),
+        },
+        Commands::Calls(c) => match c.command {
+            Some(args::CallsSubcommand::Status | args::CallsSubcommand::Active) => {
+                let resp = client.request(ClientRequest::GetCallStatus)?;
+                if let DaemonResponse::CallStatus(status) = resp {
+                    print_result(output_mode, &status, |s| {
+                        println!("Stage: {}", s.stage);
+                        if let Some(id) = s.call_id.as_deref() {
+                            println!("Call ID: {id}");
+                        }
+                        if let Some(peer) = s.peer_jid.as_deref() {
+                            println!("Peer: {peer}");
+                        }
+                        if s.stage != "idle" {
+                            println!("Video: {}  Muted: {}", s.is_video, s.muted);
+                        }
+                        if let Some(w) = s.waiting_call_id.as_deref() {
+                            println!("Waiting call: {w}");
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Some(args::CallsSubcommand::List(list)) => {
+                let resp = client.request(ClientRequest::ListCalls { limit: list.limit })?;
+                if let DaemonResponse::Calls { calls } = resp {
+                    print_result(output_mode, &calls, |items| {
+                        println!("{:<24} {:<10} DURATION", "CALLER", "OUTCOME");
+                        for call in items {
+                            println!(
+                                "{:<24} {:<10} {}s",
+                                call.caller_jid,
+                                call.outcome,
+                                call.duration_seconds.unwrap_or(0)
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+            None => {
+                let resp = client.request(ClientRequest::ListCalls { limit: c.limit })?;
+                if let DaemonResponse::Calls { calls } = resp {
+                    print_result(output_mode, &calls, |items| {
+                        println!("{:<24} {:<10} DURATION", "CALLER", "OUTCOME");
+                        for call in items {
+                            println!(
+                                "{:<24} {:<10} {}s",
+                                call.caller_jid,
+                                call.outcome,
+                                call.duration_seconds.unwrap_or(0)
+                            );
+                        }
+                    });
+                }
+                Ok(())
+            }
+        },
         Commands::Media(media) => match media.command {
             Some(args::MediaSubcommand::Download(d)) => {
                 let resp = client.request(ClientRequest::DownloadMedia {
                     chat_jid: d.chat,
                     message_id: d.id,
-                    destination: d.output,
+                    destination: d.output.map(absolutize_path),
                 })?;
                 if let DaemonResponse::MediaDownloaded {
                     local_path,
@@ -1795,6 +2816,210 @@ fn execute_command(
     }
 }
 
+/// A recipient as the daemon's protocol spells it. The send commands
+/// promise a phone number or a JID; a bare number (with the punctuation
+/// people type) becomes the user JID here, and anything already carrying
+/// a domain — or not phone-shaped at all — crosses unchanged for the
+/// daemon to judge.
+fn recipient_jid(raw: String) -> String {
+    if raw.contains('@') {
+        return raw;
+    }
+    let phone_shaped = raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if phone_shaped && digits.len() >= 8 {
+        format!("{digits}@s.whatsapp.net")
+    } else {
+        raw
+    }
+}
+
+/// A path as the daemon must receive it: absolute, resolved against this
+/// process's working directory. The daemon opens what it is sent from its
+/// own directory, so a relative path crossing IPC names a different file
+/// — or none — whenever the two were started apart. Lexical only: the
+/// file need not exist yet (a download destination), and a missing input
+/// stays the daemon's error to report.
+fn absolutize_path(path: String) -> String {
+    absolutize_in(&std::env::current_dir().unwrap_or_default(), &path)
+}
+
+fn absolutize_in(base: &Path, path: &str) -> String {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return path.to_string_lossy().into_owned();
+    }
+    base.join(path).to_string_lossy().into_owned()
+}
+
+/// The pin durations WhatsApp offers, by the spellings the CLI accepts.
+/// Anything else is refused here: an unrecognised duration used to cross
+/// as `None` (or an unsupported number) and land as seven days.
+fn pin_duration(raw: Option<&str>) -> Result<Option<u32>, oxidezap_wire::ApiError> {
+    match raw {
+        None | Some("7d" | "604800") => Ok(Some(604_800)),
+        Some("24h" | "86400") => Ok(Some(86_400)),
+        Some("30d" | "2592000") => Ok(Some(2_592_000)),
+        Some("always" | "0") => Ok(Some(0)),
+        Some(other) => Err(oxidezap_wire::ApiError::invalid_argument(format!(
+            "unsupported pin duration {other:?}; use 24h, 7d, 30d or always"
+        ))),
+    }
+}
+
+/// One table cell: a single line, no wider than its column. Whitespace
+/// runs (newlines included) collapse to one space, and an overlong cell
+/// ends in an ellipsis instead of pushing every later column off screen.
+fn table_cell(text: &str, width: usize) -> String {
+    let mut cell = String::new();
+    for word in text.split_whitespace() {
+        if !cell.is_empty() {
+            cell.push(' ');
+        }
+        cell.push_str(word);
+    }
+    if cell.chars().count() > width {
+        cell = cell.chars().take(width.saturating_sub(1)).collect();
+        cell.push('…');
+    }
+    cell
+}
+
+/// The chat table. The preview is the daemon's text as it stands: the
+/// wire carries no preview kind, so guessing "[call]" from the opening
+/// words tagged ordinary messages and missed real ones.
+fn print_chats(items: &[oxidezap_wire::dto::ChatDto]) {
+    println!("{:<32} {:<6} {:<24} LAST", "JID", "UNREAD", "NAME");
+    println!("{:-<32} {:-<6} {:-<24} {:-<24}", "", "", "", "");
+    for c in items {
+        println!(
+            "{:<32} {:<6} {:<24} {}",
+            table_cell(&c.jid, 32),
+            c.unread_count,
+            table_cell(&c.name, 24),
+            table_cell(c.last_message_preview.as_deref().unwrap_or(""), 60)
+        );
+    }
+}
+
+/// Merge one daemon page into the chats collected so far: duplicates by
+/// JID dropped (alias rows can repeat a chat across pages), never past
+/// the limit the user asked for.
+fn merge_chat_page(
+    collected: &mut Vec<oxidezap_wire::dto::ChatDto>,
+    page: Vec<oxidezap_wire::dto::ChatDto>,
+    limit: usize,
+) {
+    for chat in page {
+        if collected.len() >= limit {
+            break;
+        }
+        if !collected.iter().any(|held| held.jid == chat.jid) {
+            collected.push(chat);
+        }
+    }
+}
+
+/// Chats up to `limit`, following the daemon's cursor. A page is read
+/// before channels and the status broadcast are filtered out of it, so
+/// one page can come back short — or empty — while regular chats sit
+/// behind it; the cursor is the only honest end of the list. A cursor
+/// that repeats ends the walk rather than looping on it.
+fn fetch_chats(
+    client: &mut IpcClient,
+    limit: usize,
+    query: Option<String>,
+    archived: bool,
+) -> Result<Vec<oxidezap_wire::dto::ChatDto>, oxidezap_wire::ApiError> {
+    let mut collected = Vec::new();
+    let mut offset: Option<String> = None;
+    let mut seen_cursors: Vec<String> = Vec::new();
+    while collected.len() < limit {
+        let page_limit = (limit - collected.len()).clamp(50, 100);
+        let resp = client.request(ClientRequest::ListChats {
+            limit: page_limit,
+            offset: offset.take(),
+            query: query.clone(),
+            archived,
+        })?;
+        let DaemonResponse::Chats { chats, next_cursor } = resp else {
+            break;
+        };
+        merge_chat_page(&mut collected, chats, limit);
+        match next_cursor {
+            Some(cursor) if !seen_cursors.contains(&cursor.0) => {
+                seen_cursors.push(cursor.0.clone());
+                offset = Some(cursor.0);
+            }
+            _ => break,
+        }
+    }
+    Ok(collected)
+}
+
+/// One message as a human line, captions included: an album item's text
+/// is its caption, and a sticker pack's caption and description ride its
+/// structured metadata — printing only the kind dropped all three.
+fn message_line(m: &oxidezap_wire::dto::MessageDto) -> String {
+    let prefix = if m.from_me { "You: " } else { "" };
+    let caption = m
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|text| format!(" {text}"))
+        .unwrap_or_default();
+    if !m.contacts.is_empty() {
+        let names: Vec<String> = m
+            .contacts
+            .iter()
+            .map(|c| {
+                if c.phones.is_empty() {
+                    c.display_name.clone()
+                } else {
+                    format!("{} ({})", c.display_name, c.phones.join(", "))
+                }
+            })
+            .collect();
+        format!("[{}] {prefix}[contact] {}", m.id, names.join("; "))
+    } else if let Some(ev) = &m.event {
+        let canceled = if ev.is_canceled { " [canceled]" } else { "" };
+        format!("[{}] {prefix}[event{canceled}] {}", m.id, ev.name)
+    } else if let Some(sched) = &m.scheduled {
+        let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
+        format!("[{}] {prefix}[scheduled key={key}]", m.id)
+    } else if let Some(album) = &m.album {
+        if let Some(parent) = &album.parent_album_id {
+            format!(
+                "[{}] {prefix}[album item parent={parent}] {}{caption}",
+                m.id, m.kind
+            )
+        } else {
+            format!(
+                "[{}] {prefix}[album {} img / {} vid]{caption}",
+                m.id, album.expected_image_count, album.expected_video_count
+            )
+        }
+    } else if let Some(pack) = &m.sticker_pack {
+        let mut line = format!(
+            "[{}] {prefix}[sticker_pack] {} by {} ({} stickers)",
+            m.id, pack.name, pack.publisher, pack.sticker_count
+        );
+        if let Some(description) = pack.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            line.push_str(&format!(" — {description}"));
+        }
+        if let Some(pack_caption) = pack.caption.as_deref().filter(|c| !c.trim().is_empty()) {
+            line.push_str(&format!(": {pack_caption}"));
+        }
+        line
+    } else {
+        let text = m.text.as_deref().unwrap_or(&m.kind);
+        format!("[{}] {prefix}{text}", m.id)
+    }
+}
+
 /// One contact as a human line: name, address, and local labels.
 fn print_contact(contact: &oxidezap_wire::dto::ContactDto) {
     let name = contact
@@ -1809,4 +3034,125 @@ fn print_contact(contact: &oxidezap_wire::dto::ContactDto) {
         format!(" [{}]", contact.tags.join(", "))
     };
     println!("{:<32} {name}{tags}", contact.jid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_phone_numbers_become_user_jids() {
+        assert_eq!(
+            recipient_jid("559900000001".into()),
+            "559900000001@s.whatsapp.net"
+        );
+        assert_eq!(
+            recipient_jid("+55 (99) 90000-0001".into()),
+            "5599900000001@s.whatsapp.net"
+        );
+        // Already a JID, or not phone-shaped: unchanged for the daemon.
+        assert_eq!(
+            recipient_jid("120363000000000099@g.us".into()),
+            "120363000000000099@g.us"
+        );
+        assert_eq!(recipient_jid("not-a-chat".into()), "not-a-chat");
+        assert_eq!(recipient_jid("123".into()), "123");
+    }
+
+    #[test]
+    fn relative_paths_resolve_against_the_cli_directory() {
+        let base = Path::new("/home/someone/pictures");
+        assert_eq!(
+            absolutize_in(base, "cat.jpg"),
+            "/home/someone/pictures/cat.jpg"
+        );
+        assert_eq!(
+            absolutize_in(base, "../cat.jpg"),
+            "/home/someone/pictures/../cat.jpg"
+        );
+        assert_eq!(
+            absolutize_in(base, "/elsewhere/cat.jpg"),
+            "/elsewhere/cat.jpg"
+        );
+    }
+
+    #[test]
+    fn invalid_pin_durations_are_refused() {
+        assert_eq!(pin_duration(None).unwrap(), Some(604_800));
+        assert_eq!(pin_duration(Some("24h")).unwrap(), Some(86_400));
+        assert_eq!(pin_duration(Some("always")).unwrap(), Some(0));
+        for bad in ["1d", "3600", "7", "forever", ""] {
+            assert!(pin_duration(Some(bad)).is_err(), "{bad:?} accepted");
+        }
+    }
+
+    #[test]
+    fn table_cells_stay_on_one_line_within_their_column() {
+        assert_eq!(table_cell("Voice call\nme back", 60), "Voice call me back");
+        assert_eq!(table_cell("a  b\t c", 60), "a b c");
+        let long = table_cell(&"word ".repeat(30), 60);
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
+        assert!(!long.contains('\n'));
+    }
+
+    #[test]
+    fn chat_pages_merge_past_a_page_of_filtered_rows() {
+        let chat = |jid: &str| oxidezap_wire::dto::ChatDto {
+            jid: jid.into(),
+            ..Default::default()
+        };
+        let mut collected = Vec::new();
+        // A page the daemon filtered down to nothing, then the real rows,
+        // one of them repeated by an alias row.
+        merge_chat_page(&mut collected, Vec::new(), 2);
+        merge_chat_page(
+            &mut collected,
+            vec![
+                chat("1@s.whatsapp.net"),
+                chat("1@s.whatsapp.net"),
+                chat("2@s.whatsapp.net"),
+                chat("3@s.whatsapp.net"),
+            ],
+            2,
+        );
+        let jids: Vec<&str> = collected.iter().map(|c| c.jid.as_str()).collect();
+        assert_eq!(jids, ["1@s.whatsapp.net", "2@s.whatsapp.net"]);
+    }
+
+    #[test]
+    fn album_and_sticker_pack_lines_keep_their_captions() {
+        let mut item = oxidezap_wire::dto::MessageDto {
+            id: "m1".into(),
+            kind: "image".into(),
+            text: Some("beach day".into()),
+            ..Default::default()
+        };
+        item.album = Some(Box::new(oxidezap_wire::dto::MessageAlbumDto {
+            parent_album_id: Some("album1".into()),
+            ..Default::default()
+        }));
+        assert!(
+            message_line(&item).contains("beach day"),
+            "{}",
+            message_line(&item)
+        );
+
+        let mut pack_msg = oxidezap_wire::dto::MessageDto {
+            id: "m2".into(),
+            kind: "sticker_pack".into(),
+            ..Default::default()
+        };
+        pack_msg.sticker_pack = Some(Box::new(oxidezap_wire::dto::MessageStickerPackDto {
+            name: "Cats".into(),
+            publisher: "Ana".into(),
+            description: Some("every cat".into()),
+            caption: Some("new pack".into()),
+            sticker_count: 3,
+            ..Default::default()
+        }));
+        let line = message_line(&pack_msg);
+        assert!(line.contains("every cat"), "{line}");
+        assert!(line.contains("new pack"), "{line}");
+    }
 }

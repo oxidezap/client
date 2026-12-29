@@ -15,15 +15,29 @@ use log::warn;
 use oxidezap_chat_store::{ChatEntry, ChatStore, StoreChange};
 use whatsapp_rust::bot::Bot;
 use whatsapp_rust::client::Client;
-use whatsapp_rust::wacore_binary::jid::{Jid, observe_str};
+use whatsapp_rust::wacore_binary::jid::{Jid, JidExt, observe_str};
 
 use oxidezap_core::{Chat, ChatMessage, UiEvent};
 
 use super::WhatsAppClient;
-use super::convert::stored_with_unread_tail;
+use super::convert::{hydrate_my_poll_votes, poll_hydration_meta_of, stored_with_unread_tail};
 use super::paging::chat_cursor;
 use super::ui_queue::Sender as UiEventSender;
 use crate::names::NameBook;
+
+/// Linked devices send their own JID. Local writes use an empty sender.
+/// Both must match the account identity used by the reaction picker.
+pub(super) async fn reaction_sender(
+    client: &Arc<Client>,
+    names: &NameBook,
+    sender: &Jid,
+    from_me: bool,
+) -> String {
+    if from_me && let Some(own) = client.lid().or_else(|| client.pn()) {
+        return own.to_string();
+    }
+    names.identity(client, sender).await.canonical_jid.clone()
+}
 
 /// What a history load has to say: the chats, whether they are the whole
 /// list, and where the list continues.
@@ -113,6 +127,30 @@ impl ReloadScope {
     }
 }
 
+/// Whether a whole-list reload owes the front ends a full-state catalog —
+/// the favorites, the label catalog — rather than only its changes.
+///
+/// `last` is what this daemon last published, which says nothing about what
+/// the asker holds: an explicit ask is a front end that has just attached
+/// (or a fresh connection asking on its behalf), and a second window onto an
+/// already-running daemon holds no catalog at all. Suppressing an unchanged
+/// catalog there leaves its custom-list dropdown empty until the catalog
+/// happens to change, so an ask always replays, empty included — that is
+/// also what clears a stale catalog in a window that reconnects. A
+/// store-driven reload keeps the dedup, initial empty included: nobody
+/// attached, and everybody already holds what was last published.
+pub(super) fn should_publish_catalog<T: PartialEq>(
+    asked: bool,
+    last: Option<&[T]>,
+    current: &[T],
+) -> bool {
+    asked
+        || match last {
+            None => !current.is_empty(),
+            Some(prev) => prev != current,
+        }
+}
+
 impl WhatsAppClient {
     pub(super) const HISTORY_CHAT_LIMIT: i64 = 100;
     /// How many of a chat's newest messages the attach load carries.
@@ -157,6 +195,8 @@ impl WhatsAppClient {
         let ui_tx = ui_tx.clone();
         crate::exec::spawn_owned(async move {
             let mut open = true;
+            let mut last_favorites: Option<Vec<String>> = None;
+            let mut last_labels: Option<Vec<oxidezap_core::ChatLabel>> = None;
             while open {
                 let mut scope = ReloadScope::empty();
                 // Either a store change or somebody asking outright. An
@@ -243,6 +283,102 @@ impl WhatsAppClient {
                             tokio::select! {
                                 _ = stopping.changed() => break,
                                 () = crate::exec::sleep(Self::RELOAD_DEBOUNCE) => {}
+                            }
+                        } else if scope.everything() {
+                            if let Some(own_pn) = client.pn().map(|j| j.to_non_ad_string())
+                                && let Ok(descriptors) = chat_store
+                                    .avatar_descriptors_for(std::slice::from_ref(&own_pn))
+                                    .await
+                                && let Some(descriptor) = descriptors.into_iter().next()
+                                && !descriptor.cache_key.is_empty()
+                            {
+                                let _ = ui_tx.send(UiEvent::AvatarReady {
+                                    jid: own_pn,
+                                    key: descriptor.cache_key,
+                                });
+                            }
+                            let mut fav_set: Vec<String> =
+                                chat_store.favorites().await.unwrap_or_default();
+                            let mut label_catalog: Vec<oxidezap_core::ChatLabel> = chat_store
+                                .all_labels()
+                                .await
+                                .map(|ls| ls.into_iter().map(Into::into).collect())
+                                .unwrap_or_default();
+                            let mut label_memberships: std::collections::HashMap<
+                                String,
+                                Vec<String>,
+                            > = std::collections::HashMap::new();
+                            if let Ok(guard) = client.labels().guard()
+                                && let Ok(view) = guard.view_all().await
+                            {
+                                let fav_label_id = view
+                                    .labels
+                                    .iter()
+                                    .find(|l| {
+                                        l.list_type_enum()
+                                            == Some(
+                                                whatsapp_rust::waproto::whatsapp::sync_action_value::label_edit_action::ListType::FAVORITES,
+                                            )
+                                    })
+                                    .map(|l| l.id.clone());
+                                for label in &view.labels {
+                                    if label.is_custom()
+                                        && !label_catalog.iter().any(|c| c.id == label.id)
+                                    {
+                                        label_catalog.push(oxidezap_core::ChatLabel {
+                                            id: label.id.clone(),
+                                            name: label.name.clone(),
+                                            color: label.color.unwrap_or(0) as u32,
+                                            predefined_id: label.predefined_id,
+                                        });
+                                    }
+                                }
+                                for membership in &view.memberships {
+                                    let canonical = names
+                                        .identity(&client, &membership.chat_jid)
+                                        .await
+                                        .canonical_jid
+                                        .clone();
+                                    if fav_label_id.as_deref() == Some(membership.label_id.as_str())
+                                    {
+                                        if !fav_set.contains(&canonical) {
+                                            fav_set.push(canonical.clone());
+                                        }
+                                    } else {
+                                        let entry = label_memberships.entry(canonical).or_default();
+                                        if !entry.contains(&membership.label_id) {
+                                            entry.push(membership.label_id.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            // Recorded only once published: `last_*` is the
+                            // dedup's memory of what front ends were told,
+                            // and a catalog the queue refused was told to
+                            // nobody, so the next reload still owes it.
+                            if should_publish_catalog(asked, last_favorites.as_deref(), &fav_set)
+                                && ui_tx
+                                    .send(UiEvent::FavoritesUpdated {
+                                        jids: fav_set.clone(),
+                                    })
+                                    .is_ok()
+                            {
+                                last_favorites = Some(fav_set);
+                            }
+                            if should_publish_catalog(asked, last_labels.as_deref(), &label_catalog)
+                                && ui_tx
+                                    .send(UiEvent::LabelsUpdated {
+                                        labels: label_catalog.clone(),
+                                    })
+                                    .is_ok()
+                            {
+                                last_labels = Some(label_catalog);
+                            }
+                            for (chat_jid, label_ids) in label_memberships {
+                                let _ = ui_tx.send(UiEvent::ChatLabelsChanged {
+                                    chat_jid,
+                                    label_ids,
+                                });
                             }
                         }
                     }
@@ -572,8 +708,17 @@ impl WhatsAppClient {
                 }
                 let mention_lists = crate::mentions::mention_lists_of(&page);
                 let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+                let poll_meta = poll_hydration_meta_of(&page);
                 let mut msgs: Vec<ChatMessage> =
                     stored_with_unread_tail(page, entry.unread_count.max(0) as u32);
+                if entry.jid.is_newsletter() {
+                    msgs.retain(|m| {
+                        !(m.channel_server_id.is_none()
+                            && m.is_from_me
+                            && m.status == oxidezap_core::MessageStatus::Pending)
+                    });
+                }
+                hydrate_my_poll_votes(client, chat_store, &entry.jid, &poll_meta, &mut msgs).await;
                 crate::mentions::hydrate_mention_lists(client, names, &mention_lists, &mut msgs)
                     .await;
                 crate::mentions::hydrate_quoted_mention_lists(
@@ -588,14 +733,7 @@ impl WhatsAppClient {
                 // Groups *and* the status broadcast: both carry rows written
                 // by many people, and a hydrated row has no push name on it.
                 if existing.is_group || existing.is_status {
-                    Self::hydrate_sender_names(
-                        chat_store,
-                        client,
-                        &mut msgs,
-                        names,
-                        existing.is_status,
-                    )
-                    .await;
+                    Self::hydrate_sender_names(chat_store, client, &mut msgs, names, true).await;
                 }
                 // Each alias still needs its unread tail marked for receipts,
                 // but PN/LID counters describe the same logical chat.
@@ -616,8 +754,42 @@ impl WhatsAppClient {
                 // An active alias keeps the logical conversation active,
                 // regardless of which PN/LID row leads display order.
                 existing.archived &= entry.archived;
+                existing.is_saved_contact |= entry.is_saved_contact;
+                existing.is_favorite |= entry.is_favorite;
+                for label_id in &entry.label_ids {
+                    if !existing.label_ids.contains(label_id) {
+                        existing.label_ids.push(label_id.clone());
+                    }
+                }
+                if existing.ephemeral_expiration.is_none() {
+                    existing.ephemeral_expiration = entry.ephemeral_expiration;
+                }
+                if !entry.pinned_messages.is_empty() {
+                    for pin in &entry.pinned_messages {
+                        let mut normalized = pin.clone();
+                        normalized.chat_jid = existing.jid.clone();
+                        if let Some(pos) = existing
+                            .pinned_messages
+                            .iter()
+                            .position(|p| p.message_id == normalized.message_id)
+                        {
+                            if normalized.pinned_at_ms > existing.pinned_messages[pos].pinned_at_ms
+                            {
+                                existing.pinned_messages[pos] = normalized;
+                            }
+                        } else {
+                            existing.pinned_messages.push(normalized);
+                        }
+                    }
+                    existing
+                        .pinned_messages
+                        .sort_by_key(|a| std::cmp::Reverse(a.pinned_at_ms));
+                }
                 if entry.group_hierarchy.is_some() {
                     existing.group_hierarchy = entry.group_hierarchy.clone();
+                }
+                if entry.channel_info.is_some() {
+                    existing.channel_info = entry.channel_info.clone();
                 }
                 existing.set_name_if_better(name, name_priority);
                 continue;
@@ -628,7 +800,21 @@ impl WhatsAppClient {
             chat.pinned_at = entry.pinned_at;
             chat.muted_until = entry.muted_until;
             chat.archived = entry.archived;
+            chat.is_saved_contact = entry.is_saved_contact;
+            chat.is_favorite = entry.is_favorite;
+            chat.label_ids = entry.label_ids.clone();
+            chat.ephemeral_expiration = entry.ephemeral_expiration;
+            chat.pinned_messages = entry
+                .pinned_messages
+                .iter()
+                .map(|pin| {
+                    let mut normalized = pin.clone();
+                    normalized.chat_jid = jid_str.clone();
+                    normalized
+                })
+                .collect();
             chat.group_hierarchy = entry.group_hierarchy.clone();
+            chat.channel_info = entry.channel_info.clone();
             chat.unread_count = entry.unread_count.max(0) as u32;
             // -1 = manually marked unread (WA Web convention); .max(0) above
             // must not silently eat the flag.
@@ -642,7 +828,23 @@ impl WhatsAppClient {
             }
             let mention_lists = crate::mentions::mention_lists_of(&page);
             let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+            let poll_meta = poll_hydration_meta_of(&page);
             chat.messages = stored_with_unread_tail(page, chat.unread_count);
+            if entry.jid.is_newsletter() {
+                chat.messages.retain(|m| {
+                    !(m.channel_server_id.is_none()
+                        && m.is_from_me
+                        && m.status == oxidezap_core::MessageStatus::Pending)
+                });
+            }
+            hydrate_my_poll_votes(
+                client,
+                chat_store,
+                &entry.jid,
+                &poll_meta,
+                &mut chat.messages,
+            )
+            .await;
             crate::mentions::hydrate_mention_lists(
                 client,
                 names,
@@ -661,22 +863,26 @@ impl WhatsAppClient {
                 .await;
             Self::hydrate_quoted_authors(client, names, &mut chat.messages).await;
             if chat.is_group || chat.is_status {
-                let is_status = chat.is_status;
-                Self::hydrate_sender_names(
-                    chat_store,
-                    client,
-                    &mut chat.messages,
-                    names,
-                    is_status,
-                )
-                .await;
+                Self::hydrate_sender_names(chat_store, client, &mut chat.messages, names, true)
+                    .await;
             }
             // After the sender names, because the best answer for "who wrote
             // the message this is replying to" is usually the reply's own
             // neighbour, and it has only just been named.
             chat.name_quoted_authors();
-            chat.last_message =
-                history_preview(entry.last_message_preview.clone(), chat.messages.last());
+            chat.ephemeral_expiration = entry.ephemeral_expiration;
+            chat.last_message = if entry.jid.is_newsletter() {
+                history_preview(None, chat.messages.last())
+            } else if entry
+                .last_message_kind
+                .as_ref()
+                .is_some_and(|k| k.as_str() == "reaction")
+                && entry.last_message_preview.is_some()
+            {
+                entry.last_message_preview.clone()
+            } else {
+                history_preview(entry.last_message_preview.clone(), chat.messages.last())
+            };
             chats.push(chat);
         }
         // The views come off the rows that were just read, not from a second
@@ -685,6 +891,14 @@ impl WhatsAppClient {
         // above, because the alias merge re-marks rows unread from the chat
         // it merges into and would undo a fix applied before it.
         apply_status_views(&mut chats, &status_views);
+        let since_ms = whatsapp_rust::wacore::time::now_millis().saturating_sub(86_400_000);
+        if let Ok(status_counts) = chat_store.active_status_counts(since_ms).await {
+            for chat in &mut chats {
+                if let Some(&count) = status_counts.get(&chat.jid) {
+                    chat.status_count = count;
+                }
+            }
+        }
         Ok(chats)
     }
 
@@ -815,7 +1029,7 @@ impl WhatsAppClient {
             }
         };
         for msg in msgs.iter_mut() {
-            let Some(entries) = by_message.remove(&msg.id) else {
+            let Some(entries) = by_message.get_mut(&msg.id) else {
                 continue;
             };
             // The store keeps one row per sender, and the live path publishes
@@ -831,11 +1045,23 @@ impl WhatsAppClient {
             // reactors, and keeping the order they were stored in is what
             // makes a reloaded row draw them the way the live one did.
             let mut latest: Vec<(String, String)> = Vec::new();
-            for entry in entries {
-                let who = names.identity(client, &entry.sender_jid).await;
-                match latest.iter_mut().find(|(jid, _)| *jid == who.canonical_jid) {
+            for entry in entries.extract_if(.., |entry| {
+                msg.accepts_reaction(entry.target_author.as_deref())
+            }) {
+                let canonical = if let Some(n) = entry.count {
+                    format!("count:{n}:{}", entry.emoji)
+                } else {
+                    reaction_sender(
+                        client,
+                        names,
+                        &entry.sender_jid,
+                        entry.sender_jid.user.is_empty(),
+                    )
+                    .await
+                };
+                match latest.iter_mut().find(|(jid, _)| *jid == canonical) {
                     Some((_, emoji)) => *emoji = entry.emoji,
-                    None => latest.push((who.canonical_jid.clone(), entry.emoji)),
+                    None => latest.push((canonical, entry.emoji)),
                 }
             }
             // Through `add_reaction` rather than into the map, because the
@@ -905,7 +1131,7 @@ impl WhatsAppClient {
         client: &Arc<Client>,
         msgs: &mut [ChatMessage],
         names: &NameBook,
-        is_status: bool,
+        canonicalize_sender: bool,
     ) {
         for msg in msgs.iter_mut() {
             if let Some(oxidezap_core::SystemNotice::GroupMembership(event)) = &mut msg.system {
@@ -913,21 +1139,18 @@ impl WhatsAppClient {
                 msg.content = event.summary();
                 continue;
             }
-            if msg.is_from_me || msg.sender_name.is_some() {
+            if msg.is_from_me || (!canonicalize_sender && msg.sender_name.is_some()) {
                 continue;
             }
             let Ok(jid) = msg.sender.parse::<Jid>() else {
                 continue;
             };
             let identity = names.identity(client, &jid).await;
-            // One person, one row in the feed. The status broadcast is
-            // grouped by sender, and the same contact reaches it under a
-            // phone number on some updates and their LID on others — which
-            // split their ring, their unseen count and their playback run in
-            // two. Chat identities are canonicalized on the way in; these had
-            // been left as they arrived.
-            if is_status {
+            if canonicalize_sender {
                 msg.sender.clone_from(&identity.canonical_jid);
+            }
+            if msg.sender_name.is_some() {
+                continue;
             }
             // The same answer the live path gives, and for the same reason a
             // number is not one: this field only ever gains a value, because
@@ -970,18 +1193,20 @@ pub(super) fn merge_alias_history_messages(
     let existing_unread_ids: HashSet<String> = chat
         .messages
         .iter()
-        .filter(|message| !message.is_from_me && !message.is_read)
+        .filter(|message| message.is_unread_incoming())
         .map(|message| message.id.clone())
         .collect();
     let duplicate_unread = messages
         .iter()
-        .filter(|message| {
-            !message.is_from_me && !message.is_read && existing_unread_ids.contains(&message.id)
-        })
+        .filter(|message| message.is_unread_incoming() && existing_unread_ids.contains(&message.id))
         .count() as u32;
 
     for message in &mut messages {
-        if !message.is_from_me && existing_unread_ids.contains(&message.id) {
+        if !message.is_from_me
+            && !message.revoked
+            && message.system.is_none()
+            && existing_unread_ids.contains(&message.id)
+        {
             message.is_read = false;
         }
     }
@@ -992,7 +1217,7 @@ pub(super) fn merge_alias_history_messages(
     let visible_unread = chat
         .messages
         .iter()
-        .filter(|message| !message.is_from_me && !message.is_read)
+        .filter(|message| message.is_unread_incoming())
         .count() as u32;
     chat.unread_count = chat
         .unread_count

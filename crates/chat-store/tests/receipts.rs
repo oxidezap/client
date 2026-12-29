@@ -614,7 +614,7 @@ async fn a_receipt_arriving_after_a_delete_does_not_resurrect_it() {
                     constructed.message_range = None.into();
                     constructed
                 }))
-                .from_full_sync(false)
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                 .build(),
         )],
     )

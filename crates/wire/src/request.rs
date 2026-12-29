@@ -71,6 +71,22 @@ pub enum ClientRequest {
     ListStarredMessages {
         #[serde(default = "default_limit")]
         limit: usize,
+        /// Pagination cursor (`next_cursor` from the previous page).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+    },
+    StarMessage {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    ClearChat {
+        chat_jid: String,
+        #[serde(default)]
+        delete_starred: bool,
+    },
+    DeleteChat {
+        chat_jid: String,
     },
     EditMessage {
         chat_jid: String,
@@ -126,6 +142,19 @@ pub enum ClientRequest {
         options: Vec<String>,
         #[serde(default = "default_poll_selectable")]
         selectable_count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correct_index: Option<usize>,
+    },
+    /// Post a native WhatsApp Channel Question (`QuestionMessage`) to an owned channel.
+    SendChannelQuestion {
+        channel_jid: String,
+        question: String,
+    },
+    /// Send a WebP sticker reaction (`STICKER_ANNOTATION`) attached to a message.
+    SendStickerReaction {
+        chat_jid: String,
+        message_id: String,
+        file_path: String,
     },
     VotePoll {
         chat_jid: String,
@@ -139,12 +168,100 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
+    /// Send a vCard contact message.
+    SendContact {
+        to: String,
+        name: String,
+        phone: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org: Option<String>,
+    },
+    /// Create and send an E2E event message.
+    SendEvent {
+        to: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_time: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_time: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        join_link: Option<String>,
+        #[serde(default)]
+        extra_guests_allowed: bool,
+    },
+    /// RSVP to an existing event message.
+    RespondEvent {
+        chat_jid: String,
+        event_id: String,
+        response: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extra_guests: Option<i32>,
+    },
+    /// Schedule a text message for later delivery (Unix timestamp in seconds).
+    ScheduleMessage {
+        to: String,
+        text: String,
+        send_at: u64,
+    },
+    /// Cancel a previously scheduled message before its reveal.
+    UnscheduleMessage {
+        chat_jid: String,
+        message_id: String,
+        reveal_key_id: String,
+    },
     SendStatus {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<String>,
+    },
+    /// List active 24h status updates (personal, group, and channel statuses).
+    ListStatuses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_jid: Option<String>,
+        #[serde(default)]
+        reshared_only: bool,
+    },
+    /// Reshare an existing status (personal, group, or channel status) to your own status.
+    ReshareStatus {
+        origin_jid: String,
+        status_id: String,
+    },
+    /// Delete (revoke) one of your own status updates.
+    DeleteStatus {
+        status_id: String,
+    },
+    /// Mark a status update as viewed and send a read receipt.
+    ViewStatus {
+        origin_jid: String,
+        status_id: String,
     },
     SendSticker {
         to: String,
         file_path: String,
+    },
+    /// Send a grouped media album (2+ photos/videos).
+    SendAlbum {
+        to: String,
+        file_paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+    /// Send a bundled WebP sticker pack message.
+    SendStickerPack {
+        to: String,
+        name: String,
+        publisher: String,
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
     },
     /// Answer an interactive list message by selecting one of its rows.
     SendListResponse {
@@ -189,6 +306,56 @@ pub enum ClientRequest {
     ArchiveChat {
         chat_jid: String,
         archive: bool,
+    },
+    /// Fetch per-user delivery/read receipts and reactions for a message or status.
+    GetMessageReceipts {
+        chat_jid: String,
+        message_id: String,
+    },
+    /// Pin or unpin a message inside a chat (`PinInChatMessage`).
+    PinMessage {
+        chat_jid: String,
+        message_id: String,
+        pin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<u32>,
+    },
+    /// Set a chat's disappearing messages timer (seconds; 0 disables).
+    SetChatDisappearing {
+        chat_jid: String,
+        duration_seconds: u32,
+    },
+
+    /// List WhatsApp AI bots from the server's bot directory.
+    ListBots,
+    // --- Lists (App State: Favourites & Custom Lists / Labels) ---
+    ListChatLists,
+    CreateChatList {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<i32>,
+    },
+    DeleteChatList {
+        label_id: String,
+    },
+    SetChatListMember {
+        label_id: String,
+        chat_jid: String,
+        member: bool,
+    },
+
+    // --- Privacy & Advanced Privacy ---
+    GetPrivacySettings,
+    SetPrivacySetting {
+        category: String,
+        value: String,
+    },
+    GetStatusPrivacy,
+    SetStatusPrivacy {
+        /// `"contacts"`, `"blacklist"`, `"allowlist"`, or `"close_friends"`.
+        mode: String,
+        #[serde(default)]
+        user_jids: Vec<String>,
     },
 
     // --- Media ---
@@ -306,11 +473,69 @@ pub enum ClientRequest {
     GetChannelInfo {
         channel_jid: String,
     },
+    DiscoverChannels {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    GetChannelByInvite {
+        invite_code: String,
+    },
     JoinChannel {
         channel_jid: String,
     },
     LeaveChannel {
         channel_jid: String,
+    },
+    CreateChannel {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// Optional base64-encoded image bytes to upload as the channel picture right after creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        picture: Option<String>,
+    },
+    UpdateChannel {
+        channel_jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reaction_codes: Option<String>,
+    },
+    DeleteChannel {
+        channel_jid: String,
+    },
+    /// Create a channel admin invite via MEX and send a `NewsletterAdminInviteMessage` to `user_jid`.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite for `user_jid`.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
+    /// Inspect a channel's admin count, current owners/admins, and pending invites.
+    GetChannelAdminInfo {
+        channel_jid: String,
+    },
+    SetChannelMute {
+        channel_jid: String,
+        muted: bool,
+    },
+    LoadChannelMessages {
+        channel_jid: String,
+        #[serde(default = "default_backfill_count")]
+        count: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_server_id: Option<u64>,
     },
 
     // --- Calls & History ---
@@ -318,6 +543,8 @@ pub enum ClientRequest {
         #[serde(default = "default_limit")]
         limit: usize,
     },
+    /// Inspect the live ongoing/incoming call state in the daemon.
+    GetCallStatus,
     HistoryCoverage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chat_jid: Option<String>,
@@ -347,6 +574,80 @@ pub enum ClientRequest {
     },
 
     // --- Groups extra ---
+    /// Edit one group property: announce, locked, approval, add-mode, link-mode,
+    /// ephemeral, no-forwarded.
+    SetGroupSetting {
+        group_jid: String,
+        setting: String,
+        value: String,
+    },
+    /// Create a community (parent group).
+    CreateCommunity {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// List subgroups of a community.
+    ListCommunitySubgroups {
+        community_jid: String,
+    },
+    /// Link (or unlink) an existing group to a community.
+    LinkCommunityGroup {
+        community_jid: String,
+        group_jid: String,
+        unlink: bool,
+    },
+    /// Set a group's or community's profile picture from a local image file.
+    SetGroupPicture {
+        group_jid: String,
+        file_path: String,
+    },
+    /// Remove a group's or community's profile picture.
+    RemoveGroupPicture {
+        group_jid: String,
+    },
+    /// Fetch group metadata from an invite URL or code without joining.
+    GetGroupInviteInfo {
+        invite_code: String,
+    },
+    /// Accept a Group Invite V4 message (either from stored message lookup or explicit fields).
+    AcceptGroupInviteV4 {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chat_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_jid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invite_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expiration: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin_jid: Option<String>,
+    },
+    /// Allow or disallow non-admin members from suggesting new subgroups in a community.
+    SetCommunityAllowSuggestions {
+        community_jid: String,
+        enabled: bool,
+    },
+    /// Transfer community ownership (superadmin role) to another member.
+    TransferCommunityOwnership {
+        community_jid: String,
+        new_owner_jid: String,
+    },
+    /// Exit (leave) a community.
+    LeaveCommunity {
+        community_jid: String,
+    },
+    /// Deactivate (delete) a community; subgroups are unlinked but not deleted.
+    DeactivateCommunity {
+        community_jid: String,
+    },
+    /// Post a text message to the community's announcement group.
+    SendCommunityAnnouncement {
+        community_jid: String,
+        text: String,
+    },
     SetGroupPermissions {
         group_jid: String,
         announce_only: bool,
@@ -402,15 +703,25 @@ impl ClientRequest {
             | Self::CheckContact { .. }
             | Self::GetContact { .. }
             | Self::GetGroupInfo { .. }
+            | Self::GetGroupInviteInfo { .. }
             | Self::ListGroupJoinRequests { .. }
             | Self::GetProfile { .. }
             | Self::GetBusinessProfile { .. }
             | Self::ListPolls { .. }
             | Self::GetPoll { .. }
-            | Self::ListChannels
-            | Self::GetChannelInfo { .. }
+            | Self::GetChannelAdminInfo { .. }
+            | Self::DiscoverChannels { .. }
+            | Self::GetChannelByInvite { .. }
             | Self::ListCalls { .. }
+            | Self::GetCallStatus
             | Self::HistoryCoverage { .. }
+            | Self::GetMessageReceipts { .. }
+            | Self::ListStatuses { .. }
+            | Self::ListCommunitySubgroups { .. }
+            | Self::ListBots
+            | Self::ListChatLists
+            | Self::GetPrivacySettings
+            | Self::GetStatusPrivacy
             | Self::GetStorageUsage
             | Self::DoctorCheck
             | Self::ListAccounts => Access::Read,
@@ -424,6 +735,13 @@ impl ClientRequest {
             Self::GetGroupInviteLink { reset: false, .. } => Access::Read,
 
             Self::GetGroupInviteLink { reset: true, .. }
+            // Listing subscribed channels and fetching one channel's info
+            // both reconcile the local store (follow state, mute, metadata)
+            // from the server answer, so a read-only connection must not
+            // be able to change which channels appear locally.
+            | Self::ListChannels
+            | Self::GetChannelInfo { .. }
+            | Self::LoadChannelMessages { .. }
             | Self::RequestPairCode { .. }
             | Self::EditMessage { .. }
             | Self::RevokeMessage { .. }
@@ -433,19 +751,58 @@ impl ClientRequest {
             | Self::SendAudio { .. }
             | Self::SendReaction { .. }
             | Self::SendPoll { .. }
+            | Self::SendChannelQuestion { .. }
+            | Self::SendStickerReaction { .. }
             | Self::VotePoll { .. }
             | Self::SendLocation { .. }
+            | Self::SendContact { .. }
+            | Self::SendEvent { .. }
+            | Self::RespondEvent { .. }
+            | Self::ScheduleMessage { .. }
+            | Self::UnscheduleMessage { .. }
             | Self::SendStatus { .. }
+            | Self::ReshareStatus { .. }
+            | Self::DeleteStatus { .. }
+            | Self::ViewStatus { .. }
             | Self::SendSticker { .. }
+            | Self::SendAlbum { .. }
+            | Self::SendStickerPack { .. }
+            | Self::InviteChannelAdmin { .. }
+            | Self::RevokeChannelAdminInvite { .. }
             | Self::SendListResponse { .. }
             | Self::SetContactAlias { .. }
             | Self::TagContact { .. }
             | Self::UntagContact { .. }
             | Self::RefreshContacts { .. }
             | Self::SetGroupPermissions { .. }
+            | Self::SetGroupSetting { .. }
+            | Self::SetGroupPicture { .. }
+            | Self::RemoveGroupPicture { .. }
+            | Self::AcceptGroupInviteV4 { .. }
+            | Self::CreateCommunity { .. }
+            | Self::LinkCommunityGroup { .. }
+            | Self::SetCommunityAllowSuggestions { .. }
+            | Self::TransferCommunityOwnership { .. }
+            | Self::LeaveCommunity { .. }
+            | Self::DeactivateCommunity { .. }
+            | Self::SendCommunityAnnouncement { .. }
             | Self::ManageGroupJoinRequest { .. }
             | Self::JoinChannel { .. }
             | Self::LeaveChannel { .. }
+            | Self::CreateChannel { .. }
+            | Self::UpdateChannel { .. }
+            | Self::DeleteChannel { .. }
+            | Self::SetChannelMute { .. }
+            | Self::StarMessage { .. }
+            | Self::PinMessage { .. }
+            | Self::SetChatDisappearing { .. }
+            | Self::CreateChatList { .. }
+            | Self::DeleteChatList { .. }
+            | Self::SetChatListMember { .. }
+            | Self::SetPrivacySetting { .. }
+            | Self::SetStatusPrivacy { .. }
+            | Self::ClearChat { .. }
+            | Self::DeleteChat { .. }
             | Self::CleanupChats
             | Self::PurgeMessages { .. }
             | Self::MarkRead { .. }
@@ -534,6 +891,37 @@ mod tests {
             },
         ] {
             assert_eq!(request.access(), Access::Write, "{request:?}");
+        }
+    }
+
+    /// Channel listing/info reconcile local follow state from the server
+    /// answer; they are writes despite their names.
+    #[test]
+    fn channel_listing_and_info_are_writes() {
+        for request in [
+            R::ListChannels,
+            R::GetChannelInfo {
+                channel_jid: "120363000000000001@newsletter".into(),
+            },
+        ] {
+            assert_eq!(request.access(), Access::Write, "{request:?}");
+            assert!(request.is_mutation(), "{request:?}");
+        }
+        // The genuinely read-only channel lookups stay reads.
+        for request in [
+            R::DiscoverChannels {
+                query: None,
+                view: None,
+                limit: None,
+            },
+            R::GetChannelByInvite {
+                invite_code: "abc".into(),
+            },
+            R::GetChannelAdminInfo {
+                channel_jid: "120363000000000001@newsletter".into(),
+            },
+        ] {
+            assert_eq!(request.access(), Access::Read, "{request:?}");
         }
     }
 

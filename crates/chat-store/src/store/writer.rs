@@ -472,17 +472,27 @@ fn apply_writer_msg(
             timestamp_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let is_status_post = chat_str == oxidezap_core::STATUS_BROADCAST_JID
+                && oxidezap_core::StatusPostKey::from_feed_id(msg_id).is_some();
+            let (storage_chat, storage_id) = if is_status_post {
+                super::status_posts::storage_key(conn, device_id, &chat_str, msg_id)?
+            } else {
+                (
+                    chat_str.as_str(),
+                    std::borrow::Cow::Borrowed(msg_id.as_str()),
+                )
+            };
             // Same compaction as inbound (a reply sent from here embeds the
             // parent the same way); undecodable input is kept as-is.
             let (proto_bytes, proto_codec, rendition_parent_id) =
-                crate::storage_proto::compact_encoded_proto(conn, device_id, &chat_str, proto)?;
+                crate::storage_proto::compact_encoded_proto(conn, device_id, storage_chat, proto)?;
             let stored = insert_message(
                 conn,
                 device_id,
                 NewMessage {
                     rendition_parent_id: rendition_parent_id.as_deref(),
-                    chat_jid: &chat_str,
-                    msg_id,
+                    chat_jid: storage_chat,
+                    msg_id: storage_id.as_ref(),
                     sender_jid: "",
                     from_me: true,
                     timestamp_ms: *timestamp_ms,
@@ -498,7 +508,9 @@ fn apply_writer_msg(
                 cs,
             )?;
             if stored != StoredRow::Skipped {
-                if rendition_parent_id.is_none() {
+                if is_status_post {
+                    super::status_posts::touch_feed(conn, device_id, *timestamp_ms, cs)?;
+                } else if rendition_parent_id.is_none() {
                     bump_chat(
                         conn,
                         device_id,
@@ -555,7 +567,7 @@ fn apply_writer_msg(
                 kind,
                 proto,
                 *timestamp_ms,
-                false,
+                super::message_rows::RowSource::Live,
                 cs,
             )? {
                 cs.chats = true;
@@ -580,7 +592,7 @@ fn apply_writer_msg(
                 *target_from_me,
                 *timestamp_ms,
                 true,
-                false,
+                super::message_rows::RowSource::Live,
                 cs,
             )? {
                 cs.chats = true;
@@ -593,30 +605,86 @@ fn apply_writer_msg(
             target_id,
             target_from_me,
             target_participant,
+            sender,
             emoji,
             timestamp_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
-            if local_reaction_target_matches(
+            let author = if *target_from_me {
+                Some("")
+            } else {
+                target_participant.as_deref()
+            };
+            let mut matches = local_reaction_target_matches(
                 conn,
                 device_id,
                 &chat_str,
                 target_id,
                 *target_from_me,
                 target_participant.as_deref(),
-            )? && apply_reaction(
+            )?;
+            // A downloaded sticker can finish before the target arrives.
+            // Only enrich an existing placeholder for this exact event.
+            if !matches
+                && emoji.starts_with("webp:")
+                && let Some(key) = super::reaction::reaction_key(
+                    conn, device_id, &chat_str, target_id, author, sender, false,
+                )?
+            {
+                use schema::reactions::dsl as r;
+                matches = r::reactions
+                    .filter(r::device_id.eq(device_id))
+                    .filter(r::chat_jid.eq(&chat_str))
+                    .filter(r::msg_id.eq(target_id))
+                    .filter(r::sender_jid.eq(key.sender))
+                    .filter(r::target_author.eq(key.target))
+                    .filter(r::ts_ms.eq(*timestamp_ms))
+                    .filter(r::emoji.eq("[sticker]").or(r::emoji.like("webp:%")))
+                    .select(r::ts_ms)
+                    .first::<i64>(conn)
+                    .optional()?
+                    .is_some();
+            }
+            if matches
+                && apply_reaction(
+                    conn,
+                    device_id,
+                    &chat_str,
+                    super::reaction::ReactionWrite {
+                        target_id,
+                        target_author: author,
+                        sender,
+                        emoji,
+                        time: super::reaction::ReactionTime::Exact(*timestamp_ms),
+                        sticker_fallback: false,
+                    },
+                )?
+            {
+                cs.message_chats.insert(chat_str);
+            }
+            Ok(())
+        }
+        WriterMsg::Unschedule {
+            chat,
+            target_id,
+            timestamp_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            if crate::store::scheduled::apply_unschedule(
                 conn,
                 device_id,
                 &chat_str,
                 target_id,
-                // Own reactors are stored as the empty JID, the same sentinel
-                // used by history sync for key.from_me reactions.
                 "",
-                emoji,
+                true,
                 *timestamp_ms,
+                true,
+                false,
+                cs,
             )? {
-                cs.message_chats.insert(chat_str);
+                cs.chats = true;
             }
+            cs.message_chats.insert(chat_str);
             Ok(())
         }
         WriterMsg::Avatar {
@@ -680,6 +748,90 @@ fn apply_writer_msg(
         }
         WriterMsg::ChatNames(names) => {
             crate::store::chat_names::apply_chat_names(conn, device_id, names, cs)
+        }
+        WriterMsg::ChannelMetadata { channels, expected } => {
+            crate::store::channels::upsert_channel_metadata(
+                conn,
+                device_id,
+                channels,
+                expected.as_ref(),
+                cs,
+            )
+        }
+        WriterMsg::ChannelFollowing { jid, following } => {
+            crate::store::channels::set_channel_following(conn, device_id, jid, *following, cs)
+        }
+        WriterMsg::ReconcileSubscribedChannels {
+            subscribed_jids,
+            expected,
+        } => crate::store::channels::reconcile_subscribed_channels(
+            conn,
+            device_id,
+            subscribed_jids,
+            expected.as_ref(),
+            cs,
+        ),
+        WriterMsg::ChannelMessages { chat_jid, posts } => {
+            crate::store::channels::store_channel_messages(conn, device_id, chat_jid, posts, cs)
+        }
+        WriterMsg::PinInChat {
+            chat,
+            target_msg_id,
+            pin_msg_id,
+            sender,
+            pinned,
+            duration_secs,
+            timestamp_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let op = crate::materialize::PinInChatOp {
+                target_msg_id: target_msg_id.clone(),
+                pin_type: if *pinned {
+                    crate::materialize::PinOpKind::Pin
+                } else {
+                    crate::materialize::PinOpKind::Unpin
+                },
+                sender_ts_ms: Some(*timestamp_ms),
+                duration_secs: *duration_secs,
+            };
+            crate::store::pins::apply_pin_in_chat(
+                conn,
+                device_id,
+                crate::store::pins::PinInChatRowWrite {
+                    chat_jid: &chat_str,
+                    pin_msg_id,
+                    sender_jid: sender,
+                    fallback_ts_ms: *timestamp_ms,
+                    op: &op,
+                },
+                cs,
+            )?;
+            Ok(())
+        }
+        WriterMsg::PollVote {
+            chat,
+            poll_msg_id,
+            voter,
+            enc_payload,
+            enc_iv,
+            sender_ts_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let voter_str = voter.to_non_ad_string();
+            crate::store::pins::apply_poll_vote(
+                conn,
+                device_id,
+                crate::store::pins::PollVoteRowWrite {
+                    chat_jid: &chat_str,
+                    poll_msg_id,
+                    voter_jid: &voter_str,
+                    enc_payload,
+                    enc_iv,
+                    sender_ts_ms: *sender_ts_ms,
+                },
+                cs,
+            )?;
+            Ok(())
         }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
@@ -767,14 +919,19 @@ fn apply_writer_msg(
             let chat_str = crate::lid::route_chat_key(conn, device_id, &wire, cs)?;
             // Same guard as the nack path: a row past PENDING already got its
             // positive answer, so a late local failure must not regress it.
-            let updated =
-                diesel::update(message_row(device_id, &chat_str, msg_id).filter(
-                    schema::messages::from_me.eq(true).and(
-                        schema::messages::status.eq(wa::web_message_info::Status::PENDING as i32),
-                    ),
-                ))
-                .set(schema::messages::status.eq(wa::web_message_info::Status::ERROR as i32))
-                .execute(conn)?;
+            let updated = diesel::update(
+                message_row(device_id, &chat_str, msg_id).filter(
+                    schema::messages::from_me
+                        .eq(true)
+                        .and(
+                            schema::messages::status
+                                .eq(wa::web_message_info::Status::PENDING as i32),
+                        )
+                        .and(schema::messages::kind.ne(crate::materialize::KIND_SCHEDULED_MESSAGE)),
+                ),
+            )
+            .set(schema::messages::status.eq(wa::web_message_info::Status::ERROR as i32))
+            .execute(conn)?;
             // A no-op update (row already acked, or unknown id) must not
             // broadcast an invalidation and re-hydrate the UI for nothing.
             if updated > 0 {
@@ -826,6 +983,8 @@ fn local_reaction_target_matches(
     target_participant: Option<&str>,
 ) -> QueryResult<bool> {
     let target: Option<(bool, String)> = message_row(device_id, chat, target_id)
+        .filter(schema::messages::revoked.eq(false))
+        .order(schema::messages::id.asc())
         .select((schema::messages::from_me, schema::messages::sender_jid))
         .first(conn)
         .optional()?;

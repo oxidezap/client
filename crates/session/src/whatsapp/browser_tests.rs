@@ -79,7 +79,7 @@ async fn membership_notice_reloads_with_phone_alias_in_browser() {
         .group_jid(group.parse().unwrap())
         .notification_id("BROWSER-MEMBERS".to_owned())
         .timestamp(whatsapp_rust::wacore::time::from_secs(1_700_000_000).unwrap())
-        .is_lid_addressing_mode(true)
+        .addressing_mode(wacore::types::message::AddressingMode::Lid)
         .action(Box::new(
             GroupNotificationAction::add()
                 .participants(vec![

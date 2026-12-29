@@ -247,9 +247,10 @@ fn is_secret_only(ctx: &wa::MessageContextInfo) -> bool {
 pub(crate) fn strip_redundant_secret(msg: &mut wa::Message) -> bool {
     use waproto::protobuf::Message as _;
     // A vote that cannot find its secret is a refusal, not a retryable
-    // error — and the stored copy is the only copy this crate can read
-    // back. Strip nothing here; the envelope is the ballot's key.
-    if is_poll_creation(msg) {
+    // Poll creations and events carry a per-message secret needed to vote,
+    // RSVP, or decrypt responses — the stored copy is the only copy this
+    // crate can read back. Strip nothing here.
+    if is_poll_creation(msg) || is_event_message(msg) {
         return false;
     }
     let Some(ctx) = msg.message_context_info.as_option_mut() else {
@@ -272,6 +273,12 @@ pub(crate) fn strip_redundant_secret(msg: &mut wa::Message) -> bool {
 /// secret the store has to keep.
 fn is_poll_creation(msg: &wa::Message) -> bool {
     crate::materialize::poll_creation_message(msg).is_some()
+}
+
+fn is_event_message(msg: &wa::Message) -> bool {
+    crate::materialize::normalized_message(msg)
+        .event_message
+        .is_set()
 }
 
 /// Whether `msg` holds anything the storage copy would compact: a quoted
@@ -739,6 +746,28 @@ mod tests {
         });
         assert!(strip_redundant_secret(&mut msg));
         assert!(msg.message_context_info.as_option().is_none());
+    }
+
+    #[test]
+    fn secret_envelope_on_an_event_message_is_kept_for_rsvp() {
+        let mut msg = wa::Message::default();
+        msg.event_message = waproto::protobuf::MessageField::some({
+            let mut ev = wa::message::EventMessage::default();
+            ev.name = Some("Launch".into());
+            ev
+        });
+        msg.message_context_info = waproto::protobuf::MessageField::some({
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![5u8; 32]);
+            ctx
+        });
+        assert!(!strip_redundant_secret(&mut msg));
+        assert_eq!(
+            msg.message_context_info
+                .as_option()
+                .and_then(|ctx| ctx.message_secret.as_deref()),
+            Some([5u8; 32].as_slice())
+        );
     }
 
     #[test]

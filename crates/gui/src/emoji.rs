@@ -2,7 +2,6 @@
 
 use std::ops::Range;
 
-use gpui_component::input::{InlineToken, InputContent};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 pub(crate) const FAMILY: &str = "OxideZap Emoji";
@@ -19,16 +18,24 @@ pub(crate) fn ranges(text: &str) -> Vec<Range<usize>> {
         .collect()
 }
 
-/// Draft restoration keeps the same Unicode text, with presentation attached.
-pub(crate) fn content(text: &str) -> InputContent {
+/// A detected emoji grapheme cluster inside a text buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct EmojiSpan {
+    pub range: Range<usize>,
+    pub text: String,
+}
+
+/// Draft inspection keeps the exact Unicode text alongside detected emoji spans.
+#[allow(dead_code)]
+pub(crate) fn spans(text: &str) -> Vec<EmojiSpan> {
     ranges(text)
         .into_iter()
-        .fold(InputContent::new(text.to_owned()), |content, range| {
-            let emoji = &text[range.clone()];
-            content
-                .with_token(range, InlineToken::new("emoji", emoji.to_owned()))
-                .expect("emoji spans are disjoint complete graphemes")
+        .map(|range| EmojiSpan {
+            text: text[range.clone()].to_owned(),
+            range,
         })
+        .collect()
 }
 
 /// Extract the original PNG for a shaped glyph from the bundled sbix table.
@@ -51,8 +58,176 @@ fn glyph_png(face: &[u8], glyph: usize) -> Option<&[u8]> {
 }
 
 #[derive(Default)]
-struct ArtworkCache(indexmap::IndexMap<String, crate::retained_image::RetainedImage>);
+struct ArtworkCache {
+    images: indexmap::IndexMap<String, crate::retained_image::RetainedImage>,
+    /// Clusters whose artwork could not be extracted or decoded. Rich
+    /// text hides the glyph only while artwork is expected; a known
+    /// miss must fall back to the Unicode text instead of a blank gap.
+    missing: std::collections::HashSet<String>,
+}
 impl gpui::Global for ArtworkCache {}
+
+/// Whether this cluster is already known to have no drawable artwork.
+pub(crate) fn artwork_missing(text: &str, cx: &gpui::App) -> bool {
+    cx.try_global::<ArtworkCache>()
+        .is_some_and(|cache| cache.missing.contains(text))
+}
+
+/// Record that a cluster's artwork could not be drawn, so the next
+/// render shows the Unicode glyph instead of hiding it. Says whether
+/// this call is the one that learned it: only then is a repaint owed,
+/// or a known miss would refresh the window on every paint forever.
+pub(crate) fn mark_artwork_missing(text: &str, cx: &mut gpui::App) -> bool {
+    let cache = cx.default_global::<ArtworkCache>();
+    if cache.missing.contains(text) {
+        return false;
+    }
+    if cache.missing.len() >= 256 {
+        cache.missing.clear();
+    }
+    cache.missing.insert(text.to_owned())
+}
+
+pub(crate) fn image(
+    text: &str,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<crate::retained_image::RetainedImage> {
+    image_with_face(text, crate::platform::fonts::emoji_bytes(), window, cx)
+}
+
+fn image_with_face(
+    text: &str,
+    face: Option<&[u8]>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> Option<crate::retained_image::RetainedImage> {
+    if let Some(cached) = cx
+        .default_global::<ArtworkCache>()
+        .images
+        .get(text)
+        .cloned()
+    {
+        return Some(cached);
+    }
+    if artwork_missing(text, cx) {
+        return None;
+    }
+    let face = face?;
+    let runs = [gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(FAMILY),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }];
+    let line = window
+        .text_system()
+        .layout_line(text, window.rem_size(), &runs, None);
+    let extracted = line
+        .runs
+        .iter()
+        .flat_map(|run| &run.glyphs)
+        .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)
+        .and_then(|glyph| glyph_png(face, glyph.id.0 as usize));
+    let Some(png) = extracted else {
+        mark_artwork_missing(text, cx);
+        return None;
+    };
+    let image = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png.to_vec(),
+    ));
+    let cache = &mut cx.default_global::<ArtworkCache>().images;
+    if cache.len() == 256 {
+        cache.shift_remove_index(0);
+    }
+    cache.insert(text.to_owned(), image.clone());
+    Some(image)
+}
+
+/// If `text` consists solely of 1 to 3 emoji clusters (ignoring whitespace),
+/// returns those clusters so bubbles can display them large and crisp.
+pub(crate) fn emoji_only_clusters(text: &str) -> Option<Vec<gpui::SharedString>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.is_ascii() {
+        return None;
+    }
+    let mut clusters = Vec::with_capacity(3);
+    for cluster in trimmed.graphemes(true) {
+        if cluster.chars().all(char::is_whitespace) {
+            continue;
+        }
+        if cluster.contains('\u{fe0e}') || emojis::get(cluster).is_none() {
+            return None;
+        }
+        if clusters.len() == 3 {
+            return None;
+        }
+        clusters.push(gpui::SharedString::from(cluster.to_owned()));
+    }
+    (!clusters.is_empty()).then_some(clusters)
+}
+
+/// Render a single-line string with inline bundled PNG emoji artwork so labels,
+/// sender names, quotes, and previews stay sharp across every platform.
+pub(crate) fn render_inline_text(
+    content: String,
+    emoji_size: gpui::Pixels,
+) -> impl gpui::IntoElement + use<> {
+    use gpui::prelude::*;
+    let spans = ranges(&content);
+    if spans.is_empty() {
+        return gpui::div()
+            .min_w(gpui::Pixels::ZERO)
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(content)
+            .into_any_element();
+    }
+    let mut parts_el: Vec<gpui::AnyElement> = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut cursor = 0usize;
+    for range in spans {
+        if range.start > cursor {
+            parts_el.push(
+                gpui::div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(content[cursor..range.start].to_string())
+                    .into_any_element(),
+            );
+        }
+        parts_el.push(
+            Artwork::new(
+                gpui::SharedString::from(content[range.clone()].to_string()),
+                emoji_size,
+            )
+            .into_any_element(),
+        );
+        cursor = range.end;
+    }
+    if cursor < content.len() {
+        parts_el.push(
+            gpui::div()
+                .min_w(gpui::Pixels::ZERO)
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(content[cursor..].to_string())
+                .into_any_element(),
+        );
+    }
+    gpui::div()
+        .flex()
+        .items_center()
+        .min_w(gpui::Pixels::ZERO)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .children(parts_el)
+        .into_any_element()
+}
 
 /// Controls use images, with a bounded cache and the normal image retirement
 /// leases. Shaping resolves joiners and modifiers before selecting the PNG.
@@ -80,37 +255,7 @@ fn picture_with_face(
     cx: &mut gpui::App,
 ) -> gpui::Div {
     use gpui::prelude::*;
-    let cached = cx.default_global::<ArtworkCache>().0.get(text).cloned();
-    let artwork = cached.or_else(|| {
-        let face = face?;
-        let runs = [gpui::TextRun {
-            len: text.len(),
-            font: gpui::font(FAMILY),
-            color: gpui::Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        }];
-        let line = window
-            .text_system()
-            .layout_line(text, window.rem_size(), &runs, None);
-        let glyph = line
-            .runs
-            .iter()
-            .flat_map(|run| &run.glyphs)
-            .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)?;
-        let png = glyph_png(face, glyph.id.0 as usize)?;
-        let image = crate::retained_image::RetainedImage::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::Png,
-            png.to_vec(),
-        ));
-        let cache = &mut cx.default_global::<ArtworkCache>().0;
-        if cache.len() == 128 {
-            cache.shift_remove_index(0);
-        }
-        cache.insert(text.to_owned(), image.clone());
-        Some(image)
-    });
+    let artwork = image_with_face(text, face, window, cx);
     gpui::div()
         .size(size)
         .flex_shrink_0()
@@ -160,6 +305,18 @@ impl gpui::RenderOnce for Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn known_missing_artwork_is_reported_for_text_fallback(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            assert!(!artwork_missing("\u{1f600}", cx));
+            assert!(mark_artwork_missing("\u{1f600}", cx));
+            assert!(artwork_missing("\u{1f600}", cx));
+            // Already known: no repaint is owed for learning it again.
+            assert!(!mark_artwork_missing("\u{1f600}", cx));
+            assert!(!artwork_missing("\u{1f601}", cx));
+        });
+    }
 
     /// Exercise the actual missing-download render path with a real renderer.
     #[test]
@@ -286,9 +443,9 @@ mod tests {
         let text = "hi 👩🏽‍💻 🇧🇷 1️⃣ ❤️ ☺\u{fe0e}";
         let found: Vec<_> = ranges(text).into_iter().map(|r| &text[r]).collect();
         assert_eq!(found, ["👩🏽‍💻", "🇧🇷", "1️⃣", "❤️"]);
-        let draft = content(text);
-        assert_eq!(draft.text().as_ref(), text);
-        assert_eq!(draft.tokens().len(), 4);
+        let detected = spans(text);
+        assert_eq!(detected.len(), 4);
+        assert_eq!(detected[0].text, "👩🏽‍💻");
         assert!(ranges("ordinary 123 text").is_empty());
     }
 }

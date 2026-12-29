@@ -1,195 +1,196 @@
-//! The window's destinations.
-//!
-//! Chats, Status, Channels and Communities share the same navigation on both targets.
-//!
-//! One list of destinations, drawn along whichever axis there is room for: a
-//! strip down the side of a window, a bar across the foot of a phone. The
-//! axis follows the responsive layout.
+//! Fixed left navigation bar with 3 structural sections:
+//! - Top group (5): Chats (99+), Calls (99+), Status (dot), Channels (dot), Communities (icon only)
+//! - Divider
+//! - Middle group (1): Archived (99+)
+//! - Bottom group (2): Media (icon only, opens modal), Profile (photo buffer / user placeholder)
 
-use gpui::prelude::*;
-use gpui::{App, Entity, IntoElement, ParentElement, Styled, div};
-use gpui_component::ActiveTheme as _;
-use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::{Icon, Selectable as _, Sizable as _};
+use gpui::{
+    App, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    Styled as _, Window, div,
+};
 
-use crate::app::{Destination, WhatsAppApp};
-use crate::components::parts;
-use crate::responsive::ResponsiveLayout;
-use crate::theme::Metrics;
+use crate::stores::{self, NavPage};
+use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
+use crate::widgets::{Avatar, Divider, IconButton, IconName, NavBadge};
 
-pub fn render_nav_rail(
-    current: Destination,
-    unread: [usize; 4],
-    entity: Entity<WhatsAppApp>,
-    layout: ResponsiveLayout,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let metrics = *layout.metrics();
-    let is_mobile = layout.is_mobile();
-    // A phone's tab bar is sized by the finger; a desktop strip is sized by
-    // the icon it holds. Using the touch target at every width put a 60px rail
-    // beside 34px header icons — two control scales in one window, and the
-    // phone's minimum applied where nothing else in the app uses it.
-    let target = if is_mobile {
-        metrics.touch_target()
-    } else {
-        metrics.icon_button()
-    };
-    let thickness = target + metrics.space_lg();
-
-    let base = div()
-        .tab_group()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .gap(metrics.space_sm())
-        .bg(cx.theme().sidebar)
-        .border_color(cx.theme().border);
-
-    let base = if is_mobile {
-        // A phone's tab bar spans the foot, so its items spread across it.
-        base.w_full()
-            .h(thickness)
-            .flex_row()
-            .justify_center()
-            .border_t_1()
-    } else {
-        // A strip beside a list starts where the list starts. Centred down the
-        // window, two icons float in the middle of nothing and line up with
-        // no part of what they switch between.
-        base.h_full()
-            .w(thickness)
-            .flex_col()
-            .justify_start()
-            .pt(metrics.space_lg())
-            .border_r_1()
-    };
-
-    base.children(
-        Destination::ALL
-            .into_iter()
-            .zip(unread)
-            .map(|(destination, badge)| {
-                render_destination(
-                    destination,
-                    destination == current,
-                    badge,
-                    target,
-                    entity.clone(),
-                    metrics,
-                    cx,
-                )
-            }),
-    )
+/// Fixed vertical left navigation bar (10% slimmer, smooth circular rings).
+///
+/// Sits seamlessly on `theme.rail` with no right border; the adjacent page
+/// container owns the WhatsApp-style curved top-left border seam.
+#[derive(IntoElement)]
+pub struct NavRail {
+    active_page: NavPage,
+    media_open: bool,
+    chats_unread: u32,
+    calls_missed: u32,
+    status_active: bool,
+    channels_active: bool,
+    archived_unread: u32,
+    profile_photo: Option<ImageSource>,
 }
 
-/// One destination. It selects where the window is, the way a chat row selects
-/// a conversation, and the selected one stays visibly selected — which is what
-/// `Button::selected` carries.
-#[allow(clippy::too_many_arguments)]
-fn render_destination(
-    destination: Destination,
-    is_current: bool,
-    badge: usize,
-    // What the rail sized itself for: a finger below the breakpoint, an icon
-    // above it.
-    target: gpui::Pixels,
-    entity: Entity<WhatsAppApp>,
-    metrics: Metrics,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let icon: Icon = match destination {
-        Destination::Chats => crate::components::ProductIcon::MessageSquare.into(),
-        Destination::Status => crate::components::ProductIcon::CircleDashed.into(),
-        Destination::Channels => crate::components::ProductIcon::Channels.into(),
-        Destination::Communities => crate::components::ProductIcon::Users.into(),
-    };
+impl NavRail {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        active_page: NavPage,
+        media_open: bool,
+        chats_unread: u32,
+        calls_missed: u32,
+        status_active: bool,
+        channels_active: bool,
+        archived_unread: u32,
+        profile_photo: Option<ImageSource>,
+    ) -> Self {
+        Self {
+            active_page,
+            media_open,
+            chats_unread,
+            calls_missed,
+            status_active,
+            channels_active,
+            archived_unread,
+            profile_photo,
+        }
+    }
+}
 
-    // A `Button`: destinations need keyboard activation and a focus ring.
-    // This is the only route to each list, so a
-    // pointer-only rail would put a whole destination out of reach of the
-    // keyboard — and the focus ring the theme defines is drawn by the
-    // library's controls, not by anything hand-rolled.
-    let button = Button::new(destination.id())
-        .ghost()
-        .selected(is_current)
-        .toggled(is_current)
-        .accessibility_id(destination.id())
-        .accessibility_label(destination.label())
-        .debug_selector(move || destination.id().into())
-        .relative()
-        .size(target)
-        .with_size(target)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(metrics.radius_md())
-        .tooltip(destination.label())
-        .when(is_current, |el| el.bg(cx.theme().list_active))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            entity.update(cx, |app, cx| app.set_destination(destination, window, cx));
-        })
-        .child(
-            icon.size(rail_icon(target, metrics))
-                .text_color(if is_current {
-                    cx.theme().foreground
-                } else {
-                    parts::subtle(cx)
-                }),
-        );
+impl RenderOnce for NavRail {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let metrics = cx.product().metrics;
 
-    // Button clips its internal content to the icon box. Keep the badge beside
-    // it so all digits survive on compact desktop buttons too.
-    div()
-        .relative()
-        .size(target)
-        .flex_shrink_0()
-        .child(button)
-        // A count, not a dot: how many conversations are waiting is the thing
-        // worth knowing before deciding to look.
-        .when(badge > 0, |el| {
-            el.child(
+        div()
+            .id("workspace-nav-rail")
+            .w(metrics.nav_rail_width())
+            .h_full()
+            .flex_shrink_0()
+            .py(metrics.space_md())
+            .px(metrics.space_xs())
+            .bg(theme.rail)
+            .flex()
+            .flex_col()
+            .items_center()
+            // Section 1: Top group (5 elements)
+            .child(
                 div()
-                    .id(gpui::SharedString::from(format!(
-                        "nav-badge-{}",
-                        destination.id()
-                    )))
-                    .debug_selector(move || format!("nav-badge-{}", destination.id()))
-                    .absolute()
-                    .whitespace_nowrap()
-                    .top(metrics.space_xs())
-                    .right(metrics.space_xs())
-                    .min_w(metrics.space_lg())
-                    .min_h(metrics.space_lg())
-                    .py(metrics.space_xxs())
-                    .line_height(gpui::relative(1.0))
-                    .px(metrics.space_xxs())
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .bg(cx.theme().primary)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(metrics.text_micro())
-                    .text_color(cx.theme().primary_foreground)
+                    .gap(metrics.space_sm())
+                    // 1. Chats — icon + definite counter (99+)
                     .child(
-                        div()
-                            .id("nav-badge-label")
-                            .debug_selector(|| "nav-badge-label".into())
-                            .child(if badge > 99 {
-                                "99+".to_string()
-                            } else {
-                                badge.to_string()
+                        IconButton::new("nav-chats", IconName::NavChats)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Chats)
+                            .nav_badge(NavBadge::Definite(self.chats_unread))
+                            .on_click(|_, cx| {
+                                stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
+                            }),
+                    )
+                    // 2. Calls — icon + definite counter (99+)
+                    .child(
+                        IconButton::new("nav-calls", IconName::NavCalls)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Calls)
+                            .nav_badge(NavBadge::Definite(self.calls_missed))
+                            .on_click(|_, cx| {
+                                stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Calls, cx));
+                            }),
+                    )
+                    // 3. Status — icon + indefinite dot (no count)
+                    .child(
+                        IconButton::new("nav-status", IconName::NavStatus)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Status)
+                            .nav_badge(NavBadge::Indefinite(self.status_active))
+                            .on_click(|_, cx| {
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Status, cx));
+                            }),
+                    )
+                    // 4. Channels — icon + indefinite dot (no count)
+                    .child(
+                        IconButton::new("nav-channels", IconName::NavChannels)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Channels)
+                            .nav_badge(NavBadge::Indefinite(self.channels_active))
+                            .on_click(|_, cx| {
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Channels, cx));
+                            }),
+                    )
+                    // 5. Communities — icon only
+                    .child(
+                        IconButton::new("nav-communities", IconName::NavCommunities)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Communities)
+                            .nav_badge(NavBadge::None)
+                            .on_click(|_, cx| {
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Communities, cx));
                             }),
                     ),
             )
-        })
-}
-
-/// The glyph inside a rail button: the theme's icon size, or less when the
-/// box is too small to hold it. A button pads a fifth of its size on each
-/// side, so at compact density the full icon was clipped to a sliver.
-fn rail_icon(target: gpui::Pixels, metrics: Metrics) -> gpui::Pixels {
-    metrics.icon().min(target * 0.55)
+            // Divider separating Section 1 and Section 2
+            .child(
+                div()
+                    .w_full()
+                    .px(metrics.space_sm())
+                    .py(metrics.space_md())
+                    .child(Divider::new()),
+            )
+            // Section 2: Middle group (1 element — Archived + definite counter 99+)
+            .child(
+                div().flex().flex_col().items_center().child(
+                    IconButton::new("nav-archived", IconName::NavArchived)
+                        .circular()
+                        .large_icon()
+                        .active(self.active_page == NavPage::Archived)
+                        .nav_badge(NavBadge::Definite(self.archived_unread))
+                        .on_click(|_, cx| {
+                            log::info!("[archived] nav-archived clicked");
+                            stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Archived, cx));
+                            crate::hooks::load_archived_chats(true, cx);
+                        }),
+                ),
+            )
+            // Flexible spacer pushing Section 3 to the bottom
+            .child(div().flex_1())
+            // Section 3: Bottom group (2 elements — Media modal + Profile photo/placeholder)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(metrics.space_sm())
+                    // 1. Media — icon only (opens modal)
+                    .child(
+                        IconButton::new("nav-media", IconName::NavMedia)
+                            .circular()
+                            .large_icon()
+                            .active(self.media_open)
+                            .nav_badge(NavBadge::None)
+                            .on_click(|_, cx| {
+                                stores::nav(cx).update(cx, |n, cx| n.toggle_media_modal(cx));
+                            }),
+                    )
+                    // 2. Profile — photo buffer or default user icon placeholder
+                    .child(
+                        Avatar::user_placeholder()
+                            .id("nav-profile")
+                            .photo(self.profile_photo)
+                            .small()
+                            .active(self.active_page == NavPage::Profile)
+                            .on_click(|_, cx| {
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Profile, cx));
+                            }),
+                    ),
+            )
+    }
 }

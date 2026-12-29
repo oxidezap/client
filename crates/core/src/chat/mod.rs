@@ -15,7 +15,10 @@ mod retain;
 
 pub use group_hierarchy::{GroupHierarchy, SubgroupKind};
 pub use media::{DownloadableMedia, MediaContent, MediaType, OutgoingMedia, PickerSticker};
-pub use message::{ChatMessage, PollContent, Resend};
+pub use message::{
+    AlbumContent, ChatMessage, EventContent, ForwardedChannel, LinkPreview, PollContent,
+    PollOptionVotes, Resend, ScheduledContent, SharedContact, StickerPackContent,
+};
 pub use retain::ReleasedMedia;
 
 use chrono::{DateTime, Utc};
@@ -24,6 +27,17 @@ use std::collections::HashMap;
 use wacore_binary::jid::{Jid, JidExt};
 
 use crate::quoted::QuotedMessage;
+
+pub const META_AI_CHAT: &str = "13135550002@s.whatsapp.net";
+pub const META_AI_ALIASES: [&str; 2] = ["867051314767696@bot", "13135550002@bot"];
+
+pub fn conversation_address(jid: &str) -> &str {
+    if META_AI_ALIASES.contains(&jid) {
+        META_AI_CHAT
+    } else {
+        jid
+    }
+}
 
 pub fn fallback_chat_name(jid: &Jid) -> String {
     if jid.is_status_broadcast() {
@@ -91,6 +105,157 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// A synced WhatsApp App State label.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatLabel {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predefined_id: Option<i32>,
+}
+
+/// Duration for an in-chat pinned message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinDuration {
+    Hours24,
+    #[default]
+    Days7,
+    Days30,
+    Always,
+}
+
+impl PinDuration {
+    /// Duration in seconds on the WhatsApp wire (`0` = no expiry).
+    pub fn as_secs(self) -> u32 {
+        match self {
+            Self::Hours24 => 86_400,
+            Self::Days7 => 604_800,
+            Self::Days30 => 2_592_000,
+            Self::Always => 0,
+        }
+    }
+}
+
+/// An active in-chat pinned message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedMessage {
+    pub chat_jid: String,
+    pub message_id: String,
+    pub sender_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub preview: String,
+    pub pinned_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
+}
+
+/// Tabs in the Info Drawer's shared media / docs / links gallery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SharedMediaTab {
+    #[default]
+    Media,
+    Docs,
+    Links,
+}
+
+/// One item in the Info Drawer's shared media / docs / links gallery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMediaItem {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_from_me: bool,
+    /// Arrival sequence of the boundary row, for exact `(timestamp, seq)`
+    /// paging: naming the boundary by message id cannot recover it once
+    /// that row is deleted. `None` from a daemon predating the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub chat_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    pub timestamp_ms: i64,
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaContent>,
+    /// The stored star flag, so a gallery item older than the loaded
+    /// timeline still offers Unstar after a restart instead of
+    /// starring it again. Absent from a daemon predating the field,
+    /// which reads as unstarred — the rendering that daemon's
+    /// clients always had.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub starred: bool,
+}
+
+/// Summary of a group in common with a 1:1 contact.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfoGroup {
+    pub jid: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_count: Option<usize>,
+}
+
+/// Detailed metadata for the right-side Chat / Group Info drawer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatInfo {
+    pub jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_business: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub common_groups: Vec<ChatInfoGroup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant_count: Option<usize>,
+}
+
+/// The viewer's role within a WhatsApp channel (newsletter).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelRole {
+    Owner,
+    Admin,
+    #[default]
+    Subscriber,
+    Guest,
+}
+
+/// Durable metadata for a WhatsApp channel (newsletter).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelInfo {
+    #[serde(default)]
+    pub role: ChannelRole,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
+    #[serde(default)]
+    pub subscriber_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture_url: Option<String>,
+    #[serde(default)]
+    pub following: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
 /// A chat/conversation
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chat {
@@ -121,6 +286,24 @@ pub struct Chat {
     /// Store hydration is authoritative for this value.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// Whether this peer has a saved address-book contact (`full_name` or `first_name`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_saved_contact: bool,
+    /// Whether this conversation is in WhatsApp Favorites (App State).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_favorite: bool,
+    /// Synced WhatsApp App State label IDs assigned to this conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub label_ids: Vec<String>,
+    /// Disappearing messages timer in seconds (`None` or `0` = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_expiration: Option<u32>,
+    /// Active pinned messages in this conversation, newest pin first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_messages: Vec<PinnedMessage>,
+    /// Number of active (unexpired, 24h) status posts from this participant or group.
+    #[serde(default)]
+    pub status_count: u32,
     /// Whether this is a group chat
     pub is_group: bool,
     /// The server-reported community relationship, if it is known.
@@ -129,6 +312,9 @@ pub struct Chat {
     /// not an assertion that this is a standalone group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_hierarchy: Option<GroupHierarchy>,
+    /// Channel metadata for `@newsletter` chats, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_info: Option<ChannelInfo>,
     /// Whether this is the status broadcast.
     ///
     /// Not a conversation: nothing is addressed to it and nothing is replied
@@ -225,8 +411,15 @@ impl Chat {
             pinned_at: None,
             muted_until: None,
             archived: false,
+            is_saved_contact: false,
+            is_favorite: false,
+            label_ids: Vec::new(),
+            ephemeral_expiration: None,
+            pinned_messages: Vec::new(),
+            status_count: 0,
             is_group,
             group_hierarchy: None,
+            channel_info: None,
             is_status,
             avatar_picture_id: None,
             avatar_cache_key: None,
@@ -486,6 +679,7 @@ mod tests {
             sender_name: String::new(),
             preview: "ping".into(),
             kind: None,
+            ..Default::default()
         });
         // Assigned the way hydration assigns a page.
         chat.messages = vec![original, reply];
@@ -513,6 +707,7 @@ mod tests {
             sender_name: String::new(),
             preview: "ping".into(),
             kind: None,
+            ..Default::default()
         });
         chat.messages = vec![original, reply];
 
@@ -539,6 +734,7 @@ mod tests {
                     sender_name: String::new(),
                     preview: "ping".into(),
                     kind: None,
+                    ..Default::default()
                 });
                 reply
             },
@@ -569,6 +765,30 @@ mod tests {
     /// ever look at the timeline cache.
     ///
     /// `cargo test -p oxidezap-core --release -- --ignored conversation_clone_cost`
+    /// The persisted star rides the shared-media wire, and a frame
+    /// from before the field existed still parses, as unstarred.
+    #[test]
+    fn a_shared_item_carries_its_star_across_the_wire() {
+        let legacy: SharedMediaItem = serde_json::from_str(
+            r#"{"message_id":"m1","chat_jid":"a@s.whatsapp.net","timestamp_ms":1,"kind":"image"}"#,
+        )
+        .expect("legacy shared item parses");
+        assert!(!legacy.starred);
+        assert!(!legacy.is_from_me);
+
+        let starred = SharedMediaItem {
+            is_from_me: true,
+            starred: true,
+            ..legacy
+        };
+        let line = serde_json::to_string(&starred).expect("shared item serializes");
+        assert!(line.contains(r#""starred":true"#), "{line}");
+        let decoded: SharedMediaItem =
+            serde_json::from_str(&line).expect("starred shared item parses");
+        assert!(decoded.starred);
+        assert!(decoded.is_from_me);
+    }
+
     #[test]
     #[ignore = "a stopwatch, not a test"]
     fn conversation_clone_cost() {

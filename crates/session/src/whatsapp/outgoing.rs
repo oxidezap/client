@@ -719,7 +719,9 @@ impl From<UploadResponse> for Uploaded {
             file_enc_sha256: response.file_enc_sha256.as_bytes().to_vec(),
             file_length: response.file_length,
             media_key_timestamp: response.media_key_timestamp,
-            streaming_sidecar: response.streaming_sidecar,
+            streaming_sidecar: response
+                .streaming_sidecar
+                .map(wacore::types::byte_roles::StreamingSidecar::into_vec),
         }
     }
 }
@@ -1410,6 +1412,9 @@ mod tests {
             sender_name: "quem quer que seja".to_string(),
             preview: "a linha citada".to_string(),
             kind: None,
+            thumbnail: None,
+            duration_secs: None,
+            is_animated: false,
         };
         let sent = message(
             &file(OutgoingMedia::Image, Vec::new()),

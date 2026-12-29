@@ -32,7 +32,7 @@ async fn alias_reconcile_keeps_explicit_unmute_and_unarchive_over_history() {
                         constructed.muted = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             Event::ArchiveUpdate(
@@ -45,7 +45,7 @@ async fn alias_reconcile_keeps_explicit_unmute_and_unarchive_over_history() {
                         constructed.archived = Some(false);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             message_event(
@@ -338,7 +338,7 @@ async fn reconcile_merges_split_pair() {
                         constructed.pinned = Some(true);
                         constructed
                     }))
-                    .from_full_sync(false)
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
                     .build(),
             ),
             message_event(
@@ -1295,4 +1295,168 @@ async fn a_collapsed_duplicate_does_not_shorten_a_batched_page() {
         page.iter().any(|m| m.id == "BATCH-OLDER"),
         "and it is the row behind the duplicates that fills the slot"
     );
+}
+
+/// Poll votes move with the merge: left under the retiring key they would
+/// survive a clear of the surviving chat and shadow later votes.
+#[tokio::test]
+async fn merge_moves_poll_votes_to_surviving_chat() {
+    let (store, chat_store) = test_store().await;
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("poll via pn"),
+                incoming_info(PEER, PEER, "POLL-MERGE", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("via lid"),
+                incoming_info(PEER_LID, PEER_LID, "MSG-LID", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    // Same voter under both identities; the LID-side vote is newer.
+    chat_store
+        .record_poll_vote(
+            jid(PEER),
+            "POLL-MERGE".into(),
+            jid(PEER),
+            vec![1],
+            vec![1],
+            1_700_000_010_000,
+        )
+        .unwrap();
+    chat_store
+        .record_poll_vote(
+            jid(PEER_LID),
+            "POLL-MERGE".into(),
+            jid(PEER_LID),
+            vec![2],
+            vec![2],
+            1_700_000_020_000,
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    add_lid_mapping(&store).await;
+    chat_store.reconcile_chat(&jid(PEER)).unwrap();
+    chat_store.flush().await.unwrap();
+
+    let votes = chat_store
+        .poll_votes(&jid(PEER_LID), "POLL-MERGE")
+        .await
+        .unwrap();
+    assert_eq!(votes.len(), 1, "one voter, one vote after the merge");
+    assert_eq!(votes[0].voter_jid, jid(PEER_LID));
+    assert_eq!(votes[0].enc_payload, vec![2], "newest vote wins");
+
+    // Clearing the surviving chat clears the vote: nothing is left behind
+    // under the retiring key for the alias-aware query to resurrect.
+    feed(
+        &chat_store,
+        [Event::ClearChatUpdate(
+            wacore::types::events::ClearChatUpdate::builder()
+                .jid(jid(PEER_LID))
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(sdk_timestamp(ts(1_700_000_200)))
+                .action(Box::new(wa::sync_action_value::ClearChatAction::default()))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        )],
+    )
+    .await;
+    assert!(
+        chat_store
+            .poll_votes(&jid(PEER_LID), "POLL-MERGE")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A vote cast under the retiring identity keeps that voter through the
+/// merge: the envelope decrypts under the identity it was cast with, so
+/// renaming the voter to the surviving chat key would silently uncount it.
+/// A later vote under the surviving identity is the same voter's newest
+/// vote, not a second one.
+#[tokio::test]
+async fn merge_keeps_poll_vote_voter_identity() {
+    let (store, chat_store) = test_store().await;
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("poll via pn"),
+                incoming_info(PEER, PEER, "POLL-ALIAS", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("via lid"),
+                incoming_info(PEER_LID, PEER_LID, "MSG-LID", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    chat_store
+        .record_poll_vote(
+            jid(PEER),
+            "POLL-ALIAS".into(),
+            jid(PEER),
+            vec![1],
+            vec![1],
+            1_700_000_010_000,
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    add_lid_mapping(&store).await;
+    chat_store.reconcile_chat(&jid(PEER)).unwrap();
+    chat_store.flush().await.unwrap();
+
+    let votes = chat_store
+        .poll_votes(&jid(PEER_LID), "POLL-ALIAS")
+        .await
+        .unwrap();
+    assert_eq!(votes.len(), 1);
+    assert_eq!(
+        votes[0].voter_jid,
+        jid(PEER),
+        "the envelope still names the identity it was cast under"
+    );
+    assert_eq!(votes[0].enc_payload, vec![1]);
+
+    // The peer votes again, now addressed by LID: one voter, newest wins.
+    chat_store
+        .record_poll_vote(
+            jid(PEER_LID),
+            "POLL-ALIAS".into(),
+            jid(PEER_LID),
+            vec![2],
+            vec![2],
+            1_700_000_020_000,
+        )
+        .unwrap();
+    // A stale redelivery under the old identity must not resurrect.
+    chat_store
+        .record_poll_vote(
+            jid(PEER),
+            "POLL-ALIAS".into(),
+            jid(PEER),
+            vec![3],
+            vec![3],
+            1_700_000_015_000,
+        )
+        .unwrap();
+    chat_store.flush().await.unwrap();
+
+    let votes = chat_store
+        .poll_votes(&jid(PEER_LID), "POLL-ALIAS")
+        .await
+        .unwrap();
+    assert_eq!(votes.len(), 1, "both spellings are the same voter");
+    assert_eq!(votes[0].voter_jid, jid(PEER_LID));
+    assert_eq!(votes[0].enc_payload, vec![2], "newest vote wins");
 }

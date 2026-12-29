@@ -135,6 +135,12 @@ pub enum UiEvent {
     },
     ReactionReceived {
         chat_jid: String,
+        /// Group message author. An empty string identifies this account.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_author: Option<String>,
+        /// An older loaded row can still use the other verified address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_author_alt: Option<String>,
         message_id: String,
         sender: String,
         emoji: String,
@@ -178,6 +184,9 @@ pub enum UiEvent {
         is_video: bool,
     },
     OutgoingCallFailed {
+        /// Older daemons reported setup failures by recipient alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_id: Option<CallId>,
         recipient_jid: String,
         error: String,
     },
@@ -337,6 +346,47 @@ pub enum UiEvent {
     /// Control events were lost. The daemon must replace this session while
     /// retaining its credentials and durable history.
     SessionResyncRequired(String),
+    /// Active pinned messages in a conversation changed.
+    ChatPinnedMessages {
+        chat_jid: String,
+        pins: Vec<crate::PinnedMessage>,
+    },
+    /// A message's starred flag changed.
+    MessageStarred {
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    },
+    /// An existing message's text/caption was updated (standard edits and
+    /// Meta AI streaming response chunks).
+    MessageEdited {
+        chat_jid: String,
+        message_id: String,
+        new_content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_at_ms: Option<i64>,
+    },
+    /// The ordered list of favorite chat JIDs changed.
+    FavoritesUpdated {
+        jids: Vec<String>,
+    },
+    /// The synced WhatsApp App State label catalog changed.
+    LabelsUpdated {
+        labels: Vec<crate::ChatLabel>,
+    },
+    /// The synced WhatsApp App State label IDs assigned to a chat changed.
+    ChatLabelsChanged {
+        chat_jid: String,
+        label_ids: Vec<String>,
+    },
+    /// Decrypted vote tallies for a poll updated after a ballot arrived or was cast.
+    PollVotesUpdated {
+        chat_jid: String,
+        poll_id: String,
+        option_votes: Vec<crate::PollOptionVotes>,
+        my_votes: Vec<u32>,
+        my_voted: bool,
+    },
 }
 
 /// One chat's resolved profile picture, inside [`UiEvent::AvatarsResolved`].
@@ -407,6 +457,31 @@ mod receipt_wire {
 #[cfg(test)]
 mod notification_wire_tests {
     use super::UiEvent;
+
+    #[test]
+    fn call_failure_accepts_legacy_frames_without_an_attempt_id() {
+        let event = UiEvent::OutgoingCallFailed {
+            placeholder_id: Some("attempt".into()),
+            recipient_jid: "1@s.whatsapp.net".into(),
+            error: "setup".into(),
+        };
+        let mut wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UiEvent>(wire.clone()).unwrap(),
+            event
+        );
+        wire["outgoing_call_failed"]
+            .as_object_mut()
+            .unwrap()
+            .remove("placeholder_id");
+        assert!(matches!(
+            serde_json::from_value::<UiEvent>(wire).unwrap(),
+            UiEvent::OutgoingCallFailed {
+                placeholder_id: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn older_message_frame_without_policy_is_not_allowed_to_alert() {

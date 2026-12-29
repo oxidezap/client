@@ -18,7 +18,9 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use oxidezap_core::{Chat, ChatMessage};
 
 use super::WhatsAppClient;
-use super::convert::{stored_to_chat_message, stored_with_unread_tail};
+use super::convert::{
+    hydrate_my_poll_votes, poll_hydration_meta_of, stored_to_chat_message, stored_with_unread_tail,
+};
 use crate::exec::Task;
 use crate::names::NameBook;
 
@@ -445,12 +447,37 @@ impl WhatsAppClient {
         });
         let mention_lists = crate::mentions::mention_lists_of(&page);
         let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+        let poll_meta = poll_hydration_meta_of(&page);
         let mut messages: Vec<ChatMessage> =
             stored_with_unread_tail(page, unread.clamp(0, u32::MAX as i64) as u32);
+        if chat.is_newsletter() {
+            messages.retain(|m| {
+                !(m.channel_server_id.is_none()
+                    && m.is_from_me
+                    && m.status == oxidezap_core::MessageStatus::Pending)
+            });
+        }
+        hydrate_my_poll_votes(client, store, chat, &poll_meta, &mut messages).await;
         if let Some(status_views) = status_views {
             for (message, watched) in messages.iter_mut().zip(status_views) {
                 if !message.is_from_me && message.system.is_none() {
                     message.is_read = watched;
+                } else if message.is_from_me
+                    && let Ok(receipts) = store.receipts(chat, &message.id).await
+                {
+                    let count = receipts
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(
+                                r.status,
+                                oxidezap_chat_store::MessageStatus::Read
+                                    | oxidezap_chat_store::MessageStatus::Played
+                            )
+                        })
+                        .map(|r| r.user_jid.into_non_ad())
+                        .collect::<std::collections::HashSet<_>>()
+                        .len() as u64;
+                    message.views_count = Some(message.views_count.unwrap_or(0).max(count));
                 }
             }
         }
@@ -460,14 +487,7 @@ impl WhatsAppClient {
         Self::hydrate_reactions(store, client, names, chat, &mut messages).await;
         Self::hydrate_quoted_authors(client, names, &mut messages).await;
         if chat.is_group() || chat.is_status_broadcast() {
-            Self::hydrate_sender_names(
-                store,
-                client,
-                &mut messages,
-                names,
-                chat.is_status_broadcast(),
-            )
-            .await;
+            Self::hydrate_sender_names(store, client, &mut messages, names, true).await;
         }
         // Exactly what the attach load does to its rows, which is what the
         // paragraph above promises: a page hydrated any other way is one whose
