@@ -469,14 +469,7 @@ pub(super) async fn hydrate_my_poll_votes(
         let Some(votes) = votes_by_msg.get(&msg.id) else {
             continue;
         };
-        let my_vote_rows: Vec<&oxidezap_chat_store::StoredPollVote> = votes
-            .iter()
-            .filter(|v| is_self_voter(&v.voter_jid))
-            .collect();
-        if my_vote_rows.is_empty() {
-            continue;
-        }
-        poll.my_voted = true;
+        poll.my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid));
 
         let meta = poll_meta.iter().find(|m| m.id == msg.id);
         let creator = match meta {
@@ -523,27 +516,34 @@ pub(super) async fn hydrate_my_poll_votes(
             .aggregate_votes(&poll.options, &vote_refs, &secret, &msg.id, &creator)
             .await
         {
-            let mut my_selected = Vec::new();
-            let mut option_votes = Vec::with_capacity(results.len());
-            for (ix, r) in results.into_iter().enumerate() {
-                if r.voters.iter().any(|v| {
-                    v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
-                        .is_ok_and(|j| is_self_voter(&j))
-                }) {
-                    my_selected.push(ix as u32);
-                }
-                option_votes.push(oxidezap_core::PollOptionVotes {
-                    count: r.voters.len() as u32,
-                    voters: r.voters,
-                });
-            }
-            poll.option_votes = option_votes;
-            if !my_selected.is_empty() {
-                poll.my_votes = my_selected;
-                poll.my_voted = true;
-            }
+            apply_poll_totals(poll, results.into_iter().map(|r| r.voters), |v| {
+                v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
+                    .is_ok_and(|j| is_self_voter(&j))
+            });
         }
     }
+}
+
+fn apply_poll_totals(
+    poll: &mut PollContent,
+    votes: impl IntoIterator<Item = Vec<String>>,
+    is_self: impl Fn(&str) -> bool,
+) {
+    poll.my_votes.clear();
+    poll.option_votes = votes
+        .into_iter()
+        .enumerate()
+        .map(|(ix, voters)| {
+            if voters.iter().any(|v| is_self(v)) {
+                poll.my_votes.push(ix as u32);
+            }
+            oxidezap_core::PollOptionVotes {
+                count: voters.len() as u32,
+                voters,
+            }
+        })
+        .collect();
+    poll.my_voted |= !poll.my_votes.is_empty();
 }
 
 /// Decrypt all stored ballots for a single poll and build a live [`UiEvent::PollVotesUpdated`].
@@ -556,7 +556,7 @@ pub(super) async fn aggregate_poll_update_event(
     let stored = chat_store.message(chat_jid, poll_id).await.ok()??;
     let proto = stored.message.as_deref()?;
     let base = oxidezap_chat_store::normalized_message(proto);
-    let poll = poll_of(base)?;
+    let mut poll = poll_of(base)?;
     let votes = chat_store.poll_votes(chat_jid, poll_id).await.ok()?;
 
     let own_pn = client.pn();
@@ -622,27 +622,17 @@ pub(super) async fn aggregate_poll_update_event(
         .aggregate_votes(&poll.options, &vote_refs, &secret, poll_id, &creator)
         .await
         .ok()?;
-    let mut my_votes = Vec::new();
-    let mut option_votes = Vec::with_capacity(results.len());
-    for (ix, r) in results.into_iter().enumerate() {
-        if r.voters.iter().any(|v| {
-            v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
-                .is_ok_and(|j| is_self_voter(&j))
-        }) {
-            my_votes.push(ix as u32);
-        }
-        option_votes.push(oxidezap_core::PollOptionVotes {
-            count: r.voters.len() as u32,
-            voters: r.voters,
-        });
-    }
-    let my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid)) || !my_votes.is_empty();
+    poll.my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid));
+    apply_poll_totals(&mut poll, results.into_iter().map(|r| r.voters), |v| {
+        v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
+            .is_ok_and(|j| is_self_voter(&j))
+    });
     Some(UiEvent::PollVotesUpdated {
         chat_jid: chat_jid.to_non_ad_string(),
         poll_id: poll_id.to_string(),
-        option_votes,
-        my_votes,
-        my_voted,
+        option_votes: poll.option_votes,
+        my_votes: poll.my_votes,
+        my_voted: poll.my_voted,
     })
 }
 
@@ -934,6 +924,15 @@ mod tests {
         );
         stored.revoked = true;
         assert_eq!(stored_to_chat_message(stored).content, "[Message deleted]");
+    }
+
+    #[test]
+    fn other_voters_count_even_without_a_local_ballot() {
+        let mut poll = stored_to_chat_message(stored_poll_creation()).poll.unwrap();
+        apply_poll_totals(&mut poll, [vec!["10002@lid".into()], vec![]], |_| false);
+        assert_eq!(poll.option_votes[0].count, 1);
+        assert!(!poll.my_voted);
+        assert!(poll.my_votes.is_empty());
     }
 
     /// A stored poll creation hydrates as a votable poll, with the question
