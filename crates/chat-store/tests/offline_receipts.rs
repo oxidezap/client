@@ -445,3 +445,25 @@ async fn clear_preserving_starred_messages_keeps_their_pending_receipts() {
         MessageStatus::Delivered
     );
 }
+
+#[tokio::test]
+async fn offline_bot_receipts_arrive_before_the_phone_echo() {
+    for address in oxidezap_core::META_AI_ALIASES {
+        let (db, store) = test_store().await;
+        feed(&store, [offline(ReceiptType::Read, "M", address)]).await;
+        store.close().await.unwrap();
+        let reopened = ChatStore::new(&db).await.unwrap();
+        let phone = oxidezap_core::META_AI_CHAT;
+        feed(&reopened, [phone_send(phone, "M")]).await;
+        assert_eq!(
+            reopened
+                .own_message(&jid(phone), "M")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MessageStatus::Read
+        );
+        assert_eq!(reopened.receipts(&jid(phone), "M").await.unwrap().len(), 1);
+    }
+}

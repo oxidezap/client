@@ -108,7 +108,7 @@ async fn starred_read_rehydrates_a_proven_compacted_quote() {
         .as_deref(),
         Some("parent")
     );
-    let starred = chat_store.starred_messages(10).await.unwrap();
+    let starred = chat_store.starred_messages(None, 10).await.unwrap();
     assert_eq!(
         text_in_quote(
             starred

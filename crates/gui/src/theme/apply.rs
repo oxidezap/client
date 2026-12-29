@@ -12,6 +12,7 @@ use gpui_component::theme::{Theme, ThemeMode};
 
 use super::config::ThemeSettings;
 use super::palette::{Palette, Rgb};
+use crate::platform::fonts::{FONT_MONO, FONT_UI};
 
 fn hsla(colour: Rgb) -> Hsla {
     rgb(colour.0).into()
@@ -24,8 +25,8 @@ fn hsla(colour: Rgb) -> Hsla {
 /// follow. Call `window.refresh()` afterwards when reapplying to a live
 /// window — the base font is the rem reference and existing frames are laid
 /// out against the old one.
-pub fn apply(settings: &ThemeSettings, rem_size: f32, cx: &mut App) {
-    let mode = if settings.preset.is_dark() {
+pub fn apply(settings: &ThemeSettings, is_dark: bool, rem_size: f32, cx: &mut App) {
+    let mode = if is_dark {
         ThemeMode::Dark
     } else {
         ThemeMode::Light
@@ -34,6 +35,9 @@ pub fn apply(settings: &ThemeSettings, rem_size: f32, cx: &mut App) {
 
     let palette = &settings.palette;
     let theme = cx.global_mut::<Theme>();
+
+    theme.font_family = FONT_UI.into();
+    theme.mono_font_family = FONT_MONO.into();
 
     // The rem `Metrics` resolved — the base the *window* can carry, already
     // fitted and already bounded — rather than the one the settings asked
@@ -57,16 +61,15 @@ pub fn apply(settings: &ThemeSettings, rem_size: f32, cx: &mut App) {
 fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
     let p = |colour: Rgb| hsla(colour);
 
-    // Surfaces, back to front. The design's whole point is that these are four
-    // distinct steps: the conversation sits deepest, panels above it, cards on
-    // panels, and popovers above everything.
+    // Surfaces, back to front: rail -> background well -> sidebar/chrome ->
+    // secondary cards -> input fields -> elevated popovers/modals.
     c.background = p(palette.background);
     c.sidebar = p(palette.sidebar);
     c.secondary = p(palette.secondary);
     c.popover = p(palette.elevated);
     c.title_bar = p(palette.sidebar);
     c.muted = p(palette.secondary);
-    c.input = p(palette.secondary);
+    c.input = p(palette.input);
     c.list = p(palette.sidebar);
     c.group_box = p(palette.secondary);
     c.tab_bar = p(palette.sidebar);
@@ -86,7 +89,7 @@ fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
 
     c.border = p(palette.border);
     c.sidebar_border = p(palette.border);
-    c.title_bar_border = p(palette.border);
+    c.title_bar_border = p(palette.border_subtle);
     c.list_active_border = p(palette.primary);
     c.drag_border = p(palette.ring);
 
@@ -110,9 +113,9 @@ fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
     apply_semantic_family(c, palette);
     apply_button_family(c, palette);
 
-    c.scrollbar = p(palette.background.mix(palette.foreground, 0.02));
-    c.scrollbar_thumb = p(palette.border);
-    c.scrollbar_thumb_hover = p(palette.faint_foreground);
+    c.scrollbar = p(palette.background).opacity(0.0);
+    c.scrollbar_thumb = p(palette.faint_foreground.mix(palette.background, 0.35));
+    c.scrollbar_thumb_hover = p(palette.subtle_foreground);
     c.progress_bar = p(palette.primary);
     c.slider_bar = p(palette.primary);
     c.slider_thumb = p(palette.foreground);
@@ -120,8 +123,8 @@ fn apply_palette(c: &mut gpui_component::theme::ThemeColor, palette: &Palette) {
     c.switch_thumb = p(palette.foreground);
     c.drop_target = p(palette.primary.mix(palette.background, 0.7));
     c.link = p(palette.primary);
-    c.link_hover = p(palette.success);
-    c.link_active = p(palette.primary);
+    c.link_hover = p(palette.primary_strong);
+    c.link_active = p(palette.primary_strong);
 }
 
 /// The status colours, each with the hover/active pair the library expects.
@@ -136,7 +139,7 @@ fn apply_semantic_family(c: &mut gpui_component::theme::ThemeColor, palette: &Pa
     c.primary = p(palette.primary);
     c.primary_hover = lift(palette.primary);
     c.primary_active = press(palette.primary);
-    c.primary_foreground = p(palette.on(palette.primary));
+    c.primary_foreground = p(palette.on_primary);
 
     c.danger = p(palette.danger);
     c.danger_hover = lift(palette.danger);
@@ -180,7 +183,7 @@ fn apply_button_family(c: &mut gpui_component::theme::ThemeColor, palette: &Pale
     c.button_primary = p(palette.primary);
     c.button_primary_hover = lift(palette.primary);
     c.button_primary_active = press(palette.primary);
-    c.button_primary_foreground = p(palette.on(palette.primary));
+    c.button_primary_foreground = p(palette.on_primary);
 
     c.button_secondary = p(palette.secondary);
     c.button_secondary_hover = p(palette.list_hover);

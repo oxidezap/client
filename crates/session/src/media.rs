@@ -122,6 +122,26 @@ fn unsupported(format: ImageFormat) -> image::ImageError {
     ))
 }
 
+/// Picture bytes as JPEG, the only form profile-picture endpoints accept:
+/// a JPEG passes through untouched, another allowed format (PNG, WebP,
+/// GIF) is decoded within limits and re-encoded, and anything else is
+/// refused rather than sent mislabeled as JPEG.
+pub fn jpeg_picture_bytes(data: Vec<u8>) -> Result<Vec<u8>, String> {
+    let format = allowed_image_format(&data)
+        .ok_or_else(|| "picture must be a JPEG, PNG, WebP or GIF image".to_string())?;
+    if format == ImageFormat::Jpeg {
+        return Ok(data);
+    }
+    let image = decode(&data, format, image::Limits::default())
+        .map_err(|e| format!("picture could not be decoded: {e}"))?;
+    let mut out = std::io::Cursor::new(Vec::new());
+    image
+        .to_rgb8()
+        .write_to(&mut out, ImageFormat::Jpeg)
+        .map_err(|e| format!("picture could not be converted to JPEG: {e}"))?;
+    Ok(out.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +169,25 @@ mod tests {
         }
         assert_eq!(named_image_format(b"not a picture at all"), None);
         assert_eq!(named_image_format(b""), None);
+    }
+
+    /// A PNG picture converts to JPEG bytes; a JPEG passes through; junk
+    /// is refused instead of being sent mislabeled.
+    #[test]
+    fn jpeg_picture_bytes_converts_png_and_refuses_junk() {
+        // 1x1 transparent PNG.
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let jpeg = jpeg_picture_bytes(png.to_vec()).expect("png converts");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8, 0xFF]), "converted to JPEG");
+        let passthrough = jpeg_picture_bytes(jpeg.clone()).expect("jpeg passes");
+        assert_eq!(passthrough, jpeg);
+        assert!(jpeg_picture_bytes(b"not a picture".to_vec()).is_err());
     }
 
     /// Only WhatsApp's four picture formats decode here.

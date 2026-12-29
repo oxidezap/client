@@ -170,3 +170,59 @@ async fn poll_secret_in_a_direct_chat_files_under_the_chat() {
         .expect("query");
     assert_eq!(secret.as_deref(), Some([7u8; 32].as_slice()));
 }
+
+/// An own direct-chat vote filed with an empty voter (history sync carries
+/// no participant for it) reads back under the account identity, in the
+/// chat's addressing mode, so the SDK can decrypt and count it.
+#[tokio::test]
+async fn own_vote_with_empty_voter_reads_back_as_account_identity() {
+    let (db, chat_store) = test_store().await;
+    let device = db.device_id();
+    db.shared()
+        .run(move |conn| {
+            diesel::sql_query("UPDATE device SET pn = ?, lid = ? WHERE id = ?")
+                .bind::<diesel::sql_types::Text, _>("559900000099@s.whatsapp.net")
+                .bind::<diesel::sql_types::Text, _>("111000011119999@lid")
+                .bind::<diesel::sql_types::Integer, _>(device)
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    // Simulate the pre-fix stored row: empty voter sentinel.
+    let device = db.device_id();
+    db.shared()
+        .run(move |conn| {
+            diesel::sql_query(
+                "INSERT INTO poll_votes \
+                 (device_id, chat_jid, poll_msg_id, voter_jid, enc_payload, enc_iv, sender_ts_ms) \
+                 VALUES (?, ?, 'POLL-OWN', '', X'01', X'02', 1700000010000), \
+                        (?, ?, 'POLL-OWN', '', X'03', X'04', 1700000020000)",
+            )
+            .bind::<diesel::sql_types::Integer, _>(device)
+            .bind::<diesel::sql_types::Text, _>(PEER)
+            .bind::<diesel::sql_types::Integer, _>(device)
+            .bind::<diesel::sql_types::Text, _>(PEER_LID)
+            .execute(conn)
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    add_lid_mapping(&db).await;
+
+    let votes = chat_store.poll_votes(&jid(PEER), "POLL-OWN").await.unwrap();
+    assert_eq!(votes.len(), 1, "both spellings are the same voter");
+    assert_eq!(votes[0].voter_jid, jid("559900000099@s.whatsapp.net"));
+    assert_eq!(votes[0].enc_payload, vec![3], "newest vote wins");
+
+    let grouped = chat_store
+        .poll_votes_for_messages(&jid(PEER_LID), &["POLL-OWN".to_string()])
+        .await
+        .unwrap();
+    let lid_votes = &grouped["POLL-OWN"];
+    assert_eq!(lid_votes.len(), 1);
+    assert_eq!(lid_votes[0].voter_jid, jid("111000011119999@lid"));
+}

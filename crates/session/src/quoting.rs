@@ -51,6 +51,9 @@ pub fn quoted_from(message: &wa::Message) -> Option<QuotedMessage> {
             })
             .unwrap_or_default(),
         kind: base.and_then(quoted_kind),
+        thumbnail: base.and_then(quoted_thumbnail),
+        duration_secs: base.and_then(quoted_duration_secs),
+        is_animated: base.is_some_and(quoted_is_animated),
     })
 }
 
@@ -117,6 +120,55 @@ fn quoted_kind(message: &wa::Message) -> Option<QuotedKind> {
     } else {
         None
     }
+}
+
+pub(crate) fn quoted_thumbnail(message: &wa::Message) -> Option<Vec<u8>> {
+    let bytes = message
+        .image_message
+        .as_option()
+        .and_then(|m| m.jpeg_thumbnail.as_deref())
+        .or_else(|| {
+            message
+                .video_message
+                .as_option()
+                .and_then(|m| m.jpeg_thumbnail.as_deref())
+        })
+        .or_else(|| {
+            message
+                .ptv_message
+                .as_option()
+                .and_then(|m| m.jpeg_thumbnail.as_deref())
+        })
+        .or_else(|| {
+            message
+                .document_message
+                .as_option()
+                .and_then(|m| m.jpeg_thumbnail.as_deref())
+        })
+        .or_else(|| {
+            message
+                .sticker_message
+                .as_option()
+                .and_then(|m| m.png_thumbnail.as_deref())
+        })?;
+    (!bytes.is_empty()).then(|| bytes.to_vec())
+}
+
+pub(crate) fn quoted_duration_secs(message: &wa::Message) -> Option<u32> {
+    message
+        .audio_message
+        .as_option()
+        .and_then(|m| m.seconds)
+        .or_else(|| message.video_message.as_option().and_then(|m| m.seconds))
+        .or_else(|| message.ptv_message.as_option().and_then(|m| m.seconds))
+}
+
+pub(crate) fn quoted_is_animated(message: &wa::Message) -> bool {
+    message
+        .sticker_message
+        .as_option()
+        .and_then(|m| m.is_animated)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

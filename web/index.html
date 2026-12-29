@@ -176,8 +176,8 @@
         /* Behind the canvas until the first frame lands, and behind the
            notice below if it never does. Matches the product's own deepest
            surface so the load does not flash white. */
-        background: #1a1b26;
-        color: #a9b1d6;
+        background: #070c10;
+        color: #aebac1;
         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
         overflow: hidden;
       }
@@ -227,7 +227,7 @@
       #loading h1 {
         font-size: 1.25rem;
         font-weight: 600;
-        color: #c0caf5;
+        color: #e9edef;
       }
 
       #loading p {
@@ -238,9 +238,25 @@
       #loading code {
         font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
         font-size: 0.85em;
-        background: #24283b;
+        background: #131c22;
         padding: 0.15em 0.4em;
         border-radius: 0.25rem;
+      }
+
+      @media (prefers-color-scheme: light) {
+        html,
+        body {
+          background: #f7f5f3;
+          color: #3b4a54;
+        }
+
+        #loading h1 {
+          color: #111b21;
+        }
+
+        #loading code {
+          background: #ffffff;
+        }
       }
     </style>
   </head>

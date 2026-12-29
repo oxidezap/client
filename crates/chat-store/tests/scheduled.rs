@@ -657,3 +657,34 @@ async fn history_without_an_inline_key_stays_pending_until_the_reveal() {
     assert_eq!(row.text.as_deref(), Some("hey"));
     assert_eq!(row.timestamp, ts(AT));
 }
+
+#[tokio::test]
+async fn record_unschedule_retires_own_pending_envelope() {
+    let (_store, chat_store) = test_store().await;
+    // The envelope persisted before publishing, under its reserved id.
+    chat_store
+        .record_outgoing(&jid(PEER), "SCHED-OWN", &envelope(), ts(T0))
+        .unwrap();
+    chat_store.flush().await.unwrap();
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert!(!row.revoked);
+
+    // The accepted cancel (or a conclusive publish rejection) retires it:
+    // revoked, never a failed pending schedule, and the reveal cannot
+    // resurrect it.
+    chat_store
+        .record_unschedule(&jid(PEER), "SCHED-OWN", ts(T0 + 10))
+        .unwrap();
+    chat_store.flush().await.unwrap();
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked, "row: {row:?}");
+
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
+    let row = only_row(&chat_store).await;
+    assert!(
+        row.revoked,
+        "reveal resurrected a retired envelope: {row:?}"
+    );
+    assert_ne!(row.text.as_deref(), Some("hey"));
+}

@@ -604,6 +604,14 @@ inherits = "web"
 strip = "none"
 debug = "full"
 
+# Fast live-reload profile for UI iteration (`WEB_PROFILE=fast cargo xtask web build`).
+# Inherits `[profile.dev]` so `gpui-fast` stays at `opt-level = 3` for smooth
+# rendering while skipping LTO, stripping debuginfo, and keeping incremental on.
+[profile.web-fast]
+inherits = "dev"
+debug = false
+incremental = true
+
 # What is left of this table, now that the sentence it was built on turned
 # out to be false.
 #

@@ -68,8 +68,10 @@ pub(crate) use loader::{only_this_user_can_write, write_private};
 // file has no filesystem question of its own left to ask — they all went to
 // `loader` with the code that answers them — and the tests only build where
 // there is a filesystem to answer one.
+#[cfg(all(test, unix))]
+use loader::create_private_dir;
 #[cfg(test)]
-use loader::{create_private_dir, discover, modules_in, plugin_id, usable_state_dir};
+use loader::{discover, modules_in, plugin_id, usable_state_dir};
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 

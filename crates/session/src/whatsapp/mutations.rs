@@ -14,6 +14,22 @@ use whatsapp_rust::waproto::{protobuf::MessageField, whatsapp as wa};
 use super::WhatsAppClient;
 use crate::exec::Task;
 
+/// Resolve a 1:1 LID chat to its PN JID for WhatsApp App State mutations.
+///
+/// WhatsApp mobile and desktop index App State actions (`pin_v1`, `clearChat`,
+/// `deleteChat`, `archive`, `mute`, `label_jid`, `favorites`) under the PN JID
+/// whenever a LID↔PN mapping exists, while `chat-store` routes the echoed
+/// updates back to whichever key holds the local thread.
+pub(super) async fn app_state_chat_jid(client: &whatsapp_rust::Client, chat: &Jid) -> Jid {
+    let chat = chat.to_non_ad();
+    if chat.is_lid()
+        && let Ok(Some(entry)) = client.get_lid_pn_entry(&chat).await
+    {
+        return Jid::pn(entry.phone_number.as_ref());
+    }
+    chat
+}
+
 /// What a send-like mutation produced: the server-assigned message id.
 pub type SendId = String;
 
@@ -128,6 +144,31 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            if chat.is_newsletter() {
+                // A numeric local id is not a server id: the stored row
+                // decides, and only an id with no row may name the post
+                // directly by its server id.
+                let server_id = match live
+                    .chat_store
+                    .message(&chat, &message_id)
+                    .await
+                    .map_err(|e| format!("database query failed: {e}"))?
+                {
+                    Some(stored) => stored
+                        .channel_server_id
+                        .ok_or_else(|| "channel message has no server_id".to_string())?,
+                    None => message_id
+                        .parse::<u64>()
+                        .map_err(|_| "channel message not found".to_string())?,
+                };
+                let stanza = live
+                    .client
+                    .newsletter()
+                    .send_reaction_raw(&chat, server_id, &emoji)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(stanza.as_str().to_owned());
+            }
             let stored = live
                 .chat_store
                 .message(&chat, &message_id)
@@ -541,6 +582,7 @@ impl WhatsAppClient {
     /// Pin or unpin a conversation.
     pub fn pin_chat(&self, chat_jid: String, pin: bool) -> Task<Result<(), String>> {
         let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
         self.exec.spawn(async move {
             let chat: Jid = chat_jid
                 .parse()
@@ -548,12 +590,39 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
+            log::info!(
+                "pin_chat: chat={} target={} pin={} (is_lid={} -> target_is_pn={})",
+                chat,
+                target,
+                pin,
+                chat.is_lid(),
+                target.is_pn()
+            );
             let actions = live.client.chat_actions();
             if pin {
-                actions.pin_chat(&chat).await.map_err(|e| e.to_string())
+                actions.pin_chat(&target).await.map_err(|e| e.to_string())?;
             } else {
-                actions.unpin_chat(&chat).await.map_err(|e| e.to_string())
+                actions
+                    .unpin_chat(&target)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
+            let now = oxidezap_core::time::now_utc();
+            if let Err(e) = live.chat_store.record_pin_chat(&chat, pin, now) {
+                log::warn!("pin_chat succeeded remotely but could not be queued locally: {e}");
+            } else if let Err(e) = live.chat_store.flush().await {
+                log::warn!("pin_chat succeeded remotely but could not be flushed locally: {e}");
+            } else {
+                log::info!(
+                    "pin_chat persisted locally: chat={} pin={} ts_ms={}",
+                    chat,
+                    pin,
+                    now.timestamp_millis()
+                );
+                emit_hydrated_chat(&live, &ui_tx, &chat).await;
+            }
+            Ok(())
         })
     }
 
@@ -567,6 +636,7 @@ impl WhatsAppClient {
         duration_secs: Option<u64>,
     ) -> Task<Result<(), String>> {
         let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
         self.exec.spawn(async move {
             let chat: Jid = chat_jid
                 .parse()
@@ -587,27 +657,53 @@ impl WhatsAppClient {
                 live.chat_store
                     .apply_channel_mutes(vec![(chat.to_string(), muted)])
                     .map_err(|e| e.to_string())?;
-                return live.chat_store.flush().await.map_err(|e| e.to_string());
+                live.chat_store.flush().await.map_err(|e| e.to_string())?;
+                emit_hydrated_chat(&live, &ui_tx, &chat).await;
+                return Ok(());
             }
+            let target = app_state_chat_jid(&live.client, &chat).await;
             let actions = live.client.chat_actions();
-            match duration_secs {
-                Some(0) => actions.unmute_chat(&chat).await.map_err(|e| e.to_string()),
+            let mute_end_ms = match duration_secs {
+                Some(0) => {
+                    actions
+                        .unmute_chat(&target)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    None
+                }
                 Some(secs) => {
                     let until = mute_deadline_ms(whatsapp_rust::wacore::time::now_millis(), secs)
                         .ok_or_else(|| "mute duration is out of range".to_string())?;
                     actions
-                        .mute_chat_until(&chat, until)
+                        .mute_chat_until(&target, until)
                         .await
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?;
+                    Some(until)
                 }
-                None => actions.mute_chat(&chat).await.map_err(|e| e.to_string()),
+                None => {
+                    actions
+                        .mute_chat(&target)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Some(i64::MAX)
+                }
+            };
+            let now = oxidezap_core::time::now_utc();
+            if let Err(e) = live.chat_store.record_mute_chat(&chat, mute_end_ms, now) {
+                log::warn!("mute_chat succeeded remotely but could not be queued locally: {e}");
+            } else if let Err(e) = live.chat_store.flush().await {
+                log::warn!("mute_chat succeeded remotely but could not be flushed locally: {e}");
+            } else {
+                emit_hydrated_chat(&live, &ui_tx, &chat).await;
             }
+            Ok(())
         })
     }
 
     /// Archive or unarchive a conversation.
     pub fn archive_chat(&self, chat_jid: String, archive: bool) -> Task<Result<(), String>> {
         let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
         self.exec.spawn(async move {
             let chat: Jid = chat_jid
                 .parse()
@@ -615,24 +711,36 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
+            let range = super::ops::latest_message_range(&live.chat_store, &chat, &target).await;
             let actions = live.client.chat_actions();
             if archive {
                 actions
-                    .archive_chat(&chat, None)
+                    .archive_chat(&target, Some(range))
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
             } else {
                 actions
-                    .unarchive_chat(&chat, None)
+                    .unarchive_chat(&target, Some(range))
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?;
             }
+            let now = oxidezap_core::time::now_utc();
+            if let Err(e) = live.chat_store.record_archive_chat(&chat, archive, now) {
+                log::warn!("archive_chat succeeded remotely but could not be queued locally: {e}");
+            } else if let Err(e) = live.chat_store.flush().await {
+                log::warn!("archive_chat succeeded remotely but could not be flushed locally: {e}");
+            } else {
+                emit_hydrated_chat(&live, &ui_tx, &chat).await;
+            }
+            Ok(())
         })
     }
 
     /// Mark a conversation unread, keeping whatever is behind it unread too.
     pub fn mark_chat_unread(&self, chat_jid: String) -> Task<Result<(), String>> {
         let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
         self.exec.spawn(async move {
             let chat: Jid = chat_jid
                 .parse()
@@ -640,11 +748,168 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let target = app_state_chat_jid(&live.client, &chat).await;
+            let range = super::ops::latest_message_range(&live.chat_store, &chat, &target).await;
             live.client
                 .chat_actions()
-                .mark_chat_as_read(&chat, false, None)
+                .mark_chat_as_read(&target, false, Some(range))
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            let now = oxidezap_core::time::now_utc();
+            if let Err(e) = live.chat_store.record_mark_chat_read(&chat, false, now) {
+                log::warn!(
+                    "mark_chat_unread succeeded remotely but could not be queued locally: {e}"
+                );
+            } else if let Err(e) = live.chat_store.flush().await {
+                log::warn!(
+                    "mark_chat_unread succeeded remotely but could not be flushed locally: {e}"
+                );
+            } else {
+                emit_hydrated_chat(&live, &ui_tx, &chat).await;
+            }
+            Ok(())
+        })
+    }
+
+    /// Pin a message inside a direct or group conversation.
+    pub fn pin_message(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        duration: oxidezap_core::PinDuration,
+    ) -> Task<Result<(), String>> {
+        self.change_message_pin(chat_jid, message_id, Some(duration))
+    }
+
+    pub fn unpin_message(&self, chat_jid: String, message_id: String) -> Task<Result<(), String>> {
+        self.change_message_pin(chat_jid, message_id, None)
+    }
+
+    fn change_message_pin(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        duration: Option<oxidezap_core::PinDuration>,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "not a chat address".to_string())?;
+            if chat.is_newsletter() {
+                return Err("pinning messages is not supported in channels".to_string());
+            }
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let stored = live
+                .chat_store
+                .message(&chat, &message_id)
+                .await
+                .map_err(|e| format!("database query failed: {e}"))?
+                .ok_or_else(|| "message not found".to_string())?;
+            let participant = (!stored.from_me && super::participant_keyed_chat(&chat))
+                .then_some(stored.sender_jid.clone());
+            let app_chat = app_state_chat_jid(&live.client, &chat).await;
+            let target = whatsapp_rust::MessageRef::new(
+                &app_chat,
+                whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
+                participant.as_ref(),
+                stored.from_me,
+            )
+            .map_err(|e| e.to_string())?;
+            let result = match duration {
+                Some(duration) => {
+                    live.client
+                        .pin_message(&target, to_wa_pin_duration(duration))
+                        .await
+                }
+                None => live.client.unpin_message(&target).await,
+            }
+            .map_err(|e| e.to_string())?;
+            commit_message_pin(
+                &live,
+                &ui_tx,
+                &chat,
+                message_id,
+                result.message_id.to_string(),
+                duration,
+            )
+            .await;
+            Ok(())
+        })
+    }
+
+    /// Star or unstar a message, syncing via WhatsApp App State and committing
+    /// optimistically to the local store.
+    pub fn star_message(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        starred: bool,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        let ui_tx = self.ui_sender.clone();
+        self.exec.spawn(async move {
+            let chat: Jid = chat_jid
+                .parse()
+                .map_err(|_| "not a chat address".to_string())?;
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let stored = live
+                .chat_store
+                .message(&chat, &message_id)
+                .await
+                .map_err(|e| format!("database query failed: {e}"))?
+                .ok_or_else(|| "message not found".to_string())?;
+            let participant = (!stored.from_me && super::participant_keyed_chat(&chat))
+                .then_some(stored.sender_jid.clone());
+            let app_chat = app_state_chat_jid(&live.client, &chat).await;
+            let target = whatsapp_rust::MessageRef::new(
+                &app_chat,
+                whatsapp_rust::MessageId::new(&message_id).map_err(|e| e.to_string())?,
+                participant.as_ref(),
+                stored.from_me,
+            )
+            .map_err(|e| e.to_string())?;
+            let actions = live.client.chat_actions();
+            if starred {
+                actions
+                    .star_message(&target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                actions
+                    .unstar_message(&target)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let now = oxidezap_core::time::now_utc();
+            if let Err(e) = live.chat_store.record_star_message(
+                &chat,
+                &message_id,
+                stored.from_me,
+                participant,
+                starred,
+                now,
+            ) {
+                log::warn!("star_message succeeded remotely but could not be queued locally: {e}");
+            } else if let Err(e) = live.chat_store.flush().await {
+                log::warn!("star_message succeeded remotely but could not be flushed locally: {e}");
+            }
+            let canonical_chat = live
+                .names
+                .chat_key(&live.client, &chat)
+                .await
+                .unwrap_or_else(|| chat.to_non_ad_string());
+            let _ = ui_tx.send(oxidezap_core::UiEvent::MessageStarred {
+                chat_jid: canonical_chat,
+                message_id,
+                starred,
+            });
+            Ok(())
         })
     }
 
@@ -818,6 +1083,100 @@ mod mute_deadline_tests {
         assert_eq!(super::mute_deadline_ms(1000, 60), Some(61000));
         assert_eq!(super::mute_deadline_ms(1000, u64::MAX), None);
         assert_eq!(super::mute_deadline_ms(i64::MAX, 1), None);
+    }
+}
+
+pub(super) async fn commit_message_pin(
+    live: &super::Session,
+    ui_tx: &super::UiEventSender,
+    chat: &Jid,
+    target_msg_id: String,
+    pin_msg_id: String,
+    duration: Option<oxidezap_core::PinDuration>,
+) {
+    if let Err(error) = live.chat_store.record_operation(chat, &pin_msg_id) {
+        log::warn!("pin operation acknowledgement could not be tracked: {error}");
+    }
+    let now = oxidezap_core::time::now_utc();
+    let sender = live
+        .client
+        .pn()
+        .or_else(|| live.client.lid())
+        .map(|j| j.to_non_ad_string())
+        .unwrap_or_default();
+    let local = async {
+        live.chat_store
+            .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+                chat: chat.clone(),
+                target_msg_id,
+                pin_msg_id,
+                sender,
+                pinned: duration.is_some(),
+                duration_secs: duration.map(oxidezap_core::PinDuration::as_secs),
+                timestamp: now,
+            })?;
+        live.chat_store.flush().await?;
+        let chat_jid = live
+            .names
+            .chat_key(&live.client, chat)
+            .await
+            .unwrap_or_else(|| chat.to_non_ad_string());
+        let mut pins = live
+            .chat_store
+            .pinned_messages(&chat_jid, now.timestamp_millis())
+            .await?;
+        super::ops::hydrate_pin_senders(live, &mut pins).await;
+        Ok::<_, oxidezap_chat_store::ChatStoreError>(oxidezap_core::UiEvent::ChatPinnedMessages {
+            chat_jid,
+            pins,
+        })
+    }
+    .await;
+    match local {
+        Ok(event) => {
+            let _ = ui_tx.send(event);
+        }
+        Err(error) => {
+            log::warn!("WhatsApp accepted the pin change but local synchronization failed: {error}")
+        }
+    }
+}
+
+fn to_wa_pin_duration(duration: oxidezap_core::PinDuration) -> whatsapp_rust::PinDuration {
+    match duration {
+        oxidezap_core::PinDuration::Hours24 => whatsapp_rust::PinDuration::Hours24,
+        oxidezap_core::PinDuration::Days7 => whatsapp_rust::PinDuration::Days7,
+        oxidezap_core::PinDuration::Days30 => whatsapp_rust::PinDuration::Days30,
+        oxidezap_core::PinDuration::Always => whatsapp_rust::PinDuration::Always,
+    }
+}
+
+async fn emit_hydrated_chat(live: &super::Session, ui_tx: &super::ui_queue::Sender, chat: &Jid) {
+    if let Ok(Some(entry)) = live.chat_store.chat(chat).await {
+        let entries = WhatsAppClient::with_alias_rows(
+            &live.chat_store,
+            &live.client,
+            &live.names,
+            vec![entry],
+        )
+        .await;
+        if let Ok(mut chats) = WhatsAppClient::hydrate_entries(
+            &live.chat_store,
+            &live.client,
+            &live.names,
+            entries,
+            WhatsAppClient::attach_page,
+        )
+        .await
+            && !chats.is_empty()
+        {
+            WhatsAppClient::attach_avatar_descriptors(&live.chat_store, &mut chats).await;
+            let _ = ui_tx.send(oxidezap_core::UiEvent::HistoryLoaded {
+                chats,
+                complete: false,
+                next: None,
+            });
+        }
     }
 }
 

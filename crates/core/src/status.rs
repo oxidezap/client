@@ -129,7 +129,16 @@ impl StatusFeed {
                 continue;
             }
 
-            let slot = if message.is_from_me {
+            let post_key = crate::StatusPostKey::from_feed_id(&message.id).or_else(|| {
+                crate::StatusPostKey::from_feed_id(crate::StatusPostKey::broadcast_wire_id(
+                    &message.id,
+                ))
+                .filter(|key| key.origin.ends_with("@newsletter"))
+            });
+            let is_channel_status = post_key
+                .as_ref()
+                .is_some_and(|key| key.origin.ends_with("@newsletter"));
+            let slot = if message.is_from_me && !is_channel_status {
                 mine.get_or_insert_with(|| StatusAuthor {
                     jid: String::new(),
                     name: "My status".to_string(),
@@ -138,12 +147,11 @@ impl StatusFeed {
                     unseen: 0,
                 })
             } else {
-                let key = crate::StatusPostKey::from_feed_id(&message.id);
-                // Hydration resolves a contact's PN/LID aliases. A group
-                // remains its own source even when the same contact posted.
-                let jid = key
+                // Hydration resolves a contact's PN/LID aliases. A group or
+                // channel remains its own source even when the same contact posted.
+                let jid = post_key
                     .as_ref()
-                    .filter(|key| key.origin != key.sender)
+                    .filter(|key| is_channel_status || key.origin != key.sender)
                     .map_or(message.sender.as_str(), |key| key.origin.as_str());
                 match authors.iter().position(|author| author.jid == jid) {
                     Some(at) => &mut authors[at],
@@ -166,7 +174,7 @@ impl StatusFeed {
 
             slot.updates.push(index);
             slot.latest = slot.latest.max(message.timestamp);
-            if !message.is_read && !message.is_from_me {
+            if !message.is_from_me && !message.is_read {
                 slot.unseen += 1;
             }
         }
@@ -289,6 +297,25 @@ mod tests {
     /// real one these tests would start failing a day after they were written.
     fn feed_of(messages: Vec<ChatMessage>) -> StatusFeed {
         StatusFeed::from_chat_at(&broadcast(messages), at(59))
+    }
+
+    #[test]
+    fn own_channel_updates_keep_their_channel_without_an_unseen_badge() {
+        let channel = "123@newsletter";
+        let key = crate::StatusPostKey {
+            origin: channel.into(),
+            sender: channel.into(),
+            id: "mine".into(),
+            from_me: true,
+        };
+        let mut ours = update(&key.feed_id(), channel, None, 10, false);
+        ours.is_from_me = true;
+        let feed = feed_of(vec![ours.clone()]);
+        assert_eq!(feed.author(channel).unwrap().count(), 1);
+        assert_eq!(feed.unseen_authors(), 0);
+        let other = update("other", channel, None, 11, false);
+        let feed = feed_of(vec![ours, other]);
+        assert_eq!(feed.author(channel).unwrap().unseen, 1);
     }
 
     #[test]

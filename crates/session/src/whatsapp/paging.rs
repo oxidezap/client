@@ -18,7 +18,9 @@ use whatsapp_rust::waproto::whatsapp as wa;
 use oxidezap_core::{Chat, ChatMessage};
 
 use super::WhatsAppClient;
-use super::convert::{stored_to_chat_message, stored_with_unread_tail};
+use super::convert::{
+    hydrate_my_poll_votes, poll_hydration_meta_of, stored_to_chat_message, stored_with_unread_tail,
+};
 use crate::exec::Task;
 use crate::names::NameBook;
 
@@ -445,8 +447,17 @@ impl WhatsAppClient {
         });
         let mention_lists = crate::mentions::mention_lists_of(&page);
         let quoted_lists = crate::mentions::quoted_mention_lists_of(&page);
+        let poll_meta = poll_hydration_meta_of(&page);
         let mut messages: Vec<ChatMessage> =
             stored_with_unread_tail(page, unread.clamp(0, u32::MAX as i64) as u32);
+        if chat.is_newsletter() {
+            messages.retain(|m| {
+                !(m.channel_server_id.is_none()
+                    && m.is_from_me
+                    && m.status == oxidezap_core::MessageStatus::Pending)
+            });
+        }
+        hydrate_my_poll_votes(client, store, chat, &poll_meta, &mut messages).await;
         if let Some(status_views) = status_views {
             for (message, watched) in messages.iter_mut().zip(status_views) {
                 if !message.is_from_me && message.system.is_none() {

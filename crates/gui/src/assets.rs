@@ -9,6 +9,7 @@ use std::borrow::Cow;
 #[derive(RustEmbed)]
 #[folder = "assets"]
 #[include = "icons/**/*.svg"]
+#[include = "icons/**/*.png"]
 pub struct CustomIcons;
 
 /// gpui-component's own icon set, embedded rather than fetched.
@@ -23,6 +24,32 @@ pub struct CustomIcons;
 #[folder = "$OUT_DIR/component-icons"]
 #[include = "icons/**/*.svg"]
 struct ComponentIcons;
+
+/// Log whether every WhatsApp-style navigation-rail SVG asset is embedded in the binary.
+/// Keeping this helper in `assets.rs` also ensures `RustEmbed` re-scans
+/// `assets/icons/**/*.svg` whenever nav icons are added or updated.
+pub fn log_nav_icon_diagnostics() {
+    use crate::ui::ProductIcon;
+    for icon in [
+        ProductIcon::NavChats,
+        ProductIcon::NavCalls,
+        ProductIcon::NavStatus,
+        ProductIcon::NavChannels,
+        ProductIcon::NavCommunities,
+        ProductIcon::NavMedia,
+        ProductIcon::NavArchived,
+    ] {
+        let path = icon.path();
+        match CustomIcons::get(path) {
+            Some(file) => {
+                log::info!(target: "gpui_diag", "nav icon OK: {path} ({} bytes)", file.data.len());
+            }
+            None => {
+                log::error!(target: "gpui_diag", "nav icon MISSING from RustEmbed: {path}");
+            }
+        }
+    }
+}
 
 /// Combined asset source that first checks our custom icons,
 /// then falls back to gpui-component's set.
@@ -105,6 +132,12 @@ mod tests {
 
     /// The `#[folder]`/`#[include]` pair is resolved at build time, so a
     /// renamed or moved icon fails here rather than as a blank button.
+    ///
+    /// The set is not all SVG: the logo is a PNG, drawn with `gpui::img`
+    /// rather than as a tinted icon, which is why the embed includes
+    /// `icons/**/*.png` beside the SVGs. Each file is therefore checked
+    /// against the format its name claims, and a format nobody taught
+    /// this test about fails instead of slipping through unchecked.
     #[test]
     fn every_embedded_icon_loads() {
         let icons: Vec<String> = CustomIcons::iter().map(|p| p.to_string()).collect();
@@ -115,10 +148,19 @@ mod tests {
                 .load(name)
                 .unwrap_or_else(|e| panic!("{name} failed to load: {e}"));
             let bytes = loaded.unwrap_or_else(|| panic!("{name} resolved to nothing"));
-            assert!(
-                bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
-                "{name} does not look like an SVG"
-            );
+            if name.ends_with(".svg") {
+                assert!(
+                    bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml"),
+                    "{name} does not look like an SVG"
+                );
+            } else if name.ends_with(".png") {
+                assert!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "{name} does not look like a PNG"
+                );
+            } else {
+                panic!("{name} is embedded in a format this test does not validate");
+            }
         }
     }
 

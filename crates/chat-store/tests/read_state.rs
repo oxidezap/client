@@ -1428,3 +1428,308 @@ async fn offline_sync_completed_recounts_a_drifted_badge() {
     .await;
     assert_eq!(chat_store.unread_total().await.unwrap(), 0);
 }
+
+/// A ranged clear deletes satellites of the messages it covers, but a pin or
+/// vote that synced ahead of its (newer) message body is outside the range
+/// and must survive for when that message loads.
+#[tokio::test]
+async fn ranged_clear_keeps_pins_and_votes_for_unloaded_newer_messages() {
+    let (_store, chat_store) = test_store().await;
+    let chat = jid(PEER);
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("old"),
+                incoming_info(PEER, PEER, "MSG-OLD", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("newer"),
+                incoming_info(PEER, PEER, "MSG-NEW", 1_700_001_000),
+            ),
+        ],
+    )
+    .await;
+
+    // Pin and vote for messages that have not loaded yet, both newer than
+    // the clear boundary below; plus covered ones on the old message.
+    for (target, pin_id, at) in [
+        ("MSG-OLD", "PIN-OLD", 1_700_000_010),
+        ("MSG-FUTURE", "PIN-FUTURE", 1_700_000_900),
+    ] {
+        chat_store
+            .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+                chat: chat.clone(),
+                target_msg_id: target.into(),
+                pin_msg_id: pin_id.into(),
+                sender: PEER.into(),
+                pinned: true,
+                duration_secs: None,
+                timestamp: ts(at),
+            })
+            .unwrap();
+    }
+    for (poll, at_ms) in [
+        ("MSG-OLD", 1_700_000_010_000),
+        ("POLL-FUTURE", 1_700_000_900_000),
+    ] {
+        chat_store
+            .record_poll_vote(
+                chat.clone(),
+                poll.into(),
+                chat.clone(),
+                vec![1],
+                vec![2],
+                at_ms,
+            )
+            .unwrap();
+    }
+    chat_store.flush().await.unwrap();
+
+    feed(
+        &chat_store,
+        [Event::ClearChatUpdate(
+            wacore::types::events::ClearChatUpdate::builder()
+                .jid(chat.clone())
+                .delete_starred(true)
+                .delete_media(false)
+                .timestamp(sdk_timestamp(ts(1_700_000_100)))
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::ClearChatAction =
+                        Default::default();
+                    constructed.message_range = range_up_to(1_700_000_100);
+                    constructed
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        )],
+    )
+    .await;
+
+    assert!(
+        chat_store
+            .message(&chat, "MSG-OLD")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        chat_store
+            .message(&chat, "MSG-NEW")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        chat_store
+            .poll_votes(&chat, "MSG-OLD")
+            .await
+            .unwrap()
+            .is_empty(),
+        "covered vote should be cleared"
+    );
+    assert_eq!(
+        chat_store
+            .poll_votes(&chat, "POLL-FUTURE")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "vote for an unloaded newer poll must survive a ranged clear"
+    );
+
+    // The future message loads: its pin is still there, the old pin is not.
+    feed(
+        &chat_store,
+        [message_event(
+            wa::Message::text("future"),
+            incoming_info(PEER, PEER, "MSG-FUTURE", 1_700_000_800),
+        )],
+    )
+    .await;
+    let pins = chat_store
+        .pinned_messages(PEER, 1_700_001_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        pins.iter()
+            .map(|p| p.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["MSG-FUTURE"]
+    );
+}
+
+/// A starred message named at the boundary of a keyed ranged clear is
+/// spared by `delete_starred = false`, and its satellites are spared with
+/// it — the keyed orphan cleanup must not strip a survivor by id alone.
+/// Orphans the boundary names still go.
+#[tokio::test]
+async fn keyed_ranged_clear_keeps_starred_boundary_satellites() {
+    let (store, chat_store) = test_store().await;
+    let chat = jid(PEER);
+
+    feed(
+        &chat_store,
+        [
+            message_event(
+                wa::Message::text("old"),
+                incoming_info(PEER, PEER, "MSG-OLD", 1_700_000_000),
+            ),
+            message_event(
+                wa::Message::text("starred boundary"),
+                incoming_info(PEER, PEER, "MSG-STAR", 1_700_000_100),
+            ),
+        ],
+    )
+    .await;
+    store
+        .shared()
+        .run(|conn| {
+            diesel::sql_query("UPDATE messages SET starred = 1 WHERE msg_id = 'MSG-STAR'")
+                .execute(conn)
+                .map_err(db_err)?;
+            // A receipt on the survivor; the clear must not take it either.
+            diesel::sql_query(
+                "INSERT INTO message_receipts \
+                 (device_id, chat_jid, msg_id, user_jid, receipt_type, ts_ms) \
+                 VALUES (1, ?, 'MSG-STAR', ?, 'read', 1700000110000)",
+            )
+            .bind::<diesel::sql_types::Text, _>(PEER)
+            .bind::<diesel::sql_types::Text, _>(PEER)
+            .execute(conn)
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let target = {
+        let mut constructed: wa::MessageKey = Default::default();
+        constructed.remote_jid = Some(PEER.into());
+        constructed.from_me = Some(false);
+        constructed.id = Some("MSG-STAR".into());
+        constructed.participant = Some(PEER.into());
+        constructed
+    };
+    chat_store
+        .record_reaction(&chat, &target, "👍", ts(1_700_000_110))
+        .unwrap();
+    // Pin and vote on the survivor, plus a pin and vote for an orphan the
+    // boundary also names: the orphan's satellites are covered and go.
+    for (target_id, pin_id) in [("MSG-STAR", "PIN-STAR"), ("MSG-GONE", "PIN-GONE")] {
+        chat_store
+            .record_pin_in_chat(oxidezap_chat_store::PinInChatWrite {
+                chat: chat.clone(),
+                target_msg_id: target_id.into(),
+                pin_msg_id: pin_id.into(),
+                sender: PEER.into(),
+                pinned: true,
+                duration_secs: None,
+                timestamp: ts(1_700_000_110),
+            })
+            .unwrap();
+        chat_store
+            .record_poll_vote(
+                chat.clone(),
+                target_id.into(),
+                chat.clone(),
+                vec![1],
+                vec![2],
+                1_700_000_110_000,
+            )
+            .unwrap();
+    }
+    chat_store.flush().await.unwrap();
+
+    let mut range = range_up_to(1_700_000_100);
+    for id in ["MSG-STAR", "MSG-GONE"] {
+        let mut key: wa::MessageKey = Default::default();
+        key.id = Some(id.into());
+        let mut boundary: wa::sync_action_value::SyncActionMessage = Default::default();
+        boundary.key = MessageField::some(key);
+        range.as_option_mut().unwrap().messages.push(boundary);
+    }
+    feed(
+        &chat_store,
+        [Event::ClearChatUpdate(
+            wacore::types::events::ClearChatUpdate::builder()
+                .jid(chat.clone())
+                .delete_starred(false)
+                .delete_media(false)
+                .timestamp(sdk_timestamp(ts(1_700_000_200)))
+                .action(Box::new({
+                    let mut constructed: wa::sync_action_value::ClearChatAction =
+                        Default::default();
+                    constructed.message_range = range;
+                    constructed
+                }))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                .build(),
+        )],
+    )
+    .await;
+
+    assert!(
+        chat_store
+            .message(&chat, "MSG-OLD")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        chat_store
+            .message(&chat, "MSG-STAR")
+            .await
+            .unwrap()
+            .is_some(),
+        "starred boundary message survives"
+    );
+    let reactions = chat_store.reactions(&chat, "MSG-STAR").await.unwrap();
+    assert_eq!(reactions.len(), 1, "survivor keeps its reaction");
+    assert_eq!(
+        chat_store
+            .poll_votes(&chat, "MSG-STAR")
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "survivor keeps its poll votes"
+    );
+    assert!(
+        chat_store
+            .poll_votes(&chat, "MSG-GONE")
+            .await
+            .unwrap()
+            .is_empty(),
+        "named orphan's vote is still cleared"
+    );
+    let pins = chat_store
+        .pinned_messages(PEER, 1_700_001_000_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        pins.iter()
+            .map(|p| p.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["MSG-STAR"],
+        "survivor keeps its pin; the named orphan's pin goes"
+    );
+    #[derive(diesel::QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+    let receipts = store
+        .shared()
+        .run(|conn| {
+            diesel::sql_query(
+                "SELECT COUNT(*) AS n FROM message_receipts WHERE msg_id = 'MSG-STAR'",
+            )
+            .load::<Count>(conn)
+            .map_err(db_err)
+        })
+        .await
+        .unwrap();
+    assert_eq!(receipts[0].n, 1, "survivor keeps its receipt");
+}

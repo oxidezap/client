@@ -56,6 +56,7 @@ oxidezap-platform = { workspace = true }
 # the crate, which is where the platform actually is, so the session names one
 # dependency and its video plane is written once.
 oxidezap-video = { workspace = true }
+oxidezap-wire = { workspace = true }
 # A 64-bit counter, through portable-atomic rather than std (see /clippy.toml).
 portable-atomic = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
@@ -71,8 +72,6 @@ tokio = { workspace = true, features = ["macros", "sync", "time"] }
 # takes none of them and supplies its own through the library's own plugin
 # traits.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-# Native store paths validate account ids; the browser store has no paths.
-oxidezap-wire = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 # The workspace names no defaults, so the host half lists the full set it
 # used to get implicitly: the seven upstream defaults plus `voip`.

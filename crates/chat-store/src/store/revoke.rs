@@ -4,7 +4,7 @@
 use diesel::prelude::*;
 
 use crate::schema;
-use crate::store::chat_rows::{ChatBump, bump_chat_row, refresh_preview_if_latest_row};
+use crate::store::chat_rows::{ChatBump, bump_chat_row, recompute_chat_preview};
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
@@ -61,7 +61,9 @@ pub(super) fn apply_revoke(
         if updated == 0 {
             return Ok(false);
         }
-        return refresh_preview_if_latest_row(conn, device_id, chat, target.id, None, None);
+        // An older target may own the sidebar through a newer reaction.
+        recompute_chat_preview(conn, device_id, chat)?;
+        return Ok(true);
     }
 
     let sender = stored_sender(sender, target_from_me);

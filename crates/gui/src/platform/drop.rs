@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use crate::app::WhatsAppApp;
 use crate::platform::picker::Chosen;
+use crate::state::WhatsAppApp;
 use gpui::WeakEntity;
 
 pub struct Listener(#[allow(dead_code)] imp::Listener);

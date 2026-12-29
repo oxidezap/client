@@ -1,4 +1,4 @@
-// Keep both translations together so additions are reviewed as a pair.
+// Keep all three translations together so additions are reviewed as a set.
 catalog! {
     BackToChats => ("Back to chats", "Voltar às conversas", "Volver a los chats");
     SearchInConversation => ("Search in conversation", "Buscar na conversa", "Buscar en la conversación");
@@ -76,6 +76,11 @@ catalog! {
     ConnectingToWhatsapp => ("Connecting to WhatsApp", "Conectando ao WhatsApp", "Conectando con WhatsApp");
     SyncingRecentChats => ("Syncing recent chats", "Sincronizando conversas recentes", "Sincronizando chats recientes");
     StartingUp => ("Starting up", "Iniciando", "Iniciando");
+    SidebarReadFailed => ("Could not mark this chat as read. Check the latest messages and try again.", "Não foi possível marcar a conversa como lida. Confira as últimas mensagens e tente de novo.", "No se pudo marcar el chat como leído. Revisa los últimos mensajes e inténtalo de nuevo.");
+    MarkUnreadNoReply => ("Could not mark chat unread. The daemon did not respond.", "Não foi possível marcar como não lida. O serviço não respondeu.", "No se pudo marcar el chat como no leído. El servicio no respondió.");
+    TitleOnline => ("Online", "Online", "En línea");
+    TitleOffline => ("Offline", "Sem conexão", "Sin conexión");
+    TitlePair => ("Link device", "Vincular dispositivo", "Vincular dispositivo");
     Connecting => ("Connecting", "Conectando", "Conectando");
     AlmostThere => ("Almost there", "Quase pronto", "Casi listo");
     PickAConversation => ("Pick a conversation", "Selecione uma conversa", "Elige una conversación");
@@ -442,4 +447,18 @@ catalog! {
     Tomorrow0900 => ("Tomorrow 09:00", "Amanhã 09:00", "Mañana 09:00");
     SendTime => ("Time", "Horário", "Hora");
     SelectFutureDateTime => ("Select a future date and time.", "Selecione uma data e horário futuros.", "Selecciona una fecha y hora futuras.");
+    SearchChannels => ("Search channels...", "Buscar canais...", "Buscar canales...");
+    MuteChannel => ("Mute channel", "Silenciar canal", "Silenciar canal");
+    UnmuteChannel => ("Unmute channel", "Reativar som do canal", "Reactivar sonido del canal");
+    Edited => ("edited", "editada", "editado");
+    BrightnessMode => ("BRIGHTNESS MODE", "MODO DE BRILHO", "MODO DE BRILLO");
+    ThemeModeSystem => ("System", "Sistema", "Sistema");
+    ThemeModeLight => ("Light", "Claro", "Claro");
+    ThemeModeDark => ("Dark", "Escuro", "Oscuro");
+    Preview => ("PREVIEW", "PRÉVIA", "VISTA PREVIA");
+    PreviewOnline => ("online", "online", "en línea");
+    PreviewIncoming => ("How does the new theme look?", "Como ficou o novo tema?", "¿Qué tal se ve el nuevo tema?");
+    PreviewOutgoing => ("Crisp, balanced, and easy to read.", "Nítido, equilibrado e fácil de ler.", "Nítido, equilibrado y fácil de leer.");
+    CompactDescription => ("Tighter rows, more chats visible", "Linhas compactas, mais conversas visíveis", "Filas más compactas, más chats visibles");
+    ComfortableDescription => ("Spacious rows & balanced rhythm", "Linhas espaçosas e ritmo equilibrado", "Filas espaciosas y ritmo equilibrado");
 }

@@ -18,6 +18,21 @@ const MAX_REACTIONS_PER_MESSAGE: usize = 50;
 const MAX_REACTORS_PER_MESSAGE: usize = 500;
 
 impl ChatMessage {
+    pub fn accepts_reaction(&self, author: Option<&str>) -> bool {
+        !self.revoked
+            && author.is_none_or(|author| {
+                if self.is_from_me {
+                    return author.is_empty();
+                }
+                !author.is_empty()
+                    && (self.sender == author
+                        || self
+                            .sender
+                            .parse::<wacore_binary::Jid>()
+                            .is_ok_and(|jid| jid.to_non_ad_string() == author))
+            })
+    }
+
     /// Add or update a reaction to this message from a sender.
     /// Each sender can only have one reaction - adding a new one removes the previous.
     /// An empty emoji string removes the sender's reaction entirely.
@@ -90,6 +105,20 @@ impl Chat {
 mod tests {
     use super::*;
     use crate::chat::message::make_message;
+
+    #[test]
+    fn reaction_targets_distinguish_group_authors_and_tombstones() {
+        let mut row =
+            ChatMessage::new_incoming("same".into(), "123:4@lid".into(), "example".into());
+        assert!(row.accepts_reaction(Some("123@lid")));
+        assert!(!row.accepts_reaction(Some("456@lid")));
+        assert!(!row.accepts_reaction(Some("")));
+        row.is_from_me = true;
+        assert!(row.accepts_reaction(Some("")));
+        row.mark_revoked();
+        assert!(!row.accepts_reaction(None));
+        assert!(!row.accepts_reaction(Some("")));
+    }
 
     /// The emoji count was bounded and the reactor list under each was not,
     /// so one message grew by a name for every reaction the network carried —
