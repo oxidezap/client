@@ -1816,7 +1816,7 @@ impl WhatsAppApp {
                 )
             })
             .collect();
-        let mut rows = if self.destination == Destination::Communities {
+        let rows = if self.destination == Destination::Communities {
             chats::hierarchical_group_rows(&rows, query, &self.collapsed_communities)
         } else {
             // "me", "you" and "myself" are how people look for the chat with
@@ -1834,7 +1834,6 @@ impl WhatsAppApp {
             }
             rows
         };
-        chat_row::disambiguate_names(&mut rows);
         let rows: Arc<[ChatRow]> = rows.into();
 
         let new_cache = ChatListCache {
@@ -4808,6 +4807,44 @@ fn timeline_may_page(visible: Option<&str>, anchored: Option<&str>, chat_jid: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn paging_in_same_named_chats_preserves_the_row_and_selection(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(WhatsAppApp::new);
+        app.update(cx, |app, cx| {
+            let mut pinned = Chat::with_name("first@example.invalid".into(), "Book club".into());
+            pinned.pinned_at = Some(oxidezap_core::time::now_utc());
+            app.install_chats(vec![pinned], &Default::default(), cx);
+            let original = app.get_chat_list_cache(cx).rows[0].clone();
+            assert_eq!(original.name, "Book club");
+            assert!(original.pinned);
+            app.selected_chat = Some(original.jid.clone());
+
+            app.install_chats(
+                vec![
+                    Chat::with_name("group@g.us".into(), "Book club".into()),
+                    Chat::with_name("second@example.invalid".into(), "Book  club".into()),
+                ],
+                &Default::default(),
+                cx,
+            );
+            let cache = app.get_chat_list_cache(cx);
+            assert_eq!(cache.rows.len(), 3);
+            assert_eq!(cache.rows[0], original);
+            assert_eq!(app.chat_list_selection_jid(&cache), Some(original.jid));
+            for jid in [
+                "first@example.invalid",
+                "second@example.invalid",
+                "group@g.us",
+            ] {
+                let row = cache.rows.iter().find(|row| row.jid == jid).unwrap();
+                assert_eq!(row.name, "Book club");
+                assert_eq!(row.is_group, jid == "group@g.us");
+                app.selected_chat = Some(jid.into());
+                assert_eq!(app.chat_list_selection_jid(&cache).as_deref(), Some(jid));
+            }
+        });
+    }
 
     struct SelectionExitTestView {
         focus_handle: FocusHandle,

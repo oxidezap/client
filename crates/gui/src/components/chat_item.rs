@@ -155,12 +155,6 @@ fn render_name_row(
                     cx.theme().foreground
                 })
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .children(row.disambiguator.as_ref().map(|ordinal| {
-                    div()
-                        .flex_shrink_0()
-                        .text_color(cx.theme().primary)
-                        .child(format!("#{ordinal}"))
-                }))
                 .child(name)
                 .children(row.hierarchy_label.map(|label| {
                     div()
