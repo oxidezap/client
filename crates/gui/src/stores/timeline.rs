@@ -643,6 +643,13 @@ impl TimelineStore {
         true
     }
 
+    pub fn abandon_pages(&mut self, cx: &mut Context<Self>) {
+        self.pending_pages.clear();
+        if self.loading_jid.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn finish_page_lost(&mut self, jid: &str, cx: &mut Context<Self>) {
         if self.loading_jid.as_deref() == Some(jid) {
             self.loading_jid = None;

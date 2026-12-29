@@ -71,9 +71,16 @@ impl Render for AppRoot {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let titlebar = Some(crate::widgets::window_chrome::window_title_bar(
-            window, &app_state, cx,
-        ));
+        let titlebar = crate::widgets::window_chrome::window_title_bar(
+            window,
+            &app_state,
+            cx,
+            |window, cx| {
+                // GPUI's remove_window bypasses the native close callback.
+                stores::session(cx).read(cx).stop_daemon_with_window();
+                window.remove_window();
+            },
+        );
         #[cfg(target_family = "wasm")]
         let titlebar: Option<gpui::AnyElement> = None;
 

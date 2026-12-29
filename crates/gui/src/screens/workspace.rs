@@ -98,6 +98,16 @@ impl WorkspaceScreen {
                 return;
             }
             let key = event.keystroke.key.as_str();
+            let (up, down) = crate::platform::keyboard::chat_history_page_keys();
+            if (key == up || key == down)
+                && event.keystroke.modifiers == Default::default()
+                && chat_view_esc
+                    .update(cx, |view, cx| view.page_history(key == down, cx))
+                    .unwrap_or(false)
+            {
+                cx.stop_propagation();
+                return;
+            }
             if matches!(key, "left" | "right" | "space") {
                 let handled = status_overlay_esc
                     .update(cx, |so, cx| so.handle_keystroke(key, window, cx))

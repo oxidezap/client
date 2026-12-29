@@ -128,7 +128,7 @@ pub fn window_frame(window: &mut Window, cx: &App, content: impl IntoElement) ->
     let is_maximized = window.is_maximized();
 
     let (use_client_frame, tiling) = match decorations {
-        Decorations::Client { tiling } => (!is_maximized, tiling),
+        Decorations::Client { tiling } => (!is_maximized && !window.is_fullscreen(), tiling),
         Decorations::Server => (false, gpui::Tiling::default()),
     };
 
@@ -231,9 +231,43 @@ pub fn window_frame(window: &mut Window, cx: &App, content: impl IntoElement) ->
         .into_any_element()
 }
 
+#[cfg(target_os = "linux")]
+mod imp {
+    use gpui::Decorations;
+
+    pub(super) fn show_title_bar(decorations: Decorations, fullscreen: bool) -> bool {
+        !fullscreen && matches!(decorations, Decorations::Client { .. })
+    }
+
+    #[test]
+    fn linux_title_bar_requires_client_decorations_outside_fullscreen() {
+        let client = Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        assert!(show_title_bar(client, false));
+        assert!(!show_title_bar(Decorations::Server, false));
+        assert!(!show_title_bar(client, true));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    pub(super) fn show_title_bar(_: gpui::Decorations, fullscreen: bool) -> bool {
+        !fullscreen
+    }
+}
+
 /// Custom title bar with app label, connection state, full drag/double-click
 /// maximize strip, and Windows/Linux vector caption buttons.
-pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &App) -> AnyElement {
+pub fn window_title_bar(
+    window: &Window,
+    state: &oxidezap_core::AppState,
+    cx: &App,
+    on_close: impl Fn(&mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    if !imp::show_title_bar(window.window_decorations(), window.is_fullscreen()) {
+        return None;
+    }
     let is_macos = cfg!(target_os = "macos");
     let is_maximized = window.is_maximized();
     let radii = window_frame_radii(window);
@@ -248,7 +282,7 @@ pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &A
         _ => chrome_tokens::faint(cx),
     };
 
-    div()
+    let bar = div()
         .id("window-title-bar")
         .h(px(TITLE_BAR_HEIGHT))
         .w_full()
@@ -332,7 +366,7 @@ pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &A
                 WindowControlArea::Min,
                 px(0.0),
                 cx,
-                |window| window.minimize_window(),
+                |window, _| window.minimize_window(),
             ))
             .child(caption_button(
                 "win-btn-max",
@@ -344,7 +378,7 @@ pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &A
                 WindowControlArea::Max,
                 px(0.0),
                 cx,
-                |window| window.zoom_window(),
+                |window, _| window.zoom_window(),
             ))
             .child(caption_button(
                 "win-btn-close",
@@ -352,10 +386,11 @@ pub fn window_title_bar(window: &Window, state: &oxidezap_core::AppState, cx: &A
                 WindowControlArea::Close,
                 radii.tr,
                 cx,
-                |window| window.remove_window(),
+                on_close,
             ))
         })
-        .into_any_element()
+        .into_any_element();
+    Some(bar)
 }
 
 fn caption_button(
@@ -364,7 +399,7 @@ fn caption_button(
     area: WindowControlArea,
     top_right_radius: Pixels,
     cx: &App,
-    on_click: impl Fn(&mut Window) + 'static,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let is_close = icon == CaptionIcon::Close;
     let idle_fg = chrome_tokens::subtle(cx);
@@ -396,7 +431,7 @@ fn caption_button(
         .text_color(idle_fg)
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(active_bg).text_color(hover_fg))
-        .on_click(move |_, window, _| on_click(window))
+        .on_click(move |_, window, cx| on_click(window, cx))
         .child(caption_icon_canvas(icon))
         .into_any_element()
 }
