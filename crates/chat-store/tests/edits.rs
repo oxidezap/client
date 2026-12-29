@@ -1912,3 +1912,193 @@ async fn snapshot_migrated_outgoing_activity_does_not_cover_a_revoke() {
     .await;
     assert_eq!(reopened.unread_total().await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn parity_revoke_before_snapshot_spends_only_its_own_slot() {
+    for other_at in [99, 101] {
+        let (_, store) = test_store().await;
+        let history = || {
+            snapshot(
+                Some(1),
+                101,
+                vec![
+                    ("A", 100, wa::Message::text("removed")),
+                    ("B", other_at, wa::Message::text("other")),
+                ],
+            )
+        };
+        feed(
+            &store,
+            [
+                message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+                history(),
+                history(),
+            ],
+        )
+        .await;
+        assert_eq!(
+            store.unread_total().await.unwrap(),
+            i64::from(other_at > 100)
+        );
+    }
+}
+
+#[tokio::test]
+async fn parity_reconcile_snapshot_revokes_before_later_deletions() {
+    for (at, b_removed) in [(102, false), (101, true)] {
+        for reverse in [false, true] {
+            let (_, store) = test_store().await;
+            let mut rows = vec![
+                ("B", 100, wa::Message::text("older")),
+                ("A", at, wa::Message::text("gone")),
+                ("RA", 102, history_deletion("A")),
+            ];
+            if b_removed {
+                rows.push(("RB", 103, history_deletion("B")));
+            }
+            if reverse {
+                rows.reverse();
+            }
+            feed(
+                &store,
+                [snapshot(Some(1), 102, vec![]), snapshot(None, 103, rows)],
+            )
+            .await;
+            assert_eq!(
+                store.unread_total().await.unwrap(),
+                i64::from(!b_removed),
+                "{at} reverse={reverse}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn parity_live_alias_merge_does_not_promote_older_history() {
+    let (db, store) = test_store().await;
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    conv.unread_count = Some(1);
+    for (id, at) in [("C", 99), ("B", 100)] {
+        let mut hist = wa::HistorySyncMsg::default();
+        let row = hist.message.get_or_insert_default();
+        let key = row.key.get_or_insert_default();
+        key.id = Some(id.into());
+        key.participant = Some(PEER.into());
+        key.from_me = Some(false);
+        row.message_timestamp = Some(at);
+        row.message = MessageField::some(wa::Message::text(id));
+        conv.messages.push(hist);
+    }
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conv);
+    feed(
+        &store,
+        [
+            history_sync_event(sync),
+            message_event(
+                wa::Message::text("new"),
+                incoming_info(GROUP, PEER, "A", 101),
+            ),
+            message_event(
+                wa::Message::text("new"),
+                incoming_info(GROUP, PEER_LID, "A", 101),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 3);
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    assert!(
+        store
+            .message(&jid(GROUP), "C")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn parity_only_missed_incoming_calls_own_an_unread_slot() {
+    use wa::message::call_log_message::CallOutcome;
+    for outcome in [
+        Some(CallOutcome::MISSED),
+        Some(CallOutcome::CONNECTED),
+        None,
+    ] {
+        let (_, store) = test_store().await;
+        let mut msg = wa::Message::default();
+        if let Some(outcome) = outcome {
+            msg.call_log_messsage.get_or_insert_default().call_outcome = Some(outcome);
+        } else {
+            msg.scheduled_call_creation_message
+                .get_or_insert_default()
+                .title = Some("Meeting".into());
+        }
+        feed(
+            &store,
+            [message_event(msg, incoming_info(PEER, PEER, "C", 100))],
+        )
+        .await;
+        assert_eq!(
+            store.unread_total().await.unwrap(),
+            i64::from(outcome == Some(CallOutcome::MISSED))
+        );
+        feed(&store, [delete_for_me(jid(PEER), "C", false, ts(101))]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn parity_upgrade_distinguishes_missed_stubs_from_read_call_records() {
+    for missed in [false, true] {
+        let (db, store) = test_store().await;
+        feed(
+            &store,
+            [snapshot(
+                Some(2),
+                101,
+                vec![("B", 100, wa::Message::text("text"))],
+            )],
+        )
+        .await;
+        drop(store);
+        db.shared().run(move |conn| {
+            for sql in [
+                "INSERT OR REPLACE INTO chat_store_meta(key,value) VALUES('before_unread_seed','1')",
+                "DELETE FROM chat_store_meta WHERE key='unread_non_messages'",
+                if missed {
+                    "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,text_content,status)
+                     SELECT device_id,chat_jid,'M',sender_jid,101000,'call','Missed voice call',2 FROM messages WHERE msg_id='B'"
+                } else {
+                    "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,text_content,status)
+                     SELECT device_id,chat_jid,'call:C',sender_jid,101000,'call','Voice call',4 FROM messages WHERE msg_id='B'"
+                }
+            ] {
+                diesel::sql_query(sql).execute(conn).map_err(db_err)?;
+            }
+            Ok(())
+        }).await.unwrap();
+        let store = ChatStore::new(&db).await.unwrap();
+        assert_eq!(store.unread_total().await.unwrap(), 2, "missed={missed}");
+        if missed {
+            assert_eq!(
+                store
+                    .message(&jid(PEER), "M")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .kind
+                    .as_str(),
+                "missed_call"
+            );
+            feed(&store, [delete_for_me(jid(PEER), "M", false, ts(102))]).await;
+            assert_eq!(store.unread_total().await.unwrap(), 1);
+        }
+    }
+}

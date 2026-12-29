@@ -7,7 +7,7 @@ use wacore::types::events::InboundMessage;
 use wacore_binary::JidExt;
 use waproto::whatsapp as wa;
 
-use crate::materialize::{KIND_SCHEDULED_MESSAGE, MessageOp, classify};
+use crate::materialize::{MessageOp, classify};
 use crate::store::chat_rows::{ChatBump, bump_chat};
 use crate::store::contacts::{upsert_contact_business_name, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
@@ -145,8 +145,7 @@ pub(super) fn apply_inbound(
             let unread_delta = i32::from(
                 inserted == StoredRow::Inserted
                     && !info.source.is_from_me
-                    && kind != "history_notice"
-                    && kind != KIND_SCHEDULED_MESSAGE,
+                    && super::read_state::counts_incoming(kind),
             );
             if inserted != StoredRow::Skipped && rendition_parent_id.is_none() {
                 bump_chat(

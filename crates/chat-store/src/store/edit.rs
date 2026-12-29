@@ -109,7 +109,11 @@ pub(super) fn apply_edit(
             ts_ms,
             preview: new_text,
             kind: Some(new_kind),
-            unread_delta: i32::from(!from_me && source == RowSource::Live),
+            unread_delta: i32::from(
+                !from_me
+                    && source == RowSource::Live
+                    && super::read_state::counts_incoming(new_kind),
+            ),
         },
     )?;
     Ok(true)

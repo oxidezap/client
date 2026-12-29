@@ -54,6 +54,17 @@ pub(super) fn range_bound(
     })
 }
 
+pub(super) fn counts_incoming(kind: &str) -> bool {
+    !matches!(
+        kind,
+        "history_notice"
+            | "group_membership"
+            | "system"
+            | "call"
+            | crate::materialize::KIND_SCHEDULED_MESSAGE
+    )
+}
+
 /// A row can occupy a slot in the unread tail only while it represents
 /// incoming content. The cursor and explicitly covered ids apply separately.
 #[diesel::dsl::auto_type(no_type_alias)]
@@ -282,6 +293,7 @@ pub(super) fn assign_history_unread(
     device: i32,
     chat: &str,
     frontier_ms: i64,
+    revoked_after_seed: &std::collections::HashSet<i64>,
 ) -> QueryResult<()> {
     use schema::chats as c;
     let count: i32 = chat_row(device, chat).select(c::unread_count).first(conn)?;
@@ -311,12 +323,12 @@ pub(super) fn assign_history_unread(
     // Walk the chat-time index only as far as the remaining phone count.
     // An older chunk usually leaves both sets of changes empty.
     let mut promote = Vec::new();
+    let mut retired = 0;
     if slots > 0 {
         let history = m::table
             .filter(m::device_id.eq(device))
             .filter(m::chat_jid.eq(chat))
             .filter(incoming_content())
-            .filter(m::revoked.eq(false))
             .filter(m::unread_live.eq(false))
             .filter(m::timestamp_ms.gt(state.watermark_ms))
             // Edit envelopes can carry millisecond precision inside a
@@ -325,14 +337,16 @@ pub(super) fn assign_history_unread(
                 m::timestamp_ms.le(frontier_ms.saturating_add(999 - frontier_ms.rem_euclid(1000))),
             )
             .order((m::timestamp_ms.desc(), m::id.desc()))
-            .select((m::id, m::msg_id))
-            .load_iter::<(i64, String), diesel::connection::DefaultLoadingMode>(conn)?;
+            .select((m::id, m::msg_id, m::revoked))
+            .load_iter::<(i64, String, bool), diesel::connection::DefaultLoadingMode>(conn)?;
         for row in history {
-            let (row, id) = row?;
-            if covered.contains(&id) {
+            let (row, id, revoked) = row?;
+            if covered.contains(&id) || (revoked && !revoked_after_seed.contains(&row)) {
                 continue;
             }
-            if !previous.remove(&row) {
+            if revoked {
+                retired += 1;
+            } else if !previous.remove(&row) {
                 promote.push(row);
             }
             slots -= 1;
@@ -340,6 +354,11 @@ pub(super) fn assign_history_unread(
                 break;
             }
         }
+    }
+    if retired > 0 {
+        diesel::update(chat_row(device, chat))
+            .set(c::unread_count.eq(count - retired))
+            .execute(conn)?;
     }
     for (ids, backfill) in [(promote, false), (previous.into_iter().collect(), true)] {
         for chunk in ids.chunks(ID_QUERY_CHUNK) {
@@ -596,6 +615,14 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
         {
             return Ok(());
         }
+        // Pre-split missed-call stubs have no proto. Their labels were
+        // written by format_stub_message. Synthetic call logs are read.
+        diesel::sql_query("UPDATE messages SET kind='missed_call'
+            WHERE kind='call' AND revoked=0 AND from_me=0
+            AND text_content IN ('Missed voice call','Missed video call')
+            AND NOT (msg_id LIKE 'call:%' AND status=?)")
+            .bind::<diesel::sql_types::Integer,_>(wa::web_message_info::Status::READ as i32)
+            .execute(conn)?;
         let mut affected = c::table.filter(c::unread_count.gt(0)).into_boxed();
         if !upgraded_seeds {
             affected = affected.filter(c::unread_seed_ms.eq(0)).filter(diesel::dsl::exists(
@@ -633,7 +660,11 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
                 .load_iter::<(String,bool,String,i32,bool,i64),diesel::connection::DefaultLoadingMode>(conn)?;
             for row in rows {
                 let (id, revoked, kind, status, backfill, at) = row?;
-                if covered.contains(&id) || backfill { continue; }
+                if covered.contains(&id) || backfill
+                    || (kind == "call" && status == wa::web_message_info::Status::READ as i32)
+                {
+                    continue;
+                }
                 let was_delivered = status == wa::web_message_info::Status::DELIVERY_ACK as i32;
                 if !revoked && !matches!(kind.as_str(), "system" | "call") {
                     newest_incoming.get_or_insert(at);

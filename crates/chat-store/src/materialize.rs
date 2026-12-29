@@ -113,6 +113,13 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "product"
     } else if base.event_message.is_set() {
         "event"
+    } else if base
+        .call_log_messsage
+        .as_option()
+        .and_then(|call| call.call_outcome)
+        == Some(wa::message::call_log_message::CallOutcome::MISSED)
+    {
+        "missed_call"
     } else if base.call_log_messsage.is_set() || base.scheduled_call_creation_message.is_set() {
         "call"
     } else if base.group_invite_message.is_set() {

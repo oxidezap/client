@@ -55,6 +55,9 @@ pub(super) enum StoredRow {
     /// The id existed and was left untouched (history duplicate, or a revoked
     /// tombstone that a redelivery must not resurrect or re-surface).
     Skipped,
+    /// A post-snapshot deletion arrived before the original. The snapshot
+    /// must rank the original before deciding whether it cost a slot.
+    RevokedAfterSeed(i64),
 }
 
 /// A refresh never touches `revoked` (a tombstone outranks any stale
@@ -150,6 +153,9 @@ pub(super) fn insert_with_source(
             }
             changes.chats = true;
             changes.message_chats.insert(new.chat_jid.to_owned());
+            if matches!(source,RowSource::SeededHistory{frontier_ms} if old_ts>frontier_ms) {
+                return Ok(StoredRow::RevokedAfterSeed(existing.id));
+            }
             return Ok(StoredRow::Skipped);
         }
         if !new.overwrite
@@ -202,12 +208,7 @@ pub(super) fn insert_with_source(
             return Ok(StoredRow::Skipped);
         }
         let hidden_rendition = old_parent.is_none() && new.rendition_parent_id.is_some();
-        if hidden_rendition
-            || matches!(
-                new.kind,
-                crate::materialize::KIND_SCHEDULED_MESSAGE | "history_notice"
-            )
-        {
+        if hidden_rendition || !super::read_state::counts_incoming(new.kind) {
             changes.chats |=
                 super::read_state::remove_row_badge(conn, device_id, new.chat_jid, existing.id)?;
         }

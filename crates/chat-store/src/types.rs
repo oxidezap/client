@@ -32,6 +32,7 @@ pub enum MessageKind {
     GroupMembership,
     System,
     CallLog,
+    MissedCall,
     /// WhatsApp product/catalog message.
     Product,
     Event,
@@ -115,6 +116,7 @@ impl MessageKind {
             Self::GroupMembership => "group_membership",
             Self::System => "system",
             Self::CallLog => "call",
+            Self::MissedCall => "missed_call",
             Self::Unknown => "unknown",
             Self::Other(label) => label,
         }
@@ -166,6 +168,7 @@ impl MessageKind {
             "group_membership" => Self::GroupMembership,
             "system" => Self::System,
             "call" => Self::CallLog,
+            "missed_call" => Self::MissedCall,
             "unknown" => Self::Unknown,
             _ => Self::Other(label),
         }

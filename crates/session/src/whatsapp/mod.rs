@@ -2737,7 +2737,12 @@ impl WhatsAppClient {
         // a durable self-read verdict even though it is not an offline batch.
         // Resolve this after all notification/name I/O, immediately before
         // publication. Offline drains reuse their per-chat batch snapshot.
-        let already_read = if info.source.is_from_me {
+        let already_read = if (base_msg.call_log_messsage.is_set()
+            || base_msg.scheduled_call_creation_message.is_set())
+            && oxidezap_chat_store::message_kind(base_msg) == "call"
+        {
+            Some(true)
+        } else if info.source.is_from_me {
             None
         } else if let Some(read) = cached_read {
             read

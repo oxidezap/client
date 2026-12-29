@@ -178,7 +178,12 @@ pub(super) fn apply_reveal(
                     ts_ms,
                     preview: text.as_deref(),
                     kind: Some(kind),
-                    unread_delta: i32::from(!from_me && !local_tombstone && !shared),
+                    unread_delta: i32::from(
+                        !from_me
+                            && !local_tombstone
+                            && !shared
+                            && super::read_state::counts_incoming(kind),
+                    ),
                 },
             )?;
             cs.chats = true;

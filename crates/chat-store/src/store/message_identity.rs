@@ -237,6 +237,33 @@ pub(crate) fn merge_rows(
         .filter_map(|row| (row.id != survivor_id).then_some(row.id))
         .collect();
     if !duplicates.is_empty() {
+        // A live copy raised the counter independently. Retire that
+        // contribution before redistributing the phone's remaining slots.
+        if !from_me && rows.iter().any(|r| r.unread_live) {
+            use schema::chats as c;
+            let state = super::read_state::read_state(conn, device_id, destination_chat)?;
+            let active = dsl::messages
+                .filter(dsl::id.eq_any(row_ids))
+                .filter(dsl::chat_jid.eq(destination_chat))
+                .filter(dsl::unread_live.eq(true))
+                .filter(super::read_state::unread_candidate())
+                .select(dsl::timestamp_ms)
+                .load::<i64>(conn)?;
+            let counted = active
+                .into_iter()
+                .filter(|&ts| !state.covers(ts, msg_id))
+                .count();
+            let lost = counted.saturating_sub(usize::from(!tombstone));
+            if lost > 0 {
+                let lost = i32::try_from(lost).unwrap_or(i32::MAX);
+                diesel::update(
+                    super::chat_rows::chat_row(device_id, destination_chat)
+                        .filter(c::unread_count.ge(lost)),
+                )
+                .set(c::unread_count.eq(c::unread_count - lost))
+                .execute(conn)?;
+            }
+        }
         // Submission follows the proven message identity when its duplicate row is removed.
         for duplicate in &duplicates {
             diesel::sql_query("INSERT OR IGNORE INTO audio_played_receipts (device_id, message_row_id) SELECT device_id, ? FROM audio_played_receipts WHERE device_id = ? AND message_row_id = ?")
@@ -822,7 +849,13 @@ fn refresh_chat_after_merge(
             && count > 0
             && seed > state.watermark_ms
         {
-            super::read_state::assign_history_unread(conn, device_id, chat, seed)?;
+            super::read_state::assign_history_unread(
+                conn,
+                device_id,
+                chat,
+                seed,
+                &Default::default(),
+            )?;
         }
         let marker_unset = state.watermark_ms == 0 && state.extra_ids.is_empty();
         if marker_unset && matches!(stored, Some((0, _))) {

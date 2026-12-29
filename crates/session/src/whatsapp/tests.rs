@@ -640,6 +640,37 @@ async fn hydrated_preview_labels_a_revoked_newest_message() {
 }
 
 #[tokio::test]
+async fn parity_call_alerts_match_the_stored_unread_count() {
+    use wa::message::call_log_message::CallOutcome;
+    let (store, client) = test_session("live-call-alerts").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for (id, outcome) in [
+        ("done", CallOutcome::CONNECTED),
+        ("missed", CallOutcome::MISSED),
+    ] {
+        let mut msg = wa::Message::default();
+        msg.call_log_messsage.get_or_insert_default().call_outcome = Some(outcome);
+        feed(&store, incoming(msg.clone(), id, 100)).await;
+        let info = live_info(TEST_PEER, TEST_PEER, None, id, 100);
+        WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), true)
+            .await;
+        let Ok(oxidezap_core::UiEvent::MessageReceived {
+            message,
+            notification_allowed,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing call")
+        };
+        assert_eq!(notification_allowed, outcome == CallOutcome::MISSED);
+        assert_eq!(message.is_unread_incoming(), notification_allowed);
+    }
+}
+
+#[tokio::test]
 async fn replay_of_a_revoked_message_never_publishes_a_fresh_bubble() {
     let (store, client) = test_session("revoked-replay").await;
     let mut target = wa::MessageKey::default();
