@@ -446,7 +446,7 @@ mod tests {
             super::super::init(cx);
             stores::status(cx).update(cx, |s, cx| {
                 s.open_text_composer(false, cx);
-                s.open_viewer(fixtures::PEER.into(), 0, 1000, false, cx);
+                s.open_viewer(fixtures::PEER.into(), "status".into(), 1000, false, cx);
                 s.open_privacy_picker(stores::StatusPrivacyOption::OnlyShareWith, cx);
                 s.toggle_privacy_draft_jid(fixtures::PEER, cx);
             });

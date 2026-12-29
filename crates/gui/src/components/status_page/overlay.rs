@@ -13,12 +13,37 @@ use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollHandle,
     Subscription, Task, Window, div, prelude::FluentBuilder as _,
 };
-use oxidezap_core::{ChatMessage, MediaType, STATUS_BROADCAST_JID, StatusAuthor};
+use oxidezap_core::{ChatMessage, MediaType, StatusAuthor, StatusFeed};
 
-use super::{composer, own_identity, privacy, viewer};
+use super::{composer, current_feed, privacy, viewer};
 use crate::stores::{self, StatusStore, StatusViewerState};
 use crate::video::VideoPlayer;
 use crate::widgets::{InputEvent, TextInputState};
+
+pub(super) struct ActiveSlide<'a> {
+    pub author: &'a StatusAuthor,
+    pub index: usize,
+    pub message: &'a ChatMessage,
+}
+
+impl<'a> ActiveSlide<'a> {
+    fn resolve(feed: &'a StatusFeed, viewer: &StatusViewerState) -> Option<Self> {
+        let author = if viewer.viewing_mine {
+            feed.mine()?
+        } else {
+            feed.author(&viewer.author_jid)?
+        };
+        let (index, message) = feed
+            .updates_of(author)
+            .enumerate()
+            .find(|(_, msg)| msg.id == viewer.message_id)?;
+        Some(Self {
+            author,
+            index,
+            message,
+        })
+    }
+}
 
 pub struct StatusOverlay {
     picker_scroll: ScrollHandle,
@@ -269,148 +294,67 @@ impl StatusOverlay {
     }
 
     fn active_viewer_message(&self, cx: &App) -> Option<(String, ChatMessage)> {
-        let v = stores::status(cx).read(cx).viewer()?.clone();
-        let (own_jid, own_lid) = own_identity(cx);
-        let msgs = stores::timeline(cx)
-            .read(cx)
-            .messages_for(STATUS_BROADCAST_JID);
-        let now = oxidezap_core::time::now_utc();
-        let feed = stores::status(cx).read(cx).build_feed(
-            &msgs,
-            stores::chats(cx).read(cx),
-            own_jid.as_deref(),
-            own_lid.as_deref(),
-            now,
-        );
-        let author = if v.viewing_mine {
-            feed.mine()?
-        } else {
-            feed.author(&v.author_jid)?
-        };
-        let msg = feed.updates_of(author).nth(v.index)?.clone();
-        let target = if v.viewing_mine {
-            String::new()
-        } else {
-            author.jid.clone()
-        };
-        Some((target, msg))
-    }
-
-    fn current_slide_meta(
-        &self,
-        author_jid: &str,
-        index: usize,
-        viewing_mine: bool,
-        cx: &App,
-    ) -> Option<(String, u64, bool)> {
-        let (own_jid, own_lid) = own_identity(cx);
-        let msgs = stores::timeline(cx)
-            .read(cx)
-            .messages_for(STATUS_BROADCAST_JID);
-        let now = oxidezap_core::time::now_utc();
-        let feed = stores::status(cx).read(cx).build_feed(
-            &msgs,
-            stores::chats(cx).read(cx),
-            own_jid.as_deref(),
-            own_lid.as_deref(),
-            now,
-        );
-        let author = if viewing_mine {
-            feed.mine()?
-        } else {
-            feed.author(author_jid)?
-        };
-        let msg = feed.updates_of(author).nth(index)?;
-        Some((
-            msg.id.clone(),
-            StatusStore::slide_duration_ms(msg),
-            !msg.is_read,
-        ))
+        let store = stores::status(cx);
+        let v = store.read(cx).viewer()?;
+        let feed = current_feed(cx, oxidezap_core::time::now_utc());
+        let active = ActiveSlide::resolve(&feed, v)?;
+        Some((active.author.jid.clone(), active.message.clone()))
     }
 
     pub(super) fn step_viewer(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(current) = stores::status(cx).read(cx).viewer().cloned() else {
             return;
         };
-        let (own_jid, own_lid) = own_identity(cx);
-        let msgs = stores::timeline(cx)
-            .read(cx)
-            .messages_for(STATUS_BROADCAST_JID);
-        let now = oxidezap_core::time::now_utc();
-        let feed = stores::status(cx).read(cx).build_feed(
-            &msgs,
-            stores::chats(cx).read(cx),
-            own_jid.as_deref(),
-            own_lid.as_deref(),
-            now,
-        );
-
-        let next_target: Option<(String, usize, bool)> = if current.viewing_mine {
-            let total = feed.mine().map_or(0, |a| a.updates.len());
-            if forward {
-                (current.index + 1 < total).then(|| (current.author_jid, current.index + 1, true))
-            } else {
-                (current.index > 0).then(|| (current.author_jid, current.index - 1, true))
-            }
-        } else {
-            let authors: Vec<StatusAuthor> = feed.authors().to_vec();
-            let Some(pos) = authors.iter().position(|a| a.jid == current.author_jid) else {
-                self.stop_viewer(cx);
-                return;
-            };
-            let update_len = authors[pos].updates.len();
-            if forward {
-                if current.index + 1 < update_len {
-                    Some((current.author_jid, current.index + 1, false))
-                } else {
-                    authors
-                        .get(pos + 1)
-                        .map(|next_a| (next_a.jid.clone(), 0, false))
-                }
-            } else if current.index > 0 {
-                Some((current.author_jid, current.index - 1, false))
-            } else if pos > 0 {
-                authors.get(pos - 1).map(|prev_a| {
-                    (
-                        prev_a.jid.clone(),
-                        prev_a.updates.len().saturating_sub(1),
-                        false,
-                    )
-                })
-            } else {
-                None
-            }
-        };
-
-        let Some((author_jid, index, viewing_mine)) = next_target else {
-            if forward {
-                self.stop_viewer(cx);
-            }
-            return;
-        };
-        let Some((msg_id, duration_ms, is_unseen)) =
-            self.current_slide_meta(&author_jid, index, viewing_mine, cx)
-        else {
+        let feed = current_feed(cx, oxidezap_core::time::now_utc());
+        let Some(active) = ActiveSlide::resolve(&feed, &current) else {
             self.stop_viewer(cx);
             return;
         };
-
+        let next = if forward && active.index + 1 < active.author.updates.len() {
+            Some((active.author, active.index + 1))
+        } else if !forward && active.index > 0 {
+            Some((active.author, active.index - 1))
+        } else if current.viewing_mine {
+            None
+        } else {
+            let authors = feed.authors();
+            let pos = authors.iter().position(|a| a.jid == current.author_jid);
+            if forward {
+                pos.and_then(|i| authors.get(i + 1)).map(|a| (a, 0))
+            } else {
+                pos.and_then(|i| i.checked_sub(1))
+                    .and_then(|i| authors.get(i))
+                    .map(|a| (a, a.updates.len().saturating_sub(1)))
+            }
+        };
+        let Some((author, index)) = next else {
+            if forward {
+                self.stop_viewer(cx);
+            }
+            return;
+        };
+        let Some(message) = feed.updates_of(author).nth(index) else {
+            self.stop_viewer(cx);
+            return;
+        };
+        let msg_id = message.id.clone();
+        let viewing_mine = current.viewing_mine;
         self.viewer_reply_input.update(cx, |i, cx| i.clear(cx));
         self.active_video_msg_id = None;
         self.video_player = None;
         self.audio_player.stop();
         stores::status(cx).update(cx, |st, cx| {
             st.step_or_open_viewer(
-                author_jid,
-                index,
-                duration_ms,
+                author.jid.clone(),
+                msg_id.clone(),
+                StatusStore::slide_duration_ms(message),
                 viewing_mine,
                 false,
                 forward,
                 cx,
             );
         });
-        if !viewing_mine && is_unseen {
+        if !viewing_mine && !message.is_read {
             crate::hooks::mark_status_watched(vec![msg_id], cx);
         } else if viewing_mine {
             crate::hooks::load_status_viewers(msg_id, cx);
@@ -655,50 +599,14 @@ impl Render for StatusOverlay {
             return div();
         }
 
-        let (own_jid, own_lid) = own_identity(cx);
         let now = oxidezap_core::time::now_utc();
-        let status_msgs = stores::timeline(cx)
-            .read(cx)
-            .messages_for(STATUS_BROADCAST_JID);
-
-        let (feed_mine, feed_authors, admin_channels) = {
-            let chats_entity = stores::chats(cx);
-            let chats = chats_entity.read(cx);
-            let feed = stores::status(cx).read(cx).build_feed(
-                &status_msgs,
-                chats,
-                own_jid.as_deref(),
-                own_lid.as_deref(),
-                now,
-            );
-            let mine: Vec<ChatMessage> = feed
-                .mine()
-                .map(|m| feed.updates_of(m).cloned().collect())
-                .unwrap_or_default();
-            let authors: Vec<(StatusAuthor, Vec<ChatMessage>)> = feed
-                .authors()
-                .iter()
-                .cloned()
-                .map(|a| {
-                    let updates = feed.updates_of(&a).cloned().collect();
-                    (a, updates)
-                })
-                .collect();
-            let ch = chats.owned_or_admin_channels();
-            (mine, authors, ch)
-        };
-
-        if let Some(ref v) = viewer_state {
-            let active_msg = if v.viewing_mine {
-                feed_mine.get(v.index)
-            } else {
-                feed_authors
-                    .iter()
-                    .find(|(a, _)| a.jid == v.author_jid)
-                    .and_then(|(_, updates)| updates.get(v.index))
-            };
-            if let Some(msg) = active_msg {
-                self.sync_active_media(msg, v, cx);
+        let viewer_overlay = viewer_state.as_ref().and_then(|v| {
+            let feed = current_feed(cx, now);
+            if let Some(active) = ActiveSlide::resolve(&feed, v) {
+                self.sync_active_media(active.message, v, cx);
+                Some(viewer::render_status_viewer(
+                    self, v, active, now, window, cx,
+                ))
             } else {
                 // A paused slide can expire without a timeline notification.
                 let slide = v.slide_seq;
@@ -712,8 +620,9 @@ impl Render for StatusOverlay {
                         this.stop_viewer(cx);
                     }
                 });
+                None
             }
-        }
+        });
 
         let picker_overlay = privacy_picker_mode.map(|mode| {
             privacy::render_privacy_picker_modal(
@@ -723,12 +632,10 @@ impl Render for StatusOverlay {
                 cx,
             )
         });
-        let viewer_overlay = viewer_state.as_ref().map(|v| {
-            viewer::render_status_viewer(self, v, &feed_mine, &feed_authors, now, window, cx)
+        let composer_overlay = composer_state.as_ref().map(|c| {
+            let admin_channels = stores::chats(cx).read(cx).owned_or_admin_channels();
+            composer::render_status_composer(self, c, &admin_channels, window, cx)
         });
-        let composer_overlay = composer_state
-            .as_ref()
-            .map(|c| composer::render_status_composer(self, c, &admin_channels, window, cx));
 
         div()
             .when_some(picker_overlay, |el, ov| el.child(ov))
@@ -741,7 +648,7 @@ impl Render for StatusOverlay {
 mod tests {
     use super::*;
     use crate::stores::{NavPage, StatusPrivacyOption};
-    use oxidezap_core::fixtures;
+    use oxidezap_core::{STATUS_BROADCAST_JID, fixtures};
 
     #[cfg(not(target_family = "wasm"))]
     fn with_status_video(
@@ -766,7 +673,7 @@ mod tests {
                 t.set_test_messages(STATUS_BROADCAST_JID, vec![clip.clone()], cx)
             });
             stores::status(cx).update(cx, |s, cx| {
-                s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx)
+                s.open_viewer(fixtures::PEER.into(), "clip".into(), 5000, false, cx)
             });
         });
         overlay.update(cx, |v, cx| {
@@ -848,6 +755,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn paused_viewer_follows_the_message_when_older_updates_arrive(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        let timeline = cx.update(|cx| stores::timeline(cx));
+        let mut active = fixtures::message("active", fixtures::PEER, "watched");
+        active.timestamp = oxidezap_core::time::now_utc() - chrono::Duration::seconds(2);
+        let mut earlier = fixtures::message("earlier", fixtures::PEER, "older");
+        earlier.timestamp = active.timestamp - chrono::Duration::seconds(1);
+        let mut later = fixtures::message("later", fixtures::PEER, "newer");
+        later.timestamp = active.timestamp + chrono::Duration::seconds(1);
+        timeline.update(cx, |t, cx| {
+            t.set_test_messages(
+                STATUS_BROADCAST_JID,
+                vec![active.clone(), later.clone()],
+                cx,
+            )
+        });
+        status.update(cx, |s, cx| {
+            s.open_viewer(fixtures::PEER.into(), "active".into(), 5000, false, cx);
+            s.update_viewer(|v| v.paused = true, cx);
+        });
+        timeline.update(cx, |t, cx| {
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![earlier, active, later], cx)
+        });
+        overlay.update(cx, |v, cx| {
+            assert_eq!(v.active_viewer_message(cx).unwrap().1.id, "active");
+            assert!(status.read(cx).viewer().unwrap().paused);
+            v.step_viewer(true, cx);
+            assert_eq!(v.active_viewer_message(cx).unwrap().1.id, "later");
+        });
+    }
+
+    #[gpui::test]
     fn automatic_status_cleanup_preserves_a_chat_video(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -862,7 +806,7 @@ mod tests {
             t.set_test_messages(STATUS_BROADCAST_JID, vec![slide.clone()], cx)
         });
         status.update(cx, |s, cx| {
-            s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx)
+            s.open_viewer(fixtures::PEER.into(), "text".into(), 5000, false, cx)
         });
         status.read_with(cx, |s, _| assert!(s.viewer().is_some()));
         let video = std::sync::Arc::new(vec![1, 2, 3]);
@@ -898,7 +842,7 @@ mod tests {
             s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
             s.toggle_privacy_draft_jid(fixtures::PEER, cx);
             s.suspend_drafts(cx);
-            s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx);
+            s.open_viewer(fixtures::PEER.into(), "slide".into(), 5000, false, cx);
             s.update_viewer(|v| v.paused = true, cx);
         });
         cx.update(|cx| stores::nav(cx).update(cx, |nav, cx| nav.open_page(NavPage::Status, cx)));
@@ -907,9 +851,11 @@ mod tests {
             assert!(s.viewer().is_some());
             assert!(s.privacy_picker_mode().is_none());
         });
+        let mut next = fixtures::message("next", fixtures::PEER, "another");
+        next.timestamp = slide.timestamp;
         slide.mark_revoked();
         timeline.update(cx, |t, cx| {
-            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide], cx)
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide, next], cx)
         });
         status.read_with(cx, |s, _| {
             assert!(s.viewer().is_none());

@@ -626,13 +626,7 @@ impl Render for ChatListColumn {
 
                             let status_ring =
                                 stores::StatusStore::author_for_chat(&status_feed, &chat, store)
-                                    .map(|author| {
-                                        let first_unseen = status_feed
-                                            .updates_of(author)
-                                            .position(|m| !m.is_read)
-                                            .unwrap_or(0);
-                                        (author.jid.clone(), first_unseen, author.unseen)
-                                    });
+                                    .map(|author| (author.jid.clone(), author.unseen > 0));
 
                             render_chat_row(
                                 RowProps {

@@ -176,7 +176,7 @@ pub enum StatusComposerState {
 #[derive(Clone, Debug)]
 pub struct StatusViewerState {
     pub author_jid: String,
-    pub index: usize,
+    pub message_id: String,
     pub paused: bool,
     pub muted: bool,
     pub caption_expanded: bool,
@@ -710,19 +710,27 @@ impl StatusStore {
     pub fn open_viewer(
         &mut self,
         author_jid: String,
-        index: usize,
+        message_id: String,
         duration_ms: u64,
         viewing_mine: bool,
         cx: &mut Context<Self>,
     ) {
-        self.step_or_open_viewer(author_jid, index, duration_ms, viewing_mine, true, true, cx);
+        self.step_or_open_viewer(
+            author_jid,
+            message_id,
+            duration_ms,
+            viewing_mine,
+            true,
+            true,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn step_or_open_viewer(
         &mut self,
         author_jid: String,
-        index: usize,
+        message_id: String,
         duration_ms: u64,
         viewing_mine: bool,
         is_new_open: bool,
@@ -737,7 +745,7 @@ impl StatusStore {
         let prev_muted = self.viewer.as_ref().is_some_and(|v| v.muted);
         self.viewer = Some(StatusViewerState {
             author_jid,
-            index,
+            message_id,
             paused: false,
             muted: prev_muted,
             caption_expanded: false,
