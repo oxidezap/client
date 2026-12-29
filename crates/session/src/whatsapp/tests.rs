@@ -5331,3 +5331,131 @@ async fn live_reaction_alias_matches_the_loaded_group_sender() {
         assert_eq!(emoji, text);
     }
 }
+
+#[tokio::test]
+async fn ambiguous_group_sticker_never_guesses_a_bubble() {
+    let (store, client) = test_session("ambiguous-sticker").await;
+    for sender in [TEST_PEER, "30003@lid"] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1, 2, 3]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("same".into());
+    let mut info = live_info(TEST_GROUP, "40004@lid", None, "sticker", 105);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn authorless_removal_follows_the_reactors_only_target() {
+    let (store, client) = test_session("removal-target").await;
+    for sender in [TEST_PEER, "30003@lid"] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    let reaction = msg.reaction_message.get_or_insert_default();
+    reaction.text = Some("x".into());
+    let key = reaction.key.get_or_insert_default();
+    key.id = Some("same".into());
+    key.participant = Some("30003@lid".into());
+    feed(
+        &store,
+        from(TEST_GROUP, "40004@lid", None, msg.clone(), "added", 105),
+    )
+    .await;
+    let reaction = msg.reaction_message.get_or_insert_default();
+    reaction.text = Some(String::new());
+    reaction.key.get_or_insert_default().participant = None;
+    let mut info = live_info(TEST_GROUP, "40004@lid", None, "removed", 106);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{target_author,..}) if target_author.as_deref()==Some("30003@lid"))
+    );
+}
+
+#[tokio::test]
+async fn redelivered_group_message_matches_the_stored_reaction_author() {
+    let (store, client) = test_session("live-message-alias").await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let lid = "111000011112222@lid";
+    for sender in [TEST_PEER, lid] {
+        feed(
+            &store,
+            from(
+                TEST_GROUP,
+                sender,
+                None,
+                wa::Message::text("target"),
+                "same",
+                100,
+            ),
+        )
+        .await;
+    }
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut info = live_info(TEST_GROUP, lid, None, "same", 100);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(
+        &wa::Message::text("target"),
+        &info,
+        &client,
+        &tx,
+        &book_with(&store),
+        false,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::MessageReceived { message, .. }) = rx.try_recv() else {
+        panic!("missing message")
+    };
+    assert!(message.accepts_reaction(Some(TEST_PEER)));
+}

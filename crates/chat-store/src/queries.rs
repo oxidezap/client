@@ -3225,25 +3225,56 @@ impl ChatStore {
         Ok(secret)
     }
 
+    pub async fn group_message_author(&self, chat: &Jid, id: &str, author: &str) -> Result<String> {
+        let device = self.device_id();
+        let chat = chat.to_string();
+        let id = id.to_owned();
+        let author = author.to_owned();
+        self.db()
+            .read(move |conn| {
+                crate::store::reaction::target_author(conn, device, &chat, &id, Some(&author))
+                    .map_err(db_err)
+            })
+            .await
+            .map_err(Into::into)
+    }
+
     /// Resolve the same stored target author as a durable group reaction.
     pub async fn reaction_target_author(
         &self,
         chat: &Jid,
         id: &str,
         author: Option<&str>,
+        source: &wacore::types::message::MessageSource,
+        removal: bool,
     ) -> Result<Option<String>> {
         let device = self.device_id();
         let chat = chat.to_string();
         let id = id.to_owned();
         let author = author.map(str::to_owned);
-        let resolved = self
-            .db()
+        let reactor = if source.is_from_me {
+            String::new()
+        } else {
+            source.sender.to_non_ad_string()
+        };
+        self.db()
             .read(move |conn| {
-                crate::store::reaction::target_author(conn, device, &chat, &id, author.as_deref())
-                    .map_err(db_err)
+                let key = crate::store::reaction::reaction_key(
+                    conn,
+                    device,
+                    &chat,
+                    &id,
+                    author.as_deref(),
+                    &reactor,
+                    removal,
+                )
+                .map_err(db_err)?;
+                Ok(key
+                    .map(|(author, _)| author)
+                    .filter(|a| a != crate::store::reaction::UNSCOPED))
             })
-            .await?;
-        Ok((resolved != crate::store::reaction::UNSCOPED).then_some(resolved))
+            .await
+            .map_err(Into::into)
     }
 
     /// An empty reaction is a removal. Keep it visible to the replay path

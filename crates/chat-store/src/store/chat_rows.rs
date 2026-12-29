@@ -66,6 +66,25 @@ fn refresh_preview(
         LatestTarget::RowId(id) => row_id == id,
     };
     if !matches {
+        // An older target can supply a missing snippet for a newer reaction.
+        let id = match target {
+            LatestTarget::MessageId(id) => id,
+            LatestTarget::RowId(_) => return Ok(false),
+        };
+        use schema::reactions::dsl as r;
+        if r::reactions
+            .filter(r::device_id.eq(device_id))
+            .filter(r::chat_jid.eq(chat))
+            .filter(r::msg_id.eq(id))
+            .filter(r::emoji.ne(""))
+            .select(r::ts_ms)
+            .first::<i64>(conn)
+            .optional()?
+            .is_some()
+        {
+            recompute_chat_preview(conn, device_id, chat)?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);

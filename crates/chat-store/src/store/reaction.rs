@@ -91,6 +91,59 @@ pub(crate) fn target_author(
     Ok(bare)
 }
 
+/// The writer and the live event must select the same row. An authorless
+/// removal can use a reactor's sole target, but a new reaction cannot guess
+/// between colliding messages. Before either message arrives it can wait.
+pub(crate) fn reaction_key(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    id: &str,
+    author: Option<&str>,
+    reactor: &str,
+    removal: bool,
+) -> QueryResult<Option<(String, String)>> {
+    use schema::reactions::dsl as r;
+    let mut target = target_author(conn, device, chat, id, author)?;
+    let mut sender = super::message_identity::stored_sender(reactor, reactor.is_empty());
+    if !chat.ends_with("@g.us") {
+        return Ok(Some((target, sender)));
+    }
+    let keys = crate::lid::chat_key_candidates(conn, device, &sender)?;
+    let existing = r::reactions
+        .filter(r::device_id.eq(device))
+        .filter(r::chat_jid.eq(chat))
+        .filter(r::msg_id.eq(id))
+        .filter(r::sender_jid.eq_any(keys))
+        .select((r::target_author, r::sender_jid))
+        .order(r::ts_ms.desc())
+        .load::<(String, String)>(conn)?;
+    if target == UNSCOPED {
+        let mut scoped = existing.iter().filter(|(a, _)| a != UNSCOPED);
+        if removal
+            && let Some((only, _)) = scoped.next()
+            && scoped.all(|(a, _)| a == only)
+        {
+            target.clone_from(only);
+        } else if super::message_rows::message_row(device, chat, id)
+            .select(schema::messages::id)
+            .first::<i64>(conn)
+            .optional()?
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    if let Some((_, held)) = existing
+        .iter()
+        .find(|(a, _)| *a == target)
+        .or_else(|| existing.iter().find(|(a, _)| a == UNSCOPED))
+    {
+        sender.clone_from(held);
+    }
+    Ok(Some((target, sender)))
+}
+
 /// Rebind early reactions once the target or its PN/LID mapping arrives.
 /// Keep the latest event per reactor, including removal tombstones.
 pub(super) fn bind_pending(
@@ -108,11 +161,12 @@ pub(super) fn bind_pending(
         .filter(r::device_id.eq(device))
         .filter(r::chat_jid.eq(chat))
         .filter(r::msg_id.eq(id))
-        .select(r::target_author)
-        .distinct()
-        .load::<String>(conn)?;
+        .group_by(r::target_author)
+        .select((r::target_author, diesel::dsl::count_star()))
+        .load::<(String, i64)>(conn)?;
+    let multiple = authors.len() > 1 || authors.first().is_some_and(|(_, n)| *n > 1);
     let mut changed = false;
-    for old in authors {
+    for (old, _) in authors {
         let resolved = target_author(
             conn,
             device,
@@ -141,6 +195,53 @@ pub(super) fn bind_pending(
         .execute(conn)?;
         changed = true;
     }
+    if multiple {
+        changed |= merge_reactors(conn, device, chat, id)?;
+    }
+    Ok(changed)
+}
+
+// Mappings can arrive after both the reaction and its withdrawal. Keep
+// the newest row for each (target, reactor), preferring a removal on ties.
+fn merge_reactors(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    id: &str,
+) -> QueryResult<bool> {
+    use schema::reactions::dsl as r;
+    let rows = r::reactions
+        .filter(r::device_id.eq(device))
+        .filter(r::chat_jid.eq(chat))
+        .filter(r::msg_id.eq(id))
+        .order((r::ts_ms.desc(), r::emoji.eq("").desc(), r::sender_jid.asc()))
+        .select((r::target_author, r::sender_jid))
+        .load::<(String, String)>(conn)?;
+    let bare: Vec<_> = rows
+        .iter()
+        .map(|(_, sender)| super::message_identity::stored_sender(sender, sender.is_empty()))
+        .collect();
+    let aliases = crate::lid::chat_key_candidates_batch(conn, device, &bare)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut changed = false;
+    for ((target, sender), key) in rows.iter().zip(&bare) {
+        let canonical = aliases
+            .get(key)
+            .and_then(|keys| keys.iter().min())
+            .unwrap_or(key);
+        if !seen.insert((target, canonical)) {
+            diesel::delete(
+                r::reactions
+                    .filter(r::device_id.eq(device))
+                    .filter(r::chat_jid.eq(chat))
+                    .filter(r::msg_id.eq(id))
+                    .filter(r::sender_jid.eq(sender))
+                    .filter(r::target_author.eq(target)),
+            )
+            .execute(conn)?;
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
@@ -157,13 +258,20 @@ pub(super) fn reconcile_targets(
         let mut query = r::reactions.filter(r::device_id.eq(device))
             .filter(r::chat_jid.like("%@g.us"))
             .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-                "EXISTS (SELECT 1 FROM messages m WHERE m.device_id=reactions.device_id AND m.chat_jid=reactions.chat_jid AND m.msg_id=reactions.msg_id AND m.sender_jid <> reactions.target_author)"))
+                "(EXISTS (SELECT 1 FROM messages m WHERE m.device_id=reactions.device_id AND m.chat_jid=reactions.chat_jid AND m.msg_id=reactions.msg_id AND m.sender_jid <> reactions.target_author)
+                 OR EXISTS (SELECT 1 FROM reactions other WHERE other.device_id=reactions.device_id
+                     AND other.chat_jid=reactions.chat_jid AND other.msg_id=reactions.msg_id
+                     AND other.sender_jid <> reactions.sender_jid AND other.target_author=reactions.target_author))"))
             .into_boxed();
         if let Some(chat) = chat {
             query = query.filter(r::chat_jid.eq(chat));
         }
         if let Some(authors) = authors {
-            query = query.filter(r::target_author.eq_any(authors));
+            query = query.filter(
+                r::target_author
+                    .eq_any(authors)
+                    .or(r::sender_jid.eq_any(authors)),
+            );
         }
         let targets = query
             .select((r::chat_jid, r::msg_id))
@@ -206,21 +314,19 @@ pub(super) fn apply_reaction(
         ts_ms,
         sticker_fallback,
     } = write;
-    let mut author = target_author(conn, device_id, chat, target_id, author)?;
-    if author == UNSCOPED && chat.ends_with("@g.us") && emoji.is_empty() {
-        let known = dsl::reactions
-            .filter(dsl::device_id.eq(device_id))
-            .filter(dsl::chat_jid.eq(chat))
-            .filter(dsl::msg_id.eq(target_id))
-            .filter(dsl::sender_jid.eq(sender))
-            .filter(dsl::target_author.ne(UNSCOPED))
-            .select(dsl::target_author)
-            .limit(2)
-            .load::<String>(conn)?;
-        if let [only] = known.as_slice() {
-            author.clone_from(only);
-        }
-    }
+    let Some((author, sender)) = reaction_key(
+        conn,
+        device_id,
+        chat,
+        target_id,
+        author,
+        sender,
+        emoji.is_empty(),
+    )?
+    else {
+        return Ok(false);
+    };
+    let sender = sender.as_str();
     // A reaction can predate both the message and its participant. Once
     // there is a single possible owner, replacements use that same row.
     if author != UNSCOPED {
@@ -248,9 +354,7 @@ pub(super) fn apply_reaction(
         .optional()?;
     if held.as_ref().is_some_and(|(held, held_ts)| {
         *held_ts == ts_ms
-            && (held == emoji
-                || (sticker_fallback && (held.is_empty() || held.starts_with("webp:")))
-                || (held.is_empty() && emoji.starts_with("webp:")))
+            && (held == emoji || (sticker_fallback && held.starts_with("webp:")) || held.is_empty())
     }) {
         return Ok(false);
     }

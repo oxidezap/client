@@ -991,3 +991,120 @@ async fn partial_clear_removes_only_the_deleted_authors_reaction() {
             .contains("keep")
     );
 }
+
+#[tokio::test]
+async fn delayed_target_fills_the_snippet_behind_a_newer_message() {
+    for author in [None, Some(PEER)] {
+        let (_, store) = test_store().await;
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("latest"),
+                    incoming_info(GROUP, PEER, "new", 102),
+                ),
+                react_to_author("30003@lid", "old", author, "x", 105, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, PEER, "old", 100),
+                ),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .chat(&jid(GROUP))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .unwrap()
+                .contains("original")
+        );
+    }
+}
+
+#[tokio::test]
+async fn authorless_replay_cannot_duplicate_or_restore_a_bound_reaction() {
+    for removed in [false, true] {
+        let (_, store) = test_store().await;
+        let add = || react_to("30003@lid", "same", "x", 105, false);
+        feed(&store, [add()]).await;
+        if removed {
+            feed(&store, [react_to("30003@lid", "same", "", 106, false)]).await;
+        }
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("first"),
+                    incoming_info(GROUP, PEER, "same", 100),
+                ),
+                message_event(
+                    wa::Message::text("second"),
+                    incoming_info(GROUP, "20002@lid", "same", 101),
+                ),
+                add(),
+            ],
+        )
+        .await;
+        let rows = store.reactions(&jid(GROUP), "same").await.unwrap();
+        assert_eq!(rows.len(), usize::from(!removed));
+    }
+}
+
+#[tokio::test]
+async fn authorless_removal_matches_reactor_aliases_before_target_arrives() {
+    for sender in [PEER_LID, "559900000001:5@s.whatsapp.net"] {
+        let (db, store) = test_store().await;
+        add_lid_mapping(&db).await;
+        let add = || react_to_author(PEER, "same", Some("30003@lid"), "x", 105, false);
+        feed(
+            &store,
+            [
+                add(),
+                react_to(sender, "same", "", 106, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, "30003@lid", "same", 100),
+                ),
+                add(),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .reactions(&jid(GROUP), "same")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn learning_the_reactor_alias_after_removal_does_not_restore_the_emoji() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            react_to_author(PEER, "same", Some("30003@lid"), "x", 105, false),
+            react_to(PEER_LID, "same", "", 106, false),
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, "30003@lid", "same", 100),
+            ),
+        ],
+    )
+    .await;
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+    assert!(
+        store
+            .reactions(&jid(GROUP), "same")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
