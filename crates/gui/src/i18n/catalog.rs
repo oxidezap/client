@@ -223,6 +223,7 @@ catalog! {
     AddPhotoOrVideo => ("Add a photo or video", "Adicionar foto ou vídeo", "Añadir foto o video");
     RemoveStatusMedia => ("Remove", "Remover", "Quitar");
     StatusCaption => ("Add a caption", "Adicione uma legenda", "Añade un comentario");
+    StatusFeedLoadFailed => ("Could not load status updates.", "Não foi possível carregar os status.", "No se pudieron cargar los estados.");
     NoStatusUpdates => ("No status updates", "Nenhuma atualização de status", "No hay estados");
     UpdatesFromYourContactsShowUpHereFor24Hours => ("Updates from your contacts show up here for 24 hours.", "As atualizações dos seus contatos ficam disponíveis aqui por 24 horas.", "Las actualizaciones de tus contactos aparecen aquí durante 24 horas.");
     Plugins => ("PLUGINS", "PLUGINS", "PLUGINS");

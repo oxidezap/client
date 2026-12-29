@@ -704,6 +704,9 @@ pub(super) fn request_messages(
     cursor: Option<oxidezap_ipc::PageCursor>,
     cx: &mut App,
 ) {
+    if jid == oxidezap_core::STATUS_BROADCAST_JID {
+        stores::status(cx).update(cx, |s, cx| s.mark_status_requested(cursor.clone(), cx));
+    }
     let generation = stores::timeline(cx).update(cx, |t, _| t.request_page(&jid));
     client.load_messages(jid, cursor, generation);
 }
@@ -1387,7 +1390,7 @@ pub fn logout_session(cx: &mut App) {
 /// An initial sync already requests the first page. Issuing a second
 /// request would invalidate the first response before it can arrive.
 pub fn refresh_status_data(cx: &mut App) {
-    if !sync_status_data(cx) {
+    if !sync_status_data(cx) && !stores::status(cx).read(cx).loading_page() {
         reload_status_messages(cx);
     }
 }
@@ -1409,9 +1412,7 @@ pub fn sync_status_data(cx: &mut App) -> bool {
 
     let (need_messages, need_privacy, need_mutes) = stores::status(cx).update(cx, |st, _| {
         let nm = !st.status_requested();
-        if nm {
-            st.mark_status_requested();
-        }
+
         let np = !st.privacy_requested() && !st.privacy_loaded();
         if np {
             st.mark_privacy_requested();
@@ -1497,6 +1498,20 @@ pub fn reply_to_status(
         is_animated: status_msg.media.as_ref().is_some_and(|m| m.is_animated),
     };
     send_text(author_jid, trimmed.to_string(), Some(quoted), cx);
+}
+
+pub fn retry_status_page(cx: &mut App) {
+    let Some(before) = stores::status(cx).read(cx).failed_page().cloned() else {
+        return;
+    };
+    if let Some(client) = stores::session(cx).read(cx).client_arc() {
+        request_messages(
+            &client,
+            oxidezap_core::STATUS_BROADCAST_JID.into(),
+            before,
+            cx,
+        );
+    }
 }
 
 /// Force-reload the `status@broadcast` feed (e.g. after publishing a new status).

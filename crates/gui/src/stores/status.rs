@@ -8,7 +8,7 @@ use gpui::Context;
 use oxidezap_core::{
     Chat, ChatMessage, MediaType, OutgoingMedia, STATUS_BROADCAST_JID, StatusFeed,
 };
-use oxidezap_ipc::StatusPrivacyDto;
+use oxidezap_ipc::{PageCursor, StatusPrivacyDto};
 
 use super::chats::ChatsStore;
 
@@ -192,6 +192,15 @@ pub struct StatusViewerState {
     pub slide_forward: bool,
 }
 
+#[derive(Default)]
+enum FeedRequest {
+    #[default]
+    Idle,
+    Loading(Option<PageCursor>),
+    Ready,
+    Failed(Option<PageCursor>),
+}
+
 /// Pure headless GPUI entity holding all Status-page state.
 pub struct StatusStore {
     sub_page: StatusSubPage,
@@ -216,7 +225,7 @@ pub struct StatusStore {
     privacy_picker_mode: Option<StatusPrivacyOption>,
     privacy_picker_draft: Vec<String>,
     status_loaded: bool,
-    status_requested: bool,
+    feed_request: FeedRequest,
 }
 
 impl StatusStore {
@@ -244,7 +253,7 @@ impl StatusStore {
             privacy_picker_mode: None,
             privacy_picker_draft: Vec::new(),
             status_loaded: false,
-            status_requested: false,
+            feed_request: FeedRequest::Idle,
         }
     }
 
@@ -353,15 +362,43 @@ impl StatusStore {
     }
 
     pub fn status_requested(&self) -> bool {
-        self.status_requested
+        matches!(
+            self.feed_request,
+            FeedRequest::Loading(_) | FeedRequest::Ready
+        )
     }
 
     pub fn status_loaded(&self) -> bool {
         self.status_loaded
     }
 
-    pub fn mark_status_requested(&mut self) {
-        self.status_requested = true;
+    pub fn loading_page(&self) -> bool {
+        matches!(self.feed_request, FeedRequest::Loading(_))
+    }
+
+    pub fn failed_page(&self) -> Option<&Option<PageCursor>> {
+        match &self.feed_request {
+            FeedRequest::Failed(before) => Some(before),
+            _ => None,
+        }
+    }
+
+    pub fn mark_status_requested(&mut self, before: Option<PageCursor>, cx: &mut Context<Self>) {
+        self.feed_request = FeedRequest::Loading(before);
+        cx.notify();
+    }
+
+    pub fn finish_status_page(&mut self, cx: &mut Context<Self>) {
+        self.feed_request = FeedRequest::Ready;
+        self.status_loaded = true;
+        cx.notify();
+    }
+
+    pub fn lose_status_page(&mut self, cx: &mut Context<Self>) {
+        if let FeedRequest::Loading(before) = &mut self.feed_request {
+            self.feed_request = FeedRequest::Failed(before.take());
+            cx.notify();
+        }
     }
 
     pub fn mark_status_loaded(&mut self, cx: &mut Context<Self>) {

@@ -20,9 +20,14 @@ pub fn start_control_pump(mut events: Events, cx: &mut App) {
     cx.global_mut::<HooksRuntime>().control_pump = Some(task);
 }
 
+fn abandon_pages(cx: &mut App) {
+    stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
+    stores::status(cx).update(cx, |st, cx| st.lose_status_page(cx));
+}
+
 /// Spawn the continuous pump for the active account event stream.
 pub fn start_account_pump(mut events: Events, cx: &mut App) {
-    stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
+    abandon_pages(cx);
     let task = cx.spawn(async move |cx| {
         while let Some(msg) = events.recv().await {
             cx.update(|cx| handle_account_frame(msg, cx));
@@ -203,7 +208,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 daemon_sync::mark_active_chat_read(&jid_for_read, None, cx);
             }
             if is_status {
-                stores::status(cx).update(cx, |st, cx| st.mark_status_loaded(cx));
+                stores::status(cx).update(cx, |st, cx| st.finish_status_page(cx));
                 daemon_sync::sync_unresolved_lids(cx);
                 let loaded_count = stores::timeline(cx)
                     .read(cx)
@@ -243,11 +248,16 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             generation,
         } => match jid {
             Some(jid) => {
-                stores::timeline(cx).update(cx, |t, cx| {
-                    if t.accept_page(&jid, generation) {
-                        t.finish_page_lost(&jid, cx);
+                let current = stores::timeline(cx).update(cx, |t, cx| {
+                    if !t.accept_page(&jid, generation) {
+                        return false;
                     }
+                    t.finish_page_lost(&jid, cx);
+                    true
                 });
+                if current && jid == oxidezap_core::STATUS_BROADCAST_JID {
+                    stores::status(cx).update(cx, |s, cx| s.lose_status_page(cx));
+                }
             }
             None if archived => {
                 log::warn!("[archived] page lost from daemon");
@@ -290,7 +300,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 cx.notify();
             });
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
-            stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
+            abandon_pages(cx);
             let should_retry = fault.recovery != Recovery::Nothing;
             stores::session(cx).update(cx, |store, cx| {
                 store.set_client(None);
@@ -724,6 +734,51 @@ fn handle_account_event(
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn only_the_current_status_page_loss_enables_retry(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let jid = oxidezap_core::STATUS_BROADCAST_JID;
+            let tl = stores::timeline(cx);
+            let status = stores::status(cx);
+            let lost = |generation| FromDaemon::PageLost {
+                jid: Some(jid.into()),
+                archived: false,
+                generation,
+            };
+            let stale = tl.update(cx, |t, _| t.request_page(jid));
+            let current = tl.update(cx, |t, _| t.request_page(jid));
+            status.update(cx, |s, cx| s.mark_status_requested(None, cx));
+            handle_account_frame(lost(stale), cx);
+            assert!(status.read(cx).status_requested());
+            handle_account_frame(lost(current), cx);
+            assert!(!status.read(cx).status_requested());
+            assert_eq!(status.read(cx).failed_page(), Some(&None));
+            let retry = tl.update(cx, |t, _| t.request_page(jid));
+            status.update(cx, |s, cx| s.mark_status_requested(None, cx));
+            handle_account_frame(lost(current), cx);
+            assert!(status.read(cx).loading_page());
+            handle_account_frame(
+                FromDaemon::Messages {
+                    jid: jid.into(),
+                    generation: retry,
+                    messages: vec![],
+                    next: None,
+                },
+                cx,
+            );
+            assert!(status.read(cx).status_loaded());
+            assert!(status.read(cx).failed_page().is_none());
+            let before = oxidezap_ipc::PageCursor::new("status-before");
+            status.update(cx, |s, cx| {
+                s.mark_status_requested(Some(before.clone()), cx)
+            });
+            abandon_pages(cx);
+            assert_eq!(status.read(cx).failed_page(), Some(&Some(before)));
+        });
+    }
 
     #[gpui::test]
     fn a_replaced_connection_releases_pending_pages_and_rejects_the_old_reply(

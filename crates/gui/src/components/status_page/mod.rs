@@ -346,6 +346,9 @@ impl Render for StatusPage {
             .unwrap_or_else(|| crate::tr!(ClickToAddStatusUpdate).to_string());
         let my_status_count = feed_mine.len();
         let has_any = !recent.is_empty() || !viewed.is_empty();
+        let failed = stores::status(cx).read(cx).failed_page().is_some();
+        let loading = stores::status(cx).read(cx).loading_page();
+        let can_retry = stores::session(cx).read(cx).client_arc().is_some();
 
         let recent_rows: Vec<gpui::AnyElement> = recent
             .into_iter()
@@ -665,7 +668,34 @@ impl Render for StatusPage {
                                     )
                                     .children(viewed_rows)
                                 })
-                                .when(!has_any, |el| {
+                                .when(failed, |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .py(metrics.space_lg())
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(metrics.space_sm())
+                                            .child(
+                                                Text::new(crate::tr!(StatusFeedLoadFailed))
+                                                    .scale(TextScale::Meta),
+                                            )
+                                            .child(
+                                                crate::widgets::Button::new(
+                                                    "retry-status-feed",
+                                                    crate::tr!(TryAgain),
+                                                )
+                                                .secondary()
+                                                .disabled(!can_retry)
+                                                .on_click(|_, cx| {
+                                                    crate::hooks::daemon_sync::retry_status_page(cx)
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .when(!has_any && !failed, |el| {
                                     el.child(
                                         div()
                                             .px(metrics.space_md())
@@ -673,9 +703,13 @@ impl Render for StatusPage {
                                             .flex()
                                             .justify_center()
                                             .child(
-                                                Text::new(crate::tr!(NoStatusUpdates))
-                                                    .scale(TextScale::Meta)
-                                                    .relevancy(Relevancy::Muted),
+                                                Text::new(if loading {
+                                                    crate::tr!(Loading)
+                                                } else {
+                                                    crate::tr!(NoStatusUpdates)
+                                                })
+                                                .scale(TextScale::Meta)
+                                                .relevancy(Relevancy::Muted),
                                             ),
                                     )
                                 }),
