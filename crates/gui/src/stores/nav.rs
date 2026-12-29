@@ -55,21 +55,28 @@ impl NavStore {
     }
 
     pub fn report_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
-        if !self.link_issues.contains(&issue) {
-            if self.link_issues.back() == Some(&LinkIssue::Retry) {
-                self.link_issues.insert(self.link_issues.len() - 1, issue);
-            } else {
-                self.link_issues.push_back(issue);
+        // Retry represents the whole deferred queue. Each permanent failure
+        // consumes a distinct link and must be dismissed individually.
+        if self.link_issues.back() == Some(&LinkIssue::Retry) {
+            if issue == LinkIssue::Retry {
+                return;
             }
-            cx.notify();
+            self.link_issues.insert(self.link_issues.len() - 1, issue);
+        } else {
+            self.link_issues.push_back(issue);
         }
+        cx.notify();
     }
 
     pub fn clear_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
-        if let Some(index) = self.link_issues.iter().position(|&i| i == issue) {
-            self.link_issues.remove(index);
-            cx.notify();
+        if issue == LinkIssue::Retry && self.link_issues.back() == Some(&issue) {
+            self.link_issues.pop_back();
+        } else if self.link_issues.front() == Some(&issue) {
+            self.link_issues.pop_front();
+        } else {
+            return;
         }
+        cx.notify();
     }
 
     pub fn active_page(&self) -> NavPage {

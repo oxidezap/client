@@ -239,6 +239,39 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn each_terminal_link_failure_gets_its_own_notice(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            for (phone, issue) in [
+                ("10000000001", LinkIssue::Retry),
+                ("10000000002", LinkIssue::Unregistered),
+                ("10000000003", LinkIssue::Failed),
+            ] {
+                queue_link(
+                    SendIntent {
+                        phone: phone.into(),
+                        text: None,
+                    },
+                    cx,
+                );
+                fail_link(issue, cx);
+            }
+            resume_links(cx);
+            fail_link(LinkIssue::Unregistered, cx);
+            for expected in [
+                LinkIssue::Unregistered,
+                LinkIssue::Failed,
+                LinkIssue::Unregistered,
+            ] {
+                assert_eq!(stores::nav(cx).read(cx).link_issue(), Some(expected));
+                dismiss_issue(cx);
+            }
+            assert!(stores::nav(cx).read(cx).link_issue().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn failed_retry_waits_behind_the_undismissed_notice(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
