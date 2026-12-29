@@ -97,6 +97,7 @@ pub struct Decoder {
     /// How many frames have been handed to a copy, which is the order they
     /// were decoded in. See [`Slot::accepted`].
     submitted: Rc<Cell<u64>>,
+    in_flight: Rc<Cell<usize>>,
     /// Live calls keep one active readback and replace only the pending output.
     pending: Rc<RefCell<Option<PendingFrame>>>,
     /// The turn to apply to the next unit fed.
@@ -293,6 +294,7 @@ impl Decoder {
             codec,
             generation,
             submitted,
+            in_flight,
             pending,
             rotation,
             turns,
@@ -360,8 +362,8 @@ impl Decoder {
     }
 
     /// Only flush at end of input. A flush requires a keyframe on the next decode.
-    pub fn drain_first_frame(&self) {
-        if self.submitted.get() != 0 || self.slot.borrow().failed.is_some() {
+    pub fn drain_end_of_input(&self) {
+        if self.slot.borrow().failed.is_some() {
             return;
         }
         let generation = Rc::clone(&self.generation);
@@ -371,7 +373,7 @@ impl Decoder {
         let flush = self.inner.flush();
         wasm_bindgen_futures::spawn_local(async move {
             let result = wasm_bindgen_futures::JsFuture::from(flush).await;
-            if generation.get() == born && submitted.get() == 0 {
+            if generation.get() == born && (result.is_err() || submitted.get() == 0) {
                 slot.borrow_mut()
                     .failed
                     .get_or_insert_with(|| match result {
@@ -418,8 +420,8 @@ impl Decoder {
         restart
     }
 
-    pub fn needs_first_input(&self) -> bool {
-        self.submitted.get() == 0 && self.queued() == 0
+    pub fn needs_input(&self) -> bool {
+        self.in_flight.get() == 0 && self.queued() == 0
     }
 
     /// The newest picture, if one has arrived.

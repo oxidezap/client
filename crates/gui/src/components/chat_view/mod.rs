@@ -952,7 +952,7 @@ impl ChatView {
 
     fn needs_video_tick(&self) -> bool {
         let state = self.video_player.state();
-        state.is_playing() || (state.is_paused() && !self.video_player.has_frame())
+        state.is_playing() || (state.is_paused() && self.video_player.needs_frame())
     }
 
     fn tick_video(&mut self, cx: &mut Context<Self>) -> bool {

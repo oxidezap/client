@@ -186,8 +186,10 @@ impl StreamingVideoDecoder {
     }
 
     /// Seek to a specific time and decode that frame
-    pub fn seek(&mut self, time: Duration) {
-        self.seek_to_frame(self.track.index_at(time));
+    pub fn seek(&mut self, time: Duration) -> usize {
+        let rank = self.track.index_at(time);
+        self.seek_to_frame(rank);
+        rank
     }
 
     /// Decode until the picture at `target_rank` comes out, and keep it.
@@ -436,10 +438,11 @@ impl StreamingVideoDecoder {
         None
     }
 
-    pub fn poll_first_frame(&mut self) -> Result<(), String> {
+    pub fn poll_frame(&mut self, rank: usize) -> Result<(), String> {
         // The native decoder drains synchronously in seek_to_frame.
         self.current_frame
             .as_ref()
+            .filter(|frame| frame.index == rank)
             .map(|_| ())
             .ok_or_else(|| "no decodable video frame".into())
     }

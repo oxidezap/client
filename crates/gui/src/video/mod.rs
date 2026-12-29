@@ -75,7 +75,7 @@ pub async fn build_decoder(
     cx.background_spawn(async move {
         let mut decoder = StreamingVideoDecoder::new(&data)?;
         decoder.seek_to_frame(0);
-        decoder.poll_first_frame().map_err(anyhow::Error::msg)?;
+        decoder.poll_frame(0).map_err(anyhow::Error::msg)?;
         Ok(decoder)
     })
     .await

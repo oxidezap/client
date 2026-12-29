@@ -43,7 +43,7 @@ async fn a_single_keyframe_reaches_the_viewer_without_a_second_sample() {
     });
     let decoder = decoder.unwrap();
     decoder.decode(&idr, 42, true);
-    decoder.drain_first_frame();
+    decoder.drain_end_of_input();
     wasm_bindgen_futures::JsFuture::from(ready).await.unwrap();
     assert_eq!(decoder.failure(), None);
     assert_eq!(decoder.newest().unwrap().timestamp_micros, 42);

@@ -592,14 +592,14 @@ async fn a_startup_burst_keeps_the_first_picture_until_the_clock_advances() {
     s.emit(0);
     s.emit(1);
     s.browser.wait_for_copies(2).await.unwrap();
-    assert!(!s.decoder().needs_first_input());
+    assert!(!s.decoder().needs_input());
     s.browser.settle(0, false).await.unwrap();
     s.browser.settle(1, false).await.unwrap();
     assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
     assert_eq!(s.picture_at(1).unwrap().timestamp_micros, 1);
     s.decoder().reset();
     assert!(s.picture_at(0).is_none());
-    assert!(s.decoder().needs_first_input());
+    assert!(s.decoder().needs_input());
 }
 
 #[wasm_bindgen_test]

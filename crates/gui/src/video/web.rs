@@ -178,8 +178,10 @@ impl StreamingVideoDecoder {
         self.track.duration
     }
 
-    pub fn seek(&mut self, time: Duration) {
-        self.seek_to_frame(self.track.index_at(time));
+    pub fn seek(&mut self, time: Duration) -> usize {
+        let rank = self.track.index_at(time);
+        self.seek_to_frame(rank);
+        rank
     }
 
     /// Feed the decoder the samples the picture at `target_rank` depends on,
@@ -262,10 +264,9 @@ impl StreamingVideoDecoder {
             }
             self.last_fed_index = index as i32;
             if index + 1 == self.track.samples.len()
-                && self.current_frame.is_none()
                 && let Some(decoder) = &self.decoder
             {
-                decoder.drain_first_frame();
+                decoder.drain_end_of_input();
             }
         }
     }
@@ -277,7 +278,7 @@ impl StreamingVideoDecoder {
         let opening = async {
             while self.current_frame.is_none() {
                 crate::platform::sleep(Duration::from_millis(16)).await;
-                self.poll_first_frame().map_err(anyhow::Error::msg)?;
+                self.poll_frame(0).map_err(anyhow::Error::msg)?;
             }
             Ok(())
         };
@@ -286,25 +287,16 @@ impl StreamingVideoDecoder {
             .ok_or_else(|| anyhow!("timed out decoding the opening video frame"))?
     }
 
-    pub fn poll_first_frame(&mut self) -> Result<(), String> {
-        if self
-            .decoder
-            .as_ref()
-            .and_then(webcodecs::Decoder::refused_rank)
-            == Some(0)
-        {
-            self.seek_to_frame(0);
-        }
-        self.collect();
-        // A decoder that reorders frames can need more input before the
-        // first picture. Feed it without advancing the playback clock.
+    pub fn poll_frame(&mut self, rank: usize) -> Result<(), String> {
+        self.seek_to_frame(rank);
+        // Reordered pictures can require more input while the clock is paused.
         let next = (self.last_fed_index + 1) as usize;
-        if self.current_frame.is_none()
+        if self
+            .current_frame
+            .as_ref()
+            .is_none_or(|frame| frame.index != rank)
             && next < self.track.samples.len()
-            && self
-                .decoder
-                .as_ref()
-                .is_some_and(webcodecs::Decoder::needs_first_input)
+            && self.decoder.as_ref().is_some_and(|d| d.needs_input())
         {
             self.feed_through(next, next);
         }
