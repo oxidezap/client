@@ -242,7 +242,7 @@ pub fn render_message_list(
                         .get(*ix)
                         .map(|message| {
                             let children: Vec<&oxidezap_core::ChatMessage> = album_children
-                                .get(&message.id)
+                                .get(ix)
                                 .map(|child_ixs| {
                                     child_ixs
                                         .iter()
@@ -469,7 +469,7 @@ fn render_row(
     messages: &[Arc<oxidezap_core::ChatMessage>],
     ids: &[BubbleIds],
     text: &[BubbleText],
-    album_children: &std::collections::HashMap<String, Vec<usize>>,
+    album_children: &std::collections::HashMap<usize, Vec<usize>>,
     ix: usize,
     entity: &Entity<WhatsAppApp>,
     chat_jid: &SharedString,
@@ -634,7 +634,7 @@ fn render_row(
                 elapsed_secs: app.audio_elapsed_secs(),
             });
             let album_items = album_children
-                .get(message_id)
+                .get(ix)
                 .map(|child_ixs| {
                     child_ixs
                         .iter()

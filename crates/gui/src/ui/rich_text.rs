@@ -101,7 +101,27 @@ pub struct BubbleText {
 impl BubbleText {
     /// Parse `source` once, for the timeline that will draw it many times.
     pub fn of(source: &str) -> Self {
-        let rich = parse_rich_text(source);
+        Self::from_rich(parse_rich_text(source))
+    }
+
+    pub fn captions<'a>(sources: impl Iterator<Item = &'a str>) -> Self {
+        let mut rich = oxidezap_core::RichText::default();
+        for source in sources.map(str::trim).filter(|s| !s.is_empty()) {
+            if !rich.text.is_empty() {
+                rich.text.push('\n');
+            }
+            let offset = rich.text.len();
+            let part = parse_rich_text(source);
+            rich.text.push_str(&part.text);
+            rich.spans.extend(part.spans.into_iter().map(|mut span| {
+                span.range = span.range.start + offset..span.range.end + offset;
+                span
+            }));
+        }
+        Self::from_rich(rich)
+    }
+
+    fn from_rich(rich: oxidezap_core::RichText) -> Self {
         let links: Arc<[LinkSpan]> = find_links_in(&rich).into();
         let emoji = crate::emoji::ranges(&rich.text).into();
         let link_targets: Arc<[SharedString]> = links

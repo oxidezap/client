@@ -3001,21 +3001,32 @@ impl WhatsAppApp {
         self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
         let generation = self.status_privacy_generation;
         self.status_privacy_open = true;
+        self.status_privacy = None;
         cx.notify();
         if let Some(client) = &self.client {
             let reply = client.get_status_privacy();
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
-                if let Ok(Ok(privacy)) = reply.await {
-                    let _ = entity.update(cx, |app, cx| {
-                        if app.status_privacy_generation != generation {
-                            return;
-                        }
+                let result = reply.await;
+                let _ = entity.update(cx, |app, cx| {
+                    if app.status_privacy_generation != generation {
+                        return;
+                    }
+                    if let Ok(Ok(privacy)) = result {
                         app.status_privacy = Some(privacy);
                         cx.notify();
-                    });
-                }
+                    } else {
+                        app.close_status_privacy(cx);
+                        app.notify_user(
+                            crate::tr!(StatusPrivacyLoadFailed),
+                            notices::Tone::Problem,
+                            cx,
+                        );
+                    }
+                });
             })
             .detach();
+        } else {
+            self.close_status_privacy(cx);
         }
     }
 
@@ -3033,6 +3044,7 @@ impl WhatsAppApp {
         cx: &mut Context<Self>,
     ) {
         let seeded = match self.status_privacy.as_ref() {
+            None => return,
             Some(privacy) if mode == "close_friends" => privacy
                 .custom_lists
                 .iter()
@@ -3129,15 +3141,22 @@ impl WhatsAppApp {
         self.send_status_privacy("contacts", Vec::new(), cx);
     }
 
+    fn begin_privacy_save(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        self.status_privacy.take()?;
+        self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
+        cx.notify();
+        Some(self.status_privacy_generation)
+    }
+
     fn send_status_privacy(
         &mut self,
         mode: &'static str,
         user_jids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(client) = &self.client {
-            self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
-            let generation = self.status_privacy_generation;
+        if let Some(client) = self.client.as_ref().map(Session::handle)
+            && let Some(generation) = self.begin_privacy_save(cx)
+        {
             let reply = client.set_status_privacy(mode.to_string(), user_jids);
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
@@ -3146,14 +3165,13 @@ impl WhatsAppApp {
                         return;
                     }
                     match res {
-                        Ok(Ok(())) => app.open_status_privacy(cx),
+                        Ok(Ok(())) => {}
                         Ok(Err(err)) => {
                             app.notify_user(
                                 notices::what_went_wrong("Could not update status privacy", &err),
                                 notices::Tone::Problem,
                                 cx,
                             );
-                            cx.notify();
                         }
                         Err(_) => {
                             app.notify_user(
@@ -3161,9 +3179,9 @@ impl WhatsAppApp {
                                 notices::Tone::Problem,
                                 cx,
                             );
-                            cx.notify();
                         }
                     }
+                    app.open_status_privacy(cx);
                 });
             })
             .detach();
@@ -3287,16 +3305,52 @@ impl WhatsAppApp {
         let Some(client) = &self.client else {
             return;
         };
-        let reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor.clone());
+        let mut reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor.clone());
         self.shared_media_generation = self.shared_media_generation.wrapping_add(1);
         let generation = self.shared_media_generation;
         let page = self.shared_media.entry((jid.clone(), tab)).or_default();
+        let through = page
+            .items
+            .last()
+            .filter(|_| cursor.is_none())
+            .map(|item| (item.timestamp_ms, item.seq));
         page.generation = generation;
         page.loading = true;
         page.error = None;
         cx.notify();
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
-            let res = reply.await;
+            // Refresh the loaded range atomically. A failed continuation leaves
+            // the previous pages and their selected items available for retry.
+            let mut accumulated = Vec::new();
+            let mut previous = None;
+            let res = loop {
+                let mut res = reply.await;
+                let (Some(boundary), Ok(Ok(batch))) = (through, &mut res) else {
+                    break res;
+                };
+                let next = shared_refresh_cursor(&batch.items, batch.has_more, boundary, previous);
+                let Some(next) = next else {
+                    accumulated.append(&mut batch.items);
+                    batch.items = accumulated;
+                    break res;
+                };
+                previous = Some((next.0, next.1));
+                accumulated.append(&mut batch.items);
+                let Ok(Some(request)) = entity.update(cx, |app, _| {
+                    let page = app.shared_media.get(&(jid.clone(), tab))?;
+                    if !shared_reply_lands(page, generation) {
+                        return None;
+                    }
+                    Some(app.client.as_ref()?.load_shared_media(
+                        jid.clone(),
+                        tab.shared_tab(),
+                        Some(next),
+                    ))
+                }) else {
+                    return;
+                };
+                reply = request;
+            };
             let _ = entity.update(cx, |app, cx| {
                 // Only the page this request was made for may take
                 // its answer. A clear, delete, or account reset
@@ -3352,22 +3406,37 @@ impl WhatsAppApp {
                             .collect()
                     })
                     .unwrap_or_default();
-                let Some(page) = app.shared_media.get_mut(&(jid, tab)) else {
+                let Some(page) = app.shared_media.get_mut(&(jid.clone(), tab)) else {
                     return;
                 };
                 page.loading = false;
                 if let Some(result) = result {
                     page.has_more = result.has_more;
                     page.failed_cursor = None;
-                    for item in result.items {
-                        if !page
+                    let mut seen: HashSet<_> = HashSet::new();
+                    if through.is_some() {
+                        let ids: HashSet<_> = result
                             .items
                             .iter()
-                            .any(|held| held.message_id == item.message_id)
-                        {
-                            page.items.push(item);
+                            .map(|item| item.message_id.as_str())
+                            .collect();
+                        for old in &page.items {
+                            if !ids.contains(old.message_id.as_str()) {
+                                app.media_hub_selected
+                                    .remove(&(old.chat_jid.clone(), old.message_id.clone()));
+                                app.media_hub_selected
+                                    .remove(&(jid.clone(), old.message_id.clone()));
+                            }
                         }
+                        page.items.clear();
                     }
+                    seen.extend(page.items.iter().map(|item| item.message_id.clone()));
+                    page.items.extend(
+                        result
+                            .items
+                            .into_iter()
+                            .filter(|item| seen.insert(item.message_id.clone())),
+                    );
                 } else if let Some((error, failed_cursor)) = failure {
                     page.error = Some(error);
                     page.failed_cursor = failed_cursor;
@@ -3806,8 +3875,8 @@ impl WhatsAppApp {
         self.forget_shared_chat_except(jid, &HashSet::new());
     }
 
-    /// A bounded history reload may omit the changed item entirely. Drop
-    /// affected pages, including in-flight replies, and reload visible tabs.
+    /// Keep visible pages until their replacement arrives. A bounded
+    /// history reload may omit the changed item entirely.
     fn expire_shared_pages(&mut self, changed: &[String], cx: &mut Context<Self>) {
         if self.shared_media.is_empty() || changed.is_empty() {
             return;
@@ -3826,24 +3895,26 @@ impl WhatsAppApp {
             let visible = |target: &str| {
                 target == jid || page.items.iter().any(|item| item.chat_jid == target)
             };
-            let in_hub = self.media_hub_open
-                && self.media_hub_tab == *tab
-                && self.media_hub_chat.as_deref().is_some_and(visible);
-            let in_info = *tab == MediaHubTab::Media
-                && (self
-                    .contact_info
-                    .as_ref()
-                    .is_some_and(|info| visible(&info.jid))
-                    || self
-                        .group_info
-                        .as_ref()
-                        .is_some_and(|info| visible(&info.jid)));
-            if in_hub || in_info {
-                refresh.push((jid.clone(), *tab));
+            let hub = self
+                .media_hub_chat
+                .as_deref()
+                .filter(|_| self.media_hub_open && self.media_hub_tab == *tab);
+            let info = self
+                .contact_info
+                .as_ref()
+                .map(|info| info.jid.as_str())
+                .into_iter()
+                .chain(self.group_info.as_ref().map(|info| info.jid.as_str()))
+                .filter(|_| *tab == MediaHubTab::Media);
+            if let Some(scope) = hub.into_iter().chain(info).find(|target| visible(target)) {
+                refresh.push((scope.to_owned(), *tab, std::mem::take(page)));
             }
             false
         });
-        for (jid, tab) in refresh {
+        for (jid, tab, mut page) in refresh {
+            page.generation = 0;
+            page.loading = false;
+            self.shared_media.insert((jid.clone(), tab), page);
             self.fetch_shared_media(jid, tab, None, cx);
         }
     }
@@ -7490,6 +7561,18 @@ pub struct SharedMediaPage {
     failed_cursor: Option<SharedMediaCursor>,
 }
 
+fn shared_refresh_cursor(
+    items: &[oxidezap_core::SharedMediaItem],
+    has_more: bool,
+    through: (i64, Option<i64>),
+    previous: Option<(i64, Option<i64>)>,
+) -> Option<SharedMediaCursor> {
+    let last = items.last()?;
+    let key = (last.timestamp_ms, last.seq);
+    (has_more && key > through && previous.is_none_or(|prior| key < prior))
+        .then(|| (key.0, key.1, last.message_id.clone()))
+}
+
 /// Whether `ensure_shared_media` should ask, and at which cursor:
 /// `None` while a page is held or loading, otherwise the failed
 /// request's own cursor (`None` inside for page one). Retry is the
@@ -8105,6 +8188,39 @@ mod tests {
     }
 
     #[gpui::test]
+    fn privacy_drafts_require_a_loaded_audience(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        let handle = cx.open_window(gpui::size(gpui::px(800.), gpui::px(600.)), |_, _| {
+            gpui::Empty
+        });
+        handle
+            .update(cx, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    app.status_privacy_open = true;
+                    app.set_status_privacy_mode("blacklist", window, cx);
+                    assert!(app.status_privacy_picker.is_none());
+                    app.status_privacy = Some(oxidezap_ipc::StatusPrivacyDto {
+                        mode: "blacklist".into(),
+                        user_jids: vec![fixtures::PEER.into()],
+                        custom_lists: vec![],
+                    });
+                    app.set_status_privacy_mode("blacklist", window, cx);
+                    assert_eq!(app.status_privacy_draft_jids(), [fixtures::PEER]);
+                    app.close_status_privacy_picker(cx);
+                    assert!(app.begin_privacy_save(cx).is_some());
+                    assert!(app.begin_privacy_save(cx).is_none());
+                    app.set_status_privacy_mode("close_friends", window, cx);
+                    assert!(app.status_privacy_picker.is_none());
+                });
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn tab_changes_retire_sidebar_requests_and_close_member_search(cx: &mut TestAppContext) {
         let app = cx.update(|cx| {
             gpui_component::init(cx);
@@ -8335,6 +8451,69 @@ mod tests {
         item.is_from_me = true;
         item.sender_name = None;
         assert!(shared_item_message(&item).is_from_me);
+    }
+
+    #[gpui::test]
+    fn refresh_keeps_the_visible_alias_and_selection(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, _cx| {
+            let item = oxidezap_core::SharedMediaItem {
+                is_from_me: false,
+                message_id: "m1".into(),
+                seq: Some(1),
+                chat_jid: "123@lid".into(),
+                sender_name: None,
+                timestamp_ms: 1_000,
+                kind: "image".into(),
+                text: String::new(),
+                links: Vec::new(),
+                media: None,
+                starred: false,
+            };
+            assert!(
+                shared_refresh_cursor(std::slice::from_ref(&item), true, (900, Some(1)), None)
+                    .is_some()
+            );
+            assert!(
+                shared_refresh_cursor(std::slice::from_ref(&item), true, (1000, Some(1)), None)
+                    .is_none()
+            );
+            assert!(
+                shared_refresh_cursor(
+                    std::slice::from_ref(&item),
+                    true,
+                    (900, Some(1)),
+                    Some((1000, Some(1)))
+                )
+                .is_none()
+            );
+            app.shared_media.insert(
+                ("5511999@s.whatsapp.net".into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    items: vec![item],
+                    generation: 42,
+                    ..Default::default()
+                },
+            );
+            app.media_hub_open = true;
+            app.media_hub_chat = Some("123@lid".into());
+            app.media_hub_tab = MediaHubTab::Media;
+            app.media_hub_selected
+                .insert(("123@lid".into(), "m1".into()));
+            app.expire_shared_pages(&["123@lid".into()], _cx);
+            let page = app
+                .shared_media
+                .get(&("123@lid".into(), MediaHubTab::Media))
+                .unwrap();
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(app.media_hub_selected.len(), 1);
+            assert!(!shared_reply_lands(page, 42));
+            assert!(app.shared_message("123@lid", "m1").is_some());
+        });
     }
 
     /// The daemon canonicalizes the alias a drawer asked under, so
