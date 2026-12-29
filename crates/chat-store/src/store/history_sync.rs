@@ -215,22 +215,19 @@ fn apply_history_conversation(
     // inline snapshot at insert time (the parent is not visible yet); the
     // post-pass strips them once everything is in.
     let mut pending_quotes: Vec<PendingQuote> = Vec::new();
-    let seeded = stored_unread.is_none() && unread_count > 0;
-    if seeded && stored_row.is_some() {
-        use schema::messages::dsl as m;
-        diesel::update(
-            m::messages
-                .filter(m::device_id.eq(device_id))
-                .filter(m::chat_jid.eq(chat))
-                .filter(m::unread_backfill.eq(true)),
-        )
-        .set(m::unread_backfill.eq(false))
-        .execute(conn)?;
-    }
-    let source = if !seeded && stored_seed_ms == 0 && conv.unread_count.is_none() {
-        RowSource::UncountedHistory
+    let frontier_ms = if stored_unread.is_none() && unread_count > 0 {
+        seed_frontier_ms
     } else {
-        RowSource::Ordinary
+        stored_seed_ms
+    };
+    let source = if frontier_ms > 0 {
+        RowSource::SeededHistory { frontier_ms }
+    } else if conv.unread_count == Some(0) && unread_count == 0 {
+        // An explicit zero supplies read evidence, including keyed coverage
+        // for future-dated rows above the clock-capped watermark.
+        RowSource::ReadHistory
+    } else {
+        RowSource::UncountedHistory
     };
     for hist_msg in &conv.messages {
         let Some(wmi) = hist_msg.message.as_option() else {
@@ -238,10 +235,8 @@ fn apply_history_conversation(
         };
         apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
     }
-    // The phone counted the final state of this snapshot. A revoke or edit
-    // in the same chunk may have temporarily changed the local count.
-    if stored_unread.is_none() && history_unread_known && !conv.messages.is_empty() {
-        super::read_state::set_unread_count(conn, device_id, chat, unread_count, cs)?;
+    if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
+        super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
     }
     strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
     // Backfill the denormalized preview from the newest materialized row, so a
@@ -466,7 +461,7 @@ pub(super) fn apply_history_message(
                     new_kind,
                     &new_proto,
                     sender_timestamp_ms.unwrap_or(ts_ms),
-                    shared,
+                    source,
                     cs,
                 )? {
                     cs.chats = true;
@@ -486,7 +481,7 @@ pub(super) fn apply_history_message(
                     target_from_me,
                     ts_ms,
                     false,
-                    shared,
+                    source,
                     cs,
                 )? {
                     cs.chats = true;

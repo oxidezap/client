@@ -53,6 +53,7 @@ diesel::table! {
         group_membership -> Nullable<Text>,
         rendition_parent_id -> Nullable<Text>,
         unread_backfill -> Bool,
+        unread_live -> Bool,
     }
 }
 

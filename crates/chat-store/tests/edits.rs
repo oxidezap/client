@@ -1469,3 +1469,203 @@ async fn a_later_phone_count_can_claim_previously_uncounted_history() {
     .await;
     assert_eq!(reopened.unread_total().await.unwrap(), 1);
 }
+
+#[tokio::test]
+async fn ownership_delayed_live_below_a_phone_seed_survives_reopen() {
+    for remove in [
+        message_event(revoke("LIVE"), incoming_info(PEER, PEER, "R", 103)),
+        delete_for_me(jid(PEER), "LIVE", false, ts(103)),
+    ] {
+        let (db, store) = test_store().await;
+        feed(
+            &store,
+            [
+                snapshot(
+                    Some(1),
+                    101,
+                    vec![
+                        ("OLD", 100, wa::Message::text("read")),
+                        ("NEW", 101, wa::Message::text("unread")),
+                    ],
+                ),
+                message_event(
+                    wa::Message::text("late"),
+                    incoming_info(PEER, PEER, "LIVE", 99),
+                ),
+            ],
+        )
+        .await;
+        drop(store);
+        let store = ChatStore::new(&db).await.unwrap();
+        assert_eq!(store.unread_total().await.unwrap(), 2);
+        let (newer, _) = store.page_with_unread(&jid(PEER), None, 2).await.unwrap();
+        assert_eq!(newer[0].id, "NEW");
+        assert!(!newer[0].unread_backfill);
+        assert!(newer[1].unread_backfill);
+        let (oldest, owed) = store
+            .page_with_unread(&jid(PEER), Some((&newer[1]).into()), 1)
+            .await
+            .unwrap();
+        assert_eq!(oldest[0].id, "LIVE");
+        assert_eq!(owed, 1);
+        feed(&store, [remove]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ownership_seed_covers_revokes_in_later_chunks() {
+    let (_db, store) = test_store().await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("A".into());
+    key.from_me = Some(false);
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 102, vec![]),
+            snapshot(
+                None,
+                102,
+                vec![
+                    ("B", 100, wa::Message::text("unread")),
+                    ("A", 101, wa::Message::text("deleted")),
+                ],
+            ),
+            snapshot(None, 102, vec![("R", 102, revoke_key(key))]),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        !store
+            .message(&jid(PEER), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+    feed(
+        &store,
+        [message_event(
+            revoke("B"),
+            incoming_info(PEER, PEER, "R2", 104),
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn ownership_keyed_read_cannot_protect_a_revoked_same_second_peer() {
+    let (_db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(
+                Some(2),
+                100,
+                vec![
+                    ("A", 100, wa::Message::text("one")),
+                    ("B", 100, wa::Message::text("two")),
+                ],
+            ),
+            offline_receipt(jid(PEER), jid(PEER), &["B"], ReceiptType::ReadSelf, ts(102)),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    feed(
+        &store,
+        [message_event(
+            revoke("A"),
+            incoming_info(PEER, PEER, "R", 103),
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn ownership_ignored_phone_count_cannot_claim_live_attention() {
+    for count in [0, 1] {
+        let (_db, store) = test_store().await;
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("live"),
+                    incoming_info(PEER, PEER, "LIVE", 101),
+                ),
+                snapshot(
+                    Some(count),
+                    100,
+                    vec![("OLD", 100, wa::Message::text("backfill"))],
+                ),
+                message_event(revoke("OLD"), incoming_info(PEER, PEER, "R", 102)),
+            ],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn ownership_legacy_history_cannot_steal_a_live_badge() {
+    for revoked in [false, true] {
+        let (db, store) = test_store().await;
+        let history_ts = if revoked { 101 } else { 99 };
+        feed(
+            &store,
+            [snapshot(
+                None,
+                history_ts,
+                vec![("OLD", history_ts, wa::Message::text("history"))],
+            )],
+        )
+        .await;
+        if revoked {
+            feed(
+                &store,
+                [message_event(
+                    revoke("OLD"),
+                    incoming_info(PEER, PEER, "R", 102),
+                )],
+            )
+            .await;
+        }
+        feed(
+            &store,
+            [message_event(
+                wa::Message::text("live"),
+                incoming_info(PEER, PEER, "LIVE", 100),
+            )],
+        )
+        .await;
+        drop(store);
+        db.shared()
+            .run(|conn| {
+                diesel::sql_query("UPDATE messages SET unread_backfill=0, unread_live=0")
+                    .execute(conn)
+                    .map_err(db_err)?;
+                diesel::sql_query("DELETE FROM chat_store_meta WHERE key='unread_non_messages'")
+                    .execute(conn)
+                    .map_err(db_err)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let store = ChatStore::new(&db).await.unwrap();
+        if !revoked {
+            feed(&store, [delete_for_me(jid(PEER), "OLD", false, ts(104))]).await;
+        }
+        assert_eq!(store.unread_total().await.unwrap(), 1, "revoked={revoked}");
+    }
+}

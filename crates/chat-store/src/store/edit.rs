@@ -8,6 +8,7 @@ use waproto::whatsapp as wa;
 use crate::schema;
 use crate::store::chat_rows::{ChatBump, bump_chat, refresh_preview_if_latest};
 use crate::store::message_identity::{resolve_target, stored_sender};
+use crate::store::message_rows::RowSource;
 use crate::store::writer::ChangeSet;
 
 /// Apply an edit to its target row. Monotonic on `edited_at_ms` so a replayed
@@ -16,7 +17,7 @@ use crate::store::writer::ChangeSet;
 /// edited content up front — `insert_message` skips edited rows, so the
 /// original's later arrival can't show pre-edit text. Returns whether the
 /// chat-list preview changed.
-/// `shared` marks only a newly inserted placeholder as read backfill. An
+/// The source affects only a newly inserted placeholder. An
 /// existing live target keeps its original unread eligibility.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_edit(
@@ -30,7 +31,7 @@ pub(super) fn apply_edit(
     new_kind: &str,
     new_proto: &[u8],
     ts_ms: i64,
-    shared: bool,
+    source: RowSource,
     changes: &mut ChangeSet,
 ) -> QueryResult<bool> {
     use schema::messages::dsl;
@@ -87,7 +88,9 @@ pub(super) fn apply_edit(
                 wa::web_message_info::Status::DELIVERY_ACK as i32
             }),
             dsl::edited_at_ms.eq(Some(ts_ms)),
-            dsl::received_as_shared_history.eq(shared),
+            dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
+            dsl::unread_live.eq(source == RowSource::Live && !from_me),
+            dsl::unread_backfill.eq(source.starts_as_backfill() && !from_me),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?
@@ -106,7 +109,7 @@ pub(super) fn apply_edit(
             ts_ms,
             preview: new_text,
             kind: Some(new_kind),
-            unread_delta: i32::from(!from_me && !shared),
+            unread_delta: i32::from(!from_me && source == RowSource::Live),
         },
     )?;
     Ok(true)

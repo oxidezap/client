@@ -138,6 +138,8 @@ struct StoredMessage {
     received_as_shared_history: bool,
     #[diesel(sql_type = Bool)]
     unread_backfill: bool,
+    #[diesel(sql_type = Bool)]
+    unread_live: bool,
     #[diesel(sql_type = Nullable<Text>)]
     rendition_parent_id: Option<String>,
 }
@@ -177,6 +179,7 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder,
             dsl::received_as_shared_history,
             dsl::unread_backfill,
+            dsl::unread_live,
             dsl::rendition_parent_id,
         ))
         .load(conn)?;
@@ -272,6 +275,7 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder.eq(rows.iter().any(|row| row.local_revoke_placeholder)),
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
+            dsl::unread_live.eq(rows.iter().any(|row| row.unread_live)),
             dsl::unread_backfill.eq(rows
                 .iter()
                 .all(|row| row.unread_backfill || row.received_as_shared_history)),

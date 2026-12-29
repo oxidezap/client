@@ -155,6 +155,7 @@ pub(super) fn apply_reveal(
             dsl::proto_codec.eq(stored.codec),
             dsl::timestamp_ms.eq(ts_ms),
             dsl::unread_backfill.eq(false),
+            dsl::unread_live.eq(!from_me && !shared),
             dsl::rendition_parent_id.eq(rendition_parent_id),
         ))
         .execute(conn)?;

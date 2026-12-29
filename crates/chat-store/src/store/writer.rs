@@ -555,7 +555,7 @@ fn apply_writer_msg(
                 kind,
                 proto,
                 *timestamp_ms,
-                false,
+                super::message_rows::RowSource::Live,
                 cs,
             )? {
                 cs.chats = true;
@@ -580,7 +580,7 @@ fn apply_writer_msg(
                 *target_from_me,
                 *timestamp_ms,
                 true,
-                false,
+                super::message_rows::RowSource::Live,
                 cs,
             )? {
                 cs.chats = true;

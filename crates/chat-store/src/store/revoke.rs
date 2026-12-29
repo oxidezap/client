@@ -6,6 +6,7 @@ use diesel::prelude::*;
 use crate::schema;
 use crate::store::chat_rows::{ChatBump, bump_chat_row, refresh_preview_if_latest_row};
 use crate::store::message_identity::{resolve_target, stored_sender};
+use crate::store::message_rows::RowSource;
 use crate::store::writer::ChangeSet;
 
 /// Tombstone the target row. A revoke arriving before its content (offline
@@ -21,7 +22,7 @@ pub(super) fn apply_revoke(
     target_from_me: bool,
     ts_ms: i64,
     locally_sent: bool,
-    shared: bool,
+    source: RowSource,
     changes: &mut ChangeSet,
 ) -> QueryResult<bool> {
     use schema::messages::dsl;
@@ -34,7 +35,11 @@ pub(super) fn apply_revoke(
         sender,
         changes,
     )? {
-        changes.chats |= super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
+        let reflected =
+            matches!(source, RowSource::SeededHistory { frontier_ms } if ts_ms <= frontier_ms);
+        changes.chats |= super::read_state::remove_badge_before_revoke(
+            conn, device_id, chat, target.id, reflected,
+        )?;
         let updated = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(target.id))
@@ -68,7 +73,7 @@ pub(super) fn apply_revoke(
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
             dsl::revoked.eq(true),
             dsl::local_revoke_placeholder.eq(locally_sent),
-            dsl::received_as_shared_history.eq(shared),
+            dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?

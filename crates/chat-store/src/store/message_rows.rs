@@ -10,9 +10,17 @@ use crate::store::writer::ChangeSet;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowSource {
-    Ordinary,
+    Live,
+    SeededHistory { frontier_ms: i64 },
+    ReadHistory,
     UncountedHistory,
     SharedHistory,
+}
+
+impl RowSource {
+    pub(super) fn starts_as_backfill(self) -> bool {
+        matches!(self, Self::UncountedHistory | Self::SeededHistory { .. })
+    }
 }
 
 pub(super) struct NewMessage<'a> {
@@ -60,7 +68,7 @@ pub(super) fn insert_message(
     new: NewMessage<'_>,
     changes: &mut ChangeSet,
 ) -> QueryResult<StoredRow> {
-    insert_with_source(conn, device_id, new, changes, RowSource::Ordinary)
+    insert_with_source(conn, device_id, new, changes, RowSource::Live)
 }
 
 pub(super) fn insert_with_source(
@@ -246,7 +254,8 @@ pub(super) fn insert_with_source(
             dsl::status.eq(new.status),
             dsl::starred.eq(new.starred),
             dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
-            dsl::unread_backfill.eq(source == RowSource::UncountedHistory && !new.from_me),
+            dsl::unread_live.eq(source == RowSource::Live && !new.from_me),
+            dsl::unread_backfill.eq(source.starts_as_backfill() && !new.from_me),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?

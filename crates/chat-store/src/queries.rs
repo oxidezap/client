@@ -291,6 +291,7 @@ pub(crate) struct MessageRow {
     group_membership: Option<String>,
     _rendition_parent_id: Option<String>,
     unread_backfill: bool,
+    _unread_live: bool,
 }
 
 impl MessageRow {

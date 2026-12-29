@@ -636,16 +636,11 @@ impl ChatStore {
         let db = store.shared();
         db.run(|conn| {
             adopt_renumbered(conn).map_err(crate::error::db_err)?;
-            let applied = conn
-                .run_pending_migrations(MIGRATIONS)
+            conn.run_pending_migrations(MIGRATIONS)
                 .map_err(StoreError::Migration)?;
-            let upgraded_seeds = applied
-                .iter()
-                .any(|version| version.to_string() == "20261223100000");
             repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
-            read_state::repair_non_message_badges(conn, upgraded_seeds)
-                .map_err(crate::error::db_err)?;
+            read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
             crate::fts::ensure_fts(conn).map_err(db_err)?;
             Ok(())
@@ -1767,43 +1762,55 @@ mod migration_tests {
     }
 
     #[tokio::test]
-    async fn upgrade_across_seed_migrations_distinguishes_a_local_revoke_from_missing_history() {
-        let db = SqliteStore::open("file:upgrade_revoke_seed?mode=memory&cache=shared")
+    async fn ownership_upgrade_keeps_survivors_and_retries_after_migration() {
+        for interrupted in [false, true] {
+            let db = SqliteStore::open(&format!(
+                "file:upgrade_revoke_seed_{interrupted}?mode=memory&cache=shared"
+            ))
             .await
             .unwrap();
-        db.database()
-            .provision_device(db.device_id())
-            .await
-            .unwrap();
-        ChatStore::prepare(&db).await.unwrap();
-        db.shared().run(|conn| {
-            while conn.applied_migrations().map_err(StoreError::Migration)?
-                .iter().any(|v| v.to_string() == "20261223100000") {
-                revert_last_chat_migration(conn)?;
-            }
-            for sql in [
-                "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
-                "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES (1,'old@lid',1,101000),(1,'partial@lid',4,101000)",
-                "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES (1,'old@lid','R','old@lid',101000,'unknown',1),(1,'partial@lid','R','partial@lid',101000,'unknown',1)",
-            ] {
-                diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
-            }
-            Ok(())
-        }).await.unwrap();
-        ChatStore::prepare(&db).await.unwrap();
-        let counts = db
-            .shared()
-            .run(|conn| {
-                use crate::schema::chats::dsl;
-                dsl::chats
-                    .order(dsl::jid)
-                    .select(dsl::unread_count)
-                    .load::<i32>(conn)
-                    .map_err(crate::error::db_err)
-            })
-            .await
-            .unwrap();
-        assert_eq!(counts, [0, 4]);
+            db.database()
+                .provision_device(db.device_id())
+                .await
+                .unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            db.shared().run(move |conn| {
+                while conn.applied_migrations().map_err(StoreError::Migration)?
+                    .iter().any(|v| v.to_string() == "20261223095959") {
+                    revert_last_chat_migration(conn)?;
+                }
+                for sql in [
+                    "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
+                    "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES
+                       (1,'survivor@lid',1,101000),(1,'old@lid',1,101000),(1,'partial@lid',4,101000)",
+                    "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES
+                       (1,'survivor@lid','B','survivor@lid',100000,'text',0),
+                       (1,'survivor@lid','A','survivor@lid',101000,'text',1),
+                       (1,'old@lid','R','old@lid',101000,'unknown',1),
+                       (1,'partial@lid','R','partial@lid',101000,'unknown',1)",
+                ] {
+                    diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
+                }
+                if interrupted {
+                    conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+                }
+                Ok(())
+            }).await.unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            let counts = db
+                .shared()
+                .run(|conn| {
+                    use crate::schema::chats::dsl;
+                    dsl::chats
+                        .order(dsl::jid)
+                        .select(dsl::unread_count)
+                        .load::<i32>(conn)
+                        .map_err(crate::error::db_err)
+                })
+                .await
+                .unwrap();
+            assert_eq!(counts, [0, 4, 1], "interrupted={interrupted}");
+        }
     }
 
     /// A legacy positive badge without a chat timestamp must not keep the
