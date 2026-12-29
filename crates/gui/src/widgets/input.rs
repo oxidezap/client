@@ -6,6 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, svg,
 };
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::content::IconName;
 use super::hierarchy::{ContentElement, SurfaceDepth, surface_bg};
@@ -34,6 +35,7 @@ pub struct TextInputState {
     value: String,
     cursor: usize,
     anchor: usize,
+    preferred_column: Option<usize>,
     multiline: bool,
     placeholder: SharedString,
     digits_only: bool,
@@ -47,6 +49,7 @@ impl TextInputState {
             value: String::new(),
             cursor: 0,
             anchor: 0,
+            preferred_column: None,
             multiline: false,
             placeholder: placeholder.into(),
             digits_only: false,
@@ -96,6 +99,7 @@ impl TextInputState {
         self.value = filtered;
         self.cursor = self.value.len();
         self.anchor = self.cursor;
+        self.preferred_column = None;
         cx.emit(InputEvent::Change(self.value.clone()));
         cx.notify();
     }
@@ -108,6 +112,7 @@ impl TextInputState {
         self.value.clear();
         self.cursor = 0;
         self.anchor = 0;
+        self.preferred_column = None;
         cx.emit(InputEvent::Change(String::new()));
         cx.notify();
     }
@@ -137,6 +142,7 @@ impl TextInputState {
     }
 
     fn move_cursor(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
+        self.preferred_column = None;
         self.cursor = to;
         if !extend {
             self.anchor = to;
@@ -144,8 +150,40 @@ impl TextInputState {
         cx.notify();
     }
 
+    fn line_bounds(&self, at: usize) -> std::ops::Range<usize> {
+        let start = self.value[..at].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.value[at..]
+            .find('\n')
+            .map_or(self.value.len(), |i| at + i);
+        start..end
+    }
+
+    fn move_vertical(&mut self, up: bool, extend: bool, cx: &mut Context<Self>) {
+        let line = self.line_bounds(self.cursor);
+        let column = self
+            .preferred_column
+            .unwrap_or_else(|| self.value[line.start..self.cursor].graphemes(true).count());
+        let target = if up {
+            line.start.checked_sub(1)
+        } else {
+            (line.end < self.value.len()).then_some(line.end + 1)
+        };
+        let Some(at) = target else {
+            self.move_cursor(if up { 0 } else { self.value.len() }, extend, cx);
+            return;
+        };
+        let next = self.line_bounds(at);
+        let to = self.value[next.clone()]
+            .grapheme_indices(true)
+            .nth(column)
+            .map_or(next.end, |(i, _)| next.start + i);
+        self.move_cursor(to, extend, cx);
+        self.preferred_column = Some(column);
+    }
+
     fn select_all(&mut self, cx: &mut Context<Self>) {
         self.anchor = 0;
+        self.preferred_column = None;
         self.move_cursor(self.value.len(), true, cx);
     }
 
@@ -203,6 +241,8 @@ impl TextInputState {
                     }
                     return;
                 }
+                "home" => self.move_cursor(0, mods.shift, cx),
+                "end" => self.move_cursor(self.value.len(), mods.shift, cx),
                 "a" | "A" => self.select_all(cx),
                 "c" | "C" | "x" | "X" if !masked && !self.selection().is_empty() => {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
@@ -232,12 +272,13 @@ impl TextInputState {
                     self.replace_selection("", cx);
                 }
             }
+            "up" | "down" if self.multiline => self.move_vertical(key == "up", mods.shift, cx),
             "left" | "right" | "home" | "end" => {
                 let range = self.selection();
                 let collapse = !mods.shift && !range.is_empty();
                 let to = match key {
-                    "home" => 0,
-                    "end" => self.value.len(),
+                    "home" => self.line_bounds(self.cursor).start,
+                    "end" => self.line_bounds(self.cursor).end,
                     "left" if collapse => range.start,
                     "right" if collapse => range.end,
                     "left" => self.prev_char_boundary(self.cursor),
@@ -590,6 +631,24 @@ impl RenderOnce for TextInput {
 mod tests {
     use super::*;
     use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn vertical_motion_preserves_grapheme_column_and_anchor(cx: &mut gpui::TestAppContext) {
+        let input = cx.new(|cx| TextInputState::new("", cx).multiline());
+        input.update(cx, |s, cx| {
+            s.set_value("a🙂z\n\ne\u{301}xy\nlast", cx);
+            s.move_cursor(5, false, cx);
+            s.move_vertical(false, true, cx);
+            s.move_vertical(false, true, cx);
+            assert_eq!(&s.value[s.selection()], "z\n\ne\u{301}x");
+            s.move_vertical(true, false, cx);
+            assert!(s.selection().is_empty());
+            s.move_vertical(true, false, cx);
+            assert_eq!(s.cursor, 5);
+            s.move_vertical(true, false, cx);
+            assert_eq!(s.cursor, 0);
+        });
+    }
 
     #[gpui::test]
     fn selecting_and_replacing_unicode_respects_length_and_line_mode(
