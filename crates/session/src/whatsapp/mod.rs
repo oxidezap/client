@@ -2406,6 +2406,22 @@ impl WhatsAppClient {
                 if chat.is_group() && target_author.is_none() {
                     return;
                 }
+                // The durable batch may already contain a newer event.
+                // Older loaded bubbles are outside the bounded history reload.
+                let emoji = if let Some(store) = names.chat_store() {
+                    match store
+                        .stored_reaction(&chat, target_id, target_author.as_deref(), &info.source)
+                        .await
+                    {
+                        Ok(held) => held.unwrap_or(emoji),
+                        Err(err) => {
+                            warn!("could not read committed reaction: {err}");
+                            return;
+                        }
+                    }
+                } else {
+                    emoji
+                };
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
                     target_author,
                     target_author_alt,

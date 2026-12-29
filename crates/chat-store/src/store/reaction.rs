@@ -14,20 +14,33 @@ pub(super) struct ReactionWrite<'a> {
     pub target_author: Option<&'a str>,
     pub sender: &'a str,
     pub emoji: &'a str,
-    pub ts_ms: i64,
+    pub time: ReactionTime,
     pub sticker_fallback: bool,
 }
 
-pub(super) fn event_time(sender_ms: Option<i64>, stanza_ms: i64, removal: bool) -> i64 {
-    if let Some(ms) = sender_ms.filter(|&ms| ms > 0) {
-        return crate::types::clamp_ms(ms);
+pub(super) enum ReactionTime {
+    Exact(i64),
+    WithdrawalSecond(i64),
+}
+
+impl ReactionTime {
+    pub(super) fn incoming(sender_ms: Option<i64>, stanza_ms: i64, removal: bool) -> Self {
+        match sender_ms.filter(|&ms| ms > 0) {
+            Some(ms) => Self::Exact(crate::types::clamp_ms(ms)),
+            None if removal && stanza_ms.rem_euclid(1000) == 0 => Self::WithdrawalSecond(stanza_ms),
+            None => Self::Exact(stanza_ms),
+        }
     }
-    // A withdrawal with only second precision wins over a replay in that
-    // second. Precise sender times can order a later re-add within it.
-    if removal && stanza_ms.rem_euclid(1000) == 0 {
-        crate::types::clamp_ms(stanza_ms.saturating_add(999))
-    } else {
-        stanza_ms
+
+    fn resolve(self, previous: Option<i64>) -> i64 {
+        match self {
+            Self::Exact(ms) => ms,
+            // An imprecise removal covers the last known add, leaving room
+            // for a later timestamped add in the same second.
+            Self::WithdrawalSecond(ms) => previous
+                .filter(|at| at.div_euclid(1000) == ms.div_euclid(1000))
+                .unwrap_or(ms),
+        }
     }
 }
 
@@ -60,7 +73,7 @@ impl<'a> ReactionWrite<'a> {
             target_author,
             sender,
             emoji,
-            ts_ms: event_time(
+            time: ReactionTime::incoming(
                 reaction.and_then(|r| r.sender_timestamp_ms),
                 ts_ms,
                 emoji.is_empty(),
@@ -353,7 +366,7 @@ pub(super) fn apply_reaction(
         target_author: author,
         sender,
         emoji,
-        ts_ms,
+        time,
         sticker_fallback,
     } = write;
     let Some(ReactionKey {
@@ -399,6 +412,7 @@ pub(super) fn apply_reaction(
         .select((dsl::emoji, dsl::ts_ms))
         .first(conn)
         .optional()?;
+    let ts_ms = time.resolve(held.as_ref().map(|(_, ts)| *ts));
     if held.as_ref().is_some_and(|(held, held_ts)| {
         *held_ts == ts_ms
             && (held == emoji || (sticker_fallback && held.starts_with("webp:")) || held.is_empty())

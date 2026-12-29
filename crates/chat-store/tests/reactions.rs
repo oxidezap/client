@@ -1279,15 +1279,18 @@ async fn pending_group_sticker_can_be_enriched_before_its_target() {
 }
 
 #[tokio::test]
-async fn withdrawal_without_milliseconds_wins_its_stanza_second() {
+async fn withdrawal_without_milliseconds_blocks_replay_but_allows_a_later_readd() {
     let (_, store) = test_store().await;
-    let add = || {
+    let add = |at, emoji: &str| {
         let mut msg = wa::Message::default();
         let rx = msg.reaction_message.get_or_insert_default();
         rx.key.get_or_insert_default().id = Some("M".into());
-        rx.sender_timestamp_ms = Some(101100);
-        rx.text = Some("x".into());
-        message_event(msg, incoming_info(GROUP, "30003@lid", "add", 101))
+        rx.sender_timestamp_ms = Some(at);
+        rx.text = Some(emoji.into());
+        message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", &format!("add-{at}"), 101),
+        )
     };
     feed(
         &store,
@@ -1296,13 +1299,17 @@ async fn withdrawal_without_milliseconds_wins_its_stanza_second() {
                 wa::Message::text("target"),
                 incoming_info(GROUP, PEER, "M", 100),
             ),
-            add(),
+            add(101100, "x"),
             react_to("30003@lid", "M", "", 101, false),
-            add(),
+            add(101100, "x"),
         ],
     )
     .await;
     assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
+    feed(&store, [add(101200, "readded"), add(101100, "x")]).await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "readded");
     feed(&store, [react_to("30003@lid", "M", "new", 102, false)]).await;
     assert_eq!(
         store.reactions(&jid(GROUP), "M").await.unwrap()[0].emoji,
@@ -1348,4 +1355,72 @@ async fn inbound_sticker_enrichment_uses_the_reactors_perspective() {
         rows.iter()
             .any(|r| r.target_author.as_deref() == Some("") && r.emoji == "[sticker]")
     );
+}
+
+#[tokio::test]
+async fn partial_deletion_keeps_an_unscoped_withdrawal_over_a_stale_replay() {
+    for clear in [false, true] {
+        let (_, store) = test_store().await;
+        let mut action = wa::sync_action_value::ClearChatAction::default();
+        action.message_range = range_up_to(100);
+        let remove = if clear {
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            )
+        } else {
+            Event::DeleteMessageForMeUpdate(
+                wacore::types::events::DeleteMessageForMeUpdate::builder()
+                    .chat_jid(jid(GROUP))
+                    .maybe_participant_jid(Some(jid(PEER)))
+                    .message_id("dup".into())
+                    .from_me(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::default())
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            )
+        };
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("gone"),
+                    incoming_info(GROUP, PEER, "dup", 100),
+                ),
+                message_event(
+                    wa::Message::text("survivor"),
+                    incoming_info(GROUP, "20002@lid", "dup", 101),
+                ),
+                react_to("30003@lid", "dup", "", 105, false),
+                remove,
+                react_to("30003@lid", "dup", "old", 104, false),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .reactions(&jid(GROUP), "dup")
+                .await
+                .unwrap()
+                .is_empty(),
+            "clear={clear}"
+        );
+        assert_eq!(
+            store
+                .chat(&jid(GROUP))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .as_deref(),
+            Some("survivor")
+        );
+    }
 }

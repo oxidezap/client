@@ -3263,8 +3263,8 @@ impl ChatStore {
             .map_err(Into::into)
     }
 
-    /// An empty reaction is a removal. Keep it visible to the replay path
-    /// so a stale sticker cannot replace the removal with its thumbnail.
+    /// The committed value for one reactor, including an empty withdrawal.
+    /// A replay must not publish the stale payload the writer rejected.
     pub async fn stored_reaction(
         &self,
         chat: &Jid,
@@ -3294,25 +3294,28 @@ impl ChatStore {
                     author.as_deref(),
                 )
                 .map_err(db_err)?;
+                let senders =
+                    crate::lid::chat_key_candidates(conn, device, &sender).map_err(db_err)?;
                 let rows = r::reactions
                     .filter(r::device_id.eq(device))
                     .filter(r::chat_jid.eq_any(keys))
                     .filter(r::msg_id.eq(id))
                     .filter(r::target_author.eq(author))
-                    .order(r::ts_ms.desc())
-                    .select((r::sender_jid, r::emoji))
-                    .load::<(String, String)>(conn)
-                    .map_err(db_err)?;
-                for (reactor, emoji) in rows {
-                    if crate::store::message_identity::authors_match(
-                        conn,
-                        device,
-                        reactor.is_empty(),
-                        &reactor,
-                        sender.is_empty(),
-                        &sender,
+                    .filter(
+                        r::sender_jid
+                            .eq_any(&senders)
+                            .or(r::sender_jid.like("%:%@%")),
                     )
-                    .map_err(db_err)?
+                    .order((r::ts_ms.desc(), r::emoji.eq("").desc(), r::sender_jid.asc()))
+                    .select((r::sender_jid, r::emoji))
+                    .load_iter::<(String, String), diesel::connection::DefaultLoadingMode>(conn)
+                    .map_err(db_err)?;
+                for row in rows {
+                    let (reactor, emoji) = row.map_err(db_err)?;
+                    if senders.contains(&reactor)
+                        || senders.contains(&crate::store::message_identity::stored_sender(
+                            &reactor, false,
+                        ))
                     {
                         return Ok(Some(emoji));
                     }

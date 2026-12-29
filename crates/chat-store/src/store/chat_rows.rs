@@ -584,6 +584,7 @@ pub(super) fn delete_chat_rows(
                 let pairs = vec!["(?, ?)"; chunk.len()].join(",");
                 let mut remove = diesel::sql_query(format!(
                     "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
+                     AND (target_author <> '*' OR emoji <> '')
                      AND (msg_id,target_author) IN (
                          WITH victims(id,author) AS (VALUES {pairs})
                          SELECT id,author FROM victims UNION ALL SELECT id,'*' FROM victims

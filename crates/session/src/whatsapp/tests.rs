@@ -5485,3 +5485,69 @@ async fn redelivered_group_message_and_reactions_use_the_presence_identity() {
     WhatsAppClient::hydrate_sender_names(&store, &client, &mut rows, &names, true).await;
     assert!(rows.iter().all(|row| row.sender == lid));
 }
+
+#[tokio::test]
+async fn stale_group_withdrawal_publishes_the_committed_reaction() {
+    let (store, client) = test_session("reaction-replay-order").await;
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            TEST_PEER,
+            None,
+            wa::Message::text("older"),
+            "target",
+            100,
+        ),
+    )
+    .await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let msg = |text: &str| {
+        let mut body = wa::Message::default();
+        let reaction = body.reaction_message.get_or_insert_default();
+        reaction.text = Some(text.into());
+        let key = reaction.key.get_or_insert_default();
+        key.id = Some("target".into());
+        key.participant = Some(TEST_PEER.into());
+        body
+    };
+    let reactor = "30003@lid";
+    feed(
+        &store,
+        from(TEST_GROUP, reactor, None, msg("current"), "new", 105),
+    )
+    .await;
+    feed(&store, from(TEST_GROUP, reactor, None, msg(""), "old", 104)).await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut info = live_info(TEST_GROUP, reactor, None, "old", 104);
+    info.source.is_group = true;
+    WhatsAppClient::handle_inbound_message(
+        &msg(""),
+        &info,
+        &client,
+        &tx,
+        &book_with(&store),
+        false,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::ReactionReceived {
+        emoji,
+        target_author_alt,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("missing reaction")
+    };
+    assert_eq!(target_author_alt.as_deref(), Some(TEST_PEER));
+    assert_eq!(emoji, "current");
+}
