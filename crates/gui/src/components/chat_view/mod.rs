@@ -6741,6 +6741,61 @@ mod composer_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    fn album_children_and_existing_previews_do_not_consume_poster_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let preview = std::sync::Arc::new(stores::generate_qr_png("preview").unwrap());
+            let rows = (0..16)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    if i > 7 {
+                        msg.album = Some(oxidezap_core::AlbumContent {
+                            expected_image_count: 0,
+                            expected_video_count: 0,
+                            parent_album_id: Some("album".into()),
+                        });
+                    } else if i > 0 {
+                        media.data = preview.clone();
+                        media.data_is_preview = true;
+                    }
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     fn closing_during_decode_keeps_only_the_poster(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
