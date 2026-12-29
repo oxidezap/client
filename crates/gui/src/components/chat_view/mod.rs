@@ -125,6 +125,8 @@ fn format_last_seen(ts: chrono::DateTime<chrono::Utc>) -> String {
 
 pub struct ChatView {
     composer_input: Entity<TextInputState>,
+    composer_owner: Option<(oxidezap_core::AccountId, String)>,
+    rec_encode_task: Option<Task<()>>,
     search_input: Entity<TextInputState>,
     search_open: bool,
     search_query: String,
@@ -235,12 +237,21 @@ pub struct ChatView {
 
 impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let composer_input =
-            cx.new(|cx| TextInputState::new(crate::tr!(TypeAMessage), cx).max_len(4096));
+        let composer_input = cx.new(|cx| {
+            TextInputState::new(crate::tr!(TypeAMessage), cx)
+                .multiline()
+                .max_len(4096)
+        });
         cx.subscribe(&composer_input, |this, input, event: &InputEvent, cx| {
             if let InputEvent::Submit(text) = event {
                 this.submit_text(text.clone(), input.clone(), cx);
-            } else if matches!(event, InputEvent::Change(_)) {
+            } else if let InputEvent::Change(text) = event {
+                if let Some((account, jid)) = &this.composer_owner
+                    && *account == stores::session(cx).read(cx).active_account()
+                    && text == input.read(cx).value()
+                {
+                    stores::timeline(cx).update(cx, |t, cx| t.set_draft(jid, text.clone(), cx));
+                }
                 cx.notify();
             }
         })
@@ -287,9 +298,21 @@ impl ChatView {
         let picker_search_input = cx.new(|cx| TextInputState::new("Search emoji", cx));
         cx.subscribe(&picker_search_input, |_, _, _, cx| cx.notify())
             .detach();
-        cx.observe(&chats, |_, _, cx| cx.notify()).detach();
-        cx.observe(&timeline, |_, _, cx| cx.notify()).detach();
-        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+        cx.observe(&chats, |v, _, cx| {
+            v.sync_composer(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&timeline, |v, _, cx| {
+            v.sync_composer(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&session, |v, _, cx| {
+            v.sync_composer(cx);
+            cx.notify();
+        })
+        .detach();
         cx.observe(&stickers, |_, _, cx| cx.notify()).detach();
 
         let subtitle_task = cx.spawn(async move |this, cx| {
@@ -333,6 +356,8 @@ impl ChatView {
 
         Self {
             composer_input,
+            composer_owner: None,
+            rec_encode_task: None,
             search_input,
             search_open: false,
             search_query: String::new(),
@@ -448,11 +473,47 @@ impl ChatView {
         s
     }
 
+    fn sync_composer(&mut self, cx: &mut Context<Self>) {
+        let account = stores::session(cx).read(cx).active_account();
+        let chats = stores::chats(cx);
+        let selected = chats.read(cx).selected_jid();
+        let owner = self.composer_owner.as_ref().map(|(a, j)| (*a, j.as_str()));
+        let changed = owner != selected.map(|jid| (account, jid));
+        if changed {
+            self.composer_owner = selected.map(|jid| (account, jid.to_owned()));
+            self.discard_voice_recording(cx);
+            if self.media_viewer_msg_id.is_some() {
+                self.close_media_viewer(cx);
+            }
+            self.picker_open = false;
+            self.attach_menu_open = false;
+        }
+        let timeline = stores::timeline(cx);
+        let draft = self
+            .composer_owner
+            .as_ref()
+            .map(|(_, jid)| timeline.read(cx).draft_for(jid))
+            .unwrap_or_default();
+        if changed || self.composer_input.read(cx).value() != draft {
+            let draft = draft.to_owned();
+            self.composer_input
+                .update(cx, |i, cx| i.set_value(draft, cx));
+        }
+    }
+
+    fn owns_composer(&self, jid: &str, cx: &App) -> bool {
+        self.composer_owner
+            .as_ref()
+            .is_some_and(|(a, j)| *a == stores::session(cx).read(cx).active_account() && j == jid)
+            && stores::chats(cx).read(cx).selected_jid() == Some(jid)
+    }
+
     fn submit_text(&mut self, text: String, input: Entity<TextInputState>, cx: &mut Context<Self>) {
         let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) else {
             return;
         };
-        if text.trim().is_empty() {
+        if !self.owns_composer(&jid, cx) || text.trim().is_empty() || input.read(cx).value() != text
+        {
             return;
         }
         let quoted = stores::timeline(cx).read(cx).reply_target_for(&jid);
@@ -708,6 +769,7 @@ impl ChatView {
         self.video_pip = false;
         self.caption_expanded = false;
         self.media_viewer_msg_id = Some(msg_id.clone());
+        stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(true, cx));
 
         let is_video = stores::chats(cx)
             .read(cx)
@@ -737,6 +799,7 @@ impl ChatView {
         self.video_pip = false;
         self.caption_expanded = false;
         if self.media_viewer_msg_id.take().is_some() {
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
             stores::timeline(cx).update(cx, |tl, cx| tl.evict_all_videos(cx));
             cx.notify();
         }
@@ -1020,6 +1083,8 @@ impl ChatView {
             self.show_copied_toast("Microphone unavailable".to_string(), cx);
             return;
         }
+        self.rec_encode_task = None;
+        self.rec_encoded = None;
         self.rec_mode = VoiceRecordMode::Recording;
         self.rec_started_at = Some(wacore::time::Instant::now());
         self.spawn_rec_tick(cx);
@@ -1075,7 +1140,7 @@ impl ChatView {
             let samples = self.rec_prior_samples.clone();
             let rate = self.rec_sample_rate;
             let dur = self.rec_elapsed_secs.max(1);
-            cx.spawn(async move |this, cx| {
+            self.rec_encode_task = Some(cx.spawn(async move |this, cx| {
                 let encoded = cx
                     .background_spawn(async move {
                         let rec = oxidezap_audio::RecordedAudio {
@@ -1101,8 +1166,7 @@ impl ChatView {
                         cx.notify();
                     });
                 }
-            })
-            .detach();
+            }));
         }
         cx.notify();
     }
@@ -1115,6 +1179,7 @@ impl ChatView {
         if self.rec_preview_playing {
             self.audio_player.stop();
         }
+        self.rec_encode_task = None;
         self.rec_mode = VoiceRecordMode::Idle;
         self.rec_prior_samples.clear();
         self.rec_bars.clear();
@@ -1144,6 +1209,12 @@ impl ChatView {
     }
 
     fn send_recorded_voice(&mut self, jid: String, cx: &mut Context<Self>) {
+        if !self.owns_composer(&jid, cx)
+            || (self.rec_mode != VoiceRecordMode::Recording && self.rec_encoded.is_none())
+        {
+            return;
+        }
+        let account = stores::session(cx).read(cx).active_account();
         let view_once = self.rec_view_once;
         let quoted = stores::timeline(cx).update(cx, |t, cx| {
             let q = t.reply_target_for(&jid);
@@ -1178,6 +1249,9 @@ impl ChatView {
                     .await;
                 if let Some((bytes, waveform, secs)) = encoded {
                     cx.update(|cx| {
+                        if stores::session(cx).read(cx).active_account() != account {
+                            return;
+                        }
                         crate::hooks::send_voice_note(
                             jid, bytes, secs, waveform, view_once, quoted, cx,
                         );
@@ -1614,6 +1688,7 @@ impl Render for ChatView {
         let tail_grew =
             !chat_changed && messages.len() == self.last_msg_count && tail_len > self.last_tail_len;
         if chat_changed {
+            self.sync_composer(cx);
             self.last_chat_jid = Some(jid.clone());
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
@@ -1647,6 +1722,7 @@ impl Render for ChatView {
             self.video_fullscreen = false;
             self.video_pip = false;
             self.media_viewer_msg_id = None;
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
             self.stop_voice_playback();
             self.chat_enter_seq = self.chat_enter_seq.wrapping_add(1);
             self.info_msg_id = None;
@@ -6510,5 +6586,42 @@ impl Render for ChatView {
             );
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+    use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn chat_switch_isolates_drafts_and_discards_paused_audio(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        let select = |jid: &str, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(jid.into()), cx))
+            });
+        };
+        select(fixtures::PEER, cx);
+        view.update(cx, |v, cx| {
+            v.composer_input
+                .update(cx, |input, cx| input.set_value("first", cx));
+            v.rec_mode = VoiceRecordMode::Paused;
+            v.rec_prior_samples.resize(4, Default::default());
+        });
+        select(fixtures::GROUP, cx);
+        view.read_with(cx, |v, cx| {
+            assert!(v.composer_input.read(cx).value().is_empty());
+            assert!(v.rec_prior_samples.is_empty());
+            assert!(v.rec_mode == VoiceRecordMode::Idle);
+        });
+        select(fixtures::PEER, cx);
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.composer_input.read(cx).value(), "first")
+        });
     }
 }

@@ -32,7 +32,7 @@ pub struct TimelineMemoryStats {
 
 fn evict_byte_map(map: &mut IndexMap<String, Arc<Vec<u8>>>, max_bytes: u64, max_entries: usize) {
     let mut total: u64 = map.values().map(|b| b.len() as u64).sum();
-    while total > max_bytes || map.len() > max_entries {
+    while (total > max_bytes && map.len() > 1) || map.len() > max_entries {
         let Some((_, removed)) = map.shift_remove_index(0) else {
             break;
         };
@@ -110,6 +110,7 @@ pub struct TimelineStore {
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
     video_posters: IndexMap<String, gpui::ImageSource>,
     requested_video_posters: std::collections::HashSet<String>,
+    settled_media: indexmap::IndexSet<String>,
     requested_downloads: std::collections::HashSet<String>,
     downloading_media: std::collections::HashSet<String>,
     local_seq: u64,
@@ -132,6 +133,7 @@ impl TimelineStore {
             downloaded_audio: IndexMap::new(),
             video_posters: IndexMap::new(),
             requested_video_posters: std::collections::HashSet::new(),
+            settled_media: indexmap::IndexSet::new(),
             requested_downloads: std::collections::HashSet::new(),
             downloading_media: std::collections::HashSet::new(),
             local_seq: 1,
@@ -169,8 +171,8 @@ impl TimelineStore {
         self.loading_jid.as_deref() == Some(jid)
     }
 
-    pub fn draft_for(&self, jid: &str) -> String {
-        self.drafts.get(jid).cloned().unwrap_or_default()
+    pub fn draft_for(&self, jid: &str) -> &str {
+        self.drafts.get(jid).map(String::as_str).unwrap_or_default()
     }
 
     pub fn reply_target_for(&self, jid: &str) -> Option<QuotedMessage> {
@@ -274,6 +276,12 @@ impl TimelineStore {
         self.requested_downloads.remove(&message_id);
         self.downloading_media.remove(&message_id);
         self.downloaded_media.shift_remove(&message_id);
+        // Several visible photos can exceed the cache together. Eviction must
+        // not schedule another automatic fetch of the same visible set.
+        self.settled_media.insert(message_id.clone());
+        if self.settled_media.len() > 256 {
+            self.settled_media.shift_remove_index(0);
+        }
         self.downloaded_media.insert(message_id, bytes);
         evict_byte_map(
             &mut self.downloaded_media,
@@ -331,6 +339,7 @@ impl TimelineStore {
             if Some(k.as_str()) != active.as_deref() && list.len() > MAX_INACTIVE_CHAT_MESSAGES {
                 let drop_n = list.len() - MAX_INACTIVE_CHAT_MESSAGES;
                 list.drain(..drop_n);
+                self.cursors.remove(k);
             }
         }
         let after = self.memory_stats();
@@ -348,6 +357,7 @@ impl TimelineStore {
 
     pub fn needs_media_download(&self, message_id: &str) -> bool {
         !self.downloaded_media.contains_key(message_id)
+            && !self.settled_media.contains(message_id)
             && !self.requested_downloads.contains(message_id)
     }
 
@@ -383,7 +393,7 @@ impl TimelineStore {
     }
 
     pub fn has_loaded_chat(&self, jid: &str) -> bool {
-        self.messages.contains_key(jid)
+        self.cursors.contains_key(jid)
     }
 
     pub fn has_unread_incoming(&self, jid: &str) -> bool {
@@ -505,16 +515,20 @@ impl TimelineStore {
             if self.drafts.remove(jid).is_some() {
                 cx.notify();
             }
-        } else {
+        } else if self.draft_for(jid) != text {
             self.drafts.insert(jid.to_string(), text);
+            cx.notify();
         }
     }
 
     /// Open a conversation; returns `true` when the store needs its first page
     /// fetched from the daemon.
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) -> bool {
+        if self.active_jid.as_deref() != Some(&jid) {
+            self.settled_media.clear();
+        }
         self.active_jid = Some(jid.clone());
-        let needs_initial_load = !self.messages.contains_key(&jid);
+        let needs_initial_load = !self.has_loaded_chat(&jid);
         if needs_initial_load {
             self.loading_jid = Some(jid);
         }
@@ -900,6 +914,7 @@ impl TimelineStore {
         self.downloaded_audio.clear();
         self.video_posters.clear();
         self.requested_video_posters.clear();
+        self.settled_media.clear();
         self.requested_downloads.clear();
         self.downloading_media.clear();
         cx.notify();
@@ -932,6 +947,50 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn live_arrival_does_not_complete_history(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |t, cx| {
+            let jid = fixtures::PEER;
+            t.apply_message_received(jid.into(), fixtures::message("live", jid, "hello"), cx);
+            assert!(t.open_chat(jid.into(), cx));
+            t.apply_messages_page(
+                jid.into(),
+                vec![fixtures::message("old", jid, "earlier")],
+                None,
+                cx,
+            );
+            assert!(!t.open_chat(jid.into(), cx));
+            assert_eq!(t.messages_for(jid).len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn evicted_photos_wait_for_manual_retry_or_reopen(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |s, cx| {
+            s.open_chat(fixtures::PEER.into(), cx);
+            for n in 0..=MAX_DOWNLOADED_MEDIA_ENTRIES {
+                s.apply_media_downloaded(n.to_string(), Arc::new(vec![1]), cx);
+            }
+            assert!(s.downloaded_media_for("0").is_none());
+            assert!(!s.needs_media_download("0"));
+            s.open_chat(fixtures::GROUP.into(), cx);
+            assert!(s.needs_media_download("0"));
+        });
+    }
+
+    #[test]
+    fn newest_oversized_item_survives_eviction() {
+        let mut cache = IndexMap::new();
+        for id in ["A", "B"] {
+            cache.insert(id.to_owned(), Arc::new(vec![0; 5]));
+            evict_byte_map(&mut cache, 4, 2);
+            assert_eq!(cache.len(), 1);
+            assert!(cache.contains_key(id));
+        }
+    }
 
     #[gpui::test]
     fn clear_keeps_stars_and_live_arrivals_but_discards_backfill(cx: &mut gpui::TestAppContext) {

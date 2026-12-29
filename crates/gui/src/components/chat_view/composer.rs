@@ -288,7 +288,7 @@ pub fn render_composer(
 
             div()
                 .w_full()
-                .h(bar_h)
+                .min_h(bar_h)
                 .px(metrics.space_md())
                 .py(metrics.space_xxs())
                 .rounded_full()

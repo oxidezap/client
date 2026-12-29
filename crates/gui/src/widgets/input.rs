@@ -33,6 +33,8 @@ pub struct TextInputState {
     focus_handle: FocusHandle,
     value: String,
     cursor: usize,
+    anchor: usize,
+    multiline: bool,
     placeholder: SharedString,
     digits_only: bool,
     max_len: Option<usize>,
@@ -44,10 +46,17 @@ impl TextInputState {
             focus_handle: cx.focus_handle(),
             value: String::new(),
             cursor: 0,
+            anchor: 0,
+            multiline: false,
             placeholder: placeholder.into(),
             digits_only: false,
             max_len: None,
         }
+    }
+
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
     }
 
     pub fn digits_only(mut self) -> Self {
@@ -86,6 +95,7 @@ impl TextInputState {
         let filtered = self.filter_text(&value.into());
         self.value = filtered;
         self.cursor = self.value.len();
+        self.anchor = self.cursor;
         cx.emit(InputEvent::Change(self.value.clone()));
         cx.notify();
     }
@@ -97,6 +107,7 @@ impl TextInputState {
         }
         self.value.clear();
         self.cursor = 0;
+        self.anchor = 0;
         cx.emit(InputEvent::Change(String::new()));
         cx.notify();
     }
@@ -110,9 +121,10 @@ impl TextInputState {
     }
 
     fn filter_text(&self, text: &str) -> String {
-        let iter = text
-            .chars()
-            .filter(|c| !c.is_control() && (!self.digits_only || c.is_ascii_digit()));
+        let iter = text.chars().filter(|c| {
+            (!c.is_control() || (self.multiline && *c == '\n'))
+                && (!self.digits_only || c.is_ascii_digit())
+        });
         if let Some(max) = self.max_len {
             iter.take(max).collect()
         } else {
@@ -120,30 +132,43 @@ impl TextInputState {
         }
     }
 
-    fn insert_text(&mut self, raw: &str, cx: &mut Context<Self>) {
-        let clean: String = raw
-            .chars()
-            .filter(|c| !c.is_control() && (!self.digits_only || c.is_ascii_digit()))
-            .collect();
-        if clean.is_empty() {
-            return;
+    fn selection(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
+    }
+
+    fn move_cursor(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
+        self.cursor = to;
+        if !extend {
+            self.anchor = to;
         }
-        let current_chars = self.value.chars().count();
-        let allowed = self
-            .max_len
-            .map(|max| max.saturating_sub(current_chars))
-            .unwrap_or(usize::MAX);
-        if allowed == 0 {
-            return;
-        }
-        let to_insert: String = clean.chars().take(allowed).collect();
-        if to_insert.is_empty() {
-            return;
-        }
-        self.value.insert_str(self.cursor, &to_insert);
-        self.cursor += to_insert.len();
-        cx.emit(InputEvent::Change(self.value.clone()));
         cx.notify();
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.anchor = 0;
+        self.move_cursor(self.value.len(), true, cx);
+    }
+
+    fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self.selection();
+        let end = range.start + text.len();
+        self.value.replace_range(range, text);
+        self.move_cursor(end, false, cx);
+        cx.emit(InputEvent::Change(self.value.clone()));
+    }
+
+    fn insert_text(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let mut clean = self.filter_text(raw);
+        if let Some(max) = self.max_len {
+            let remaining =
+                self.value.chars().count() - self.value[self.selection()].chars().count();
+            if let Some((at, _)) = clean.char_indices().nth(max.saturating_sub(remaining)) {
+                clean.truncate(at);
+            }
+        }
+        if !clean.is_empty() {
+            self.replace_selection(&clean, cx);
+        }
     }
 
     fn prev_char_boundary(&self, index: usize) -> usize {
@@ -163,12 +188,7 @@ impl TextInputState {
             .map_or(self.value.len(), |c| index + c.len_utf8())
     }
 
-    pub fn handle_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn handle_key_down(&mut self, event: &KeyDownEvent, masked: bool, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
         let cmd = mods.platform || mods.control;
@@ -183,63 +203,51 @@ impl TextInputState {
                     }
                     return;
                 }
-                "a" | "A" => {
-                    self.cursor = self.value.len();
-                    cx.notify();
-                    return;
+                "a" | "A" => self.select_all(cx),
+                "c" | "C" | "x" | "X" if !masked && !self.selection().is_empty() => {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        self.value[self.selection()].to_owned(),
+                    ));
+                    if key.eq_ignore_ascii_case("x") {
+                        self.replace_selection("", cx);
+                    }
                 }
-                "backspace" => {
-                    self.value.clear();
-                    self.cursor = 0;
-                    cx.emit(InputEvent::Change(String::new()));
-                    cx.notify();
-                    return;
-                }
-                _ => return,
+                "backspace" if !self.selection().is_empty() => self.replace_selection("", cx),
+                "backspace" => self.clear(cx),
+                _ => {}
             }
+            return;
         }
 
         match key {
-            "backspace" => {
-                if self.cursor > 0 {
-                    let prev = self.prev_char_boundary(self.cursor);
-                    self.value.drain(prev..self.cursor);
-                    self.cursor = prev;
-                    cx.emit(InputEvent::Change(self.value.clone()));
-                    cx.notify();
+            "backspace" | "delete" => {
+                if self.selection().is_empty() {
+                    self.anchor = if key == "backspace" {
+                        self.prev_char_boundary(self.cursor)
+                    } else {
+                        self.next_char_boundary(self.cursor)
+                    };
+                }
+                if !self.selection().is_empty() {
+                    self.replace_selection("", cx);
                 }
             }
-            "delete" => {
-                if self.cursor < self.value.len() {
-                    let next = self.next_char_boundary(self.cursor);
-                    self.value.drain(self.cursor..next);
-                    cx.emit(InputEvent::Change(self.value.clone()));
-                    cx.notify();
-                }
+            "left" | "right" | "home" | "end" => {
+                let range = self.selection();
+                let collapse = !mods.shift && !range.is_empty();
+                let to = match key {
+                    "home" => 0,
+                    "end" => self.value.len(),
+                    "left" if collapse => range.start,
+                    "right" if collapse => range.end,
+                    "left" => self.prev_char_boundary(self.cursor),
+                    _ => self.next_char_boundary(self.cursor),
+                };
+                self.move_cursor(to, mods.shift, cx);
             }
-            "left" => {
-                if self.cursor > 0 {
-                    self.cursor = self.prev_char_boundary(self.cursor);
-                    cx.notify();
-                }
-            }
-            "right" => {
-                if self.cursor < self.value.len() {
-                    self.cursor = self.next_char_boundary(self.cursor);
-                    cx.notify();
-                }
-            }
-            "home" => {
-                self.cursor = 0;
-                cx.notify();
-            }
-            "end" => {
-                self.cursor = self.value.len();
-                cx.notify();
-            }
-            "enter" => {
-                cx.emit(InputEvent::Submit(self.value.clone()));
-            }
+            "enter" if self.multiline && mods.shift => self.insert_text("\n", cx),
+            "enter" if !mods.alt && !mods.shift => cx.emit(InputEvent::Submit(self.value.clone())),
+            "enter" => {}
             _ => {
                 if let Some(ch) = event.keystroke.key_char.as_deref() {
                     self.insert_text(ch, cx);
@@ -369,12 +377,13 @@ impl RenderOnce for TextInput {
         let theme = cx.theme();
         let metrics = cx.product().metrics;
 
-        let (focus_handle, value, cursor, placeholder) = {
+        let (focus_handle, value, selection, cursor, placeholder) = {
             let s = self.state.read(cx);
             (
                 s.focus_handle.clone(),
                 s.value.clone(),
-                s.cursor.min(s.value.len()),
+                s.selection(),
+                s.cursor,
                 s.placeholder.clone(),
             )
         };
@@ -389,12 +398,12 @@ impl RenderOnce for TextInput {
         let bg = surface_bg(SurfaceDepth::Base, cx);
         let border_hover = theme.border_hover;
 
-        let (before, after) = if self.masked {
-            let before_count = value[..cursor].chars().count();
-            let after_count = value[cursor..].chars().count();
-            ("•".repeat(before_count), "•".repeat(after_count))
-        } else {
-            (value[..cursor].to_owned(), value[cursor..].to_owned())
+        let display = |part: &str| {
+            if self.masked {
+                "•".repeat(part.chars().count())
+            } else {
+                part.to_owned()
+            }
         };
         let caret_color = self.ink_override.unwrap_or(theme.primary);
         let fg = self.ink_override.unwrap_or(theme.foreground);
@@ -419,37 +428,66 @@ impl RenderOnce for TextInput {
                 .child(placeholder)
                 .into_any_element()
         } else {
-            div()
+            let active_line = value[..cursor].bytes().filter(|b| *b == b'\n').count();
+            let mut offset = 0;
+            let mut lines = div()
                 .flex()
-                .items_center()
-                .when(self.centered, |el| el.justify_center())
+                .flex_col()
                 .overflow_hidden()
-                .whitespace_nowrap()
                 .text_size(text_sz)
                 .when_some(self.font_weight_override, |el, w| el.font_weight(w))
-                .text_color(fg)
-                .when(!before.is_empty(), |el| el.child(before))
-                .when(is_focused, |el| {
-                    el.child(
-                        div()
-                            .w(metrics.hairline() * 2.0)
-                            .h(text_sz)
-                            .bg(caret_color)
-                            .flex_shrink_0(),
+                .text_color(fg);
+            for (index, line) in value.split('\n').enumerate() {
+                let start = offset;
+                offset += line.len() + 1;
+                if index < active_line.saturating_sub(4) {
+                    continue;
+                }
+                if index >= active_line.saturating_sub(4) + 5 {
+                    break;
+                }
+                let from = selection.start.saturating_sub(start).min(line.len());
+                let to = selection.end.saturating_sub(start).min(line.len());
+                let row = div()
+                    .flex()
+                    .items_center()
+                    .min_h(text_sz)
+                    .when(self.centered, |el| el.justify_center())
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(from > 0, |el| el.child(display(&line[..from])))
+                    .when(from < to, |el| {
+                        el.child(
+                            div()
+                                .bg(caret_color.opacity(0.32))
+                                .child(display(&line[from..to])),
+                        )
+                    })
+                    .when(
+                        is_focused && selection.is_empty() && index == active_line,
+                        |el| {
+                            el.child(
+                                div()
+                                    .w(metrics.hairline() * 2.0)
+                                    .h(text_sz)
+                                    .bg(caret_color)
+                                    .flex_shrink_0(),
+                            )
+                        },
                     )
-                })
-                .when(!after.is_empty(), |el| el.child(after))
-                .when(value.is_empty() && is_focused, |el| {
-                    el.child(
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_color(muted)
-                            .child(placeholder),
-                    )
-                })
-                .into_any_element()
+                    .when(to < line.len(), |el| el.child(display(&line[to..])))
+                    .when(value.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(muted)
+                                .child(placeholder.clone()),
+                        )
+                    });
+                lines = lines.child(row);
+            }
+            lines.into_any_element()
         };
 
         let icon_size = Pixels::from(f32::from(metrics.icon_small()).round());
@@ -508,8 +546,8 @@ impl RenderOnce for TextInput {
                         let handle = click_state.read(cx).focus_handle.clone();
                         handle.focus(window, cx);
                     })
-                    .on_key_down(move |event, window, cx| {
-                        key_state.update(cx, |s, cx| s.handle_key_down(event, window, cx));
+                    .on_key_down(move |event, _, cx| {
+                        key_state.update(cx, |s, cx| s.handle_key_down(event, self.masked, cx));
                     })
             })
             .when_some(self.leading_icon, |el, ic| {
@@ -552,6 +590,34 @@ impl RenderOnce for TextInput {
 mod tests {
     use super::*;
     use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn selecting_and_replacing_unicode_respects_length_and_line_mode(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let input = cx.new(|cx| TextInputState::new("", cx).multiline().max_len(5));
+        input.update(cx, |s, cx| {
+            s.set_value("a🙂bcd", cx);
+            s.move_cursor(1, false, cx);
+            s.move_cursor(5, true, cx);
+            assert_eq!(&s.value[s.selection()], "🙂");
+            s.insert_text("é", cx);
+            assert_eq!(s.value(), "aébcd");
+            s.select_all(cx);
+            s.insert_text("a\r\nb", cx);
+            assert_eq!(s.value(), "a\nb");
+            s.insert_text("\n", cx);
+            assert_eq!(s.value(), "a\nb\n");
+            s.select_all(cx);
+            s.replace_selection("", cx);
+            assert!(s.value().is_empty());
+        });
+        let form = cx.new(|cx| TextInputState::new("", cx));
+        form.update(cx, |s, cx| {
+            s.insert_text("a\nb", cx);
+            assert_eq!(s.value(), "ab");
+        });
+    }
 
     #[gpui::test]
     fn text_input_state_filters_digits_and_enforces_max_len(cx: &mut gpui::TestAppContext) {

@@ -23,6 +23,7 @@ pub enum NavPage {
 pub struct NavStore {
     active_page: NavPage,
     media_modal_open: bool,
+    viewer_open: bool,
     missed_calls_count: u32,
     has_unseen_status: bool,
     has_unseen_channels: bool,
@@ -33,6 +34,7 @@ impl NavStore {
         Self {
             active_page: NavPage::Chats,
             media_modal_open: false,
+            viewer_open: false,
             missed_calls_count: 0,
             has_unseen_status: false,
             has_unseen_channels: false,
@@ -41,6 +43,17 @@ impl NavStore {
 
     pub fn active_page(&self) -> NavPage {
         self.active_page
+    }
+
+    pub fn viewer_open(&self) -> bool {
+        self.viewer_open
+    }
+
+    pub fn set_viewer_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.viewer_open != open {
+            self.viewer_open = open;
+            cx.notify();
+        }
     }
 
     pub fn is_media_modal_open(&self) -> bool {
@@ -115,6 +128,7 @@ impl NavStore {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.active_page = NavPage::Chats;
+        self.viewer_open = false;
         self.media_modal_open = false;
         self.missed_calls_count = 0;
         self.has_unseen_status = false;
