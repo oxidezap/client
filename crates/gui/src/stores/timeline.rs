@@ -11,8 +11,18 @@ use oxidezap_ipc::PageCursor;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DownloadOutcome {
     Loaded,
-    Failed,
+    Failed(DownloadFailure),
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFailure {
+    Transient,
+    Permanent,
+}
+
+pub struct PreviewChanged;
+
+impl gpui::EventEmitter<PreviewChanged> for TimelineStore {}
 
 const MAX_DOWNLOADED_MEDIA_BYTES: u64 = 6 * 1024 * 1024;
 const MAX_DOWNLOADED_MEDIA_ENTRIES: usize = 32;
@@ -116,6 +126,7 @@ pub struct TimelineStore {
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
     video_posters: IndexMap<String, gpui::ImageSource>,
     requested_video_posters: std::collections::HashSet<String>,
+    download_epoch: u64,
     settled_media: IndexMap<String, DownloadOutcome>,
     requested_downloads: std::collections::HashSet<String>,
     downloading_media: std::collections::HashSet<String>,
@@ -139,6 +150,7 @@ impl TimelineStore {
             downloaded_audio: IndexMap::new(),
             video_posters: IndexMap::new(),
             requested_video_posters: std::collections::HashSet::new(),
+            download_epoch: 0,
             settled_media: IndexMap::new(),
             requested_downloads: std::collections::HashSet::new(),
             downloading_media: std::collections::HashSet::new(),
@@ -283,6 +295,7 @@ impl TimelineStore {
         self.downloading_media.remove(&message_id);
         self.downloaded_media.shift_remove(&message_id);
         self.settle_download(&message_id, DownloadOutcome::Loaded);
+        cx.emit(PreviewChanged);
         self.downloaded_media.insert(message_id, bytes);
         evict_byte_map(
             &mut self.downloaded_media,
@@ -365,7 +378,7 @@ impl TimelineStore {
     }
 
     pub fn media_failed(&self, id: &str) -> bool {
-        self.settled_media.get(id) == Some(&DownloadOutcome::Failed)
+        matches!(self.settled_media.get(id), Some(DownloadOutcome::Failed(_)))
     }
 
     pub fn needs_viewer_download(&self, message_id: &str) -> bool {
@@ -410,10 +423,37 @@ impl TimelineStore {
         }
     }
 
-    pub fn fail_media_download(&mut self, message_id: &str, cx: &mut Context<Self>) {
+    pub fn download_epoch(&self) -> u64 {
+        self.download_epoch
+    }
+
+    pub fn retry_deferred_downloads(&mut self, cx: &mut Context<Self>) {
+        self.download_epoch = self.download_epoch.wrapping_add(1);
+        let before = self.settled_media.len();
+        self.settled_media
+            .retain(|_, outcome| *outcome != DownloadOutcome::Failed(DownloadFailure::Transient));
+        if before != self.settled_media.len() {
+            cx.emit(PreviewChanged);
+            cx.notify();
+        }
+    }
+
+    pub fn fail_media_download(
+        &mut self,
+        message_id: &str,
+        kind: DownloadFailure,
+        epoch: u64,
+        cx: &mut Context<Self>,
+    ) {
         self.requested_downloads.remove(message_id);
         self.downloading_media.remove(message_id);
-        self.settle_download(message_id, DownloadOutcome::Failed);
+        if kind == DownloadFailure::Transient && epoch != self.download_epoch {
+            // The replacement connection is already up. Waiting for another
+            // reconnect would leave a late failure stuck for the whole session.
+            cx.emit(PreviewChanged);
+        } else {
+            self.settle_download(message_id, DownloadOutcome::Failed(kind));
+        }
         cx.notify();
     }
 
@@ -974,12 +1014,42 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn reconnect_only_reopens_transient_media_failures(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |s, cx| {
+            for (id, kind) in [
+                ("sticker", DownloadFailure::Transient),
+                ("expired", DownloadFailure::Permanent),
+            ] {
+                s.mark_media_download_requested(id);
+                s.fail_media_download(id, kind, s.download_epoch(), cx);
+                assert!(!s.needs_media_download(id));
+                assert!(!s.needs_viewer_download(id));
+            }
+            s.retry_deferred_downloads(cx);
+            assert!(s.needs_media_download("sticker"));
+            assert!(!s.needs_media_download("expired"));
+            s.mark_media_download_requested("sticker");
+            let epoch = s.download_epoch();
+            s.retry_deferred_downloads(cx);
+            assert!(!s.needs_media_download("sticker"));
+            s.fail_media_download("sticker", DownloadFailure::Transient, epoch, cx);
+            assert!(s.needs_media_download("sticker"));
+        });
+    }
+
+    #[gpui::test]
     fn failed_priority_download_does_not_requeue_on_redraw(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| TimelineStore::new());
         store.update(cx, |s, cx| {
             s.mark_media_download_requested("expired");
             s.set_media_downloading("expired", true, cx);
-            s.fail_media_download("expired", cx);
+            s.fail_media_download(
+                "expired",
+                DownloadFailure::Permanent,
+                s.download_epoch(),
+                cx,
+            );
             assert!(!s.needs_viewer_download("expired"));
             assert!(!s.needs_media_download("expired"));
             assert!(s.needs_viewer_download("other"));

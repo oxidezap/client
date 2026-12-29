@@ -128,6 +128,11 @@ impl ChatListColumn {
         let chats = stores::chats(cx);
         let session = stores::session(cx);
         let ui = stores::ui(cx);
+        cx.subscribe(
+            &stores::timeline(cx),
+            |_, _, _: &stores::timeline::PreviewChanged, cx| cx.notify(),
+        )
+        .detach();
         let mut phone_page = chats.read(cx).sub_page_seq();
         cx.observe(&chats, move |this, chats, cx| {
             let page = chats.read(cx).sub_page_seq();

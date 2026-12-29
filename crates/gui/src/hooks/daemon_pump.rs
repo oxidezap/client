@@ -419,6 +419,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             stores::session(cx).update(cx, |s, cx| s.set_app_state(AppState::Syncing, cx));
         }
         UiEvent::Connected => {
+            stores::timeline(cx).update(cx, |tl, cx| tl.retry_deferred_downloads(cx));
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             cx.global_mut::<HooksRuntime>().retry_task = None;
             stores::session(cx).update(cx, |s, cx| {

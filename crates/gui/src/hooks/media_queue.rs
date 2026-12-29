@@ -11,6 +11,7 @@ use oxidezap_core::DownloadableMedia;
 
 use super::HooksRuntime;
 use crate::stores;
+use crate::stores::timeline::DownloadFailure;
 
 const INTER_DOWNLOAD_DELAY: Duration = Duration::from_millis(80);
 const MAX_POSTER_VIDEO_BYTES: usize = 128 * 1024 * 1024;
@@ -188,21 +189,29 @@ fn spawn_worker(cx: &mut App) {
 
             let is_priority = item.priority;
             let rx = cx.update(|cx| {
-                let client = stores::session(cx).read(cx).client_arc()?;
+                let Some(client) = stores::session(cx).read(cx).client_arc() else {
+                    stores::timeline(cx).update(cx, |tl, cx| {
+                        tl.fail_media_download(
+                            &item.message_id,
+                            DownloadFailure::Transient,
+                            tl.download_epoch(),
+                            cx,
+                        )
+                    });
+                    return None;
+                };
                 if is_priority {
                     stores::timeline(cx).update(cx, |tl, cx| {
                         tl.set_media_downloading(&item.message_id, true, cx);
                     });
                 }
-                Some(client.download_downloadable_media(item.media))
+                Some((
+                    client.download_downloadable_media(item.media),
+                    stores::timeline(cx).read(cx).download_epoch(),
+                ))
             });
 
-            let Some(rx) = rx else {
-                cx.update(|cx| {
-                    stores::timeline(cx).update(cx, |tl, cx| {
-                        tl.fail_media_download(&item.message_id, cx);
-                    });
-                });
+            let Some((rx, epoch)) = rx else {
                 continue;
             };
 
@@ -227,10 +236,15 @@ fn spawn_worker(cx: &mut App) {
                         });
                     });
                 }
-                _ => {
+                failure => {
+                    let kind = if matches!(failure, Ok(Err(ref e)) if !e.retryable) {
+                        DownloadFailure::Permanent
+                    } else {
+                        DownloadFailure::Transient
+                    };
                     cx.update(|cx| {
                         stores::timeline(cx).update(cx, |tl, cx| {
-                            tl.fail_media_download(&item.message_id, cx);
+                            tl.fail_media_download(&item.message_id, kind, epoch, cx);
                         });
                     });
                 }

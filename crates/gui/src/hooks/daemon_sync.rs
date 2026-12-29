@@ -64,6 +64,7 @@ pub fn connect_session(cx: &mut App) {
                         s.set_client(Some(client));
                         cx.notify();
                     });
+                    stores::timeline(cx).update(cx, |tl, cx| tl.retry_deferred_downloads(cx));
                     daemon_pump::start_account_pump(events, cx);
                     sync_account_avatar_if_needed(cx);
                 }
