@@ -1111,8 +1111,6 @@ struct PhoneRequest {
 
 impl PhoneRequest {
     fn current(cx: &App) -> Option<Self> {
-        let chats = stores::chats(cx);
-        let chats = chats.read(cx);
         let nav = stores::nav(cx);
         if nav.read(cx).active_page() != stores::NavPage::Chats
             || nav.read(cx).is_media_modal_open()
@@ -1120,6 +1118,12 @@ impl PhoneRequest {
         {
             return None;
         }
+        Self::owner(cx)
+    }
+
+    fn owner(cx: &App) -> Option<Self> {
+        let chats = stores::chats(cx);
+        let chats = chats.read(cx);
         let dial = match chats.sub_page() {
             stores::ChatListSubPage::PhoneNumber => false,
             stores::ChatListSubPage::DialNumber => true,
@@ -1178,7 +1182,7 @@ pub fn dial_in_progress(cx: &App) -> bool {
         .pending_dial
         .as_ref()
         .is_some_and(|d| {
-            d.phase == DialPhase::Placing && Some(d.request) == PhoneRequest::current(cx)
+            d.phase == DialPhase::Placing && Some(d.request) == PhoneRequest::owner(cx)
         })
 }
 
@@ -1198,7 +1202,7 @@ pub(super) fn reconcile_dial(
     {
         dial.phase = DialPhase::Retired;
         let request = dial.request;
-        if Some(request) == PhoneRequest::current(cx) {
+        if Some(request) == PhoneRequest::owner(cx) {
             stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
         }
     }
@@ -1220,9 +1224,14 @@ pub(super) fn complete_dial(placeholder: &str, outcome: Result<(), &str>, cx: &m
     let Some(dial) = pending.take_if(|dial| dial.placeholder == placeholder) else {
         return;
     };
-    if Some(dial.request) != PhoneRequest::current(cx)
-        || (dial.phase == DialPhase::Retired && outcome.is_ok())
-    {
+    if Some(dial.request) != PhoneRequest::owner(cx) {
+        return;
+    }
+    if dial.phase == DialPhase::Retired && outcome.is_ok() {
+        return;
+    }
+    if outcome.is_ok() && Some(dial.request) != PhoneRequest::current(cx) {
+        stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
         return;
     }
     if let Err(detail) = outcome {
@@ -2018,6 +2027,32 @@ mod phone_tests {
     use super::*;
     use oxidezap_core::fixtures;
     use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn locked_remote_cancel_clears_progress_without_navigating(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            let mut state = oxidezap_core::CallState::default();
+            state.set_outgoing(oxidezap_core::OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            stores::ui(cx).update(cx, |ui, cx| {
+                ui.enable_app_lock("test".into(), cx);
+                ui.lock_app(cx);
+            });
+            reconcile_dial(&state, &Default::default(), cx);
+            assert!(chats.read(cx).phone_check_status().is_none());
+            assert_eq!(chats.read(cx).sub_page(), DialNumber);
+        });
+    }
 
     #[gpui::test]
     fn editing_does_not_forget_a_submitted_dial(cx: &mut gpui::TestAppContext) {
