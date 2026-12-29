@@ -79,7 +79,21 @@ impl StatusOverlay {
         })
         .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
-        cx.observe(&status, |this, st, cx| {
+        let mut account_generation = status.read(cx).account_generation();
+        cx.observe(&status, move |this, st, cx| {
+            if account_generation != st.read(cx).account_generation() {
+                account_generation = st.read(cx).account_generation();
+                this.autoplay_task = None;
+                this.release_video(cx);
+                for input in [
+                    &this.composer_text_input,
+                    &this.composer_caption_input,
+                    &this.privacy_search_input,
+                    &this.viewer_reply_input,
+                ] {
+                    input.update(cx, |i, cx| i.clear(cx));
+                }
+            }
             if st.read(cx).can_resume_privacy()
                 && stores::nav(cx).read(cx).active_page() == stores::NavPage::Status
             {
@@ -691,22 +705,6 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
-    fn status_waits_for_the_first_frame_before_starting_the_clock(cx: &mut gpui::TestAppContext) {
-        with_status_video(cx, |v, clip, viewer, cx| {
-            v.video_player.as_mut().unwrap().withhold_first_frame();
-            v.sync_active_media(clip, viewer, cx);
-            let player = v.video_player.as_ref().unwrap();
-            assert!(!player.state().is_playing());
-            assert_eq!(player.current_time(), Duration::ZERO);
-            assert!(!v.advance_video(clip, cx));
-            assert!(v.is_active_media_ready(clip, cx));
-            v.sync_active_media(clip, viewer, cx);
-            assert!(v.video_player.as_ref().unwrap().state().is_playing());
-        });
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    #[gpui::test]
     fn stepping_from_video_to_text_retries_deferred_posters(cx: &mut gpui::TestAppContext) {
         with_status_video(cx, |v, clip, _, cx| {
             let mut next = fixtures::message("next", fixtures::PEER, "text");
@@ -721,6 +719,22 @@ mod tests {
             v.step_viewer(true, cx);
             assert_eq!(v.active_viewer_message(cx).unwrap().1.id, "next");
             assert!(timeline.read(cx).needs_video_poster("waiting"));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn status_waits_for_the_first_frame_before_starting_the_clock(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, viewer, cx| {
+            v.video_player.as_mut().unwrap().withhold_first_frame();
+            v.sync_active_media(clip, viewer, cx);
+            let player = v.video_player.as_ref().unwrap();
+            assert!(!player.state().is_playing());
+            assert_eq!(player.current_time(), Duration::ZERO);
+            assert!(!v.advance_video(clip, cx));
+            assert!(v.is_active_media_ready(clip, cx));
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.video_player.as_ref().unwrap().state().is_playing());
         });
     }
 
@@ -771,6 +785,69 @@ mod tests {
             assert!(v.advance_video(clip, cx));
             assert!(stores::status(cx).read(cx).viewer().is_none());
         });
+    }
+
+    #[gpui::test]
+    fn clearing_an_account_drops_suspended_editor_text(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        overlay.update(cx, |v, cx| {
+            v.composer_text_input
+                .update(cx, |i, cx| i.set_value("draft", cx));
+            v.composer_caption_input
+                .update(cx, |i, cx| i.set_value("caption", cx));
+            v.privacy_search_input
+                .update(cx, |i, cx| i.set_value("query", cx));
+            v.viewer_reply_input
+                .update(cx, |i, cx| i.set_value("reply", cx));
+        });
+        status.update(cx, |s, cx| {
+            s.open_text_composer(false, cx);
+            s.suspend_drafts(cx);
+        });
+        overlay.read_with(cx, |v, cx| {
+            assert_eq!(v.composer_text_input.read(cx).value(), "draft")
+        });
+        status.update(cx, |s, cx| s.clear(cx));
+        overlay.read_with(cx, |v, cx| {
+            for input in [
+                &v.composer_text_input,
+                &v.composer_caption_input,
+                &v.privacy_search_input,
+                &v.viewer_reply_input,
+            ] {
+                assert!(input.read(cx).value().is_empty());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn first_slide_after_account_reset_starts_its_own_timer(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        let mut msg = fixtures::message("clip", fixtures::PEER, "hello");
+        msg.timestamp = oxidezap_core::time::now_utc();
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.set_test_messages(STATUS_BROADCAST_JID, vec![msg], cx)
+            })
+        });
+        for _ in 0..2 {
+            status.update(cx, |s, cx| {
+                s.open_viewer(fixtures::PEER.into(), "clip".into(), 5000, false, cx)
+            });
+            overlay.read_with(cx, |v, _| assert!(v.autoplay_task.is_some()));
+            status.update(cx, |s, cx| s.clear(cx));
+            overlay.read_with(cx, |v, _| assert!(v.autoplay_task.is_none()));
+        }
     }
 
     #[gpui::test]

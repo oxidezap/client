@@ -1432,19 +1432,20 @@ pub fn sync_status_data(cx: &mut App) -> bool {
         return false;
     };
 
-    let (need_messages, need_privacy, need_mutes) = stores::status(cx).update(cx, |st, _| {
-        let nm = !st.status_requested();
+    let (need_messages, need_privacy, need_mutes, generation) =
+        stores::status(cx).update(cx, |st, cx| {
+            let nm = !st.status_requested();
 
-        let np = !st.privacy_requested() && !st.privacy_loaded();
-        if np {
-            st.mark_privacy_requested();
-        }
-        let nmu = !st.mutes_requested();
-        if nmu {
-            st.mark_mutes_requested();
-        }
-        (nm, np, nmu)
-    });
+            let np = st.privacy_state() == stores::status::PrivacyState::Unloaded;
+            if np {
+                st.mark_privacy_requested(cx);
+            }
+            let nmu = !st.mutes_requested();
+            if nmu {
+                st.mark_mutes_requested();
+            }
+            (nm, np, nmu, st.account_generation())
+        });
 
     if need_messages {
         request_messages(
@@ -1458,11 +1459,10 @@ pub fn sync_status_data(cx: &mut App) -> bool {
     if need_privacy {
         let rx_privacy = client.get_status_privacy();
         cx.spawn(async move |cx| {
-            if let Ok(Ok(dto)) = rx_privacy.await {
-                cx.update(|cx| {
-                    stores::status(cx).update(cx, |st, cx| st.apply_privacy_dto(dto, cx));
-                });
-            }
+            let dto = rx_privacy.await.ok().and_then(Result::ok);
+            cx.update(|cx| {
+                stores::status(cx).update(cx, |st, cx| st.finish_privacy_load(generation, dto, cx))
+            });
         })
         .detach();
     }
@@ -1470,11 +1470,10 @@ pub fn sync_status_data(cx: &mut App) -> bool {
     if need_mutes {
         let rx_mutes = client.status_mutes();
         cx.spawn(async move |cx| {
-            if let Ok(Ok(mutes)) = rx_mutes.await {
-                cx.update(|cx| {
-                    stores::status(cx).update(cx, |st, cx| st.apply_mutes(mutes, cx));
-                });
-            }
+            let mutes = rx_mutes.await.ok().and_then(Result::ok);
+            cx.update(|cx| {
+                stores::status(cx).update(cx, |st, cx| st.finish_mutes_load(generation, mutes, cx))
+            });
         })
         .detach();
     }
@@ -1571,17 +1570,24 @@ pub fn save_status_privacy(
     user_jids: Vec<String>,
     cx: &mut App,
 ) {
-    let mode = option.daemon_mode().to_string();
-    stores::status(cx).update(cx, |st, cx| {
-        st.set_privacy_selection(option, user_jids.clone(), cx);
-    });
-    if let Some(client) = stores::session(cx).read(cx).client_arc() {
-        let rx = client.set_status_privacy(mode, user_jids);
-        cx.spawn(async move |_| {
-            let _ = rx.await;
-        })
-        .detach();
-    }
+    let status = stores::status(cx);
+    let Some(generation) = status.update(cx, |st, cx| st.begin_privacy_save(cx)) else {
+        return;
+    };
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        status.update(cx, |st, cx| st.finish_privacy_save(generation, None, cx));
+        return;
+    };
+    let rx = client.set_status_privacy(option.daemon_mode().to_string(), user_jids.clone());
+    cx.spawn(async move |cx| {
+        let confirmed = matches!(rx.await, Ok(Ok(()))).then_some((option, user_jids));
+        cx.update(|cx| {
+            status.update(cx, |st, cx| {
+                st.finish_privacy_save(generation, confirmed, cx)
+            })
+        });
+    })
+    .detach();
 }
 
 /// Publish a text status (or send as a post into a selected owned/admin channel).
@@ -1605,10 +1611,15 @@ pub fn publish_text_status(
     };
     // Pass empty explicit recipients so the session resolves WhatsApp's synced
     // `status_privacy` audience cleanly — matching `oxidezap-cli send status`.
+    let generation = stores::status(cx).read(cx).account_generation();
     let rx = client.publish_status(trimmed, Vec::new(), background_argb, font);
     cx.spawn(async move |cx| {
         if let Ok(Ok(())) = rx.await {
-            cx.update(reload_status_messages);
+            cx.update(|cx| {
+                if stores::status(cx).read(cx).account_generation() == generation {
+                    reload_status_messages(cx);
+                }
+            });
         }
     })
     .detach();
@@ -1619,16 +1630,28 @@ pub fn reshare_status(status_id: String, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
+    let status = stores::status(cx);
+    let generation = status.read(cx).account_generation();
+    let slide = status
+        .read(cx)
+        .viewer()
+        .filter(|v| v.message_id == status_id)
+        .map(|v| v.slide_seq);
     let rx = client.reshare_status(oxidezap_core::STATUS_BROADCAST_JID.to_string(), status_id);
     cx.spawn(async move |cx| {
         if let Ok(Ok(())) = rx.await {
             cx.update(|cx| {
-                stores::status(cx).update(cx, |st, cx| {
-                    st.update_viewer(
-                        |v| v.reply_toast = Some(crate::tr!(StatusReshared).to_string()),
-                        cx,
-                    );
-                });
+                if status.read(cx).account_generation() != generation {
+                    return;
+                }
+                if slide.is_some() && status.read(cx).viewer().map(|v| v.slide_seq) == slide {
+                    status.update(cx, |st, cx| {
+                        st.update_viewer(
+                            |v| v.reply_toast = Some(crate::tr!(StatusReshared).to_string()),
+                            cx,
+                        );
+                    });
+                }
                 reload_status_messages(cx);
             });
         }
@@ -1641,6 +1664,7 @@ pub fn load_status_viewers(status_id: String, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
+    let generation = stores::status(cx).read(cx).account_generation();
     let msg_id = status_id.clone();
     let rx =
         client.get_message_receipts(oxidezap_core::STATUS_BROADCAST_JID.to_string(), status_id);
@@ -1655,7 +1679,9 @@ pub fn load_status_viewers(status_id: String, cx: &mut App) {
                 .collect();
             cx.update(|cx| {
                 stores::status(cx).update(cx, |st, cx| {
-                    st.apply_status_viewers(msg_id, viewers, cx);
+                    if st.account_generation() == generation {
+                        st.apply_status_viewers(msg_id, viewers, cx);
+                    }
                 });
             });
         }
@@ -1696,6 +1722,7 @@ pub fn publish_media_status(
     }
     // Pass empty explicit recipients so the session uses WhatsApp's synced
     // `status_privacy` audience cleanly — matching `oxidezap-cli send status`.
+    let generation = stores::status(cx).read(cx).account_generation();
     let mut rxs = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
         let file = crate::session::Attachment {
@@ -1715,7 +1742,11 @@ pub fn publish_media_status(
             }
         }
         if any_ok {
-            cx.update(reload_status_messages);
+            cx.update(|cx| {
+                if stores::status(cx).read(cx).account_generation() == generation {
+                    reload_status_messages(cx);
+                }
+            });
         }
     })
     .detach();
@@ -2080,6 +2111,28 @@ mod phone_tests {
     use super::*;
     use oxidezap_core::fixtures;
     use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn a_disconnected_privacy_save_preserves_the_confirmed_audience(cx: &mut gpui::TestAppContext) {
+        use stores::StatusPrivacyOption::{MyContacts, OnlyShareWith};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let status = stores::status(cx);
+            status.update(cx, |s, cx| {
+                s.set_privacy_selection(MyContacts, Vec::new(), cx);
+                s.open_privacy_picker(OnlyShareWith, cx);
+                s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            });
+            save_status_privacy(OnlyShareWith, vec![fixtures::PEER.into()], cx);
+            assert_eq!(status.read(cx).privacy_mode(), MyContacts);
+            assert_eq!(status.read(cx).privacy_picker_mode(), Some(OnlyShareWith));
+            assert_eq!(
+                status.read(cx).privacy_picker_draft(),
+                &[fixtures::PEER.to_string()]
+            );
+        });
+    }
 
     #[gpui::test]
     fn locked_remote_cancel_clears_progress_without_navigating(cx: &mut gpui::TestAppContext) {

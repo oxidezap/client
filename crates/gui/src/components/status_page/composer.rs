@@ -37,6 +37,9 @@ fn current_target(account: oxidezap_core::AccountId, target: &PostTarget, cx: &g
             ..
         } => (*for_channel, selected_channel_jid.as_deref()),
     };
+    if !for_channel && !status.read(cx).privacy_loaded() {
+        return false;
+    }
     let channels = stores::chats(cx).read(cx).owned_or_admin_channels();
     PostTarget::resolve(for_channel, selected, &channels).as_ref() == Some(target)
 }
@@ -134,6 +137,7 @@ fn render_text_composer(
     let text_input = page.composer_text_input.clone();
     let account = stores::session(cx).read(cx).active_account();
     let destination = PostTarget::resolve(for_channel, selected_channel_jid, admin_channels)
+        .filter(|_| for_channel || stores::status(cx).read(cx).privacy_loaded())
         .filter(|_| !text_input.read(cx).value().trim().is_empty());
     let can_send = destination.is_some();
     let send_input = text_input.clone();
@@ -381,8 +385,10 @@ fn render_text_composer(
                                             });
                                         } else {
                                             stores::status(cx).update(cx, |st, cx| {
-                                                st.close_composer(cx);
                                                 st.set_sub_page(stores::StatusSubPage::Privacy, cx);
+                                            });
+                                            stores::nav(cx).update(cx, |nav, cx| {
+                                                nav.open_page(stores::NavPage::Status, cx)
                                             });
                                         }
                                     }))
@@ -584,7 +590,8 @@ fn render_media_composer(
 
     let send_items = items.to_vec();
     let account = stores::session(cx).read(cx).active_account();
-    let destination = PostTarget::resolve(for_channel, selected_channel_jid, admin_channels);
+    let destination = PostTarget::resolve(for_channel, selected_channel_jid, admin_channels)
+        .filter(|_| for_channel || stores::status(cx).read(cx).privacy_loaded());
     let send_caption_input = page.composer_caption_input.clone();
 
     deferred(
@@ -820,8 +827,10 @@ fn render_media_composer(
                                             });
                                         } else {
                                             stores::status(cx).update(cx, |st, cx| {
-                                                st.close_composer(cx);
                                                 st.set_sub_page(stores::StatusSubPage::Privacy, cx);
+                                            });
+                                            stores::nav(cx).update(cx, |nav, cx| {
+                                                nav.open_page(stores::NavPage::Status, cx)
                                             });
                                         }
                                     }))

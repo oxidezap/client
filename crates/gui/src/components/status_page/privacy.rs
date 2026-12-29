@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use super::own_identity;
+use crate::stores::status::PrivacyState;
 use crate::stores::{self, StatusPrivacyOption, StatusSubPage};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{
@@ -32,6 +33,8 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
         )
     };
 
+    let state = stores::status(cx).read(cx).privacy_state();
+    let editable = stores::status(cx).read(cx).privacy_loaded();
     let radio = |selected: bool| {
         div()
             .size(metrics.checkbox_size())
@@ -61,16 +64,23 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
                subtitle: String,
                with_heart: bool,
                on_pick: Box<dyn Fn(&mut App)>| {
-        let selected = active == option;
+        let selected = editable && active == option;
         div()
             .id(id)
             .w_full()
             .px(metrics.space_lg())
             .py(metrics.space_md())
             .rounded(theme.radius_md)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, _, cx| on_pick(cx))
+            .when(!editable, |el| el.opacity(0.5))
+            .when(editable, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        if stores::status(cx).read(cx).privacy_loaded() {
+                            on_pick(cx);
+                        }
+                    })
+            })
             .flex()
             .items_center()
             .gap(metrics.space_md())
@@ -151,12 +161,27 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
                 )
                 .child(Heading::subtitle(crate::tr!(StatusPrivacy))),
         )
+        .when(state == PrivacyState::Unloaded, |el| {
+            el.child(
+                crate::widgets::Button::new("retry-status-privacy", crate::tr!(TryAgain))
+                    .secondary()
+                    .on_click(|_, cx| {
+                        crate::hooks::sync_status_data(cx);
+                    }),
+            )
+        })
         .child(
             div().px(metrics.space_lg()).pb(metrics.space_md()).child(
-                Text::new(crate::tr!(WhoCanSeeStatuses))
-                    .scale(TextScale::Meta)
-                    .semibold()
-                    .relevancy(Relevancy::Muted),
+                Text::new(match state {
+                    PrivacyState::Loading => crate::tr!(Loading),
+                    PrivacyState::Unloaded => crate::tr!(StatusPrivacyLoadFailed),
+                    PrivacyState::Saving => crate::tr!(Saving),
+                    PrivacyState::SaveFailed => crate::tr!(StatusPrivacySaveFailed),
+                    PrivacyState::Ready => crate::tr!(WhoCanSeeStatuses),
+                })
+                .scale(TextScale::Meta)
+                .semibold()
+                .relevancy(Relevancy::Muted),
             ),
         )
         .child(
@@ -248,8 +273,12 @@ pub(super) fn render_privacy_picker_modal(
             })
             .collect()
     };
-    let all_jids: Vec<String> = contacts.iter().map(|(j, _, _)| j.clone()).collect();
-    let all_selected = !all_jids.is_empty() && all_jids.iter().all(|j| draft.contains(j));
+    let visible: Vec<String> = contacts
+        .iter()
+        .map(|(j, _, _)| stores::chats::bare_jid(j))
+        .collect();
+    let selected: std::collections::HashSet<_> =
+        draft.iter().map(|j| stores::chats::bare_jid(j)).collect();
 
     let title = match mode {
         StatusPrivacyOption::MyContactsExcept => crate::tr!(HideStatusFrom),
@@ -257,7 +286,8 @@ pub(super) fn render_privacy_picker_modal(
         StatusPrivacyOption::CloseFriends => crate::tr!(CloseFriends),
         StatusPrivacyOption::MyContacts => crate::tr!(StatusPrivacy),
     };
-    let draft_for_save = draft.clone();
+    let state = stores::status(cx).read(cx).privacy_state();
+    let selected_count = draft.len();
 
     deferred(
         anchored()
@@ -326,13 +356,10 @@ pub(super) fn render_privacy_picker_modal(
                                         .circular()
                                         .on_click(
                                             move |_, cx| {
-                                                let list = all_jids.clone();
                                                 stores::status(cx).update(cx, |st, cx| {
-                                                    if all_selected {
-                                                        st.clear_privacy_draft(cx);
-                                                    } else {
-                                                        st.set_privacy_draft_all(list, cx);
-                                                    }
+                                                    st.toggle_visible_privacy_contacts(
+                                                        &visible, cx,
+                                                    );
                                                 });
                                             },
                                         ),
@@ -418,7 +445,8 @@ pub(super) fn render_privacy_picker_modal(
                                             .flex_col()
                                             .children(contacts.into_iter().map(
                                                 |(jid, name, avatar_key)| {
-                                                    let checked = draft.contains(&jid);
+                                                    let checked = selected
+                                                        .contains(&stores::chats::bare_jid(&jid));
                                                     let photo = crate::hooks::resolve_avatar_image(
                                                         avatar_key.as_deref(),
                                                         cx,
@@ -519,10 +547,15 @@ pub(super) fn render_privacy_picker_modal(
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        Text::new(crate::tr!(
-                                            contacts_selected_count,
-                                            draft_for_save.len()
-                                        ))
+                                        Text::new(match state {
+                                            PrivacyState::Saving => crate::tr!(Saving).to_owned(),
+                                            PrivacyState::SaveFailed => {
+                                                crate::tr!(StatusPrivacySaveFailed).to_owned()
+                                            }
+                                            _ => {
+                                                crate::tr!(contacts_selected_count, selected_count)
+                                            }
+                                        })
                                         .scale(TextScale::Meta)
                                         .relevancy(Relevancy::Muted),
                                     )
@@ -532,14 +565,26 @@ pub(super) fn render_privacy_picker_modal(
                                             .size(metrics.media_control())
                                             .rounded_full()
                                             .bg(theme.primary)
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.92))
-                                            .on_click(move |_, _, cx| {
-                                                crate::hooks::save_status_privacy(
-                                                    mode,
-                                                    draft_for_save.clone(),
-                                                    cx,
-                                                );
+                                            .when(state == PrivacyState::Saving, |el| {
+                                                el.opacity(0.5)
+                                            })
+                                            .when(state != PrivacyState::Saving, |el| {
+                                                el.cursor_pointer()
+                                                    .hover(|s| s.opacity(0.92))
+                                                    .on_click(move |_, _, cx| {
+                                                        let status = stores::status(cx);
+                                                        if status.read(cx).privacy_picker_mode()
+                                                            == Some(mode)
+                                                        {
+                                                            let selected = status
+                                                                .read(cx)
+                                                                .privacy_picker_draft()
+                                                                .to_vec();
+                                                            crate::hooks::save_status_privacy(
+                                                                mode, selected, cx,
+                                                            );
+                                                        }
+                                                    })
                                             })
                                             .flex()
                                             .items_center()
