@@ -208,7 +208,6 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 daemon_sync::mark_active_chat_read(&jid_for_read, None, cx);
             }
             if is_status {
-                stores::status(cx).update(cx, |st, cx| st.finish_status_page(cx));
                 daemon_sync::sync_unresolved_lids(cx);
                 let loaded_count = stores::timeline(cx)
                     .read(cx)
@@ -223,12 +222,15 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                     && let Some(cursor) = next_status_cursor
                     && let Some(client) = stores::session(cx).read(cx).client_arc()
                 {
+                    stores::status(cx).update(cx, |st, cx| st.mark_status_loaded(cx));
                     daemon_sync::request_messages(
                         &client,
                         oxidezap_core::STATUS_BROADCAST_JID.into(),
                         Some(cursor),
                         cx,
                     );
+                } else if stores::status(cx).update(cx, |s, cx| s.finish_status_page(cx)) {
+                    daemon_sync::reload_status_messages(cx);
                 }
             }
             daemon_sync::sync_sender_avatars(senders, cx);
@@ -255,8 +257,11 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                     t.finish_page_lost(&jid, cx);
                     true
                 });
-                if current && jid == oxidezap_core::STATUS_BROADCAST_JID {
-                    stores::status(cx).update(cx, |s, cx| s.lose_status_page(cx));
+                if current
+                    && jid == oxidezap_core::STATUS_BROADCAST_JID
+                    && stores::status(cx).update(cx, |s, cx| s.lose_status_page(cx))
+                {
+                    daemon_sync::reload_status_messages(cx);
                 }
             }
             None if archived => {
@@ -734,6 +739,61 @@ fn handle_account_event(
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn snapshots_during_status_paging_request_one_fresh_head(cx: &mut gpui::TestAppContext) {
+        use oxidezap_ipc::{ClientRequest, PageCursor, Request};
+        use std::io::{BufRead as _, BufReader};
+        let path = std::env::temp_dir().join(format!("oxi-feed-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = oxidezap_ipc::Endpoint::connect_at(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let (_, writer) = endpoint.split().unwrap();
+        let client = crate::session::Session::with_test_writer(writer);
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            stores::session(cx).update(cx, |s, _| s.set_client(Some(client.into())));
+            let jid = oxidezap_core::STATUS_BROADCAST_JID;
+            let status = stores::status(cx);
+            let tl = stores::timeline(cx);
+            let generation = tl.update(cx, |t, _| t.request_page(jid));
+            status.update(cx, |s, cx| {
+                s.mark_status_requested(Some(PageCursor::new("older")), cx)
+            });
+            daemon_sync::refresh_status_data(cx);
+            daemon_sync::refresh_status_data(cx);
+            let mut older = fixtures::message("older", fixtures::PEER, "older");
+            older.timestamp = oxidezap_core::time::now_utc();
+            handle_account_frame(
+                FromDaemon::Messages {
+                    jid: jid.into(),
+                    generation,
+                    messages: vec![older],
+                    next: None,
+                },
+                cx,
+            );
+            assert_eq!(tl.read(cx).messages_for(jid).len(), 1);
+            assert!(status.read(cx).loading_page());
+            let mut reader = BufReader::new(peer);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let ClientRequest::LoadMessages(page) = req.request else {
+                panic!("expected a status refresh");
+            };
+            assert_eq!(page.jid, jid);
+            assert_eq!(page.before, None);
+            assert_eq!(
+                reader.read_line(&mut line).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        });
+    }
 
     #[gpui::test]
     fn only_the_current_status_page_loss_enables_retry(cx: &mut gpui::TestAppContext) {

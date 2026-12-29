@@ -1390,7 +1390,7 @@ pub fn logout_session(cx: &mut App) {
 /// An initial sync already requests the first page. Issuing a second
 /// request would invalidate the first response before it can arrive.
 pub fn refresh_status_data(cx: &mut App) {
-    if !sync_status_data(cx) && !stores::status(cx).read(cx).loading_page() {
+    if !sync_status_data(cx) {
         reload_status_messages(cx);
     }
 }
@@ -1514,9 +1514,11 @@ pub fn retry_status_page(cx: &mut App) {
     }
 }
 
-/// Force-reload the `status@broadcast` feed (e.g. after publishing a new status).
+/// Request the latest statuses once any current sequence of pages has settled.
 pub fn reload_status_messages(cx: &mut App) {
-    if let Some(client) = stores::session(cx).read(cx).client_arc() {
+    if let Some(client) = stores::session(cx).read(cx).client_arc()
+        && !stores::status(cx).update(cx, |s, _| s.defer_status_refresh())
+    {
         request_messages(
             &client,
             oxidezap_core::STATUS_BROADCAST_JID.to_string(),

@@ -196,7 +196,10 @@ pub struct StatusViewerState {
 enum FeedRequest {
     #[default]
     Idle,
-    Loading(Option<PageCursor>),
+    Loading {
+        before: Option<PageCursor>,
+        refresh_pending: bool,
+    },
     Ready,
     Failed(Option<PageCursor>),
 }
@@ -364,7 +367,7 @@ impl StatusStore {
     pub fn status_requested(&self) -> bool {
         matches!(
             self.feed_request,
-            FeedRequest::Loading(_) | FeedRequest::Ready
+            FeedRequest::Loading { .. } | FeedRequest::Ready
         )
     }
 
@@ -373,7 +376,7 @@ impl StatusStore {
     }
 
     pub fn loading_page(&self) -> bool {
-        matches!(self.feed_request, FeedRequest::Loading(_))
+        matches!(self.feed_request, FeedRequest::Loading { .. })
     }
 
     pub fn failed_page(&self) -> Option<&Option<PageCursor>> {
@@ -384,21 +387,59 @@ impl StatusStore {
     }
 
     pub fn mark_status_requested(&mut self, before: Option<PageCursor>, cx: &mut Context<Self>) {
-        self.feed_request = FeedRequest::Loading(before);
+        // A continuation serves older rows, so it still owes any refresh
+        // that arrived while an earlier page was in flight.
+        let refresh_pending = before.is_some()
+            && matches!(
+                self.feed_request,
+                FeedRequest::Loading {
+                    refresh_pending: true,
+                    ..
+                }
+            );
+        self.feed_request = FeedRequest::Loading {
+            before,
+            refresh_pending,
+        };
         cx.notify();
     }
 
-    pub fn finish_status_page(&mut self, cx: &mut Context<Self>) {
-        self.feed_request = FeedRequest::Ready;
+    pub fn defer_status_refresh(&mut self) -> bool {
+        let FeedRequest::Loading {
+            refresh_pending, ..
+        } = &mut self.feed_request
+        else {
+            return false;
+        };
+        *refresh_pending = true;
+        true
+    }
+
+    pub fn finish_status_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let previous = std::mem::replace(&mut self.feed_request, FeedRequest::Ready);
         self.status_loaded = true;
         cx.notify();
+        matches!(
+            previous,
+            FeedRequest::Loading {
+                refresh_pending: true,
+                ..
+            }
+        )
     }
 
-    pub fn lose_status_page(&mut self, cx: &mut Context<Self>) {
-        if let FeedRequest::Loading(before) = &mut self.feed_request {
-            self.feed_request = FeedRequest::Failed(before.take());
-            cx.notify();
-        }
+    pub fn lose_status_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let FeedRequest::Loading {
+            before,
+            refresh_pending,
+        } = &mut self.feed_request
+        else {
+            return false;
+        };
+        let refresh = *refresh_pending;
+        self.feed_request = FeedRequest::Failed(before.take());
+        cx.notify();
+        refresh
     }
 
     pub fn mark_status_loaded(&mut self, cx: &mut Context<Self>) {
@@ -886,6 +927,25 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::{MediaContent, fixtures};
+
+    #[gpui::test]
+    fn refresh_survives_continuations_and_is_consumed_once_on_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            s.mark_status_requested(None, cx);
+            assert!(s.defer_status_refresh());
+            s.mark_status_requested(Some(PageCursor::new("second")), cx);
+            let third = PageCursor::new("third");
+            s.mark_status_requested(Some(third.clone()), cx);
+            assert!(s.lose_status_page(cx));
+            assert_eq!(s.failed_page(), Some(&Some(third)));
+            assert!(!s.lose_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.finish_status_page(cx));
+        });
+    }
 
     #[gpui::test]
     fn a_new_privacy_choice_retires_the_parked_draft(cx: &mut gpui::TestAppContext) {
