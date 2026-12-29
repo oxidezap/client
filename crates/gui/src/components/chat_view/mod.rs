@@ -898,16 +898,7 @@ impl ChatView {
                             v.video_player.set_audio(audio);
                         }
                         v.video_player.load(decoder);
-                        if let Some(frame) = v.video_player.current_frame() {
-                            let poster = crate::video::video_image(frame);
-                            let mid_p = msg_id.clone();
-                            stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_video_poster(mid_p, poster, cx);
-                            });
-                        }
-                        if !v.rec_preview_playing || v.audio_player.is_finished() {
-                            v.toggle_video_playback(cx);
-                        }
+                        v.video_loaded(cx);
                     }
                     Err(e) => {
                         v.video_player.set_error(e.to_string());
@@ -919,36 +910,67 @@ impl ChatView {
         .detach();
     }
 
-    fn spawn_video_tick(&mut self, cx: &mut Context<Self>) {
+    fn cache_video_poster(&self, cx: &mut Context<Self>) {
+        if let Some(id) = &self.media_viewer_msg_id
+            && let Some(frame) = self.video_player.current_frame()
+        {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.apply_video_poster(id.clone(), crate::video::video_image(frame), cx);
+            });
+        }
+    }
+
+    fn video_loaded(&mut self, cx: &mut Context<Self>) {
+        self.cache_video_poster(cx);
+        if !self.rec_preview_playing || self.audio_player.is_finished() {
+            self.toggle_video_playback(cx);
+        } else {
+            self.sync_video_tick(cx);
+        }
+    }
+
+    fn needs_video_tick(&self) -> bool {
+        let state = self.video_player.state();
+        state.is_playing() || (state.is_paused() && !self.video_player.has_frame())
+    }
+
+    fn tick_video(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_playing = self.video_player.state().is_playing();
+        let had_frame = self.video_player.has_frame();
+        let changed = self.video_player.update();
+        let first_frame = !had_frame && self.video_player.has_frame();
+        if first_frame {
+            self.cache_video_poster(cx);
+        }
+        if was_playing && !self.video_player.state().is_playing() {
+            self.audio_player.stop();
+        }
+        let keep = self.needs_video_tick();
+        if !keep {
+            self.video_tick_task = None;
+        }
+        if first_frame || changed || !keep {
+            cx.notify();
+        }
+        keep
+    }
+
+    fn sync_video_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_video_tick() {
+            self.video_tick_task = None;
+            return;
+        }
         if self.video_tick_task.is_some() {
             return;
         }
-        let task = cx.spawn(async move |this, cx| {
+        self.video_tick_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 crate::platform::sleep(Duration::from_millis(33)).await;
-                let keep = this
-                    .update(cx, |v, cx| {
-                        let changed = v.video_player.update();
-                        let playing = v.video_player.state().is_playing();
-                        if !playing {
-                            v.audio_player.stop();
-                            v.video_tick_task = None;
-                            cx.notify();
-                            false
-                        } else {
-                            if changed {
-                                cx.notify();
-                            }
-                            true
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep {
+                if !this.update(cx, |v, cx| v.tick_video(cx)).unwrap_or(false) {
                     break;
                 }
             }
-        });
-        self.video_tick_task = Some(task);
+        }));
     }
 
     fn sync_video_audio(&mut self) {
@@ -965,14 +987,11 @@ impl ChatView {
         if self.video_player.state().is_playing() {
             self.video_player.pause();
             self.audio_player.pause();
-            self.video_tick_task = None;
         } else {
             self.video_player.play();
-            if self.video_player.state().is_playing() {
-                self.sync_video_audio();
-                self.spawn_video_tick(cx);
-            }
+            self.sync_video_audio();
         }
+        self.sync_video_tick(cx);
         cx.notify();
     }
 
@@ -988,6 +1007,7 @@ impl ChatView {
 
     pub fn seek_video(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let _ = self.video_player.seek_fraction(fraction);
+        self.sync_video_tick(cx);
         self.sync_video_audio();
         cx.notify();
     }
@@ -1200,7 +1220,7 @@ impl ChatView {
         };
         self.stop_voice_playback();
         self.video_player.pause();
-        self.video_tick_task = None;
+        self.sync_video_tick(cx);
         self.audio_player.stop();
         self.audio_player.set_speed(1.0);
         if self.audio_player.play(note.bytes.clone()).is_ok() {
@@ -6657,6 +6677,41 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn paused_pip_collects_the_poster_without_interrupting_the_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("pip".into());
+            v.video_pip = true;
+            v.rec_preview_playing = true;
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.withhold_first_frame();
+            v.video_loaded(cx);
+            assert!(v.video_player.state().is_paused());
+            assert!(v.video_tick_task.is_some());
+            assert!(!v.tick_video(cx));
+            assert!(v.video_tick_task.is_none());
+            assert!(v.video_player.has_frame());
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("pip")
+                    .is_some()
+            );
+            assert!(v.video_player.state().is_paused());
+            assert!(v.rec_preview_playing);
+        });
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
