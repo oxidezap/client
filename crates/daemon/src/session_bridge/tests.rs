@@ -823,6 +823,29 @@ fn an_outgoing_call_is_state_a_new_window_can_attach_to() {
     assert!(!bridge.hub.call_state().is_busy());
 }
 
+#[test]
+fn a_late_setup_failure_does_not_end_a_redial() {
+    let mut bridge = bridge();
+    let jid = "1@s.whatsapp.net";
+    bridge.hub.calls(|s| {
+        s.set_outgoing(oxidezap_core::OutgoingCall::new(
+            "second",
+            jid.into(),
+            "Example".into(),
+            false,
+        ))
+    });
+    let failed = |id: &str| UiEvent::OutgoingCallFailed {
+        placeholder_id: Some(id.into()),
+        recipient_jid: jid.into(),
+        error: "device unavailable".into(),
+    };
+    bridge.observe(failed("first"));
+    assert!(bridge.hub.call_state().holds("second"));
+    bridge.observe(failed("second"));
+    assert!(!bridge.hub.call_state().is_busy());
+}
+
 /// Give up on a call before the server has named it, dial the same person
 /// again, and the first attempt's answer arrives while the second is on
 /// the stage. Matched by recipient it renamed the redial, so the daemon

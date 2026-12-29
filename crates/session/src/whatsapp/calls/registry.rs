@@ -2242,6 +2242,7 @@ impl WhatsAppClient {
                         error
                     );
                     let _ = ui_sender.send(UiEvent::OutgoingCallFailed {
+                        placeholder_id: Some(placeholder_id),
                         recipient_jid,
                         error,
                     });

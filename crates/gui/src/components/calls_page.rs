@@ -597,7 +597,10 @@ impl Render for stores::calls::CallsStore {
                 controls = controls.child(
                     Button::new("hangup", crate::tr!(EndCall))
                         .danger()
-                        .on_click(move |_, _| end.cancel_call(&id)),
+                        .on_click(move |_, cx| {
+                            crate::hooks::daemon_sync::cancel_dial(&id, cx);
+                            end.cancel_call(&id);
+                        }),
                 );
                 if stage.active().is_some() {
                     crate::tr!(OnCall)

@@ -184,6 +184,9 @@ pub enum UiEvent {
         is_video: bool,
     },
     OutgoingCallFailed {
+        /// Older daemons reported setup failures by recipient alone.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_id: Option<CallId>,
         recipient_jid: String,
         error: String,
     },
@@ -454,6 +457,31 @@ mod receipt_wire {
 #[cfg(test)]
 mod notification_wire_tests {
     use super::UiEvent;
+
+    #[test]
+    fn call_failure_accepts_legacy_frames_without_an_attempt_id() {
+        let event = UiEvent::OutgoingCallFailed {
+            placeholder_id: Some("attempt".into()),
+            recipient_jid: "1@s.whatsapp.net".into(),
+            error: "setup".into(),
+        };
+        let mut wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<UiEvent>(wire.clone()).unwrap(),
+            event
+        );
+        wire["outgoing_call_failed"]
+            .as_object_mut()
+            .unwrap()
+            .remove("placeholder_id");
+        assert!(matches!(
+            serde_json::from_value::<UiEvent>(wire).unwrap(),
+            UiEvent::OutgoingCallFailed {
+                placeholder_id: None,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn older_message_frame_without_policy_is_not_allowed_to_alert() {

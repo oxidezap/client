@@ -195,8 +195,16 @@ impl Bridge {
             // The stage empties for good here — nothing is about to replace
             // a call that never got placed — so a second caller parked behind
             // it comes forward, the same as when a call ends.
-            UiEvent::OutgoingCallFailed { recipient_jid, .. } => self.hub.calls(|s| {
-                s.fail_outgoing_to(recipient_jid);
+            UiEvent::OutgoingCallFailed {
+                placeholder_id,
+                recipient_jid,
+                ..
+            } => self.hub.calls(|s| {
+                if let Some(id) = placeholder_id {
+                    s.dismiss_outgoing(id);
+                } else {
+                    s.fail_outgoing_to(recipient_jid);
+                }
             }),
             _ => {}
         }

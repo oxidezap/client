@@ -93,9 +93,9 @@ pub fn connect_session(cx: &mut App) {
 
 /// Cancel active streams/timers and open a fresh connection to the daemon.
 pub fn retry_connection(cx: &mut App) {
+    cancel_phone_lookup(cx);
     {
         let rt = cx.global_mut::<HooksRuntime>();
-        rt.phone_lookup = None;
         rt.link_lookup = None;
         rt.account_pump = None;
         rt.retry_task = None;
@@ -116,6 +116,7 @@ pub fn switch_account(next_account: AccountId, cx: &mut App) {
         rt.pending_links.clear();
         rt.failed_links.clear();
         rt.phone_lookup = None;
+        rt.pending_dial = None;
         rt.link_lookup = None;
         rt.message_prefetch_task = None;
         rt.media_worker_task = None;
@@ -1061,7 +1062,11 @@ pub fn leave_group(jid: String, cx: &mut App) {
     }
 }
 
-pub fn start_call(jid: &str, video: bool, cx: &mut App) -> bool {
+pub fn start_call(jid: &str, video: bool, cx: &mut App) {
+    place_call(jid, video, None, cx);
+}
+
+fn place_call(jid: &str, video: bool, dial: Option<PhoneRequest>, cx: &mut App) -> bool {
     let session = stores::session(cx);
     let session = session.read(cx);
     let Some(client) = session.client_arc() else {
@@ -1083,7 +1088,16 @@ pub fn start_call(jid: &str, video: bool, cx: &mut App) -> bool {
         return false;
     }
     let id = format!("ui-call-{}", wacore::time::now_millis());
-    client.start_call(jid, video, id);
+    let accepted = client.start_call(jid, video, id.clone());
+    if let Some(request) = dial {
+        request.await_call(id.clone(), jid.to_owned(), cx);
+        cx.spawn(async move |cx| {
+            if !matches!(accepted.await, Ok(Ok(()))) {
+                cx.update(|cx| complete_dial(&id, Err(crate::tr!(CallUnavailableNow)), cx));
+            }
+        })
+        .detach();
+    }
     true
 }
 
@@ -1122,17 +1136,77 @@ impl PhoneRequest {
             return;
         }
         stores::chats(cx).update(cx, |c, cx| c.ensure_chat(&jid, cx));
-        if self.dial && !start_call(&jid, false, cx) {
-            phone_status(crate::tr!(CallUnavailableNow), cx);
-            return;
-        }
-        stores::chats(cx).update(cx, |c, cx| c.reset_sub_pages(cx));
         if self.dial {
-            stores::nav(cx).update(cx, |nav, cx| nav.open_page(stores::NavPage::Calls, cx));
+            if !place_call(&jid, false, Some(self), cx) {
+                phone_status(crate::tr!(CallUnavailableNow), cx);
+            }
         } else {
+            stores::chats(cx).update(cx, |c, cx| c.reset_sub_pages(cx));
             select_chat(Some(jid), cx);
         }
     }
+
+    fn await_call(self, placeholder: String, jid: String, cx: &mut App) {
+        cx.global_mut::<HooksRuntime>().pending_dial = Some(PendingDial {
+            request: self,
+            placeholder,
+            jid,
+        });
+        phone_status(crate::tr!(Calling), cx);
+    }
+}
+
+pub(super) struct PendingDial {
+    request: PhoneRequest,
+    placeholder: String,
+    jid: String,
+}
+
+pub fn cancel_dial(id: &str, cx: &mut App) {
+    if cx
+        .global::<HooksRuntime>()
+        .pending_dial
+        .as_ref()
+        .is_some_and(|d| d.placeholder == id)
+    {
+        cancel_phone_lookup(cx);
+    }
+}
+
+pub(super) fn complete_dial(placeholder: &str, outcome: Result<(), &str>, cx: &mut App) {
+    let pending = &mut cx.global_mut::<HooksRuntime>().pending_dial;
+    let Some(dial) = pending.take_if(|dial| dial.placeholder == placeholder) else {
+        return;
+    };
+    if Some(dial.request) != PhoneRequest::current(cx) {
+        return;
+    }
+    if let Err(detail) = outcome {
+        phone_status(detail, cx);
+    } else {
+        stores::chats(cx).update(cx, |c, cx| c.reset_sub_pages(cx));
+        stores::nav(cx).update(cx, |nav, cx| nav.open_page(stores::NavPage::Calls, cx));
+    }
+}
+
+pub(super) fn dial_failed(placeholder: Option<&str>, jid: &str, error: &str, cx: &mut App) {
+    let detail = if error.trim().is_empty() {
+        crate::tr!(CallUnavailableNow)
+    } else {
+        error
+    };
+    if let Some(id) = placeholder {
+        return complete_dial(id, Err(detail), cx);
+    }
+    let Some(dial) = cx
+        .global::<HooksRuntime>()
+        .pending_dial
+        .as_ref()
+        .filter(|d| d.jid == jid)
+    else {
+        return;
+    };
+    complete_dial(&dial.placeholder.clone(), Err(detail), cx);
 }
 
 fn phone_status(text: &str, cx: &mut App) {
@@ -1141,6 +1215,7 @@ fn phone_status(text: &str, cx: &mut App) {
 
 pub fn cancel_phone_lookup(cx: &mut App) {
     cx.global_mut::<HooksRuntime>().phone_lookup = None;
+    cx.global_mut::<HooksRuntime>().pending_dial = None;
     stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
 }
 
@@ -1148,6 +1223,14 @@ pub fn check_and_open_phone(digits: String, cx: &mut App) {
     let Some(request) = PhoneRequest::current(cx) else {
         return;
     };
+    if cx
+        .global::<HooksRuntime>()
+        .pending_dial
+        .as_ref()
+        .is_some_and(|d| d.request == request)
+    {
+        return;
+    }
     cancel_phone_lookup(cx);
     if !(7..=15).contains(&digits.len())
         || !digits.bytes().all(|b| b.is_ascii_digit())
@@ -1882,6 +1965,75 @@ mod phone_tests {
     use super::*;
     use oxidezap_core::fixtures;
     use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn dial_waits_for_its_own_confirmation_and_can_retry(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::UiEvent;
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            let started = |id: &str| UiEvent::OutgoingCallStarted {
+                recipient_jid: fixtures::PEER.into(),
+                call_id: "server".into(),
+                placeholder_id: id.into(),
+                is_video: false,
+            };
+            request.await_call("first".into(), fixtures::PEER.into(), cx);
+            daemon_pump::dispatch_ui_event(started("other"), cx);
+            assert_eq!(chats.read(cx).sub_page(), DialNumber);
+            daemon_pump::dispatch_ui_event(
+                UiEvent::OutgoingCallFailed {
+                    recipient_jid: fixtures::PEER.into(),
+                    placeholder_id: Some("first".into()),
+                    error: "device unavailable".into(),
+                },
+                cx,
+            );
+            assert_eq!(chats.read(cx).sub_page(), DialNumber);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some("device unavailable")
+            );
+            request.await_call("second".into(), fixtures::PEER.into(), cx);
+            daemon_pump::dispatch_ui_event(
+                UiEvent::OutgoingCallFailed {
+                    recipient_jid: fixtures::PEER.into(),
+                    placeholder_id: Some("first".into()),
+                    error: "stale".into(),
+                },
+                cx,
+            );
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(Calling))
+            );
+            daemon_pump::dispatch_ui_event(started("first"), cx);
+            assert_eq!(chats.read(cx).sub_page(), DialNumber);
+            daemon_pump::dispatch_ui_event(started("second"), cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).active_page(),
+                stores::NavPage::Calls
+            );
+            assert!(chats.read(cx).phone_check_status().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn disconnected_lookup_clears_the_progress_label(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            phone_status(crate::tr!(Connecting), cx);
+            daemon_pump::dispatch_ui_event(
+                oxidezap_core::UiEvent::Disconnected("offline".into()),
+                cx,
+            );
+            assert!(stores::chats(cx).read(cx).phone_check_status().is_none());
+        });
+    }
 
     #[gpui::test]
     fn dial_pad_and_new_chat_have_distinct_scoped_actions(cx: &mut gpui::TestAppContext) {

@@ -795,9 +795,14 @@ fn event_strings(event: &UiEvent) -> usize {
             ..
         } => string_bytes(call_id) + string_bytes(recipient_jid) + string_bytes(placeholder_id),
         UiEvent::OutgoingCallFailed {
+            placeholder_id,
             recipient_jid,
             error,
-        } => string_bytes(recipient_jid) + string_bytes(error),
+        } => {
+            opt_string_bytes(placeholder_id.as_deref())
+                + string_bytes(recipient_jid)
+                + string_bytes(error)
+        }
         UiEvent::CallAccepted(call_id)
         | UiEvent::CallEnded(call_id)
         | UiEvent::CallEndedElsewhere(call_id)

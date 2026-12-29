@@ -282,6 +282,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             }
         }
         FromDaemon::Ended(fault) => {
+            daemon_sync::cancel_phone_lookup(cx);
             cx.global_mut::<HooksRuntime>().link_lookup = None;
             stores::calls(cx).update(cx, |s, cx| {
                 s.adopt(Default::default());
@@ -347,6 +348,17 @@ pub fn dispatch_ui_event(event: UiEvent, cx: &mut App) {
         | UiEvent::LabelsUpdated { .. }
         | UiEvent::ChatLabelsChanged { .. } => handle_messaging_event(event, cx),
 
+        UiEvent::OutgoingCallStarted { placeholder_id, .. } => {
+            daemon_sync::complete_dial(&placeholder_id, Ok(()), cx)
+        }
+        UiEvent::OutgoingCallFailed {
+            placeholder_id,
+            recipient_jid,
+            error,
+        } => daemon_sync::dial_failed(placeholder_id.as_deref(), &recipient_jid, &error, cx),
+        UiEvent::CallUnrecorded(id) | UiEvent::CallEnded(id) => {
+            daemon_sync::complete_dial(&id, Err(crate::tr!(CallUnavailableNow)), cx)
+        }
         UiEvent::AccountUpdated { name, jid, lid } => handle_account_event(name, jid, lid, cx),
         _ => {}
     }
@@ -427,6 +439,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             }
         }
         UiEvent::LoggedOut(message) => {
+            daemon_sync::cancel_phone_lookup(cx);
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             cx.global_mut::<HooksRuntime>().retry_task = None;
             stores::session(cx).update(cx, |s, cx| {
@@ -435,6 +448,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             });
         }
         UiEvent::Disconnected(reason) => {
+            daemon_sync::cancel_phone_lookup(cx);
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             stores::session(cx).update(cx, |s, cx| {
                 s.set_app_state(AppState::Error(Fault::unreachable(reason)), cx);

@@ -44,6 +44,7 @@ pub struct HooksRuntime {
     pub(crate) window: Option<gpui::AnyWindowHandle>,
     pub(crate) pending_links: VecDeque<oxidezap_core::SendIntent>,
     pub(crate) failed_links: VecDeque<oxidezap_core::SendIntent>,
+    pending_dial: Option<daemon_sync::PendingDial>,
     pub(crate) phone_lookup: Option<Task<()>>,
     pub(crate) link_lookup: Option<Task<()>>,
     pub(crate) alerts: indexmap::IndexMap<(String, String, String), String>,

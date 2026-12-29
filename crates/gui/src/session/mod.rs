@@ -2377,12 +2377,22 @@ impl SessionHandle {
         );
     }
 
-    pub fn start_call(&self, jid: &str, is_video: bool, placeholder_id: String) {
-        self.call(CallAction::Start {
-            jid: jid.to_string(),
-            video: is_video,
-            placeholder_id,
-        });
+    pub fn start_call(
+        &self,
+        jid: &str,
+        is_video: bool,
+        placeholder_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::Call(CallAction::Start {
+                jid: jid.to_string(),
+                video: is_video,
+                placeholder_id,
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
     }
 
     pub fn accept_call(&self, call_id: &str) {
