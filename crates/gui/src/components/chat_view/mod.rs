@@ -773,6 +773,7 @@ impl ChatView {
 
     fn switch_media_item(&mut self, next: Option<String>, cx: &mut Context<Self>) {
         self.audio_player.stop();
+        self.rec_preview_playing = false;
         self.video_tick_task = None;
         self.video_load_seq = self.video_load_seq.wrapping_add(1);
         self.video_player.unload();
@@ -904,7 +905,9 @@ impl ChatView {
                                 tl.apply_video_poster(mid_p, poster, cx);
                             });
                         }
-                        v.toggle_video_playback(cx);
+                        if !v.rec_preview_playing || v.audio_player.is_finished() {
+                            v.toggle_video_playback(cx);
+                        }
                     }
                     Err(e) => {
                         v.video_player.set_error(e.to_string());
@@ -948,6 +951,16 @@ impl ChatView {
         self.video_tick_task = Some(task);
     }
 
+    fn sync_video_audio(&mut self) {
+        if !self.video_player.state().is_playing() {
+            return;
+        }
+        self.stop_voice_preview();
+        if !self.video_muted {
+            self.video_player.start_audio(&mut self.audio_player);
+        }
+    }
+
     pub fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
         if self.video_player.state().is_playing() {
             self.video_player.pause();
@@ -956,9 +969,7 @@ impl ChatView {
         } else {
             self.video_player.play();
             if self.video_player.state().is_playing() {
-                if !self.video_muted {
-                    self.video_player.start_audio(&mut self.audio_player);
-                }
+                self.sync_video_audio();
                 self.spawn_video_tick(cx);
             }
         }
@@ -967,19 +978,17 @@ impl ChatView {
 
     pub fn toggle_video_mute(&mut self, cx: &mut Context<Self>) {
         self.video_muted = !self.video_muted;
-        if self.video_muted {
+        if self.video_muted && !self.rec_preview_playing {
             self.audio_player.stop();
-        } else if self.video_player.state().is_playing() {
-            self.video_player.start_audio(&mut self.audio_player);
+        } else {
+            self.sync_video_audio();
         }
         cx.notify();
     }
 
     pub fn seek_video(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let _ = self.video_player.seek_fraction(fraction);
-        if self.video_player.state().is_playing() && !self.video_muted {
-            self.video_player.start_audio(&mut self.audio_player);
-        }
+        self.sync_video_audio();
         cx.notify();
     }
 
@@ -995,10 +1004,7 @@ impl ChatView {
             1.0
         };
         self.video_player.set_speed(next);
-        self.audio_player.set_speed(next);
-        if self.video_player.state().is_playing() && !self.video_muted {
-            self.video_player.start_audio(&mut self.audio_player);
-        }
+        self.sync_video_audio();
         cx.notify();
     }
 
@@ -1057,7 +1063,7 @@ impl ChatView {
         self.stop_voice_playback();
         self.attach_menu_open = false;
         self.picker_open = false;
-        self.rec_preview_playing = false;
+        self.stop_voice_preview();
         if !resume {
             self.rec_prior_samples.clear();
             self.rec_bars.clear();
@@ -1164,9 +1170,7 @@ impl ChatView {
         if self.rec_mode == VoiceRecordMode::Recording {
             self.recorder.cancel();
         }
-        if self.rec_preview_playing {
-            self.audio_player.stop();
-        }
+        self.stop_voice_preview();
         self.rec_encode_task = None;
         self.rec_mode = VoiceRecordMode::Idle;
         self.rec_prior_samples.clear();
@@ -1176,24 +1180,33 @@ impl ChatView {
         self.rec_elapsed_secs = 0;
         self.rec_view_once = false;
         self.rec_encoded = None;
-        self.rec_preview_playing = false;
         cx.notify();
+    }
+
+    fn stop_voice_preview(&mut self) {
+        if std::mem::take(&mut self.rec_preview_playing) {
+            self.audio_player.stop();
+        }
     }
 
     fn toggle_voice_preview_play(&mut self, cx: &mut Context<Self>) {
         if self.rec_preview_playing {
-            self.audio_player.stop();
-            self.rec_preview_playing = false;
+            self.stop_voice_preview();
             cx.notify();
             return;
         }
         let Some(note) = self.rec_encoded.clone() else {
             return;
         };
+        self.stop_voice_playback();
+        self.video_player.pause();
+        self.video_tick_task = None;
+        self.audio_player.stop();
+        self.audio_player.set_speed(1.0);
         if self.audio_player.play(note.bytes.clone()).is_ok() {
             self.rec_preview_playing = true;
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn send_recorded_voice(&mut self, jid: String, cx: &mut Context<Self>) {
@@ -6644,6 +6657,58 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn video_controls_retire_a_composer_preview_before_reusing_audio(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            v.rec_preview_playing = true;
+            v.cycle_video_speed(cx);
+            assert!(!v.rec_preview_playing);
+            v.rec_preview_playing = true;
+            v.seek_video(0.25, cx);
+            assert!(!v.rec_preview_playing);
+            v.rec_preview_playing = true;
+            v.video_muted = true;
+            v.toggle_video_mute(cx);
+            assert!(!v.rec_preview_playing);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn resuming_a_muted_video_retires_the_preview_but_keeps_the_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_muted = true;
+            v.rec_mode = VoiceRecordMode::Paused;
+            v.rec_preview_playing = true;
+            v.toggle_video_playback(cx);
+            assert!(v.video_player.state().is_playing());
+            assert!(!v.rec_preview_playing);
+            assert!(v.rec_mode == VoiceRecordMode::Paused);
+        });
+    }
 
     #[gpui::test]
     fn moving_to_a_photo_releases_the_previous_video(cx: &mut gpui::TestAppContext) {
