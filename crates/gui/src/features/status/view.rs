@@ -184,11 +184,7 @@ pub fn render_status_view(
     let prev_entity = entity.clone();
     let next_entity = entity.clone();
     let close_entity = entity.clone();
-    let viewport = layout.viewport();
-    let card_h_f = (f32::from(viewport.height) * 0.90).clamp(420.0, 780.0);
-    let card_w_f = (card_h_f * 0.56).clamp(320.0, 460.0);
-    let card_w = Pixels::from(card_w_f);
-    let card_h = Pixels::from(card_h_f);
+    let (card_w, card_h) = layout.status_card_size();
     let scrim = parts::scrim(cx);
     let on_scrim = parts::on_scrim(cx);
 
@@ -505,11 +501,8 @@ fn render_card_footer(
     if props.is_channel || props.message.is_from_me {
         let views = props.message.views_count.unwrap_or(0);
         let fwd_entity = entity;
-        let fwd_jid = if props.is_channel {
-            props.author_jid.clone()
-        } else {
-            oxidezap_core::STATUS_BROADCAST_JID.to_string()
-        };
+        // Channel posts keep their composite feed ID under status@broadcast.
+        let fwd_jid = oxidezap_core::STATUS_BROADCAST_JID.to_string();
         let fwd_id = props.message.id.clone();
 
         return div()

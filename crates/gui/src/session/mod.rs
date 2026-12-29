@@ -196,6 +196,7 @@ pub enum FromDaemon {
     /// the two is the *window's* business, because the cursor it asked with
     /// is the position it is filling in.
     Messages {
+        generation: u64,
         jid: String,
         messages: Vec<ChatMessage>,
         /// Where to continue, or `None` at the start of the conversation.
@@ -224,6 +225,7 @@ pub enum FromDaemon {
     /// that keeps a request in flight forever is one that never asks again,
     /// which is worse than an empty page.
     PageLost {
+        generation: u64,
         /// The conversation, or `None` for a page of the chat list.
         jid: Option<String>,
         /// Which chat-list cursor owns the request; false for timelines.
@@ -424,6 +426,7 @@ enum Awaiting {
     /// A page of history. The timeline holds a request in flight so it does
     /// not ask twice for the same one, and a refusal is what releases it.
     Page {
+        generation: u64,
         /// The conversation, or `None` for a page of the chat list.
         jid: Option<String>,
         /// Which chat-list cursor owns the request; false for timelines.
@@ -573,10 +576,18 @@ impl Awaiting {
             }
             // The view that asked is waiting on this and will not ask again
             // until it hears something.
-            Self::Page { jid, archived } => {
+            Self::Page {
+                jid,
+                archived,
+                generation,
+            } => {
                 log::warn!("a page of history did not arrive: {detail}");
                 if let Some(events) = events {
-                    let _ = events.send(FromDaemon::PageLost { jid, archived });
+                    let _ = events.send(FromDaemon::PageLost {
+                        jid,
+                        archived,
+                        generation,
+                    });
                 }
             }
             // Same rule as a page, and the same consequence: a header that
@@ -2047,7 +2058,7 @@ impl SessionHandle {
     /// arrives as [`FromDaemon::Messages`], and a refusal as
     /// [`FromDaemon::PageLost`] — the view is holding a request open either
     /// way, and only an answer releases it.
-    pub fn load_messages(&self, jid: String, before: Option<PageCursor>) {
+    pub fn load_messages(&self, jid: String, before: Option<PageCursor>, generation: u64) {
         self.ask(
             ClientRequest::LoadMessages(LoadMessages {
                 jid: jid.clone(),
@@ -2058,6 +2069,7 @@ impl SessionHandle {
                 limit: None,
             }),
             Awaiting::Page {
+                generation,
                 jid: Some(jid),
                 archived: false,
             },
@@ -2073,6 +2085,7 @@ impl SessionHandle {
                 archived,
             }),
             Awaiting::Page {
+                generation: 0,
                 jid: None,
                 archived,
             },
@@ -2686,9 +2699,17 @@ fn fail_reserved(conn: &Conn, id: RequestId, detail: String) {
         // waiting on a page asks for nothing until it hears, so a request
         // that never left has to say so — the reconnect keeps the chats and
         // the paging state, and a list left `Loading` never asks again.
-        Awaiting::Page { jid, archived } => {
+        Awaiting::Page {
+            jid,
+            archived,
+            generation,
+        } => {
             error!("a page request never left this process: {detail}");
-            let _ = conn.events.try_send(FromDaemon::PageLost { jid, archived });
+            let _ = conn.events.try_send(FromDaemon::PageLost {
+                jid,
+                archived,
+                generation,
+            });
         }
         // And again, for the header's line: it is holding this request open.
         Awaiting::Members { jid } => {

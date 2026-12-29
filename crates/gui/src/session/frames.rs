@@ -211,8 +211,21 @@ impl<'a> Frames<'a> {
                 mut messages,
                 next,
             } => {
-                if take_pending(self.pending, id).is_none() {
+                let Some(Awaiting::Page {
+                    jid: Some(asked),
+                    generation,
+                    ..
+                }) = take_pending(self.pending, id)
+                else {
                     debug!("a page arrived for {id}, which nobody is waiting on");
+                    return ControlFlow::Continue(());
+                };
+                if asked != jid {
+                    self.publish(FromDaemon::PageLost {
+                        jid: Some(asked),
+                        archived: false,
+                        generation,
+                    })?;
                     return ControlFlow::Continue(());
                 }
                 // Here rather than on the window's side, for the same reason
@@ -223,6 +236,7 @@ impl<'a> Frames<'a> {
                     self.media,
                 );
                 self.publish(FromDaemon::Messages {
+                    generation,
                     jid,
                     messages,
                     next,
@@ -236,6 +250,7 @@ impl<'a> Frames<'a> {
                 let Some(Awaiting::Page {
                     jid: None,
                     archived,
+                    ..
                 }) = take_pending(self.pending, id)
                 else {
                     debug!("a chat page arrived for {id}, which nobody is waiting on");

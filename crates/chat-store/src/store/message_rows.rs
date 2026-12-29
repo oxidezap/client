@@ -274,6 +274,7 @@ pub(super) fn insert_message(
         .execute(conn)?
         > 0;
     Ok(if inserted {
+        super::reaction::bind_pending(conn, device_id, new.chat_jid, new.msg_id)?;
         StoredRow::Inserted
     } else {
         StoredRow::Skipped

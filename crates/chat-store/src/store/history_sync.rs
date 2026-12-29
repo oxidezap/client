@@ -665,7 +665,11 @@ pub(super) fn apply_history_message(
                 }
             })
             .unwrap_or("");
-        let reaction_ts = reaction.sender_timestamp_ms.unwrap_or(ts_ms);
+        let reaction_ts = super::reaction::ReactionTime::incoming(
+            reaction.sender_timestamp_ms,
+            ts_ms,
+            text.is_empty(),
+        );
         apply_reaction(
             conn,
             device_id,
@@ -675,7 +679,7 @@ pub(super) fn apply_history_message(
                 target_author: Some(if from_me { "" } else { sender }),
                 sender: reactor,
                 emoji: text,
-                ts_ms: reaction_ts,
+                time: reaction_ts,
                 sticker_fallback: false,
             },
         )?;

@@ -682,6 +682,7 @@ fn render_status_privacy_panel(
         ),
     ];
 
+    let options = options.into_iter().filter(|_| privacy.is_some());
     Panel::new(metrics)
         .surface(SurfaceRole::Sidebar)
         .child(header)
@@ -696,9 +697,13 @@ fn render_status_privacy_panel(
                     div()
                         .text_size(metrics.text_secondary())
                         .text_color(cx.theme().muted_foreground)
-                        .child("Who can see my statuses on WhatsApp"),
+                        .child(if privacy.is_some() {
+                            "Who can see my statuses on WhatsApp"
+                        } else {
+                            crate::tr!(Loading)
+                        }),
                 )
-                .children(options.into_iter().map(|(key, title, desc, selected)| {
+                .children(options.map(|(key, title, desc, selected)| {
                     let row_entity = entity.clone();
                     let hover = cx.theme().list_hover;
                     div()

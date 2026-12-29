@@ -54,6 +54,7 @@ pub struct BubbleProps {
     pub playing_message_id: Option<String>,
     pub is_group: bool,
     pub is_own_number: bool,
+    pub has_composer: bool,
     pub quoted_sender_is_self: bool,
     pub quoted_sender_phone: Option<String>,
     pub quoted_media: Option<QuotedMediaPreview>,
@@ -193,10 +194,16 @@ pub fn render_message_bubble(
     let can_retry = message.resend().is_some();
 
     let menu_id = message_id.clone();
-    let menu_text = message
-        .business
-        .as_ref()
-        .map_or_else(|| message.content.clone(), |business| business.summary());
+    let menu_text = message.business.as_ref().map_or_else(
+        || {
+            if props.album_items.is_empty() {
+                message.content.clone()
+            } else {
+                content.text().to_string()
+            }
+        },
+        |business| business.summary(),
+    );
     let menu_failed = can_retry;
     let menu_jid = props.chat_jid.clone();
     let now_ms = wacore::time::now_millis();
@@ -225,7 +232,7 @@ pub fn render_message_bubble(
             .is_some_and(|m| m.media_type == oxidezap_core::MediaType::Sticker);
     let is_quoted_sticker = is_bare_sticker && message.quoted.is_some();
     let (max_media_w, max_media_h) = if is_channel {
-        layout.channel_media_bounds()
+        layout.channel_media_bounds(props.has_composer)
     } else {
         layout.max_media_bounds()
     };

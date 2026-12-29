@@ -740,6 +740,7 @@ fn event_strings(event: &UiEvent) -> usize {
         }
         UiEvent::ReactionReceived {
             target_author,
+            target_author_alt,
             chat_jid,
             message_id,
             sender,
@@ -747,6 +748,7 @@ fn event_strings(event: &UiEvent) -> usize {
         } => {
             string_bytes(chat_jid)
                 + target_author.as_deref().map_or(0, string_bytes)
+                + target_author_alt.as_deref().map_or(0, string_bytes)
                 + string_bytes(message_id)
                 + string_bytes(sender)
                 + string_bytes(emoji)
@@ -921,6 +923,7 @@ mod tests {
             },
             UiEvent::ReactionReceived {
                 target_author: None,
+                target_author_alt: None,
                 chat_jid: "test@s.whatsapp.net".into(),
                 message_id: "id".into(),
                 sender: "test@s.whatsapp.net".into(),

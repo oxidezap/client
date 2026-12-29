@@ -1283,12 +1283,11 @@ fn render_find_channels_panel(
     let back_entity = entity.clone();
     let input = app.discover_search_input().cloned();
     let searching = app.is_discover_searching();
-    let loading = app.discover_channels_loading();
-    let results: Vec<oxidezap_core::Chat> = if !app.discover_results().is_empty() {
-        app.discover_results().to_vec()
-    } else {
-        app.recommended_channels().to_vec()
-    };
+    let query_active = input
+        .as_ref()
+        .is_some_and(|input| !input.read(cx).value().trim().is_empty());
+    let loading = !query_active && app.discover_channels_loading();
+    let results = app.discovery_rows(query_active);
 
     div()
         .size_full()
@@ -1361,10 +1360,10 @@ fn render_find_channels_panel(
                                     .child("No channels found."),
                             )
                         })
-                        .children(results.into_iter().map(|channel| {
+                        .children(results.iter().map(|channel| {
                             let follow_pending = app.is_following_channel(&channel.jid);
                             render_discover_channel_row(
-                                channel,
+                                channel.clone(),
                                 follow_pending,
                                 entity.clone(),
                                 layout,

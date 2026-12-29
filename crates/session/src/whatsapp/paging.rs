@@ -471,14 +471,7 @@ impl WhatsAppClient {
         Self::hydrate_reactions(store, client, names, chat, &mut messages).await;
         Self::hydrate_quoted_authors(client, names, &mut messages).await;
         if chat.is_group() || chat.is_status_broadcast() {
-            Self::hydrate_sender_names(
-                store,
-                client,
-                &mut messages,
-                names,
-                chat.is_status_broadcast(),
-            )
-            .await;
+            Self::hydrate_sender_names(store, client, &mut messages, names, true).await;
         }
         // Exactly what the attach load does to its rows, which is what the
         // paragraph above promises: a page hydrated any other way is one whose

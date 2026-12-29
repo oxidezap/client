@@ -3225,6 +3225,106 @@ impl ChatStore {
         Ok(secret)
     }
 
+    /// Resolve the same stored target author as a durable group reaction.
+    pub async fn reaction_target_author(
+        &self,
+        chat: &Jid,
+        id: &str,
+        author: Option<&str>,
+        source: &wacore::types::message::MessageSource,
+        removal: bool,
+    ) -> Result<Option<String>> {
+        let device = self.device_id();
+        let chat = chat.to_string();
+        let id = id.to_owned();
+        let author = author.map(str::to_owned);
+        let reactor = if source.is_from_me {
+            String::new()
+        } else {
+            source.sender.to_non_ad_string()
+        };
+        self.db()
+            .read(move |conn| {
+                let key = crate::store::reaction::reaction_key(
+                    conn,
+                    device,
+                    &chat,
+                    &id,
+                    author.as_deref(),
+                    &reactor,
+                    removal,
+                )
+                .map_err(db_err)?;
+                Ok(key
+                    .map(|key| key.target)
+                    .filter(|a| a != crate::store::reaction::UNSCOPED))
+            })
+            .await
+            .map_err(Into::into)
+    }
+
+    /// The committed value for one reactor, including an empty withdrawal.
+    /// A replay must not publish the stale payload the writer rejected.
+    pub async fn stored_reaction(
+        &self,
+        chat: &Jid,
+        id: &str,
+        target_author: Option<&str>,
+        source: &wacore::types::message::MessageSource,
+    ) -> Result<Option<String>> {
+        use schema::reactions::dsl as r;
+        let device = self.device_id();
+        let chat = chat.to_string();
+        let id = id.to_owned();
+        let author = target_author.map(str::to_owned);
+        let sender = if source.is_from_me {
+            String::new()
+        } else {
+            source.sender.to_non_ad_string()
+        };
+        Ok(self
+            .db()
+            .read(move |conn| {
+                let keys = crate::lid::chat_key_candidates(conn, device, &chat).map_err(db_err)?;
+                let author = crate::store::reaction::target_author(
+                    conn,
+                    device,
+                    &chat,
+                    &id,
+                    author.as_deref(),
+                )
+                .map_err(db_err)?;
+                let senders =
+                    crate::lid::chat_key_candidates(conn, device, &sender).map_err(db_err)?;
+                let rows = r::reactions
+                    .filter(r::device_id.eq(device))
+                    .filter(r::chat_jid.eq_any(keys))
+                    .filter(r::msg_id.eq(id))
+                    .filter(r::target_author.eq(author))
+                    .filter(
+                        r::sender_jid
+                            .eq_any(&senders)
+                            .or(r::sender_jid.like("%:%@%")),
+                    )
+                    .order((r::ts_ms.desc(), r::emoji.eq("").desc(), r::sender_jid.asc()))
+                    .select((r::sender_jid, r::emoji))
+                    .load_iter::<(String, String), diesel::connection::DefaultLoadingMode>(conn)
+                    .map_err(db_err)?;
+                for row in rows {
+                    let (reactor, emoji) = row.map_err(db_err)?;
+                    if senders.contains(&reactor)
+                        || senders.contains(&crate::store::message_identity::stored_sender(
+                            &reactor, false,
+                        ))
+                    {
+                        return Ok(Some(emoji));
+                    }
+                }
+                Ok(None)
+            })
+            .await?)
+    }
+
     /// Every reaction on one message.
     ///
     /// The page query with a page of one, so there is a single statement to
@@ -3270,6 +3370,9 @@ impl ChatStore {
                 for page in msg_ids.chunks(BIND_CHUNK) {
                     rows.extend(
                         dsl::reactions
+                            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                                crate::store::reaction::UNAMBIGUOUS,
+                            ))
                             .filter(
                                 dsl::device_id
                                     .eq(device_id)

@@ -66,6 +66,25 @@ fn refresh_preview(
         LatestTarget::RowId(id) => row_id == id,
     };
     if !matches {
+        // An older target can supply a missing snippet for a newer reaction.
+        let id = match target {
+            LatestTarget::MessageId(id) => id,
+            LatestTarget::RowId(_) => return Ok(false),
+        };
+        use schema::reactions::dsl as r;
+        if r::reactions
+            .filter(r::device_id.eq(device_id))
+            .filter(r::chat_jid.eq(chat))
+            .filter(r::msg_id.eq(id))
+            .filter(r::emoji.ne(""))
+            .select(r::ts_ms)
+            .first::<i64>(conn)
+            .optional()?
+            .is_some()
+        {
+            recompute_chat_preview(conn, device_id, chat)?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);
@@ -555,7 +574,34 @@ pub(super) fn delete_chat_rows(
                 ),
             },
         };
-        query.select(m::msg_id).load(conn)?
+        if chat.ends_with("@g.us") && (bound.is_some() || !delete_starred) {
+            use diesel::sql_types::{Integer, Text};
+            // Clearing a sibling cannot establish the author of a pending reaction.
+            let victims = query
+                .select((m::msg_id, m::sender_jid))
+                .load::<(String, String)>(conn)?;
+            for chunk in victims.chunks(400) {
+                let pairs = vec!["(?, ?)"; chunk.len()].join(",");
+                let mut remove = diesel::sql_query(format!(
+                    "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
+                     AND (target_author <> '*' OR emoji <> '')
+                     AND (msg_id,target_author) IN (
+                         WITH victims(id,author) AS (VALUES {pairs})
+                         SELECT id,author FROM victims UNION ALL SELECT id,'*' FROM victims
+                     )"
+                ))
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .into_boxed();
+                for (id, author) in chunk {
+                    remove = remove.bind::<Text, _>(id).bind::<Text, _>(author);
+                }
+                remove.execute(conn)?;
+            }
+            victims.into_iter().map(|(id, _)| id).collect()
+        } else {
+            query.select(m::msg_id).load(conn)?
+        }
     };
     // A ranged action only covers messages up to its boundary; rows we
     // materialized after it (live/offline traffic) survive. With a keyed

@@ -597,7 +597,7 @@ fn sticker_annotation_target_id(msg: &wa::Message) -> Option<String> {
 /// that cannot download it first, history sync above all: the live session
 /// downloads the full WebP and records it over this with a newer timestamp,
 /// so the thumbnail is the floor, not the ceiling.
-fn sticker_reaction_emoji(base: &wa::Message) -> String {
+pub fn sticker_reaction_emoji(base: &wa::Message) -> String {
     match base
         .sticker_message
         .as_option()

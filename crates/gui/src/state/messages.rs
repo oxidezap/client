@@ -73,8 +73,8 @@ pub struct MessageListCache {
     pub ids: Arc<[BubbleIds]>,
     /// Each message's text with its markup already resolved.
     pub text: Arc<[BubbleText]>,
-    /// Indices of album child messages keyed by their parent album message ID.
-    pub album_children: Arc<std::collections::HashMap<String, Vec<usize>>>,
+    /// Child row indices keyed by the parent row index, since authors can share an ID.
+    pub album_children: Arc<std::collections::HashMap<usize, Vec<usize>>>,
 }
 
 /// The element ids for one message's row, formatted once.
@@ -171,40 +171,49 @@ impl MessageListCache {
     /// Build the timeline for `messages`.
     pub fn new(messages: &[ChatMessage], is_group: bool, typing: Option<TypingSummary>) -> Self {
         static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let parent_ids: std::collections::HashSet<&str> = messages
+        let parents: std::collections::HashMap<_, _> = messages
             .iter()
-            .filter(|m| {
+            .enumerate()
+            .filter(|(_, m)| {
                 m.album
                     .as_ref()
                     .is_some_and(|a| a.parent_album_id.is_none())
             })
-            .map(|m| m.id.as_str())
+            .map(|(ix, m)| ((m.id.as_str(), album_author(m)), ix))
             .collect();
-        let mut album_children: std::collections::HashMap<String, Vec<usize>> =
+        let mut album_children: std::collections::HashMap<usize, Vec<usize>> =
             std::collections::HashMap::new();
         for (ix, m) in messages.iter().enumerate() {
             if !m.revoked
-                && let Some(parent_id) = m
-                    .album
-                    .as_ref()
-                    .and_then(|a| a.parent_album_id.as_deref())
-                    .filter(|pid| parent_ids.contains(pid))
+                && let Some(id) = m.album.as_ref().and_then(|a| a.parent_album_id.as_deref())
+                && let Some(&parent) = parents.get(&(id, album_author(m)))
             {
-                album_children
-                    .entry(parent_id.to_owned())
-                    .or_default()
-                    .push(ix);
+                album_children.entry(parent).or_default().push(ix);
             }
         }
+        let text = messages
+            .iter()
+            .enumerate()
+            .map(|(ix, message)| {
+                if !message.revoked
+                    && let Some(children) = album_children.get(&ix)
+                {
+                    return BubbleText::captions(
+                        children.iter().map(|&ix| messages[ix].content.as_str()),
+                    );
+                }
+                BubbleText::of_message(message)
+            })
+            .collect();
         Self {
             build: BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             message_count: messages.len(),
             language: crate::i18n::Language::current(),
             is_group,
-            items: build_items(messages, typing.clone(), &parent_ids).into(),
+            items: build_items(messages, typing.clone(), &parents).into(),
             typing,
             ids: messages.iter().map(BubbleIds::of).collect(),
-            text: messages.iter().map(BubbleText::of_message).collect(),
+            text,
             messages: messages.iter().cloned().map(Arc::new).collect(),
             album_children: Arc::new(album_children),
         }
@@ -226,6 +235,7 @@ impl MessageListCache {
                     || parent_id.is_some_and(|parent| {
                         let row = &self.messages[*ix];
                         row.id == parent
+                            && album_author(row) == album_author(&self.messages[position])
                             && row
                                 .album
                                 .as_ref()
@@ -250,11 +260,15 @@ impl MessageListCache {
     }
 }
 
+fn album_author(message: &ChatMessage) -> Option<&str> {
+    (!message.is_from_me).then_some(message.sender.as_str())
+}
+
 /// Weave dividers and the typing row into the message sequence.
 fn build_items(
     messages: &[ChatMessage],
     typing: Option<TypingSummary>,
-    album_parents: &std::collections::HashSet<&str>,
+    album_parents: &std::collections::HashMap<(&str, Option<&str>), usize>,
 ) -> Vec<TimelineItem> {
     let mut items = Vec::with_capacity(messages.len() + 5);
     if !messages.is_empty() {
@@ -267,7 +281,7 @@ fn build_items(
             .album
             .as_ref()
             .and_then(|a| a.parent_album_id.as_deref())
-            .is_some_and(|pid| album_parents.contains(pid))
+            .is_some_and(|pid| album_parents.contains_key(&(pid, album_author(message))))
         {
             continue;
         }
@@ -364,6 +378,42 @@ mod tests {
         assert_eq!(with_typing.items.len(), 7);
         assert!(matches!(with_typing.items[6], TimelineItem::Typing(_)));
     }
+    #[test]
+    fn grouped_album_preserves_visible_child_captions() {
+        let mut parent = fixtures::message("album", fixtures::PEER, "[Album]");
+        parent.album = Some(oxidezap_core::AlbumContent {
+            expected_image_count: 3,
+            expected_video_count: 0,
+            parent_album_id: None,
+        });
+        let child = |id, caption| {
+            let mut msg = fixtures::message(id, fixtures::PEER, caption);
+            msg.album = Some(oxidezap_core::AlbumContent {
+                expected_image_count: 0,
+                expected_video_count: 0,
+                parent_album_id: Some("album".into()),
+            });
+            msg
+        };
+        let mut removed = child("del", "hidden");
+        removed.revoked = true;
+        let rows = [parent, child("img1", "one"), removed, child("img2", "two")];
+        let cache = MessageListCache::new(&rows, false, None);
+        assert_eq!(cache.text[0].text(), "one\ntwo");
+        let mut sibling = child("other", "private");
+        sibling.sender = "40004@lid".into();
+        let rows = [
+            rows[0].clone(),
+            child("one", "```first"),
+            child("two", "second```"),
+            sibling,
+        ];
+        let cache = MessageListCache::new(&rows, true, None);
+        assert_eq!(cache.text[0].text(), "```first\nsecond```");
+        assert_ne!(cache.item_ix_for_message(3), cache.item_ix_for_message(0));
+        assert!(cache.item_ix_for_message(3).is_some());
+    }
+
     #[test]
     fn an_album_child_jumps_to_its_parents_row() {
         let mut parent = fixtures::message("album", fixtures::PEER, "");

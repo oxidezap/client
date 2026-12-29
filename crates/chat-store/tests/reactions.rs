@@ -866,3 +866,561 @@ async fn one_reactor_can_address_two_group_authors_with_the_same_id() {
         Some("Someone reacted 👍 to: \"first\"")
     );
 }
+
+#[tokio::test]
+async fn early_group_reaction_tracks_the_stored_author_alias() {
+    for late_mapping in [false, true] {
+        let (db, store) = test_store().await;
+        if !late_mapping {
+            add_lid_mapping(&db).await;
+        }
+        let group = jid(GROUP);
+        feed(
+            &store,
+            [
+                react_to_author("30003@lid", "early", Some(PEER), "x", 105, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, PEER_LID, "early", 100),
+                ),
+            ],
+        )
+        .await;
+        if late_mapping {
+            add_lid_mapping(&db).await;
+            store.reconcile_chat(&group).unwrap();
+            store.flush().await.unwrap();
+        }
+        let rows = store.reactions(&group, "early").await.unwrap();
+        assert_eq!(rows[0].target_author.as_deref(), Some(PEER_LID));
+        assert!(
+            store
+                .chat(&group)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .unwrap()
+                .contains("original")
+        );
+        feed(
+            &store,
+            [react_to_author(
+                "30003@lid",
+                "early",
+                Some(PEER_LID),
+                "",
+                106,
+                false,
+            )],
+        )
+        .await;
+        assert!(store.reactions(&group, "early").await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn early_removal_with_missing_author_does_not_resurrect_on_replay() {
+    let (_db, store) = test_store().await;
+    let add = || react_to_author("30003@lid", "early", Some(PEER), "x", 105, false);
+    feed(
+        &store,
+        [
+            add(),
+            react_to("30003@lid", "early", "", 106, false),
+            add(),
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER, "early", 100),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .reactions(&jid(GROUP), "early")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn partial_clear_removes_only_the_deleted_authors_reaction() {
+    let (_db, store) = test_store().await;
+    let other = "20002@lid";
+    let mut action = wa::sync_action_value::ClearChatAction::default();
+    action.message_range = range_up_to(100);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("gone"),
+                incoming_info(GROUP, PEER, "dup", 100),
+            ),
+            message_event(
+                wa::Message::text("keep"),
+                incoming_info(GROUP, other, "dup", 101),
+            ),
+            react_to("40004@lid", "dup", "unverified", 104, false),
+            react_to_author("30003@lid", "dup", Some(other), "x", 105, false),
+            react_to_author("30003@lid", "dup", Some(PEER), "y", 106, false),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "dup").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target_author.as_deref(), Some(other));
+    assert!(
+        store
+            .chat(&jid(GROUP))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .unwrap()
+            .contains("keep")
+    );
+}
+
+#[tokio::test]
+async fn delayed_target_fills_the_snippet_behind_a_newer_message() {
+    for author in [None, Some(PEER)] {
+        let (_, store) = test_store().await;
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("latest"),
+                    incoming_info(GROUP, PEER, "new", 102),
+                ),
+                react_to_author("30003@lid", "old", author, "x", 105, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, PEER, "old", 100),
+                ),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .chat(&jid(GROUP))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .unwrap()
+                .contains("original")
+        );
+    }
+}
+
+#[tokio::test]
+async fn authorless_replay_cannot_duplicate_or_restore_a_bound_reaction() {
+    for removed in [false, true] {
+        let (_, store) = test_store().await;
+        let add = || react_to("30003@lid", "same", "x", 105, false);
+        feed(&store, [add()]).await;
+        if removed {
+            feed(&store, [react_to("30003@lid", "same", "", 106, false)]).await;
+        }
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("first"),
+                    incoming_info(GROUP, PEER, "same", 100),
+                ),
+                message_event(
+                    wa::Message::text("second"),
+                    incoming_info(GROUP, "20002@lid", "same", 101),
+                ),
+                add(),
+            ],
+        )
+        .await;
+        let rows = store.reactions(&jid(GROUP), "same").await.unwrap();
+        assert_eq!(rows.len(), usize::from(!removed));
+    }
+}
+
+#[tokio::test]
+async fn authorless_removal_matches_reactor_aliases_before_target_arrives() {
+    for sender in [PEER_LID, "559900000001:5@s.whatsapp.net"] {
+        let (db, store) = test_store().await;
+        add_lid_mapping(&db).await;
+        let add = || react_to_author(PEER, "same", Some("30003@lid"), "x", 105, false);
+        feed(
+            &store,
+            [
+                add(),
+                react_to(sender, "same", "", 106, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, "30003@lid", "same", 100),
+                ),
+                add(),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .reactions(&jid(GROUP), "same")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn learning_the_reactor_alias_after_removal_does_not_restore_the_emoji() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            react_to_author(PEER, "same", Some("30003@lid"), "x", 105, false),
+            react_to(PEER_LID, "same", "", 106, false),
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, "30003@lid", "same", 100),
+            ),
+        ],
+    )
+    .await;
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+    assert!(
+        store
+            .reactions(&jid(GROUP), "same")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn legacy_device_reaction_withdrawal_updates_the_direct_chat() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("original"),
+            incoming_info(PEER, PEER, "M", 100),
+        )],
+    )
+    .await;
+    db.shared().run(|conn|{
+        diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms)
+            SELECT device_id,chat_jid,msg_id,'559900000001:5@s.whatsapp.net','x',101000 FROM messages WHERE msg_id='M'").execute(conn).map_err(db_err)?;
+        Ok(())
+    }).await.unwrap();
+    let mut msg = wa::Message::default();
+    let reaction = msg.reaction_message.get_or_insert_default();
+    reaction.key.get_or_insert_default().id = Some("M".into());
+    reaction.text = Some(String::new());
+    feed(
+        &store,
+        [message_event(msg, incoming_info(PEER, PEER, "R", 102))],
+    )
+    .await;
+    assert!(store.reactions(&jid(PEER), "M").await.unwrap().is_empty());
+    db.shared().run(|conn| {
+        diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms)
+            SELECT device_id,chat_jid,msg_id,sender_jid,'old',101000 FROM messages WHERE msg_id='M'").execute(conn).map_err(db_err)?;
+        Ok(())
+    }).await.unwrap();
+    let mut remove = wa::Message::default();
+    let rx = remove.reaction_message.get_or_insert_default();
+    rx.key.get_or_insert_default().id = Some("M".into());
+    rx.text = Some(String::new());
+    feed(
+        &store,
+        [message_event(remove, incoming_info(PEER, PEER, "R2", 103))],
+    )
+    .await;
+    assert!(store.reactions(&jid(PEER), "M").await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("original")
+    );
+}
+
+#[tokio::test]
+async fn pending_reaction_waits_for_the_target_alias_merge() {
+    let (db, store) = test_store().await;
+    let chat = jid(GROUP);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER_LID, "M", 100),
+            ),
+            react_to("30003@lid", "M", "x", 103, false),
+        ],
+    )
+    .await;
+    assert!(store.reactions(&chat, "M").await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .chat(&chat)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("original")
+    );
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&chat).unwrap();
+    store.flush().await.unwrap();
+    let rows = store.reactions(&chat, "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target_author.as_deref(), Some(PEER));
+}
+
+#[tokio::test]
+async fn reaction_readd_uses_sender_milliseconds_within_a_stanza_second() {
+    let (_, store) = test_store().await;
+    let rx = |ms, emoji: &str| {
+        let mut msg = wa::Message::default();
+        let reaction = msg.reaction_message.get_or_insert_default();
+        reaction.sender_timestamp_ms = Some(ms);
+        reaction.key.get_or_insert_default().id = Some("M".into());
+        reaction.text = Some(emoji.into());
+        message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", &format!("rx-{ms}"), 101),
+        )
+    };
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            rx(101001, "x"),
+            rx(101002, ""),
+            rx(101003, "y"),
+            rx(101002, ""),
+        ],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "y");
+}
+
+#[tokio::test]
+async fn pending_group_sticker_can_be_enriched_before_its_target() {
+    let (_, store) = test_store().await;
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    let key = assoc.parent_message_key.get_or_insert_default();
+    key.id = Some("M".into());
+    let key = key.clone();
+    feed(
+        &store,
+        [message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", "s", 101),
+        )],
+    )
+    .await;
+    store
+        .record_reaction_from(
+            &jid(GROUP),
+            &key,
+            &jid("30003@lid"),
+            "webp:UklGRg==",
+            ts(101),
+        )
+        .unwrap();
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("original"),
+            incoming_info(GROUP, PEER, "M", 100),
+        )],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows[0].emoji, "webp:UklGRg==");
+    assert_eq!(rows[0].target_author.as_deref(), Some(PEER));
+}
+
+#[tokio::test]
+async fn withdrawal_without_milliseconds_blocks_replay_but_allows_a_later_readd() {
+    let (_, store) = test_store().await;
+    let add = |at, emoji: &str| {
+        let mut msg = wa::Message::default();
+        let rx = msg.reaction_message.get_or_insert_default();
+        rx.key.get_or_insert_default().id = Some("M".into());
+        rx.sender_timestamp_ms = Some(at);
+        rx.text = Some(emoji.into());
+        message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", &format!("add-{at}"), 101),
+        )
+    };
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("target"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            add(101100, "x"),
+            react_to("30003@lid", "M", "", 101, false),
+            add(101100, "x"),
+        ],
+    )
+    .await;
+    assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
+    feed(&store, [add(101200, "readded"), add(101100, "x")]).await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "readded");
+    feed(&store, [react_to("30003@lid", "M", "new", 102, false)]).await;
+    assert_eq!(
+        store.reactions(&jid(GROUP), "M").await.unwrap()[0].emoji,
+        "new"
+    );
+}
+
+#[tokio::test]
+async fn inbound_sticker_enrichment_uses_the_reactors_perspective() {
+    let (_, store) = test_store().await;
+    let reactor = "30003@lid";
+    let mut key = wa::MessageKey::default();
+    key.id = Some("M".into());
+    key.from_me = Some(true);
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key = MessageField::some(key.clone());
+    feed(
+        &store,
+        [
+            react_to_author(reactor, "M", Some(""), "[sticker]", 101, false),
+            message_event(msg, incoming_info(GROUP, reactor, "S", 101)),
+        ],
+    )
+    .await;
+    store
+        .record_reaction_from(&jid(GROUP), &key, &jid(reactor), "webp:full", ts(101))
+        .unwrap();
+    store.flush().await.unwrap();
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|r| r.target_author.as_deref() == Some(reactor) && r.emoji == "webp:full")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.target_author.as_deref() == Some("") && r.emoji == "[sticker]")
+    );
+}
+
+#[tokio::test]
+async fn partial_deletion_keeps_an_unscoped_withdrawal_over_a_stale_replay() {
+    for clear in [false, true] {
+        let (_, store) = test_store().await;
+        let mut action = wa::sync_action_value::ClearChatAction::default();
+        action.message_range = range_up_to(100);
+        let remove = if clear {
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            )
+        } else {
+            Event::DeleteMessageForMeUpdate(
+                wacore::types::events::DeleteMessageForMeUpdate::builder()
+                    .chat_jid(jid(GROUP))
+                    .maybe_participant_jid(Some(jid(PEER)))
+                    .message_id("dup".into())
+                    .from_me(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::default())
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            )
+        };
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("gone"),
+                    incoming_info(GROUP, PEER, "dup", 100),
+                ),
+                message_event(
+                    wa::Message::text("survivor"),
+                    incoming_info(GROUP, "20002@lid", "dup", 101),
+                ),
+                react_to("30003@lid", "dup", "", 105, false),
+                remove,
+                react_to("30003@lid", "dup", "old", 104, false),
+            ],
+        )
+        .await;
+        assert!(
+            store
+                .reactions(&jid(GROUP), "dup")
+                .await
+                .unwrap()
+                .is_empty(),
+            "clear={clear}"
+        );
+        assert_eq!(
+            store
+                .chat(&jid(GROUP))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .as_deref(),
+            Some("survivor")
+        );
+    }
+}

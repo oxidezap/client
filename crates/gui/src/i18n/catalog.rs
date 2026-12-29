@@ -187,6 +187,7 @@ catalog! {
     Message => ("Message", "Mensagem", "Mensaje");
     StartingANewConversationIsNotAvailableYet => ("Starting a new conversation is not available yet", "Iniciar uma nova conversa ainda não está disponível", "Aún no se pueden iniciar conversaciones nuevas");
     Settings => ("Settings", "Configurações", "Ajustes");
+    StatusPrivacyLoadFailed => ("Could not load status privacy. Try again.", "Não foi possível carregar a privacidade do status. Tente novamente.", "No se pudo cargar la privacidad del estado. Inténtalo de nuevo.");
     Loading => ("Loading...", "Carregando...", "Cargando...");
     FetchingMoreConversations => ("Fetching more conversations.", "Buscando mais conversas.", "Obteniendo más conversaciones.");
     NoMatches => ("No matches", "Nenhum resultado", "Sin resultados");

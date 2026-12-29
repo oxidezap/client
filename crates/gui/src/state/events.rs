@@ -69,6 +69,7 @@ impl WhatsAppApp {
                 );
                 self.chat_list_hydrated = true;
                 let reloaded: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+                self.expire_shared_pages(&reloaded, cx);
                 self.reopen_finished_pages(&reloaded, cx);
                 self.note_chat_list_end(complete, next, cx);
                 if complete {
@@ -93,6 +94,7 @@ impl WhatsAppApp {
                         }
                     });
                     drop(cache);
+                    self.expire_shared_pages(&dropped, cx);
                     self.forget_chat_paging(&dropped, cx);
                     departed.extend(
                         self.departed_chats
@@ -367,6 +369,7 @@ impl WhatsAppApp {
             }
             UiEvent::ReactionReceived {
                 target_author,
+                target_author_alt,
                 chat_jid,
                 message_id,
                 sender,
@@ -375,7 +378,7 @@ impl WhatsAppApp {
                 self.handle_reaction_received(
                     chat_jid,
                     message_id,
-                    target_author.as_deref(),
+                    (target_author.as_deref(), target_author_alt.as_deref()),
                     sender,
                     emoji,
                     cx,
