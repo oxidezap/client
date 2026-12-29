@@ -3225,20 +3225,6 @@ impl ChatStore {
         Ok(secret)
     }
 
-    pub async fn group_message_author(&self, chat: &Jid, id: &str, author: &str) -> Result<String> {
-        let device = self.device_id();
-        let chat = chat.to_string();
-        let id = id.to_owned();
-        let author = author.to_owned();
-        self.db()
-            .read(move |conn| {
-                crate::store::reaction::target_author(conn, device, &chat, &id, Some(&author))
-                    .map_err(db_err)
-            })
-            .await
-            .map_err(Into::into)
-    }
-
     /// Resolve the same stored target author as a durable group reaction.
     pub async fn reaction_target_author(
         &self,
@@ -3290,9 +3276,7 @@ impl ChatStore {
         let device = self.device_id();
         let chat = chat.to_string();
         let id = id.to_owned();
-        let author = target_author
-            .unwrap_or(crate::store::reaction::UNSCOPED)
-            .to_owned();
+        let author = target_author.map(str::to_owned);
         let sender = if source.is_from_me {
             String::new()
         } else {
@@ -3302,6 +3286,14 @@ impl ChatStore {
             .db()
             .read(move |conn| {
                 let keys = crate::lid::chat_key_candidates(conn, device, &chat).map_err(db_err)?;
+                let author = crate::store::reaction::target_author(
+                    conn,
+                    device,
+                    &chat,
+                    &id,
+                    author.as_deref(),
+                )
+                .map_err(db_err)?;
                 let rows = r::reactions
                     .filter(r::device_id.eq(device))
                     .filter(r::chat_jid.eq_any(keys))
@@ -3375,6 +3367,9 @@ impl ChatStore {
                 for page in msg_ids.chunks(BIND_CHUNK) {
                     rows.extend(
                         dsl::reactions
+                            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
+                                crate::store::reaction::UNAMBIGUOUS,
+                            ))
                             .filter(
                                 dsl::device_id
                                     .eq(device_id)

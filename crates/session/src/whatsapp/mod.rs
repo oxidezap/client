@@ -2447,9 +2447,6 @@ impl WhatsAppClient {
                 let target_author =
                     reaction_target_author(client, names, &chat, &info.source, parent_key, false)
                         .await;
-                if chat.is_group() && target_author.is_none() {
-                    return;
-                }
                 let downloaded = if eager {
                     client
                         .download(sticker, Default::default())
@@ -2491,6 +2488,11 @@ impl WhatsAppClient {
                     };
                     held.unwrap_or_else(|| oxidezap_chat_store::sticker_reaction_emoji(base_msg))
                 };
+                // An early sticker can enrich its pending store row. Until
+                // the author resolves, no particular group bubble owns it.
+                if chat.is_group() && target_author.is_none() {
+                    return;
+                }
                 let reactor = history::reaction_sender(
                     client,
                     names,
@@ -2656,38 +2658,15 @@ impl WhatsAppClient {
             }
         };
 
-        // One person, one row in the status feed. The broadcast is grouped by
-        // sender, and the same contact reaches it under a phone number on
-        // some updates and their LID on others — which splits their ring,
-        // their unseen count and their playback run in two until a reload.
-        // Hydration canonicalizes these (`hydrate_sender_names`); the live
-        // path shipped whatever the envelope said, so the split came back
-        // with every update that arrived under the other alias.
-        if info.source.chat.is_status_broadcast() {
+        // Use the same participant identity as typing, album grouping and live reactions.
+        if info.source.chat.is_status_broadcast()
+            || (info.source.chat.is_group() && !info.source.is_from_me)
+        {
             chat_message.sender = names
                 .identity(client, &info.source.sender)
                 .await
                 .canonical_jid
                 .clone();
-        }
-
-        // A redelivery can use the other address of the author whose row
-        // survived. Live reactions use the surviving row's spelling too.
-        if info.source.chat.is_group()
-            && !info.source.is_from_me
-            && let Some(store) = names.chat_store()
-            && names
-                .identity(client, &info.source.sender)
-                .await
-                .contact_jids
-                .len()
-                > 1
-            && let Ok(author) = store
-                .group_message_author(&info.source.chat, &info.id, &chat_message.sender)
-                .await
-            && !author.is_empty()
-        {
-            chat_message.sender = author;
         }
 
         // The push name is what the sender calls themselves; the address
@@ -3622,15 +3601,19 @@ async fn reaction_target_author(
     if !chat.is_group() {
         return None;
     }
-    let author = wire_reaction_author(client, source, key);
+    let mut author = wire_reaction_author(client, source, key);
     if let (Some(store), Some(id)) = (names.chat_store(), key.id.as_deref())
         && let Ok(resolved) = store
             .reaction_target_author(chat, id, author.as_deref(), source, removal)
             .await
     {
-        return resolved;
+        author = resolved;
     }
-    author
+    let author = author?;
+    if let Ok(jid) = author.parse::<Jid>() {
+        return Some(names.identity(client, &jid).await.canonical_jid.clone());
+    }
+    Some(author)
 }
 
 fn wire_reaction_author(

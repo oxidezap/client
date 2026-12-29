@@ -5414,7 +5414,7 @@ async fn authorless_removal_follows_the_reactors_only_target() {
 }
 
 #[tokio::test]
-async fn redelivered_group_message_matches_the_stored_reaction_author() {
+async fn redelivered_group_message_and_reactions_use_the_presence_identity() {
     let (store, client) = test_session("live-message-alias").await;
     client
         .add_lid_pn_mapping(
@@ -5457,5 +5457,30 @@ async fn redelivered_group_message_matches_the_stored_reaction_author() {
     let Ok(oxidezap_core::UiEvent::MessageReceived { message, .. }) = rx.try_recv() else {
         panic!("missing message")
     };
-    assert!(message.accepts_reaction(Some(TEST_PEER)));
+    assert_eq!(message.sender, lid);
+    let names = book_with(&store);
+    let mut target = wa::MessageKey::default();
+    target.id = Some("same".into());
+    target.participant = Some(TEST_PEER.into());
+    let author = super::reaction_target_author(
+        &client,
+        &names,
+        &info.source.chat,
+        &info.source,
+        &target,
+        false,
+    )
+    .await;
+    assert_eq!(author.as_deref(), Some(lid));
+    assert!(message.accepts_reaction(author.as_deref()));
+    let mut rows = [
+        ChatMessage::new_incoming("album".into(), TEST_PEER.into(), "parent".into()),
+        ChatMessage::new_incoming(
+            "child".into(),
+            "111000011112222:4@lid".into(),
+            "child".into(),
+        ),
+    ];
+    WhatsAppClient::hydrate_sender_names(&store, &client, &mut rows, &names, true).await;
+    assert!(rows.iter().all(|row| row.sender == lid));
 }

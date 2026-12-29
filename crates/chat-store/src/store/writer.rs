@@ -610,30 +610,56 @@ fn apply_writer_msg(
             timestamp_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
-            if local_reaction_target_matches(
+            let author = if *target_from_me {
+                Some("")
+            } else {
+                target_participant.as_deref()
+            };
+            let mut matches = local_reaction_target_matches(
                 conn,
                 device_id,
                 &chat_str,
                 target_id,
                 *target_from_me,
                 target_participant.as_deref(),
-            )? && apply_reaction(
-                conn,
-                device_id,
-                &chat_str,
-                super::reaction::ReactionWrite {
-                    target_id,
-                    target_author: if *target_from_me {
-                        Some("")
-                    } else {
-                        target_participant.as_deref()
+            )?;
+            // A downloaded sticker can finish before the target arrives.
+            // Only enrich an existing placeholder for this exact event.
+            if !matches
+                && emoji.starts_with("webp:")
+                && let Some((target, reactor)) = super::reaction::reaction_key(
+                    conn, device_id, &chat_str, target_id, author, sender, false,
+                )?
+            {
+                use schema::reactions::dsl as r;
+                matches = r::reactions
+                    .filter(r::device_id.eq(device_id))
+                    .filter(r::chat_jid.eq(&chat_str))
+                    .filter(r::msg_id.eq(target_id))
+                    .filter(r::sender_jid.eq(reactor))
+                    .filter(r::target_author.eq(target))
+                    .filter(r::ts_ms.eq(*timestamp_ms))
+                    .filter(r::emoji.eq("[sticker]").or(r::emoji.like("webp:%")))
+                    .select(r::ts_ms)
+                    .first::<i64>(conn)
+                    .optional()?
+                    .is_some();
+            }
+            if matches
+                && apply_reaction(
+                    conn,
+                    device_id,
+                    &chat_str,
+                    super::reaction::ReactionWrite {
+                        target_id,
+                        target_author: author,
+                        sender,
+                        emoji,
+                        ts_ms: *timestamp_ms,
+                        sticker_fallback: false,
                     },
-                    sender,
-                    emoji,
-                    ts_ms: *timestamp_ms,
-                    sticker_fallback: false,
-                },
-            )? {
+                )?
+            {
                 cs.message_chats.insert(chat_str);
             }
             Ok(())

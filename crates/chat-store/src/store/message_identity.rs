@@ -271,6 +271,7 @@ pub(crate) fn merge_rows(
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
         ))
         .execute(conn)?;
+    super::reaction::bind_pending(conn, device_id, destination_chat, msg_id)?;
     Ok(MessageOwner {
         id: survivor_id,
         sender_jid,

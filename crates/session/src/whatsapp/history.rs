@@ -733,14 +733,7 @@ impl WhatsAppClient {
                 // Groups *and* the status broadcast: both carry rows written
                 // by many people, and a hydrated row has no push name on it.
                 if existing.is_group || existing.is_status {
-                    Self::hydrate_sender_names(
-                        chat_store,
-                        client,
-                        &mut msgs,
-                        names,
-                        existing.is_status,
-                    )
-                    .await;
+                    Self::hydrate_sender_names(chat_store, client, &mut msgs, names, true).await;
                 }
                 // Each alias still needs its unread tail marked for receipts,
                 // but PN/LID counters describe the same logical chat.
@@ -870,15 +863,8 @@ impl WhatsAppClient {
                 .await;
             Self::hydrate_quoted_authors(client, names, &mut chat.messages).await;
             if chat.is_group || chat.is_status {
-                let is_status = chat.is_status;
-                Self::hydrate_sender_names(
-                    chat_store,
-                    client,
-                    &mut chat.messages,
-                    names,
-                    is_status,
-                )
-                .await;
+                Self::hydrate_sender_names(chat_store, client, &mut chat.messages, names, true)
+                    .await;
             }
             // After the sender names, because the best answer for "who wrote
             // the message this is replying to" is usually the reply's own
@@ -1145,7 +1131,7 @@ impl WhatsAppClient {
         client: &Arc<Client>,
         msgs: &mut [ChatMessage],
         names: &NameBook,
-        is_status: bool,
+        canonicalize_sender: bool,
     ) {
         for msg in msgs.iter_mut() {
             if let Some(oxidezap_core::SystemNotice::GroupMembership(event)) = &mut msg.system {
@@ -1153,21 +1139,18 @@ impl WhatsAppClient {
                 msg.content = event.summary();
                 continue;
             }
-            if msg.is_from_me || msg.sender_name.is_some() {
+            if msg.is_from_me || (!canonicalize_sender && msg.sender_name.is_some()) {
                 continue;
             }
             let Ok(jid) = msg.sender.parse::<Jid>() else {
                 continue;
             };
             let identity = names.identity(client, &jid).await;
-            // One person, one row in the feed. The status broadcast is
-            // grouped by sender, and the same contact reaches it under a
-            // phone number on some updates and their LID on others — which
-            // split their ring, their unseen count and their playback run in
-            // two. Chat identities are canonicalized on the way in; these had
-            // been left as they arrived.
-            if is_status {
+            if canonicalize_sender {
                 msg.sender.clone_from(&identity.canonical_jid);
+            }
+            if msg.sender_name.is_some() {
+                continue;
             }
             // The same answer the live path gives, and for the same reason a
             // number is not one: this field only ever gains a value, because

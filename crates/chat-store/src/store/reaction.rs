@@ -47,7 +47,11 @@ impl<'a> ReactionWrite<'a> {
             target_author,
             sender,
             emoji,
-            ts_ms,
+            ts_ms: reaction
+                .and_then(|r| r.sender_timestamp_ms)
+                .filter(|&ms| ms > 0)
+                .map(crate::types::clamp_ms)
+                .unwrap_or(ts_ms),
             sticker_fallback: reaction.is_none(),
         }
     }
@@ -106,30 +110,36 @@ pub(crate) fn reaction_key(
     use schema::reactions::dsl as r;
     let mut target = target_author(conn, device, chat, id, author)?;
     let mut sender = super::message_identity::stored_sender(reactor, reactor.is_empty());
-    if !chat.ends_with("@g.us") {
+    let group = chat.ends_with("@g.us");
+    if !group && !chat.ends_with("@lid") && !chat.ends_with("@s.whatsapp.net") {
         return Ok(Some((target, sender)));
     }
     let keys = crate::lid::chat_key_candidates(conn, device, &sender)?;
-    let existing = r::reactions
+    let mut existing = r::reactions
         .filter(r::device_id.eq(device))
         .filter(r::chat_jid.eq(chat))
         .filter(r::msg_id.eq(id))
-        .filter(r::sender_jid.eq_any(keys))
+        .filter(r::sender_jid.eq_any(&keys).or(r::sender_jid.like("%:%@%")))
         .select((r::target_author, r::sender_jid))
         .order(r::ts_ms.desc())
         .load::<(String, String)>(conn)?;
-    if target == UNSCOPED {
+    // Pre-upgrade keys can include a companion device suffix.
+    existing.retain(|(_, held)| {
+        keys.contains(held) || keys.contains(&super::message_identity::stored_sender(held, false))
+    });
+    if group && target == UNSCOPED {
         let mut scoped = existing.iter().filter(|(a, _)| a != UNSCOPED);
         if removal
             && let Some((only, _)) = scoped.next()
             && scoped.all(|(a, _)| a == only)
         {
             target.clone_from(only);
-        } else if super::message_rows::message_row(device, chat, id)
-            .select(schema::messages::id)
-            .first::<i64>(conn)
-            .optional()?
-            .is_some()
+        } else if existing.iter().any(|(a, _)| a != UNSCOPED)
+            && super::message_rows::message_row(device, chat, id)
+                .select(schema::messages::id)
+                .first::<i64>(conn)
+                .optional()?
+                .is_some()
         {
             return Ok(None);
         }
@@ -404,6 +414,13 @@ pub(super) fn apply_reaction(
     Ok(changed)
 }
 
+/// Pending rows stay hidden while multiple senders remain possible.
+/// A later PN/LID merge can bind them to a single surviving author.
+pub(crate) const UNAMBIGUOUS: &str =
+    "(reactions.target_author <> '*' OR reactions.chat_jid NOT LIKE '%@g.us'
+    OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.device_id=reactions.device_id
+        AND m.chat_jid=reactions.chat_jid AND m.msg_id=reactions.msg_id LIMIT 1 OFFSET 1))";
+
 /// Missing targets can still arrive after an offline reaction. A known
 /// tombstone may only suppress a reaction to its own author.
 const VISIBLE_TARGET: &str = "NOT EXISTS (SELECT 1 FROM messages m WHERE m.device_id = reactions.device_id \
@@ -420,6 +437,7 @@ pub(super) fn latest_preview(
     // Aggregate channel counts (`count:<N>:<emoji>`) are post metadata, not
     // a person's reaction, and never owned the preview.
     let newest: Option<(String, String, String, String)> = reactions::reactions
+        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(UNAMBIGUOUS))
         .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(VISIBLE_TARGET))
         .filter(
             reactions::device_id
