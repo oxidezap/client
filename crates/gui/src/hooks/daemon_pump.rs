@@ -60,6 +60,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
         FromDaemon::Calls(calls) => {
             let client = stores::session(cx).read(cx).client_arc();
             stores::calls(cx).update(cx, |store, cx| {
+                daemon_sync::reconcile_dial(&store.calls, &calls, cx);
                 store.adopt(*calls);
                 if let Some(client) = client {
                     store.drain(client.call_frames());
@@ -282,7 +283,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             }
         }
         FromDaemon::Ended(fault) => {
-            daemon_sync::cancel_phone_lookup(cx);
+            daemon_sync::reset_phone_request(cx);
             cx.global_mut::<HooksRuntime>().link_lookup = None;
             stores::calls(cx).update(cx, |s, cx| {
                 s.adopt(Default::default());
@@ -440,7 +441,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             }
         }
         UiEvent::LoggedOut(message) => {
-            daemon_sync::cancel_phone_lookup(cx);
+            daemon_sync::reset_phone_request(cx);
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             cx.global_mut::<HooksRuntime>().retry_task = None;
             stores::session(cx).update(cx, |s, cx| {
@@ -449,7 +450,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             });
         }
         UiEvent::Disconnected(reason) => {
-            daemon_sync::cancel_phone_lookup(cx);
+            daemon_sync::reset_phone_request(cx);
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             stores::session(cx).update(cx, |s, cx| {
                 s.set_app_state(AppState::Error(Fault::unreachable(reason)), cx);

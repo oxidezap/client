@@ -94,7 +94,7 @@ pub fn connect_session(cx: &mut App) {
 
 /// Cancel active streams/timers and open a fresh connection to the daemon.
 pub fn retry_connection(cx: &mut App) {
-    cancel_phone_lookup(cx);
+    reset_phone_request(cx);
     {
         let rt = cx.global_mut::<HooksRuntime>();
         rt.link_lookup = None;
@@ -1150,6 +1150,7 @@ impl PhoneRequest {
     fn await_call(self, placeholder: String, jid: String, cx: &mut App) {
         cx.global_mut::<HooksRuntime>().pending_dial = Some(PendingDial {
             request: self,
+            phase: DialPhase::Placing,
             placeholder,
             jid,
         });
@@ -1157,10 +1158,50 @@ impl PhoneRequest {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialPhase {
+    Placing,
+    // CallsChanged can retire the placeholder before the session sends
+    // its error. Release the controls but still accept the matching detail.
+    Retired,
+}
+
 pub(super) struct PendingDial {
+    phase: DialPhase,
     request: PhoneRequest,
     placeholder: String,
     jid: String,
+}
+
+pub fn dial_in_progress(cx: &App) -> bool {
+    cx.global::<HooksRuntime>()
+        .pending_dial
+        .as_ref()
+        .is_some_and(|d| {
+            d.phase == DialPhase::Placing && Some(d.request) == PhoneRequest::current(cx)
+        })
+}
+
+pub(super) fn reconcile_dial(
+    previous: &oxidezap_core::CallState,
+    next: &oxidezap_core::CallState,
+    cx: &mut App,
+) {
+    let Some(stage) = previous.stage() else {
+        return;
+    };
+    if next.still_holds(stage) {
+        return;
+    }
+    if let Some(dial) = cx.global_mut::<HooksRuntime>().pending_dial.as_mut()
+        && dial.placeholder == stage.call_id()
+    {
+        dial.phase = DialPhase::Retired;
+        let request = dial.request;
+        if Some(request) == PhoneRequest::current(cx) {
+            stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
+        }
+    }
 }
 
 pub fn cancel_dial(id: &str, cx: &mut App) {
@@ -1170,7 +1211,7 @@ pub fn cancel_dial(id: &str, cx: &mut App) {
         .as_ref()
         .is_some_and(|d| d.placeholder == id)
     {
-        cancel_phone_lookup(cx);
+        reset_phone_request(cx);
     }
 }
 
@@ -1179,7 +1220,9 @@ pub(super) fn complete_dial(placeholder: &str, outcome: Result<(), &str>, cx: &m
     let Some(dial) = pending.take_if(|dial| dial.placeholder == placeholder) else {
         return;
     };
-    if Some(dial.request) != PhoneRequest::current(cx) {
+    if Some(dial.request) != PhoneRequest::current(cx)
+        || (dial.phase == DialPhase::Retired && outcome.is_ok())
+    {
         return;
     }
     if let Err(detail) = outcome {
@@ -1215,6 +1258,12 @@ fn phone_status(text: &str, cx: &mut App) {
 }
 
 pub fn cancel_phone_lookup(cx: &mut App) {
+    if !dial_in_progress(cx) {
+        reset_phone_request(cx);
+    }
+}
+
+pub(super) fn reset_phone_request(cx: &mut App) {
     cx.global_mut::<HooksRuntime>().phone_lookup = None;
     cx.global_mut::<HooksRuntime>().pending_dial = None;
     stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
@@ -1224,15 +1273,10 @@ pub fn check_and_open_phone(digits: String, cx: &mut App) {
     let Some(request) = PhoneRequest::current(cx) else {
         return;
     };
-    if cx
-        .global::<HooksRuntime>()
-        .pending_dial
-        .as_ref()
-        .is_some_and(|d| d.request == request)
-    {
+    if dial_in_progress(cx) {
         return;
     }
-    cancel_phone_lookup(cx);
+    reset_phone_request(cx);
     if !(7..=15).contains(&digits.len())
         || !digits.bytes().all(|b| b.is_ascii_digit())
         || digits.starts_with('0')
@@ -1974,6 +2018,63 @@ mod phone_tests {
     use super::*;
     use oxidezap_core::fixtures;
     use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn editing_does_not_forget_a_submitted_dial(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            cancel_phone_lookup(cx);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(Calling))
+            );
+            complete_dial("dial", Ok(()), cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).active_page(),
+                stores::NavPage::Calls
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_cancel_releases_a_matching_dial_but_rename_does_not(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{CallState, OutgoingCall};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            let mut state = CallState::default();
+            state.set_outgoing(OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            let mut renamed = state.clone();
+            renamed.update_outgoing_call_id("dial", "server".into(), false);
+            reconcile_dial(&state, &renamed, cx);
+            assert!(dial_in_progress(cx));
+            reconcile_dial(&state, &CallState::default(), cx);
+            assert!(!dial_in_progress(cx));
+            assert_ne!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(Calling))
+            );
+            dial_failed(Some("dial"), fixtures::PEER, "device unavailable", cx);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some("device unavailable")
+            );
+        });
+    }
 
     #[gpui::test]
     fn dial_waits_for_its_own_confirmation_and_can_retry(cx: &mut gpui::TestAppContext) {
