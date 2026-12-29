@@ -26,6 +26,11 @@ pub enum LinkIssue {
     Failed,
 }
 
+#[derive(Clone, Copy)]
+pub struct StatusOpened;
+
+impl gpui::EventEmitter<StatusOpened> for NavStore {}
+
 /// Headless GPUI entity holding navigation state and rail indicators.
 pub struct NavStore {
     active_page: NavPage,
@@ -55,6 +60,7 @@ impl NavStore {
     }
 
     pub fn report_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
+        let previous = self.link_issue();
         // Retry represents the whole deferred queue. Each permanent failure
         // consumes a distinct link and must be dismissed individually.
         if self.link_issues.back() == Some(&LinkIssue::Retry) {
@@ -65,10 +71,13 @@ impl NavStore {
         } else {
             self.link_issues.push_back(issue);
         }
-        cx.notify();
+        if self.link_issue() != previous {
+            cx.notify();
+        }
     }
 
     pub fn clear_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
+        let previous = self.link_issue();
         if issue == LinkIssue::Retry && self.link_issues.back() == Some(&issue) {
             self.link_issues.pop_back();
         } else if self.link_issues.front() == Some(&issue) {
@@ -76,7 +85,9 @@ impl NavStore {
         } else {
             return;
         }
-        cx.notify();
+        if self.link_issue() != previous {
+            cx.notify();
+        }
     }
 
     pub fn active_page(&self) -> NavPage {
@@ -112,9 +123,13 @@ impl NavStore {
 
     /// Navigate to a full page and close any open modal overlay.
     pub fn open_page(&mut self, page: NavPage, cx: &mut Context<Self>) {
-        let changed = self.active_page != page || self.media_modal_open;
+        let entering = self.active_page != page;
+        let changed = entering || self.media_modal_open;
         self.active_page = page;
         self.media_modal_open = false;
+        if entering && page == NavPage::Status {
+            cx.emit(StatusOpened);
+        }
         if changed {
             cx.notify();
         }
@@ -186,6 +201,51 @@ impl Default for NavStore {
 mod tests {
     use super::*;
     use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn status_loads_on_entry_and_not_on_other_navigation_updates(cx: &mut gpui::TestAppContext) {
+        let nav = cx.new(|_| NavStore::new());
+        let mut entries = cx.events::<StatusOpened, _>(&nav);
+        nav.update(cx, |n, cx| n.open_page(NavPage::Status, cx));
+        assert!(entries.try_recv().is_ok());
+        nav.update(cx, |n, cx| {
+            n.report_link_issue(LinkIssue::Failed, cx);
+            n.report_link_issue(LinkIssue::Unregistered, cx);
+            n.clear_link_issue(LinkIssue::Failed, cx);
+            n.open_media_modal(cx);
+            n.open_page(NavPage::Status, cx);
+            n.set_missed_calls(1, cx);
+        });
+        assert!(entries.try_recv().is_err());
+        nav.update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
+        nav.update(cx, |n, cx| n.open_page(NavPage::Status, cx));
+        assert!(entries.try_recv().is_ok());
+        assert!(entries.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn queued_failures_do_not_renotify_an_unchanged_banner(cx: &mut gpui::TestAppContext) {
+        let nav = cx.new(|_| NavStore::new());
+        nav.update(cx, |n, cx| {
+            n.open_page(NavPage::Status, cx);
+            n.report_link_issue(LinkIssue::Unregistered, cx);
+        });
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let count = count.clone();
+            cx.observe(&nav, move |_, _| count.set(count.get() + 1))
+                .detach();
+        });
+        nav.update(cx, |n, cx| n.report_link_issue(LinkIssue::Unregistered, cx));
+        assert_eq!(count.get(), 0);
+        nav.update(cx, |n, cx| n.clear_link_issue(LinkIssue::Unregistered, cx));
+        assert_eq!(
+            nav.read_with(cx, |n, _| n.link_issue()),
+            Some(LinkIssue::Unregistered)
+        );
+        nav.update(cx, |n, cx| n.clear_link_issue(LinkIssue::Unregistered, cx));
+        assert_eq!(count.get(), 1);
+    }
 
     #[gpui::test]
     fn nav_store_switches_pages_and_toggles_media_modal(cx: &mut gpui::TestAppContext) {

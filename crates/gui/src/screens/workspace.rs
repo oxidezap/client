@@ -176,12 +176,15 @@ impl WorkspaceScreen {
             if nav.read(cx).active_page() != NavPage::Chats || nav.read(cx).is_media_modal_open() {
                 crate::hooks::daemon_sync::cancel_phone_lookup(cx);
             }
-            if nav.read(cx).active_page() == NavPage::Status {
-                stores::status(cx).update(cx, |s, cx| s.resume_drafts(cx));
-                crate::hooks::sync_status_data(cx);
-                crate::hooks::reload_status_messages(cx);
-            }
             cx.notify();
+        })
+        .detach();
+        cx.subscribe(&nav, |_, nav, _: &stores::nav::StatusOpened, cx| {
+            if nav.read(cx).active_page() != NavPage::Status {
+                return;
+            }
+            stores::status(cx).update(cx, |s, cx| s.resume_drafts(cx));
+            crate::hooks::daemon_sync::refresh_status_data(cx);
         })
         .detach();
         cx.observe(&ui, |_, _, cx| cx.notify()).detach();

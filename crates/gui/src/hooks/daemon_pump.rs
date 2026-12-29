@@ -167,8 +167,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             stores::session(cx).update(cx, |store, cx| store.note_chat_count(total, has_chats, cx));
             daemon_sync::sync_unresolved_lids(cx);
             daemon_sync::sync_visible_chat_avatars(cx);
-            daemon_sync::sync_status_data(cx);
-            daemon_sync::reload_status_messages(cx);
+            daemon_sync::refresh_status_data(cx);
             if should_page {
                 daemon_sync::load_more_chats(cx);
             } else {
@@ -502,8 +501,7 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             stores::session(cx).update(cx, |s, cx| s.note_chat_count(total, has_chats, cx));
             daemon_sync::sync_unresolved_lids(cx);
             daemon_sync::sync_visible_chat_avatars(cx);
-            daemon_sync::sync_status_data(cx);
-            daemon_sync::reload_status_messages(cx);
+            daemon_sync::refresh_status_data(cx);
             if should_page {
                 daemon_sync::load_more_chats(cx);
             } else {

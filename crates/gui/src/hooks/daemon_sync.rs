@@ -1384,18 +1384,27 @@ pub fn logout_session(cx: &mut App) {
     });
 }
 
+/// An initial sync already requests the first page. Issuing a second
+/// request would invalidate the first response before it can arrive.
+pub fn refresh_status_data(cx: &mut App) {
+    if !sync_status_data(cx) {
+        reload_status_messages(cx);
+    }
+}
+
 /// Load `status@broadcast` messages, status privacy settings, and muted status authors.
-pub fn sync_status_data(cx: &mut App) {
+/// Returns whether this sync requested the message page.
+pub fn sync_status_data(cx: &mut App) -> bool {
     let (connected, client) = {
         let sess = stores::session(cx);
         let s = sess.read(cx);
         (matches!(s.app_state(), AppState::Connected), s.client_arc())
     };
     if !connected {
-        return;
+        return false;
     }
     let Some(client) = client else {
-        return;
+        return false;
     };
 
     let (need_messages, need_privacy, need_mutes) = stores::status(cx).update(cx, |st, _| {
@@ -1446,6 +1455,7 @@ pub fn sync_status_data(cx: &mut App) {
         })
         .detach();
     }
+    need_messages
 }
 
 /// Reply to a status update (or send a quick reaction) safely as a DM quoting
