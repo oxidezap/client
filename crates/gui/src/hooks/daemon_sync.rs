@@ -1663,7 +1663,7 @@ pub fn publish_media_status(
 pub fn pick_status_media_and_open_composer(for_channel: bool, cx: &mut App) {
     let account = stores::session(cx).read(cx).active_account();
     let Some(ticket) = stores::status(cx).update(cx, |st, cx| {
-        if st.resume_drafts(cx) {
+        if st.resume_post(cx) {
             None
         } else {
             Some(st.begin_media_pick())

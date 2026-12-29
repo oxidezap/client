@@ -82,30 +82,28 @@ fn fail_link(issue: LinkIssue, cx: &mut App) {
     {
         rt.failed_links.push_back(link);
     }
-    stores::nav(cx).update(cx, |nav, cx| {
-        if issue != LinkIssue::Retry || nav.link_issue().is_none() {
-            nav.set_link_issue(Some(issue), cx);
-        }
-    });
+    stores::nav(cx).update(cx, |nav, cx| nav.report_link_issue(issue, cx));
 }
 
 pub fn resume_links(cx: &mut App) {
     let rt = cx.global_mut::<HooksRuntime>();
     rt.pending_links.append(&mut rt.failed_links);
-    stores::nav(cx).update(cx, |nav, cx| {
-        if nav.link_issue() == Some(LinkIssue::Retry) {
-            nav.set_link_issue(None, cx);
-        }
-    });
+    stores::nav(cx).update(cx, |nav, cx| nav.clear_link_issue(LinkIssue::Retry, cx));
     retry_link(cx);
 }
 
 pub fn dismiss_issue(cx: &mut App) {
-    if stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry) {
-        cx.global_mut::<HooksRuntime>().failed_links.pop_front();
+    let Some(issue) = stores::nav(cx).read(cx).link_issue() else {
+        return;
+    };
+    if issue == LinkIssue::Retry {
+        let rt = cx.global_mut::<HooksRuntime>();
+        rt.failed_links.pop_front();
+        if !rt.failed_links.is_empty() {
+            return;
+        }
     }
-    let issue = (!cx.global::<HooksRuntime>().failed_links.is_empty()).then_some(LinkIssue::Retry);
-    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(issue, cx));
+    stores::nav(cx).update(cx, |nav, cx| nav.clear_link_issue(issue, cx));
 }
 
 pub fn retry_link(cx: &mut App) {
@@ -239,6 +237,38 @@ pub fn activate(tag: &str, cx: &mut App) {
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn failed_retry_waits_behind_the_undismissed_notice(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            for (phone, issue) in [
+                ("10000000001", LinkIssue::Retry),
+                ("10000000002", LinkIssue::Unregistered),
+            ] {
+                queue_link(
+                    SendIntent {
+                        phone: phone.into(),
+                        text: None,
+                    },
+                    cx,
+                );
+                fail_link(issue, cx);
+            }
+            resume_links(cx);
+            fail_link(LinkIssue::Failed, cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Unregistered)
+            );
+            dismiss_issue(cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Failed)
+            );
+        });
+    }
 
     #[gpui::test]
     fn reconnect_keeps_an_unrelated_permanent_notice(cx: &mut gpui::TestAppContext) {

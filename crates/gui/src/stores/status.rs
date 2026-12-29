@@ -211,6 +211,7 @@ pub struct StatusStore {
     viewer_slide_seq: u64,
     media_pick_seq: u64,
     drafts_suspended: bool,
+    parked_privacy: Option<(StatusPrivacyOption, Vec<String>)>,
     composer: Option<StatusComposerState>,
     privacy_picker_mode: Option<StatusPrivacyOption>,
     privacy_picker_draft: Vec<String>,
@@ -238,6 +239,7 @@ impl StatusStore {
             viewer_slide_seq: 0,
             media_pick_seq: 0,
             drafts_suspended: false,
+            parked_privacy: None,
             composer: None,
             privacy_picker_mode: None,
             privacy_picker_draft: Vec::new(),
@@ -674,13 +676,30 @@ impl StatusStore {
 
     pub fn suspend_drafts(&mut self, cx: &mut Context<Self>) {
         self.begin_media_pick();
-        if self.composer.is_some() || self.privacy_picker_mode.is_some() {
+        if self.composer.is_none()
+            && let Some(mode) = self.privacy_picker_mode.take()
+        {
+            self.parked_privacy = Some((mode, std::mem::take(&mut self.privacy_picker_draft)));
+            cx.notify();
+        } else if self.composer.is_some() {
             self.drafts_suspended = true;
             cx.notify();
         }
     }
 
-    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.resume_post(cx)
+            && self.composer.is_none()
+            && self.privacy_picker_mode.is_none()
+            && let Some((mode, draft)) = self.parked_privacy.take()
+        {
+            self.privacy_picker_mode = Some(mode);
+            self.privacy_picker_draft = draft;
+            cx.notify();
+        }
+    }
+
+    pub fn resume_post(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.drafts_suspended {
             return false;
         }
@@ -703,7 +722,7 @@ impl StatusStore {
     }
 
     pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) -> bool {
-        if self.resume_drafts(cx) {
+        if self.resume_post(cx) {
             return false;
         }
         self.begin_media_pick();
@@ -725,7 +744,7 @@ impl StatusStore {
         items: Vec<PickedStatusMedia>,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() || self.resume_drafts(cx) {
+        if items.is_empty() || self.resume_post(cx) {
             return;
         }
         if let Some(StatusComposerState::Media {
@@ -822,6 +841,32 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::{MediaContent, fixtures};
+
+    #[gpui::test]
+    fn standalone_privacy_draft_does_not_block_a_channel_post(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            assert!(s.open_text_composer(true, cx));
+            assert!(matches!(
+                s.composer(),
+                Some(StatusComposerState::Text {
+                    for_channel: true,
+                    ..
+                })
+            ));
+            assert!(s.privacy_picker_mode().is_none());
+            s.close_composer(cx);
+            s.resume_drafts(cx);
+            assert_eq!(s.privacy_picker_draft(), [fixtures::PEER]);
+            assert_eq!(
+                s.privacy_picker_mode(),
+                Some(StatusPrivacyOption::OnlyShareWith)
+            );
+        });
+    }
 
     #[test]
     fn channel_mode_never_falls_back_to_personal_status() {

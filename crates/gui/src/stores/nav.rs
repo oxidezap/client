@@ -29,7 +29,7 @@ pub enum LinkIssue {
 /// Headless GPUI entity holding navigation state and rail indicators.
 pub struct NavStore {
     active_page: NavPage,
-    link_issue: Option<LinkIssue>,
+    link_issues: std::collections::VecDeque<LinkIssue>,
     media_modal_open: bool,
     viewer_open: bool,
     missed_calls_count: u32,
@@ -41,7 +41,7 @@ impl NavStore {
     pub fn new() -> Self {
         Self {
             active_page: NavPage::Chats,
-            link_issue: None,
+            link_issues: Default::default(),
             media_modal_open: false,
             viewer_open: false,
             missed_calls_count: 0,
@@ -51,12 +51,23 @@ impl NavStore {
     }
 
     pub fn link_issue(&self) -> Option<LinkIssue> {
-        self.link_issue
+        self.link_issues.front().copied()
     }
 
-    pub fn set_link_issue(&mut self, issue: Option<LinkIssue>, cx: &mut Context<Self>) {
-        if self.link_issue != issue {
-            self.link_issue = issue;
+    pub fn report_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
+        if !self.link_issues.contains(&issue) {
+            if self.link_issues.back() == Some(&LinkIssue::Retry) {
+                self.link_issues.insert(self.link_issues.len() - 1, issue);
+            } else {
+                self.link_issues.push_back(issue);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn clear_link_issue(&mut self, issue: LinkIssue, cx: &mut Context<Self>) {
+        if let Some(index) = self.link_issues.iter().position(|&i| i == issue) {
+            self.link_issues.remove(index);
             cx.notify();
         }
     }
@@ -147,7 +158,7 @@ impl NavStore {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.link_issue = None;
+        self.link_issues.clear();
         self.active_page = NavPage::Chats;
         self.viewer_open = false;
         self.media_modal_open = false;
