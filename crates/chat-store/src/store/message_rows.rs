@@ -55,9 +55,6 @@ pub(super) enum StoredRow {
     /// The id existed and was left untouched (history duplicate, or a revoked
     /// tombstone that a redelivery must not resurrect or re-surface).
     Skipped,
-    /// A post-snapshot deletion arrived before the original. The snapshot
-    /// must rank the original before deciding whether it cost a slot.
-    RevokedAfterSeed(i64),
 }
 
 /// A refresh never touches `revoked` (a tombstone outranks any stale
@@ -129,11 +126,14 @@ pub(super) fn insert_with_source(
             dsl::messages
                 .filter(dsl::id.eq(existing.id))
                 .filter(dsl::revoked.eq(true))
+                .filter(dsl::seed_revoke_ms.is_null())
                 .filter(dsl::kind.eq("unknown"))
                 .filter(dsl::proto.is_null()),
         )
         .set((
             dsl::timestamp_ms.eq(new.timestamp_ms),
+            dsl::seed_revoke_ms.eq(source.starts_as_backfill().then_some(old_ts)),
+            dsl::unread_backfill.eq(source.starts_as_backfill()),
             dsl::kind.eq(new.kind),
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
         ))
@@ -153,9 +153,6 @@ pub(super) fn insert_with_source(
             }
             changes.chats = true;
             changes.message_chats.insert(new.chat_jid.to_owned());
-            if matches!(source,RowSource::SeededHistory{frontier_ms} if old_ts>frontier_ms) {
-                return Ok(StoredRow::RevokedAfterSeed(existing.id));
-            }
             return Ok(StoredRow::Skipped);
         }
         if !new.overwrite

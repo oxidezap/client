@@ -298,57 +298,13 @@ fn apply_history_conversation(
     } else {
         RowSource::UncountedHistory
     };
-    // Apply revokes through the snapshot second before assigning its slots.
-    // A same-second target already assigned in a previous chunk can still
-    // lose its slot. Only later revokes need the new assignment first.
-    let mut deferred = Vec::new();
-    let mut revoked_after_seed = std::collections::HashSet::new();
     for hist_msg in &conv.messages {
-        let Some(wmi) = hist_msg.message.as_option() else {
-            continue;
-        };
-        if stored_seed_ms > 0
-            && wmi
-                .message_timestamp
-                .map(crate::types::wire_secs_to_ms)
-                .is_some_and(|ts| ts > stored_seed_ms)
-            && wmi.message.as_option().is_some_and(|message| {
-                crate::normalized_message(message)
-                    .protocol_message
-                    .as_option()
-                    .and_then(|pm| pm.r#type)
-                    == Some(wa::message::protocol_message::Type::REVOKE)
-            })
-        {
-            deferred.push(wmi);
-            continue;
-        }
-        if let Some(id) =
-            apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?
-        {
-            revoked_after_seed.insert(id);
+        if let Some(wmi) = hist_msg.message.as_option() {
+            apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
         }
     }
     if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
-        super::read_state::assign_history_unread(
-            conn,
-            device_id,
-            chat,
-            frontier_ms,
-            &revoked_after_seed,
-        )?;
-    }
-    if !deferred.is_empty() {
-        for wmi in deferred {
-            apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
-        }
-        super::read_state::assign_history_unread(
-            conn,
-            device_id,
-            chat,
-            frontier_ms,
-            &Default::default(),
-        )?;
+        super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
     }
     strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
     // Backfill the denormalized preview from the newest materialized row, so a
@@ -456,14 +412,13 @@ pub(super) fn apply_history_message(
     cs: &mut ChangeSet,
     pending_quotes: &mut Vec<PendingQuote>,
     source: RowSource,
-) -> QueryResult<Option<i64>> {
-    let mut revoked_after_seed = None;
+) -> QueryResult<()> {
     let shared = source == RowSource::SharedHistory;
     let Some(key) = wmi.key.as_option() else {
-        return Ok(None);
+        return Ok(());
     };
     let Some(msg_id) = key.id.as_deref() else {
-        return Ok(None);
+        return Ok(());
     };
     let from_me = key.from_me.unwrap_or(false);
     let sender = wmi
@@ -500,7 +455,7 @@ pub(super) fn apply_history_message(
                 if kind == "history_notice"
                     && !super::shared_history::notice_visible(conn, device_id, message, from_me)?
                 {
-                    return Ok(None);
+                    return Ok(());
                 }
                 // Same compaction as the live path. A parent later in this
                 // same conversation is not visible yet, so the post-pass
@@ -539,9 +494,6 @@ pub(super) fn apply_history_message(
                     cs,
                     source,
                 )?;
-                if let StoredRow::RevokedAfterSeed(id) = stored_row {
-                    revoked_after_seed = Some(id);
-                }
                 // A reply whose parent lands LATER in this conversation kept
                 // its inline snapshot above (the parent was not visible yet).
                 // Record it for the post-pass rather than re-reading every
@@ -674,7 +626,7 @@ pub(super) fn apply_history_message(
         wmi,
         &super::message_identity::own_participant_jids(conn, device_id).unwrap_or_default(),
     ) {
-        let stored_row = insert_with_source(
+        insert_with_source(
             conn,
             device_id,
             NewMessage {
@@ -699,9 +651,6 @@ pub(super) fn apply_history_message(
             cs,
             source,
         )?;
-        if let StoredRow::RevokedAfterSeed(id) = stored_row {
-            revoked_after_seed = Some(id);
-        }
     }
 
     // Reactions the server aggregated onto the target message.
@@ -735,7 +684,7 @@ pub(super) fn apply_history_message(
             },
         )?;
     }
-    Ok(revoked_after_seed)
+    Ok(())
 }
 
 /// Convert a `WebMessageInfo::message_stub_type` (system / call / group event

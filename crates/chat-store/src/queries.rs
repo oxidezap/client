@@ -363,6 +363,7 @@ pub(crate) struct MessageRow {
     _rendition_parent_id: Option<String>,
     unread_backfill: bool,
     _unread_live: bool,
+    _seed_revoke_ms: Option<i64>,
 }
 
 impl MessageRow {

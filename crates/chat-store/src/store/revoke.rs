@@ -39,13 +39,24 @@ pub(super) fn apply_revoke(
             RowSource::SeededHistory { frontier_ms } => Some((ts_ms, frontier_ms)),
             _ => None,
         };
-        changes.chats |= super::read_state::remove_badge_before_revoke(
+        let removed = super::read_state::remove_badge_before_revoke(
             conn,
             device_id,
             chat,
             target.id,
             history_revoke,
         )?;
+        changes.chats |= removed.is_some();
+        // A deletion after the snapshot can spend a slot provisionally.
+        // A previously assigned same-second target was already accounted for.
+        let provisional =
+            matches!(removed, Some(super::read_state::RemovedBadge::Seeded(seed)) if ts_ms > seed);
+        let seed_revoke = diesel::dsl::case_when::<
+            _,
+            _,
+            diesel::sql_types::Nullable<diesel::sql_types::BigInt>,
+        >(dsl::unread_backfill, Some(ts_ms))
+        .otherwise(provisional.then_some(ts_ms));
         let updated = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(target.id))
@@ -53,6 +64,7 @@ pub(super) fn apply_revoke(
         )
         .set((
             dsl::revoked.eq(true),
+            dsl::seed_revoke_ms.eq(seed_revoke),
             dsl::text_content.eq(None::<String>),
             dsl::proto.eq(None::<Vec<u8>>),
             // No bytes left to decode; reset the representation so a `NULL`

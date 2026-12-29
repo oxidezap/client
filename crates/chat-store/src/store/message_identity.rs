@@ -140,6 +140,8 @@ struct StoredMessage {
     unread_backfill: bool,
     #[diesel(sql_type = Bool)]
     unread_live: bool,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    seed_revoke_ms: Option<i64>,
     #[diesel(sql_type = Nullable<Text>)]
     rendition_parent_id: Option<String>,
 }
@@ -180,6 +182,7 @@ pub(crate) fn merge_rows(
             dsl::received_as_shared_history,
             dsl::unread_backfill,
             dsl::unread_live,
+            dsl::seed_revoke_ms,
             dsl::rendition_parent_id,
         ))
         .load(conn)?;
@@ -303,6 +306,7 @@ pub(crate) fn merge_rows(
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
             dsl::unread_live.eq(rows.iter().any(|row| row.unread_live)),
+            dsl::seed_revoke_ms.eq(rows.iter().filter_map(|row| row.seed_revoke_ms).min()),
             dsl::unread_backfill.eq(rows
                 .iter()
                 .all(|row| row.unread_backfill || row.received_as_shared_history)),
@@ -849,13 +853,7 @@ fn refresh_chat_after_merge(
             && count > 0
             && seed > state.watermark_ms
         {
-            super::read_state::assign_history_unread(
-                conn,
-                device_id,
-                chat,
-                seed,
-                &Default::default(),
-            )?;
+            super::read_state::assign_history_unread(conn, device_id, chat, seed)?;
         }
         let marker_unset = state.watermark_ms == 0 && state.extra_ids.is_empty();
         if marker_unset && matches!(stored, Some((0, _))) {

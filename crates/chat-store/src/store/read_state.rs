@@ -293,36 +293,46 @@ pub(super) fn assign_history_unread(
     device: i32,
     chat: &str,
     frontier_ms: i64,
-    revoked_after_seed: &std::collections::HashSet<i64>,
 ) -> QueryResult<()> {
     use schema::chats as c;
     let count: i32 = chat_row(device, chat).select(c::unread_count).first(conn)?;
     let state = read_state(conn, device, chat)?;
-    if count <= 0 || state.watermark_ms >= frontier_ms {
+    if count < 0 || state.watermark_ms >= frontier_ms {
         return Ok(());
     }
     let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
-    let mut slots = count;
+    let mut budget = count;
+    let mut live_slots = 0_i32;
     let mut previous = std::collections::HashSet::new();
     let active = m::table
         .filter(m::device_id.eq(device))
         .filter(m::chat_jid.eq(chat))
-        .filter(unread_candidate())
+        .filter(incoming_content())
+        .filter(m::unread_backfill.eq(false))
+        .filter(m::revoked.eq(false).or(m::seed_revoke_ms.is_not_null()))
         .filter(m::timestamp_ms.gt(state.watermark_ms))
-        .select((m::id, m::msg_id, m::unread_live))
-        .load_iter::<(i64, String, bool), diesel::connection::DefaultLoadingMode>(conn)?;
+        .select((m::id, m::msg_id, m::unread_live, m::revoked))
+        .load_iter::<(i64, String, bool, bool), diesel::connection::DefaultLoadingMode>(conn)?;
     for row in active {
-        let (row, id, live) = row?;
-        if !live {
+        let (row, id, live, revoked) = row?;
+        let unread = !covered.contains(&id);
+        if live {
+            live_slots = live_slots.saturating_add(i32::from(unread && !revoked));
+        } else {
+            // Rebuild the original slot budget, even when the last chunk
+            // temporarily assigned every slot to a deleted message.
+            budget = budget.saturating_add(i32::from(unread && revoked));
+            // A keyed read must also lose its previous assignment so it
+            // cannot displace a sibling during page hydration.
             previous.insert(row);
-        } else if slots > 0 && !covered.contains(&id) {
-            slots -= 1;
         }
     }
 
     // Walk the chat-time index only as far as the remaining phone count.
     // An older chunk usually leaves both sets of changes empty.
+    let mut slots = budget.saturating_sub(live_slots);
     let mut promote = Vec::new();
+    let mut boundary = Vec::new();
     let mut retired = 0;
     if slots > 0 {
         let history = m::table
@@ -330,6 +340,7 @@ pub(super) fn assign_history_unread(
             .filter(m::chat_jid.eq(chat))
             .filter(incoming_content())
             .filter(m::unread_live.eq(false))
+            .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
             .filter(m::timestamp_ms.gt(state.watermark_ms))
             // Edit envelopes can carry millisecond precision inside a
             // WebMessageInfo whose frontier only identifies a second.
@@ -337,16 +348,27 @@ pub(super) fn assign_history_unread(
                 m::timestamp_ms.le(frontier_ms.saturating_add(999 - frontier_ms.rem_euclid(1000))),
             )
             .order((m::timestamp_ms.desc(), m::id.desc()))
-            .select((m::id, m::msg_id, m::revoked))
-            .load_iter::<(i64, String, bool), diesel::connection::DefaultLoadingMode>(conn)?;
+            .select((m::id, m::msg_id, m::timestamp_ms, m::seed_revoke_ms))
+            .load_iter::<(i64, String, i64, Option<i64>), diesel::connection::DefaultLoadingMode>(
+                conn,
+            )?;
         for row in history {
-            let (row, id, revoked) = row?;
-            if covered.contains(&id) || (revoked && !revoked_after_seed.contains(&row)) {
+            let (row, id, at, deleted) = row?;
+            if covered.contains(&id) {
                 continue;
             }
-            if revoked {
-                retired += 1;
-            } else if !previous.remove(&row) {
+            if deleted == Some(frontier_ms) {
+                // The clock cannot order two events in the same second.
+                // Let surviving rows claim the phone's slots first.
+                if at.div_euclid(1000) == frontier_ms.div_euclid(1000)
+                    && boundary.len() < slots as usize
+                {
+                    boundary.push(row);
+                }
+                continue;
+            }
+            retired += i32::from(deleted.is_some());
+            if !previous.remove(&row) {
                 promote.push(row);
             }
             slots -= 1;
@@ -355,9 +377,15 @@ pub(super) fn assign_history_unread(
             }
         }
     }
-    if retired > 0 {
+    for row in boundary.into_iter().take(slots.max(0) as usize) {
+        retired += 1;
+        if !previous.remove(&row) {
+            promote.push(row);
+        }
+    }
+    if budget - retired != count {
         diesel::update(chat_row(device, chat))
-            .set(c::unread_count.eq(count - retired))
+            .set(c::unread_count.eq(budget - retired))
             .execute(conn)?;
     }
     for (ids, backfill) in [(promote, false), (previous.into_iter().collect(), true)] {
@@ -376,7 +404,12 @@ pub(super) fn remove_row_badge(
     chat: &str,
     row: i64,
 ) -> QueryResult<bool> {
-    remove_badge_before_revoke(conn, device, chat, row, None)
+    Ok(remove_badge_before_revoke(conn, device, chat, row, None)?.is_some())
+}
+
+pub(super) enum RemovedBadge {
+    Local,
+    Seeded(i64),
 }
 
 /// A history revoke covered by the phone snapshot is already reflected
@@ -387,7 +420,7 @@ pub(super) fn remove_badge_before_revoke(
     chat: &str,
     row: i64,
     history_revoke: Option<(i64, i64)>,
-) -> QueryResult<bool> {
+) -> QueryResult<Option<RemovedBadge>> {
     use schema::chats as c;
     let Some((ts, id, live)) = m::table
         .filter(m::id.eq(row))
@@ -396,7 +429,7 @@ pub(super) fn remove_badge_before_revoke(
         .first::<(i64, String, bool)>(conn)
         .optional()?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     // Timestamps on the wire have second precision. A later chunk can
     // revoke a message that was itself counted in the boundary second.
@@ -405,19 +438,19 @@ pub(super) fn remove_badge_before_revoke(
         && (revoke_ms < frontier_ms
             || (revoke_ms == frontier_ms && ts.div_euclid(1000) < frontier_ms.div_euclid(1000)))
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(count) = chat_row(device, chat)
+    let Some((count, seed)) = chat_row(device, chat)
         .filter(c::unread_count.gt(0))
-        .select(c::unread_count)
-        .first::<i32>(conn)
+        .select((c::unread_count, c::unread_seed_ms))
+        .first::<(i32, i64)>(conn)
         .optional()?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let state = read_state(conn, device, chat)?;
     if state.covers(ts, &id) {
-        return Ok(false);
+        return Ok(None);
     }
     if !live {
         // Legacy rows have no reliable origin. Reserve the slots of proven
@@ -441,7 +474,7 @@ pub(super) fn remove_badge_before_revoke(
             if !covered.contains(&other?) {
                 remaining -= 1;
                 if remaining == 0 {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
@@ -449,7 +482,11 @@ pub(super) fn remove_badge_before_revoke(
     diesel::update(chat_row(device, chat))
         .set(c::unread_count.eq(count - 1))
         .execute(conn)?;
-    Ok(true)
+    Ok(Some(if !live && seed > state.watermark_ms {
+        RemovedBadge::Seeded(seed)
+    } else {
+        RemovedBadge::Local
+    }))
 }
 
 /// Incoming rows not covered by the read state.

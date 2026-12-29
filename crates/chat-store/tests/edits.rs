@@ -2102,3 +2102,182 @@ async fn parity_upgrade_distinguishes_missed_stubs_from_read_call_records() {
         }
     }
 }
+
+#[tokio::test]
+async fn split_history_reassigns_a_provisional_revoke_only_to_newer_unread_content() {
+    for other_at in [99, 101] {
+        let (db, store) = test_store().await;
+        feed(
+            &store,
+            [
+                message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+                snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+            ],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+        drop(store);
+        let store = ChatStore::new(&db).await.unwrap();
+        for _ in 0..2 {
+            feed(
+                &store,
+                [snapshot(
+                    None,
+                    101,
+                    vec![("B", other_at, wa::Message::text("survivor"))],
+                )],
+            )
+            .await;
+            assert_eq!(
+                store.unread_total().await.unwrap(),
+                i64::from(other_at > 100)
+            );
+            assert_eq!(
+                store
+                    .message(&jid(PEER), "B")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unread_backfill,
+                other_at < 100
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_history_boundary_revoke_yields_to_a_surviving_message() {
+    for reverse in [false, true] {
+        let (db, store) = test_store().await;
+        let mut rows = vec![
+            ("A", 102, wa::Message::text("deleted")),
+            ("R", 102, history_deletion("A")),
+        ];
+        if reverse {
+            rows.reverse();
+        }
+        feed(
+            &store,
+            [snapshot(Some(1), 102, vec![]), snapshot(None, 102, rows)],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 0, "reverse={reverse}");
+        drop(store);
+        let store = ChatStore::new(&db).await.unwrap();
+        feed(
+            &store,
+            [snapshot(
+                None,
+                102,
+                vec![("B", 101, wa::Message::text("survivor"))],
+            )],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+        feed(
+            &store,
+            [snapshot(
+                None,
+                103,
+                vec![("RB", 103, history_deletion("B"))],
+            )],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn split_history_read_and_live_arrivals_do_not_restore_deleted_slots() {
+    for read in [false, true] {
+        let (_db, store) = test_store().await;
+        feed(
+            &store,
+            [
+                message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+                snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+            ],
+        )
+        .await;
+        if read {
+            feed(&store, [snapshot(Some(0), 104, vec![])]).await;
+        }
+        feed(
+            &store,
+            [
+                message_event(
+                    wa::Message::text("live"),
+                    incoming_info(PEER, PEER, "LIVE", 105),
+                ),
+                snapshot(None, 101, vec![("B", 101, wa::Message::text("survivor"))]),
+            ],
+        )
+        .await;
+        assert_eq!(
+            store.unread_total().await.unwrap(),
+            if read { 1 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
+async fn split_history_does_not_depend_on_when_the_live_revoke_arrives() {
+    let (_db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+            message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    feed(
+        &store,
+        [snapshot(
+            None,
+            101,
+            vec![("B", 101, wa::Message::text("survivor"))],
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn split_history_keyed_read_does_not_reclaim_a_siblings_slot() {
+    let (_db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(
+                Some(2),
+                100,
+                vec![
+                    ("A", 100, wa::Message::text("unread")),
+                    ("B", 100, wa::Message::text("read")),
+                ],
+            ),
+            offline_receipt(jid(PEER), jid(PEER), &["B"], ReceiptType::ReadSelf, ts(101)),
+            snapshot(None, 99, vec![("C", 99, wa::Message::text("history"))]),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        store
+            .message(&jid(PEER), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+    assert!(
+        !store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
