@@ -504,6 +504,7 @@ impl StatusStore {
         user_jids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        self.parked_privacy = None;
         self.privacy_mode = option;
         match option {
             StatusPrivacyOption::MyContactsExcept => self.excluded_jids = user_jids,
@@ -518,6 +519,7 @@ impl StatusStore {
     }
 
     pub fn open_privacy_picker(&mut self, option: StatusPrivacyOption, cx: &mut Context<Self>) {
+        self.parked_privacy = None;
         let seed = match option {
             StatusPrivacyOption::MyContactsExcept => self.excluded_jids.clone(),
             StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
@@ -687,10 +689,16 @@ impl StatusStore {
         }
     }
 
+    pub fn can_resume_privacy(&self) -> bool {
+        self.parked_privacy.is_some()
+            && self.composer.is_none()
+            && self.viewer.is_none()
+            && self.privacy_picker_mode.is_none()
+    }
+
     pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
         if !self.resume_post(cx)
-            && self.composer.is_none()
-            && self.privacy_picker_mode.is_none()
+            && self.can_resume_privacy()
             && let Some((mode, draft)) = self.parked_privacy.take()
         {
             self.privacy_picker_mode = Some(mode);
@@ -841,6 +849,25 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::{MediaContent, fixtures};
+
+    #[gpui::test]
+    fn a_new_privacy_choice_retires_the_parked_draft(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            s.open_text_composer(true, cx);
+            s.suspend_drafts(cx);
+            s.resume_drafts(cx);
+            s.close_composer(cx);
+            s.set_privacy_selection(StatusPrivacyOption::MyContacts, Vec::new(), cx);
+            s.resume_drafts(cx);
+            assert_eq!(s.privacy_mode(), StatusPrivacyOption::MyContacts);
+            assert!(s.privacy_picker_mode().is_none());
+            assert!(s.privacy_picker_draft().is_empty());
+        });
+    }
 
     #[gpui::test]
     fn standalone_privacy_draft_does_not_block_a_channel_post(cx: &mut gpui::TestAppContext) {

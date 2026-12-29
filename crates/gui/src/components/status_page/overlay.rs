@@ -46,6 +46,11 @@ impl StatusOverlay {
         cx.observe(&timeline, |_, _, cx| cx.notify()).detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&status, |this, st, cx| {
+            if st.read(cx).can_resume_privacy()
+                && stores::nav(cx).read(cx).active_page() == stores::NavPage::Status
+            {
+                st.update(cx, |s, cx| s.resume_drafts(cx));
+            }
             let open_seq = st.read(cx).viewer().map(|v| v.open_seq);
             if let Some(seq) = open_seq
                 && seq != this.last_open_seq
@@ -677,5 +682,45 @@ impl Render for StatusOverlay {
             .when_some(picker_overlay, |el, ov| el.child(ov))
             .when_some(viewer_overlay, |el, ov| el.child(ov))
             .when_some(composer_overlay, |el, ov| el.child(ov))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::{NavPage, StatusPrivacyOption};
+    use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn closing_a_resumed_post_on_status_restores_privacy_immediately(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let _overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            s.open_text_composer(true, cx);
+            s.suspend_drafts(cx);
+        });
+        cx.update(|cx| stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Status, cx)));
+        status.update(cx, |s, cx| {
+            s.resume_drafts(cx);
+            assert!(s.composer().is_some());
+            assert!(s.privacy_picker_mode().is_none());
+        });
+        status.update(cx, |s, cx| s.close_composer(cx));
+        status.read_with(cx, |s, _| {
+            assert_eq!(
+                s.privacy_picker_mode(),
+                Some(StatusPrivacyOption::OnlyShareWith)
+            );
+            assert_eq!(s.privacy_picker_draft(), [fixtures::PEER]);
+        });
     }
 }
