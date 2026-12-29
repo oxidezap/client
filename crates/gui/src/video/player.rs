@@ -51,9 +51,13 @@ pub struct VideoPlayer {
     current_timestamp: Duration,
     completed: bool,
     audio: Option<Arc<VideoAudio>>,
-    needs_audio_start: bool,
     completion_tx: Option<oneshot::Sender<()>>,
     preparation: Arc<()>,
+}
+
+// A seek before the start of the loaded PCM slice needs a fresh buffer.
+fn seek_in_loaded_audio(loaded: f32, remaining: f32) -> Option<f32> {
+    (loaded >= remaining && loaded > 0.0).then(|| 1.0 - remaining / loaded)
 }
 
 impl Default for VideoPlayer {
@@ -76,7 +80,6 @@ impl VideoPlayer {
             current_timestamp: Duration::ZERO,
             completed: false,
             audio: None,
-            needs_audio_start: false,
             completion_tx: None,
             preparation: Arc::new(()),
         }
@@ -127,36 +130,48 @@ impl VideoPlayer {
     }
 
     pub fn set_error(&mut self, error: String) {
+        self.pause();
         self.state = VideoPlayerState::Error;
         self.error = Some(error);
     }
 
-    /// Start or resume playback. Returns true if audio needs to be started.
-    pub fn play(&mut self) -> bool {
-        let Some(_) = self.decoder.as_ref() else {
-            return false;
-        };
+    pub fn play(&mut self) {
+        if self.decoder.is_none() || self.state.is_error() {
+            return;
+        }
 
         self.completed = false;
         self.playback_origin = self.paused_at.unwrap_or(Duration::ZERO);
         self.playback_start = Some(Instant::now());
         self.paused_at = None;
         self.state = VideoPlayerState::Playing;
-
-        if self.needs_audio_start {
-            self.needs_audio_start = false;
-            return self.audio.is_some();
-        }
-        false
     }
 
     pub fn set_audio(&mut self, audio: VideoAudio) {
         self.audio = Some(Arc::new(audio));
-        self.needs_audio_start = true;
     }
 
-    pub fn get_audio(&self) -> Option<&VideoAudio> {
-        self.audio.as_deref()
+    fn remaining_audio(&self) -> Option<(&[f32], u32)> {
+        let audio = self.audio.as_ref()?;
+        // The mono track and the picture can have different durations.
+        let offset = (self.current_time().as_secs_f64() * f64::from(audio.sample_rate)) as usize;
+        let samples = audio.samples.get(offset..)?;
+        (!samples.is_empty() && audio.sample_rate > 0).then_some((samples, audio.sample_rate))
+    }
+
+    pub fn start_audio(&self, output: &mut oxidezap_audio::AudioPlayer) {
+        if let Some((samples, rate)) = self.remaining_audio() {
+            if output.is_active()
+                && let Some(fraction) =
+                    seek_in_loaded_audio(output.total_secs(), samples.len() as f32 / rate as f32)
+                && output.seek(fraction)
+            {
+                return;
+            }
+            let _ = output.play_samples(samples, rate);
+        } else if output.is_active() {
+            output.stop();
+        }
     }
 
     pub fn pause(&mut self) {
@@ -179,7 +194,6 @@ impl VideoPlayer {
             decoder.reset();
         }
         self.update_current_frame();
-        self.needs_audio_start = true;
         self.completion_tx = None;
     }
 
@@ -274,6 +288,12 @@ impl VideoPlayer {
         self.completed
     }
 
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn withhold_first_frame(&mut self) {
+        self.stop();
+        self.current_frame = None;
+    }
+
     pub fn has_frame(&self) -> bool {
         self.current_frame.is_some()
     }
@@ -297,12 +317,22 @@ impl VideoPlayer {
         let Some(decoder) = &self.decoder else {
             return false;
         };
+        if self.state.is_error() {
+            return false;
+        }
         if self.state != VideoPlayerState::Playing {
             // A picture asked for is not a picture in hand. On a push decoder
             // `seek` and `reset` return having *asked*, and the answer lands
             // on a later poll, so a stop that only polled once went on
             // showing the last frame where the desktop, whose decode is
             // inline, shows the first.
+            if !self.has_frame()
+                && let Some(decoder) = self.decoder.as_mut()
+                && let Err(error) = decoder.poll_first_frame()
+            {
+                self.set_error(error);
+                return false;
+            }
             return self.update_current_frame();
         }
 
@@ -365,6 +395,37 @@ impl VideoPlayer {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn resume_uses_elapsed_time_even_when_the_audio_ends_first() {
+        let mut player = VideoPlayer::new();
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        let sample_rate = 1000;
+        let len = player.duration().as_millis() as usize * 3 / 4;
+        player.set_audio(VideoAudio {
+            samples: (0..len).map(|n| n as f32).collect(),
+            sample_rate,
+        });
+        let elapsed = player.seek_fraction(0.5);
+        let (samples, rate) = player.remaining_audio().unwrap();
+        assert_eq!(rate, sample_rate);
+        assert_eq!(samples[0], elapsed.as_millis() as f32);
+        player.seek_fraction(0.75);
+        assert!(player.remaining_audio().is_none());
+        player.seek_fraction(0.95);
+        assert!(player.remaining_audio().is_none());
+    }
+
+    #[test]
+    fn seeking_reuses_only_the_loaded_part_of_a_track() {
+        // An eight-second track resumed at second two has six seconds loaded.
+        assert_eq!(seek_in_loaded_audio(6.0, 3.0), Some(0.5));
+        assert_eq!(seek_in_loaded_audio(6.0, 6.0), Some(0.0));
+        assert_eq!(seek_in_loaded_audio(6.0, 7.0), None);
+        assert_eq!(seek_in_loaded_audio(0.0, 1.0), None);
+    }
+
     #[test]
     fn hidden_preparation_cannot_replace_a_reopened_player() {
         let mut player = VideoPlayer::new();
@@ -407,8 +468,12 @@ mod tests {
         assert!(completion.blocking_recv().is_err());
         assert!(player.current_frame().is_some());
         assert_eq!(player.current_time(), Duration::ZERO);
-        assert!(Arc::ptr_eq(&player.get_audio().unwrap().samples, &samples));
-        assert!(player.play());
+        assert!(Arc::ptr_eq(
+            &player.audio.as_ref().unwrap().samples,
+            &samples
+        ));
+        player.play();
+        assert!(player.state().is_playing());
         player.update();
         assert!(player.current_frame().is_some());
     }

@@ -436,7 +436,7 @@ impl StatusOverlay {
         };
         player.update();
         // Completion resets the playback clock and leaves the player paused.
-        if player.is_completed() {
+        if player.is_completed() || player.state().is_error() {
             self.step_viewer(true, cx);
             return true;
         }
@@ -588,8 +588,15 @@ impl StatusOverlay {
                         }
                         if let Some(ref mut vp) = overlay.video_player
                             && vp.owns_preparation(&prep)
-                            && let Ok(mut decoder) = decoded
                         {
+                            let mut decoder = match decoded {
+                                Ok(decoder) => decoder,
+                                Err(error) => {
+                                    vp.set_error(error.to_string());
+                                    cx.notify();
+                                    return;
+                                }
+                            };
                             if let Some(audio) = decoder.take_audio() {
                                 vp.set_audio(audio);
                             }
@@ -611,7 +618,8 @@ impl StatusOverlay {
 
         let paused = self.playback_paused(viewer, cx);
         if let Some(ref mut vp) = self.video_player {
-            let should_play = !paused && !vp.is_completed();
+            let should_play =
+                !paused && vp.has_frame() && !vp.is_completed() && !vp.state().is_error();
             let playing = vp.state().is_playing();
             if should_play && vp.state().is_paused() {
                 vp.play();
@@ -621,17 +629,8 @@ impl StatusOverlay {
 
             if viewer.muted || !should_play {
                 self.audio_player.stop();
-            } else if vp.state().is_playing()
-                && let Some(audio) = vp.get_audio()
-            {
-                if !self.audio_player.is_active() {
-                    let _ = self
-                        .audio_player
-                        .play_samples(&audio.samples, audio.sample_rate);
-                    let _ = self.audio_player.seek(vp.progress());
-                } else {
-                    self.audio_player.resume();
-                }
+            } else if vp.state().is_playing() && !self.audio_player.is_active() {
+                vp.start_audio(&mut self.audio_player);
             }
         }
     }
@@ -780,6 +779,37 @@ mod tests {
             v.video_player = Some(player);
             v.active_video_msg_id = Some(clip.id.clone());
             check(v, &clip, &mut viewer, cx);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn status_waits_for_the_first_frame_before_starting_the_clock(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, viewer, cx| {
+            v.video_player.as_mut().unwrap().withhold_first_frame();
+            v.sync_active_media(clip, viewer, cx);
+            let player = v.video_player.as_ref().unwrap();
+            assert!(!player.state().is_playing());
+            assert_eq!(player.current_time(), Duration::ZERO);
+            assert!(!v.advance_video(clip, cx));
+            assert!(v.is_active_media_ready(clip, cx));
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.video_player.as_ref().unwrap().state().is_playing());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_decoder_error_after_a_frame_ends_the_slide(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, viewer, cx| {
+            assert!(v.is_active_media_ready(clip, cx));
+            v.video_player
+                .as_mut()
+                .unwrap()
+                .set_error("decode failed".into());
+            v.sync_active_media(clip, viewer, cx);
+            assert!(v.advance_video(clip, cx));
+            assert!(stores::status(cx).read(cx).viewer().is_none());
         });
     }
 

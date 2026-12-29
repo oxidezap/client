@@ -436,6 +436,14 @@ impl StreamingVideoDecoder {
         None
     }
 
+    pub fn poll_first_frame(&mut self) -> Result<(), String> {
+        // The native decoder drains synchronously in seek_to_frame.
+        self.current_frame
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| "no decodable video frame".into())
+    }
+
     /// Get current decoded frame
     pub fn current_frame(&self) -> Option<&StreamingFrame> {
         self.current_frame.as_ref()

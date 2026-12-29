@@ -368,6 +368,29 @@ impl Decoder {
         }
     }
 
+    /// Only flush at end of input. A flush requires a keyframe on the next decode.
+    pub fn drain_first_frame(&self) {
+        if self.submitted.get() != 0 || self.slot.borrow().failed.is_some() {
+            return;
+        }
+        let generation = Rc::clone(&self.generation);
+        let born = generation.get();
+        let submitted = Rc::clone(&self.submitted);
+        let slot = Rc::clone(&self.slot);
+        let flush = self.inner.flush();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = wasm_bindgen_futures::JsFuture::from(flush).await;
+            if generation.get() == born && submitted.get() == 0 {
+                slot.borrow_mut()
+                    .failed
+                    .get_or_insert_with(|| match result {
+                        Err(e) => format!("video decoder flush failed: {e:?}"),
+                        Ok(_) => "no decodable video frame".into(),
+                    });
+            }
+        });
+    }
+
     /// The newest picture, if one has arrived.
     ///
     /// Cloned rather than taken: a caller drawing every frame would otherwise

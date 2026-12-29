@@ -309,8 +309,31 @@ impl StreamingVideoDecoder {
                 );
             }
             self.last_fed_index = index as i32;
+            if index + 1 == self.track.samples.len()
+                && self.current_frame.is_none()
+                && let Some(decoder) = &self.decoder
+            {
+                decoder.drain_first_frame();
+            }
         }
         self.collect();
+    }
+
+    pub fn poll_first_frame(&mut self) -> Result<(), String> {
+        self.collect();
+        // A decoder that reorders frames can need more input before the
+        // first picture. Feed it without advancing the playback clock.
+        let next = (self.last_fed_index + 1) as usize;
+        if self.current_frame.is_none()
+            && next < self.track.samples.len()
+            && self.decoder.as_ref().is_some_and(|d| d.queued() == 0)
+        {
+            self.seek_to_frame(self.track.rank_of(next));
+        }
+        match self.failure() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Take whatever the decoder has produced since the last look.

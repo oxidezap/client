@@ -954,23 +954,10 @@ impl ChatView {
             self.audio_player.pause();
             self.video_tick_task = None;
         } else {
-            let needs_audio_start = self.video_player.play();
+            self.video_player.play();
             if self.video_player.state().is_playing() {
                 if !self.video_muted {
-                    if needs_audio_start {
-                        if let Some(audio) = self.video_player.get_audio() {
-                            let _ = self
-                                .audio_player
-                                .play_samples(&audio.samples, audio.sample_rate);
-                        }
-                    } else if self.audio_player.is_active() {
-                        self.audio_player.resume();
-                    } else if let Some(audio) = self.video_player.get_audio() {
-                        let _ = self
-                            .audio_player
-                            .play_samples(&audio.samples, audio.sample_rate);
-                        let _ = self.audio_player.seek(self.video_player.progress());
-                    }
+                    self.video_player.start_audio(&mut self.audio_player);
                 }
                 self.spawn_video_tick(cx);
             }
@@ -982,21 +969,16 @@ impl ChatView {
         self.video_muted = !self.video_muted;
         if self.video_muted {
             self.audio_player.stop();
-        } else if self.video_player.state().is_playing()
-            && let Some(audio) = self.video_player.get_audio()
-        {
-            let _ = self
-                .audio_player
-                .play_samples(&audio.samples, audio.sample_rate);
-            let _ = self.audio_player.seek(self.video_player.progress());
+        } else if self.video_player.state().is_playing() {
+            self.video_player.start_audio(&mut self.audio_player);
         }
         cx.notify();
     }
 
     pub fn seek_video(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let _ = self.video_player.seek_fraction(fraction);
-        if self.audio_player.is_active() {
-            let _ = self.audio_player.seek(fraction);
+        if self.video_player.state().is_playing() && !self.video_muted {
+            self.video_player.start_audio(&mut self.audio_player);
         }
         cx.notify();
     }
@@ -1014,14 +996,8 @@ impl ChatView {
         };
         self.video_player.set_speed(next);
         self.audio_player.set_speed(next);
-        if self.video_player.state().is_playing()
-            && !self.video_muted
-            && let Some(audio) = self.video_player.get_audio()
-        {
-            let _ = self
-                .audio_player
-                .play_samples(&audio.samples, audio.sample_rate);
-            let _ = self.audio_player.seek(self.video_player.progress());
+        if self.video_player.state().is_playing() && !self.video_muted {
+            self.video_player.start_audio(&mut self.audio_player);
         }
         cx.notify();
     }
