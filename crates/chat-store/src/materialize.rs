@@ -415,12 +415,12 @@ pub fn is_control_only(msg: &wa::Message) -> bool {
     let base = normalized_message(msg);
     is_control_carrier(base)
         || base.message_history_bundle.is_set()
-        || rendition_parent_key(msg).is_some()
         || match message_kind(base) {
             KIND_SCHEDULED_MESSAGE | "history_notice" => true,
             "unknown" => !has_any_content(base),
             _ => false,
         }
+        || rendition_parent_key(msg).is_some()
 }
 
 #[cfg(test)]

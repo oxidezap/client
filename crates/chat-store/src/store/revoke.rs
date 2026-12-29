@@ -10,7 +10,7 @@ use crate::store::writer::ChangeSet;
 
 /// Tombstone the target row. A revoke arriving before its content (offline
 /// drain reordering) inserts the tombstone up front, so the content's later
-/// arrival can't resurrect it. Returns whether the preview or count changed.
+/// arrival can't resurrect it. Returns whether the preview changed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_revoke(
     conn: &mut SqliteConnection,
@@ -34,7 +34,7 @@ pub(super) fn apply_revoke(
         sender,
         changes,
     )? {
-        let removed = super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
+        changes.chats |= super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
         let updated = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(target.id))
@@ -52,9 +52,7 @@ pub(super) fn apply_revoke(
         if updated == 0 {
             return Ok(false);
         }
-        let refreshed =
-            refresh_preview_if_latest_row(conn, device_id, chat, target.id, None, None)?;
-        return Ok(removed || refreshed);
+        return refresh_preview_if_latest_row(conn, device_id, chat, target.id, None, None);
     }
 
     let sender = stored_sender(sender, target_from_me);

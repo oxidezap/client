@@ -435,19 +435,16 @@ pub(super) fn apply_event(
                 return Ok(());
             };
             super::read_state::remove_row_badge(conn, device_id, &chat, target.id)?;
-            let message_count: i64 = schema::messages::table
-                .filter(
-                    schema::messages::device_id
-                        .eq(device_id)
-                        .and(schema::messages::chat_jid.eq(&chat))
-                        .and(schema::messages::msg_id.eq(&update.message_id)),
-                )
+            let message_count: i64 = message_row(device_id, &chat, &update.message_id)
                 .count()
                 .get_result(conn)?;
-            diesel::sql_query("DELETE FROM messages WHERE device_id = ? AND id = ?")
-                .bind::<diesel::sql_types::Integer, _>(device_id)
-                .bind::<diesel::sql_types::BigInt, _>(target.id)
+            {
+                use schema::messages::dsl;
+                diesel::delete(
+                    dsl::messages.filter(dsl::device_id.eq(device_id).and(dsl::id.eq(target.id))),
+                )
                 .execute(conn)?;
+            }
             if message_count == 1 {
                 diesel::delete(
                     schema::reactions::table.filter(
