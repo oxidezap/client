@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use wacore::time::Instant;
 
 use super::audio::VideoAudio;
+use super::demux::StreamingFrame;
 use super::platform::StreamingVideoDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,8 +48,7 @@ pub struct VideoPlayer {
     paused_at: Option<Duration>,
     speed: f32,
     error: Option<String>,
-    current_frame: Option<Arc<RenderImage>>,
-    current_timestamp: Duration,
+    current_frame: Option<StreamingFrame>,
     completed: bool,
     audio: Option<Arc<VideoAudio>>,
     completion_tx: Option<oneshot::Sender<()>>,
@@ -77,7 +77,6 @@ impl VideoPlayer {
             speed: 1.0,
             error: None,
             current_frame: None,
-            current_timestamp: Duration::ZERO,
             completed: false,
             audio: None,
             completion_tx: None,
@@ -381,28 +380,45 @@ impl VideoPlayer {
             return false;
         };
 
-        let changed = self.current_timestamp != frame.timestamp;
-        if changed {
-            log::debug!(
-                "VideoPlayer: frame {} -> {} ({})",
-                self.current_timestamp.as_millis(),
-                frame.timestamp.as_millis(),
-                frame.index
-            );
+        if self.current_frame.as_ref().is_some_and(|current| {
+            current.index == frame.index && Arc::ptr_eq(&current.image, &frame.image)
+        }) {
+            return false;
         }
-        self.current_frame = Some(Arc::clone(&frame.image));
-        self.current_timestamp = frame.timestamp;
-        changed
+        log::debug!(
+            "VideoPlayer: frame {} at {} ms",
+            frame.index,
+            frame.timestamp.as_millis()
+        );
+        self.current_frame = Some(frame.clone());
+        true
     }
 
     pub fn current_frame(&self) -> Option<Arc<RenderImage>> {
-        self.current_frame.clone()
+        self.current_frame
+            .as_ref()
+            .map(|frame| Arc::clone(&frame.image))
+    }
+
+    pub fn poster(&self) -> Option<gpui::ImageSource> {
+        self.current_frame.as_ref()?.poster()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn only_the_opening_rank_can_be_a_poster_even_with_equal_timestamps() {
+        let mut player = VideoPlayer::new();
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        assert!(player.poster().is_some());
+        player.current_frame.as_mut().unwrap().index = 1;
+        assert!(player.poster().is_none());
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[test]

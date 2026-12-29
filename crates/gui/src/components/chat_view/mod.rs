@@ -912,10 +912,10 @@ impl ChatView {
 
     fn cache_video_poster(&self, cx: &mut Context<Self>) {
         if let Some(id) = &self.media_viewer_msg_id
-            && let Some(frame) = self.video_player.current_frame()
+            && let Some(poster) = self.video_player.poster()
         {
             stores::timeline(cx).update(cx, |tl, cx| {
-                tl.apply_video_poster(id.clone(), crate::video::video_image(frame), cx);
+                tl.apply_video_poster(id.clone(), poster, cx);
             });
         }
     }
@@ -974,12 +974,15 @@ impl ChatView {
     }
 
     fn sync_video_audio(&mut self) {
-        if !self.video_player.state().is_playing() {
-            return;
-        }
-        self.stop_voice_preview();
-        if !self.video_muted {
-            self.video_player.start_audio(&mut self.audio_player);
+        let state = self.video_player.state();
+        if state.is_playing() {
+            self.stop_voice_preview();
+            if !self.video_muted {
+                self.video_player.start_audio(&mut self.audio_player);
+            }
+        } else if state.is_error() && !self.rec_preview_playing && self.voice_msg_id.is_none() {
+            // A rejected seek cancels the tick before it can stop the soundtrack.
+            self.audio_player.stop();
         }
     }
 
@@ -6677,6 +6680,71 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn seek_error_stops_the_soundtrack_but_not_a_voice_preview(cx: &mut gpui::TestAppContext) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            v.sync_video_tick(cx);
+            // A pending completion lets the test observe stop() without a sound card.
+            let mut soundtrack = v.audio_player.on_complete();
+            v.video_player.set_error("seek rejected".into());
+            v.sync_video_tick(cx);
+            v.sync_video_audio();
+            assert!(v.video_tick_task.is_none());
+            assert_eq!(soundtrack.try_recv(), Err(TryRecvError::Closed));
+
+            v.rec_preview_playing = true;
+            let mut preview = v.audio_player.on_complete();
+            v.sync_video_tick(cx);
+            v.sync_video_audio();
+            assert_eq!(preview.try_recv(), Err(TryRecvError::Empty));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_later_picture_cannot_replace_the_gallery_poster(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("clip".into());
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.cache_video_poster(cx);
+            let timeline = stores::timeline(cx);
+            let Some(gpui::ImageSource::Custom(opening)) =
+                timeline.read(cx).video_poster_for("clip")
+            else {
+                panic!("missing opening poster");
+            };
+            v.video_player.seek_fraction(0.5);
+            v.cache_video_poster(cx);
+            let Some(gpui::ImageSource::Custom(after_seek)) =
+                timeline.read(cx).video_poster_for("clip")
+            else {
+                panic!("poster was removed");
+            };
+            assert!(std::sync::Arc::ptr_eq(&opening, &after_seek));
+            v.media_viewer_msg_id = Some("empty".into());
+            v.cache_video_poster(cx);
+            assert!(timeline.read(cx).video_poster_for("empty").is_none());
+        });
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]

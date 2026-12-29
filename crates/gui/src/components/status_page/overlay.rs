@@ -545,8 +545,7 @@ impl StatusOverlay {
                                 vp.set_audio(audio);
                             }
                             vp.load(decoder);
-                            if let Some(frame) = vp.current_frame() {
-                                let poster = crate::video::video_image(frame);
+                            if let Some(poster) = vp.poster() {
                                 let mid_p = msg_id.clone();
                                 stores::timeline(cx).update(cx, |tl, cx| {
                                     tl.apply_video_poster(mid_p, poster, cx);

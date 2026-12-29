@@ -13,6 +13,13 @@ struct Textures(HashMap<ImageId, WeakEntity<Texture>>);
 
 impl Global for Textures {}
 
+impl super::demux::StreamingFrame {
+    pub fn poster(&self) -> Option<ImageSource> {
+        // A seek can finish before the browser returns the opening picture.
+        (self.index == 0).then(|| video_image(Arc::clone(&self.image)))
+    }
+}
+
 pub fn video_image(image: Arc<RenderImage>) -> ImageSource {
     ImageSource::from(move |window: &mut gpui::Window, cx: &mut gpui::App| {
         // Cached paint keeps accessed element state alive, but holds only atlas

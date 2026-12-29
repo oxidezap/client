@@ -67,10 +67,9 @@ pub fn ensure_video_poster(
             return;
         };
         decoder.seek_to_frame(0);
-        let Some(frame) = decoder.current_frame() else {
+        let Some(poster) = decoder.current_frame().and_then(|frame| frame.poster()) else {
             return;
         };
-        let poster = crate::video::video_image(Arc::clone(&frame.image));
         cx.update(|cx| {
             stores::timeline(cx).update(cx, |tl, cx| {
                 tl.apply_video_poster(message_id, poster, cx);
