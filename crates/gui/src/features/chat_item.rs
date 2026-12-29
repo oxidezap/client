@@ -443,15 +443,6 @@ fn render_name_row(
                             metrics.text_body() * 1.25,
                         )),
                 )
-                .when_some(row.disambiguator.as_ref(), |el, suffix| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(metrics.text_micro())
-                            .text_color(parts::subtle(cx))
-                            .child(suffix.clone()),
-                    )
-                })
                 .when(row.verified, |el| {
                     el.child(crate::ui::VerifiedBadge::new(metrics))
                 }),

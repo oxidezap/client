@@ -9,7 +9,6 @@ use oxidezap_core::{
     Chat, ChatMessage, GroupHierarchy, MediaType, MessageStatus, SubgroupKind, SystemNotice,
     TypingSummary, format_duration, plain_message_text,
 };
-use std::collections::HashMap;
 
 /// The badge at the end of a row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +133,6 @@ pub struct ChatRow {
     pub jid: String,
     pub name: String,
     pub kind: ChatKind,
-    pub disambiguator: Option<String>,
     pub is_group: bool,
     pub group_hierarchy: Option<GroupHierarchy>,
     /// The visual role label for a community or subgroup.
@@ -178,7 +176,6 @@ impl ChatRow {
                 display_name(&chat.name, is_own_number)
             },
             kind: ChatKind::of(chat),
-            disambiguator: None,
             is_group: chat.is_group,
             group_hierarchy: chat.group_hierarchy.clone(),
             hierarchy_label: hierarchy_label(chat.group_hierarchy.as_ref()),
@@ -221,28 +218,6 @@ fn hierarchy_label(hierarchy: Option<&GroupHierarchy>) -> Option<&'static str> {
         }),
         GroupHierarchy::Standalone => None,
     }
-}
-
-pub fn disambiguate_names(rows: &mut [ChatRow]) {
-    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, row) in rows.iter().enumerate() {
-        by_name.entry(row.name.clone()).or_default().push(index);
-    }
-    for indices in by_name.values_mut().filter(|indices| indices.len() > 1) {
-        indices.sort_by(|left, right| rows[*left].jid.cmp(&rows[*right].jid));
-        for index in indices {
-            rows[*index].disambiguator = Some(stable_disambiguator(&rows[*index].jid));
-        }
-    }
-}
-
-fn stable_disambiguator(jid: &str) -> String {
-    let mut hash = 14_695_981_039_346_656_037u64;
-    for byte in jid.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(1_099_511_628_211);
-    }
-    format!("{hash:016x}")
 }
 
 fn preview_for(

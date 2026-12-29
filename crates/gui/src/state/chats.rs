@@ -313,15 +313,46 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
     use oxidezap_core::{GroupHierarchy, SubgroupKind, fixtures};
 
-    #[test]
-    fn same_names_have_different_sidebar_labels() {
-        let mut rows = ["1@lid", "2@lid"].map(|id| {
-            let mut chat = fixtures::chat(id, 0);
-            chat.name = "Example".into();
-            ChatRow::new(&chat, None, None, false)
+    #[gpui::test]
+    fn paging_in_same_named_chats_preserves_the_row_and_selection(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
         });
-        super::super::chat_row::disambiguate_names(&mut rows);
-        assert_ne!(rows[0].disambiguator, rows[1].disambiguator);
+        app.update(cx, |app, cx| {
+            let mut pinned = Chat::with_name("first@example.invalid".into(), "Book club".into());
+            pinned.pinned_at = Some(oxidezap_core::time::now_utc());
+            app.install_chats(vec![pinned], &Default::default(), cx);
+            let original = app.get_chat_list_cache(cx).rows[0].clone();
+            assert_eq!(original.name, "Book club");
+            assert!(original.pinned);
+            app.selected_chat = Some(original.jid.clone());
+
+            app.install_chats(
+                vec![
+                    Chat::with_name("group@g.us".into(), "Book club".into()),
+                    Chat::with_name("second@example.invalid".into(), "Book  club".into()),
+                ],
+                &Default::default(),
+                cx,
+            );
+            let cache = app.get_chat_list_cache(cx);
+            assert_eq!(cache.rows.len(), 3);
+            assert_eq!(cache.rows[0], original);
+            assert_eq!(app.chat_list_selection_jid(&cache), Some(original.jid));
+            for jid in [
+                "first@example.invalid",
+                "second@example.invalid",
+                "group@g.us",
+            ] {
+                let row = cache.rows.iter().find(|row| row.jid == jid).unwrap();
+                assert_eq!(row.name, "Book club");
+                assert_eq!(row.is_group, jid == "group@g.us");
+                app.selected_chat = Some(jid.into());
+                assert_eq!(app.chat_list_selection_jid(&cache).as_deref(), Some(jid));
+            }
+        });
     }
 
     #[test]

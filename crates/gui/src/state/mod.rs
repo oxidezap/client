@@ -4288,7 +4288,7 @@ impl WhatsAppApp {
                 row
             })
             .collect();
-        let mut rows = if self.destination == Destination::Communities {
+        let rows = if self.destination == Destination::Communities {
             chats::hierarchical_group_rows(&rows, query, &self.collapsed_communities)
         } else {
             let own_alias = Self::is_own_alias(query);
@@ -4302,7 +4302,6 @@ impl WhatsAppApp {
             }
             rows
         };
-        chat_row::disambiguate_names(&mut rows);
         let rows: Arc<[ChatRow]> = rows.into();
 
         let new_cache = ChatListCache {
