@@ -517,6 +517,12 @@ pub(super) fn apply_event(
             }
             if message_count > 1 {
                 use schema::reactions::dsl as r;
+                super::reaction::preserve_unscoped_withdrawals(
+                    conn,
+                    device_id,
+                    &chat,
+                    &[&update.message_id],
+                )?;
                 diesel::delete(
                     r::reactions
                         .filter(r::device_id.eq(device_id))
@@ -540,6 +546,11 @@ pub(super) fn apply_event(
                     ),
                 )
                 .execute(conn)?;
+                diesel::sql_query("DELETE FROM reaction_withdrawals WHERE device_id=? AND chat_jid=? AND msg_id=?")
+                    .bind::<diesel::sql_types::Integer,_>(device_id)
+                    .bind::<diesel::sql_types::Text,_>(&chat)
+                    .bind::<diesel::sql_types::Text,_>(&update.message_id)
+                    .execute(conn)?;
                 diesel::delete(
                     schema::message_receipts::table.filter(
                         schema::message_receipts::device_id

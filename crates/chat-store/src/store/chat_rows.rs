@@ -581,6 +581,8 @@ pub(super) fn delete_chat_rows(
                 .select((m::msg_id, m::sender_jid))
                 .load::<(String, String)>(conn)?;
             for chunk in victims.chunks(400) {
+                let ids: Vec<_> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+                super::reaction::preserve_unscoped_withdrawals(conn, device_id, chat, &ids)?;
                 let pairs = vec!["(?, ?)"; chunk.len()].join(",");
                 let mut remove = diesel::sql_query(format!(
                     "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
@@ -656,6 +658,7 @@ fn delete_message_satellites(
     // (table, target column, satellite timestamp column if it has one)
     const SATELLITES: &[(&str, &str, Option<&str>)] = &[
         ("reactions", "msg_id", Some("ts_ms")),
+        ("reaction_withdrawals", "msg_id", Some("second_ms")),
         ("message_receipts", "msg_id", Some("ts_ms")),
         ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
         ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),

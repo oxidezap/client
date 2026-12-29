@@ -64,6 +64,7 @@ diesel::table! {
         sender_jid -> Text,
         emoji -> Text,
         ts_ms -> BigInt,
+        unscoped_only -> Bool,
     }
 }
 

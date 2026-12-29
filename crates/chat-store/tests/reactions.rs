@@ -1310,6 +1310,10 @@ async fn withdrawal_without_milliseconds_blocks_replay_but_allows_a_later_readd(
     let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].emoji, "readded");
+    feed(&store, [react_to("30003@lid", "M", "", 101, false)]).await;
+    let replayed = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].emoji, "readded");
     feed(&store, [react_to("30003@lid", "M", "new", 102, false)]).await;
     assert_eq!(
         store.reactions(&jid(GROUP), "M").await.unwrap()[0].emoji,
@@ -1422,5 +1426,242 @@ async fn partial_deletion_keeps_an_unscoped_withdrawal_over_a_stale_replay() {
                 .as_deref(),
             Some("survivor")
         );
+        let source = incoming_info(GROUP, "30003@lid", "old", 104).source;
+        assert!(
+            store
+                .reaction_target_author(&jid(GROUP), "dup", None, &source, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.reconcile_chat(&jid(GROUP)).unwrap();
+        store.flush().await.unwrap();
+        feed(
+            &store,
+            [react_to_author(
+                "30003@lid",
+                "dup",
+                Some("20002@lid"),
+                "verified",
+                104,
+                false,
+            )],
+        )
+        .await;
+        let rows = store.reactions(&jid(GROUP), "dup").await.unwrap();
+        assert_eq!(rows.len(), 1, "clear={clear}");
+        assert_eq!(rows[0].target_author.as_deref(), Some("20002@lid"));
+        assert_eq!(rows[0].emoji, "verified");
+        feed(&store, [react_to("30003@lid", "dup", "new", 108, false)]).await;
+        assert_eq!(
+            store
+                .reaction_target_author(&jid(GROUP), "dup", None, &source, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("20002@lid")
+        );
     }
+}
+
+#[tokio::test]
+async fn withdrawal_before_the_add_blocks_same_second_replay_after_reopen() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("target"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            react_to("30003@lid", "M", "", 101, false),
+        ],
+    )
+    .await;
+    drop(store);
+    let store = ChatStore::new(&db).await.unwrap();
+    let mut msg = wa::Message::default();
+    let rx = msg.reaction_message.get_or_insert_default();
+    rx.key.get_or_insert_default().id = Some("M".into());
+    rx.sender_timestamp_ms = Some(101100);
+    rx.text = Some("x".into());
+    feed(
+        &store,
+        [message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", "old", 101),
+        )],
+    )
+    .await;
+    assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
+}
+
+fn clock_event(id: &str, author: Option<&str>, emoji: &str, second: i64, ms: Option<i64>) -> Event {
+    let mut msg = wa::Message::default();
+    let rx = msg.reaction_message.get_or_insert_default();
+    let key = rx.key.get_or_insert_default();
+    key.id = Some("M".into());
+    key.participant = author.map(str::to_owned);
+    rx.text = Some(emoji.into());
+    rx.sender_timestamp_ms = ms;
+    message_event(msg, incoming_info(GROUP, "30003@lid", id, second))
+}
+
+#[tokio::test]
+async fn clock_all_withdrawals_in_one_second_remain_idempotent() {
+    let (db, store) = test_store().await;
+    let remove = |id| clock_event(id, Some(PEER), "", 101, None);
+    feed(
+        &store,
+        [
+            clock_event("a", Some(PEER), "a", 101, Some(101100)),
+            remove("W1"),
+            clock_event("b", Some(PEER), "b", 101, Some(101200)),
+            remove("W2"),
+            clock_event("c", Some(PEER), "c", 101, Some(101300)),
+        ],
+    )
+    .await;
+    drop(store);
+    let store = ChatStore::new(&db).await.unwrap();
+    feed(&store, [remove("W1"), remove("W2")]).await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "c");
+}
+
+#[tokio::test]
+async fn clock_an_earlier_second_is_not_an_anchor_for_a_coarse_withdrawal() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            clock_event("old", Some(PEER), "x", 100, Some(100500)),
+            clock_event("W", Some(PEER), "", 101, None),
+            clock_event("late", Some(PEER), "late", 101, Some(101100)),
+        ],
+    )
+    .await;
+    assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clock_withdrawal_survives_rebinding_to_a_newer_scoped_value() {
+    let (db, store) = test_store().await;
+    let withdraw = || clock_event("W", Some(PEER), "", 101, None);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("target"),
+                incoming_info(GROUP, PEER_LID, "M", 99),
+            ),
+            clock_event("a", Some(PEER), "x", 101, Some(101100)),
+            withdraw(),
+            clock_event("b", Some(PEER_LID), "new", 101, Some(101200)),
+        ],
+    )
+    .await;
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+    feed(&store, [withdraw()]).await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "new");
+}
+
+#[tokio::test]
+async fn clock_unscoped_retry_after_deletion_cannot_borrow_a_scoped_adds_time() {
+    let (_, store) = test_store().await;
+    let withdraw = || clock_event("W", None, "", 105, None);
+    let mut action = wa::sync_action_value::ClearChatAction::default();
+    action.message_range = range_up_to(100);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("gone"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            message_event(
+                wa::Message::text("keep"),
+                incoming_info(GROUP, "20002@lid", "M", 101),
+            ),
+            clock_event("a", None, "x", 105, Some(105100)),
+            withdraw(),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(106)))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+            clock_event("b", Some("20002@lid"), "new", 105, Some(105200)),
+            withdraw(),
+        ],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "new");
+}
+
+#[tokio::test]
+async fn clock_noop_withdrawal_cannot_erase_a_later_readd() {
+    let (_, store) = test_store().await;
+    let withdraw = || clock_event("W", Some(PEER), "", 105, None);
+    feed(
+        &store,
+        [
+            clock_event("exact", Some(PEER), "", 105, Some(105100)),
+            withdraw(),
+            clock_event("new", Some(PEER), "new", 105, Some(105200)),
+            withdraw(),
+        ],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "new");
+}
+
+#[tokio::test]
+async fn clock_chat_merge_keeps_events_from_the_replaced_destination_row() {
+    let (db, store) = test_store().await;
+    let rx = |chat: &str, id: &str, emoji: &str, at: Option<i64>| {
+        let mut msg = wa::Message::default();
+        let r = msg.reaction_message.get_or_insert_default();
+        r.key.get_or_insert_default().id = Some("same".into());
+        r.sender_timestamp_ms = at;
+        r.text = Some(emoji.into());
+        message_event(msg, incoming_info(chat, "30003@lid", id, 101))
+    };
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("M"),
+                incoming_info(PEER, PEER, "same", 99),
+            ),
+            message_event(
+                wa::Message::text("M"),
+                incoming_info(PEER_LID, PEER_LID, "same", 100),
+            ),
+            rx(PEER_LID, "old", "old", Some(101100)),
+            rx(PEER_LID, "W", "", None),
+            rx(PEER, "new", "new", Some(101200)),
+        ],
+    )
+    .await;
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(PEER)).unwrap();
+    store.flush().await.unwrap();
+    feed(&store, [rx(PEER_LID, "W", "", None)]).await;
+    let rows = store.reactions(&jid(PEER), "same").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].emoji, "new");
 }
