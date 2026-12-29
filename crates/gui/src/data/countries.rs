@@ -327,9 +327,7 @@ pub fn format_phone_number(raw: &str, default_dial_code: &str) -> Option<(String
             return None;
         }
         (default_cc, stripped)
-    } else if digits.len() >= 10
-        && let Some(country) = match_longest_dial_code(&digits)
-    {
+    } else if let Some(country) = match_longest_dial_code(&digits) {
         let cc = dial_digits(country);
         (cc, digits[cc.len()..].to_string())
     } else {
@@ -349,6 +347,13 @@ pub fn format_phone_number(raw: &str, default_dial_code: &str) -> Option<(String
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn short_international_numbers_keep_their_country_code() {
+        for number in ["68820123", "+68820123", "688 20123"] {
+            assert_eq!(format_phone_number(number, "+1").unwrap().0, "68820123");
+        }
+    }
 
     #[test]
     fn country_list_covers_190_plus_unique_entries() {

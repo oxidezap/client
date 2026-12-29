@@ -128,7 +128,16 @@ impl ChatListColumn {
         let chats = stores::chats(cx);
         let session = stores::session(cx);
         let ui = stores::ui(cx);
-        cx.observe(&chats, |_, _, cx| cx.notify()).detach();
+        let mut phone_page = chats.read(cx).sub_page_seq();
+        cx.observe(&chats, move |this, chats, cx| {
+            let page = chats.read(cx).sub_page_seq();
+            if page != phone_page {
+                phone_page = page;
+                this.phone_input.update(cx, |input, cx| input.clear(cx));
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&ui, |_, _, cx| cx.notify()).detach();
 
@@ -1129,5 +1138,35 @@ impl Render for ChatListColumn {
                 .active(sub_active),
             )
             .when_some(ctx_overlay, |el, overlay| el.child(overlay))
+    }
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_new_dial_pad_does_not_inherit_chat_input(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let list = cx.new(ChatListColumn::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |s, cx| {
+                s.push_sub_page(ChatListSubPage::PhoneNumber, cx)
+            })
+        });
+        list.update(cx, |v, cx| {
+            v.phone_input
+                .update(cx, |i, cx| i.set_value("10000000001", cx))
+        });
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |s, cx| {
+                s.pop_sub_page(cx);
+                s.push_sub_page(ChatListSubPage::DialNumber, cx);
+            })
+        });
+        list.read_with(cx, |v, cx| assert_eq!(v.phone_input.read(cx).value(), ""));
     }
 }
