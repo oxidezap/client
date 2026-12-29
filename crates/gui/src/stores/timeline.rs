@@ -119,8 +119,16 @@ struct PendingRemoval {
     arrivals: HashSet<RowKey>,
 }
 
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum PosterPriority {
+    Replaceable,
+    Recent,
+    Viewed,
+}
+
 #[derive(Default)]
 struct VideoCache {
+    last_viewed: Option<String>,
     payloads: IndexMap<String, Arc<Vec<u8>>>,
     posters: IndexMap<String, gpui::ImageSource>,
     requests: HashMap<String, PosterRequest>,
@@ -128,30 +136,12 @@ struct VideoCache {
 
 impl VideoCache {
     fn forget(&mut self, id: &str) {
+        if self.last_viewed.as_deref() == Some(id) {
+            self.last_viewed = None;
+        }
         self.requests.remove(id);
         self.posters.shift_remove(id);
         self.payloads.shift_remove(id);
-    }
-
-    fn trim_posters(&mut self, limit: usize, active: &[Arc<ChatMessage>]) {
-        while self.posters.len() > limit {
-            // Completion order can be the reverse of message order. Keep
-            // the incoming poster for other views such as the Status viewer.
-            let mut priority = [0; MAX_VIDEO_POSTERS + 1];
-            let last = self.posters.len() - 1;
-            priority[last] = usize::MAX;
-            for (i, row) in active.iter().rev().take(AUTO_DOWNLOAD_WINDOW).enumerate() {
-                if let Some(slot) = self.posters.get_index_of(&row.id) {
-                    priority[slot] = AUTO_DOWNLOAD_WINDOW - i;
-                }
-            }
-            let oldest = (0..=last).min_by_key(|&i| priority[i]).unwrap_or(0);
-            let Some((id, _)) = self.posters.shift_remove_index(oldest) else {
-                break;
-            };
-            // Rebuilding an evicted poster on every repaint would evict another live one.
-            self.requests.entry(id).or_insert(PosterRequest::Deferred);
-        }
     }
 }
 
@@ -319,6 +309,64 @@ impl TimelineStore {
         cx.notify();
     }
 
+    pub fn note_video_opened(&mut self, id: &str) {
+        self.videos.last_viewed = Some(id.to_owned());
+    }
+
+    pub(crate) fn poster_priority(
+        &self,
+        row: &ChatMessage,
+        cache: Option<&dyn crate::session::MediaCache>,
+    ) -> PosterPriority {
+        // A full video key can hold megabytes. Only ask for a cold image
+        // when the key explicitly names a preview.
+        let preview_key = row
+            .media
+            .as_ref()
+            .and_then(|m| m.preview_cache_key.as_deref());
+        let alternate = self.video_preview(row, |key| {
+            if Some(key) == preview_key
+                && let Some(cache) = cache
+            {
+                cache.image_source(key)
+            } else {
+                crate::session::get_avatar_image(key)
+            }
+        });
+        if alternate.is_some() {
+            PosterPriority::Replaceable
+        } else if self.videos.last_viewed.as_deref() == Some(&row.id) {
+            PosterPriority::Viewed
+        } else {
+            PosterPriority::Recent
+        }
+    }
+
+    pub fn video_preview(
+        &self,
+        row: &ChatMessage,
+        lookup: impl Fn(&str) -> Option<gpui::ImageSource>,
+    ) -> Option<gpui::ImageSource> {
+        let media = row.media.as_ref()?;
+        let image = |bytes: &[u8]| {
+            image::guess_format(bytes).ok()?;
+            crate::utils::decode_photo_buffer(bytes)
+        };
+        self.downloaded_media
+            .get(&row.id)
+            .and_then(|bytes| image(bytes))
+            .or_else(|| image(&media.data))
+            .or_else(|| {
+                [
+                    media.preview_cache_key.as_deref(),
+                    media.cache_key.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(lookup)
+            })
+    }
+
     fn trim_video_posters(&mut self, limit: usize) {
         if self.videos.posters.len() <= limit {
             return;
@@ -326,9 +374,35 @@ impl TimelineStore {
         let active = self
             .active_jid
             .as_ref()
-            .and_then(|jid| self.messages.get(jid));
-        self.videos
-            .trim_posters(limit, active.map_or(&[], Vec::as_slice));
+            .and_then(|jid| self.messages.get(jid))
+            .map_or(&[][..], Vec::as_slice);
+        // Keep the most recently opened gallery video ahead of background
+        // work. Completion order can be the reverse of message order.
+        let mut priority = [(PosterPriority::Replaceable, 0); MAX_VIDEO_POSTERS + 1];
+        let last = self.videos.posters.len() - 1;
+        priority[last] = (PosterPriority::Viewed, 0);
+        if let Some(id) = &self.videos.last_viewed
+            && let Some(slot) = self.videos.posters.get_index_of(id)
+        {
+            priority[slot] = (PosterPriority::Viewed, 1);
+        }
+        for (i, row) in active.iter().rev().take(AUTO_DOWNLOAD_WINDOW).enumerate() {
+            if let Some(slot) = self.videos.posters.get_index_of(&row.id) {
+                priority[slot] = (self.poster_priority(row, None), AUTO_DOWNLOAD_WINDOW - i);
+            }
+        }
+        while self.videos.posters.len() > limit {
+            let len = self.videos.posters.len();
+            let oldest = (0..len).min_by_key(|&i| priority[i]).unwrap_or(0);
+            let Some((id, _)) = self.videos.posters.shift_remove_index(oldest) else {
+                break;
+            };
+            priority.copy_within(oldest + 1..len, oldest);
+            self.videos
+                .requests
+                .entry(id)
+                .or_insert(PosterRequest::Deferred);
+        }
     }
 
     pub fn needs_video_poster(&self, message_id: &str) -> bool {
@@ -699,6 +773,7 @@ impl TimelineStore {
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) -> bool {
         if self.active_jid.as_deref() != Some(&jid) {
             self.settled_media.clear();
+            self.videos.last_viewed = None;
             self.retry_video_posters(cx);
         }
         self.active_jid = Some(jid.clone());
@@ -1095,10 +1170,8 @@ impl TimelineStore {
         self.drafts.clear();
         self.reply_targets.clear();
         self.downloaded_media.clear();
-        self.videos.payloads.clear();
+        self.videos = VideoCache::default();
         self.downloaded_audio.clear();
-        self.videos.posters.clear();
-        self.videos.requests.clear();
         self.settled_media.clear();
         self.requested_downloads.clear();
         self.downloading_media.clear();
@@ -1225,6 +1298,43 @@ mod tests {
             for i in 2..=count + 1 {
                 assert!(tl.video_poster_for(&i.to_string()).is_some(), "lost {i}");
             }
+        });
+    }
+
+    #[gpui::test]
+    fn gallery_priority_survives_late_jobs_but_not_chat_changes(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            tl.open_chat(jid.into(), cx);
+            let mut old = fixtures::message("old", jid, "");
+            let mut media = fixtures::media(oxidezap_core::MediaType::Video);
+            media.data = Arc::new(b"not a thumbnail".to_vec());
+            media.data_is_preview = true;
+            old.media = Some(media);
+            tl.note_video_opened("old");
+            assert!(tl.poster_priority(&old, None) == PosterPriority::Viewed);
+            tl.apply_video_poster("old".into(), gpui::ImageSource::from("gallery"), cx);
+            let rows: Vec<_> = (0..AUTO_DOWNLOAD_WINDOW)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), jid, "");
+                    msg.media = Some(fixtures::media(oxidezap_core::MediaType::Video));
+                    msg
+                })
+                .collect();
+            tl.set_test_messages(jid, rows, cx);
+            for i in 0..AUTO_DOWNLOAD_WINDOW {
+                tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("late"), cx);
+            }
+            assert!(tl.video_poster_for("old").is_some());
+            assert_eq!(tl.memory_stats().video_posters, MAX_VIDEO_POSTERS);
+            tl.open_chat(fixtures::GROUP.into(), cx);
+            assert!(tl.poster_priority(&old, None) == PosterPriority::Recent);
+            tl.apply_video_poster("new".into(), gpui::ImageSource::from("new"), cx);
+            assert!(tl.video_poster_for("old").is_none());
+            tl.note_video_opened("new");
+            tl.clear(cx);
+            assert!(tl.videos.last_viewed.is_none());
         });
     }
 

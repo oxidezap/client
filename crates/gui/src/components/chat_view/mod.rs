@@ -828,7 +828,10 @@ impl ChatView {
         let seq = self.video_load_seq.wrapping_add(1);
         self.video_load_seq = seq;
 
-        let cached_bytes = stores::timeline(cx).read(cx).downloaded_video_for(&msg_id);
+        let cached_bytes = stores::timeline(cx).update(cx, |tl, _| {
+            tl.note_video_opened(&msg_id);
+            tl.downloaded_video_for(&msg_id)
+        });
         let dl_meta = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
             stores::timeline(cx)
                 .read(cx)
@@ -2324,34 +2327,9 @@ impl Render for ChatView {
                 let poster = is_video_msg.then(|| tl.video_poster_for(&msg.id)).flatten();
                 let has_poster = poster.is_some();
                 let media_image: Option<ImageSource> = if is_video_msg {
-                    poster
-                        .or_else(|| {
-                            downloaded_bytes
-                                .as_deref()
-                                .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            (!media.data.is_empty())
-                                .then_some(media.data.as_slice())
-                                .and_then(crate::utils::decode_photo_buffer)
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            media
-                                .preview_cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            media
-                                .cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
+                    poster.or_else(|| {
+                        tl.video_preview(msg, |key| media_cache.as_ref()?.image_source(key))
+                    })
                 } else {
                     downloaded_bytes
                         .as_deref()
@@ -2381,7 +2359,7 @@ impl Render for ChatView {
                 };
                 if msg_idx >= auto_dl_start
                     && let Some(media) = msg.media.as_ref()
-                    && downloaded_bytes.is_none()
+                    && (is_video_msg || downloaded_bytes.is_none())
                 {
                     let dl = match media.media_type {
                         MediaType::Image => (media_image.is_none() || media.data_is_preview)
@@ -2403,20 +2381,25 @@ impl Render for ChatView {
                                 .flatten()
                         }
                         MediaType::Video if has_poster => {
-                            poster_candidates.push(None);
+                            poster_candidates.push((msg.as_ref(), None));
                             None
                         }
                         MediaType::Video if media_image.is_none() => {
                             let cached_v = tl.downloaded_video_for(&msg.id);
                             if tl.video_poster_pending(&msg.id) {
-                                poster_candidates.push(None);
+                                poster_candidates.push((msg.as_ref(), None));
                             } else if (cached_v.is_some()
                                 || (media.cache_key.is_some() && media_cache.is_some()))
                                 && tl.needs_video_poster(&msg.id)
                             {
-                                poster_candidates.push(Some((&msg.id, &media.cache_key, cached_v)));
+                                poster_candidates
+                                    .push((msg.as_ref(), Some((&media.cache_key, cached_v))));
                             }
-                            media.preview_downloadable.clone()
+                            if downloaded_bytes.is_none() {
+                                media.preview_downloadable.clone()
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };
@@ -2618,14 +2601,23 @@ impl Render for ChatView {
         for (mid, dl) in auto_downloads {
             crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
         }
-        // Ready and pending posters still occupy slots on subsequent paints.
-        for (mid, key, bytes) in poster_candidates
+        // Use the same priorities for admission and eviction. Only inspect
+        // fallback images when a missing poster would exceed the budget.
+        if poster_candidates.len() > stores::timeline::MAX_VIDEO_POSTERS
+            && poster_candidates.iter().any(|(_, job)| job.is_some())
+        {
+            let tl = stores::timeline(cx);
+            let tl = tl.read(cx);
+            poster_candidates
+                .sort_by_cached_key(|(row, _)| tl.poster_priority(row, media_cache.as_deref()));
+        }
+        for (row, (key, bytes)) in poster_candidates
             .into_iter()
             .rev()
             .take(stores::timeline::MAX_VIDEO_POSTERS)
-            .flatten()
+            .filter_map(|(row, job)| job.map(|job| (row, job)))
         {
-            crate::hooks::ensure_video_poster(&jid, mid.clone(), key.clone(), bytes, cx);
+            crate::hooks::ensure_video_poster(&jid, row.id.clone(), key.clone(), bytes, cx);
         }
 
         let theme = cx.theme();
@@ -5598,30 +5590,9 @@ impl Render for ChatView {
                     .as_ref()
                     .is_some_and(|md| md.media_type == MediaType::Video);
                 if is_vid {
-                    tl.video_poster_for(&m.id)
-                        .or_else(|| {
-                            tl.downloaded_media_for(&m.id)
-                                .as_deref()
-                                .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            (!md.data.is_empty())
-                                .then_some(md.data.as_slice())
-                                .and_then(crate::utils::decode_photo_buffer)
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.preview_cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.cache_key.as_deref().and_then(|k| cache.image_source(k))
-                        })
+                    tl.video_poster_for(&m.id).or_else(|| {
+                        tl.video_preview(m, |key| media_cache.as_ref()?.image_source(key))
+                    })
                 } else {
                     tl.downloaded_media_for(&m.id)
                         .as_deref()
@@ -6824,6 +6795,58 @@ mod composer_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    fn redundant_cached_posters_leave_room_for_a_video_without_a_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        let count = stores::timeline::MAX_VIDEO_POSTERS;
+        let preview = std::sync::Arc::new(stores::generate_qr_png("actual-preview").unwrap());
+        crate::utils::predecode_photo_buffer_sync(&preview);
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let rows = (0..=count)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    if i > 0 {
+                        media.data = preview.clone();
+                        media.data_is_preview = true;
+                    }
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                for i in (1..=count).rev() {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("cached"), cx);
+                }
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).video_poster_for("0").is_some());
+            assert_eq!(tl.read(cx).memory_stats().video_posters, count);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     fn album_children_and_existing_previews_do_not_consume_poster_slots(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6890,10 +6913,19 @@ mod composer_tests {
         let closed = std::rc::Rc::new(std::cell::Cell::new(false));
         cx.update(|cx| {
             stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
-            let mut video = fixtures::message("clip", fixtures::PEER, "");
-            video.media = Some(fixtures::media(MediaType::Video));
             stores::timeline(cx).update(cx, |t, cx| {
-                t.set_test_messages(fixtures::PEER, vec![video], cx);
+                t.open_chat(fixtures::PEER.into(), cx);
+                let mut rows = Vec::new();
+                for i in 0..=stores::timeline::MAX_VIDEO_POSTERS {
+                    let id = if i == 0 { "clip".into() } else { i.to_string() };
+                    let mut video = fixtures::message(&id, fixtures::PEER, "");
+                    video.media = Some(fixtures::media(MediaType::Video));
+                    rows.push(video);
+                    if i > 0 {
+                        t.apply_video_poster(id, gpui::ImageSource::from("cached"), cx);
+                    }
+                }
+                t.set_test_messages(fixtures::PEER, rows, cx);
                 t.apply_video_downloaded("clip".into(), bytes, cx);
             });
             let observed = closed.clone();
