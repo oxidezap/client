@@ -64,6 +64,8 @@ diesel::table! {
         sender_jid -> Text,
         emoji -> Text,
         ts_ms -> BigInt,
+        withdrawal_id -> Nullable<Text>,
+        unscoped_only -> Bool,
     }
 }
 

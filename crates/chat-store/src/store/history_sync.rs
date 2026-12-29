@@ -510,7 +510,9 @@ pub(super) fn apply_history_message(
                     conn,
                     device_id,
                     chat,
-                    ReactionWrite::incoming(message, &target_id, sender, from_me, &emoji, ts_ms),
+                    ReactionWrite::incoming(
+                        message, &target_id, sender, from_me, &emoji, ts_ms, msg_id,
+                    ),
                 )?;
             }
             MessageOp::PinInChat(pin_op) => {
@@ -669,6 +671,11 @@ pub(super) fn apply_history_message(
             reaction.sender_timestamp_ms,
             ts_ms,
             text.is_empty(),
+            reaction
+                .key
+                .as_option()
+                .and_then(|key| key.id.as_deref())
+                .unwrap_or(""),
         );
         apply_reaction(
             conn,

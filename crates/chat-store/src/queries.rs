@@ -3255,9 +3255,7 @@ impl ChatStore {
                     removal,
                 )
                 .map_err(db_err)?;
-                Ok(key
-                    .map(|key| key.target)
-                    .filter(|a| a != crate::store::reaction::UNSCOPED))
+                Ok(key.and_then(crate::store::reaction::ReactionKey::visible_author))
             })
             .await
             .map_err(Into::into)

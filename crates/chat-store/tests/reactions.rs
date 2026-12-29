@@ -1310,6 +1310,10 @@ async fn withdrawal_without_milliseconds_blocks_replay_but_allows_a_later_readd(
     let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].emoji, "readded");
+    feed(&store, [react_to("30003@lid", "M", "", 101, false)]).await;
+    let replayed = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].emoji, "readded");
     feed(&store, [react_to("30003@lid", "M", "new", 102, false)]).await;
     assert_eq!(
         store.reactions(&jid(GROUP), "M").await.unwrap()[0].emoji,
@@ -1422,5 +1426,72 @@ async fn partial_deletion_keeps_an_unscoped_withdrawal_over_a_stale_replay() {
                 .as_deref(),
             Some("survivor")
         );
+        let source = incoming_info(GROUP, "30003@lid", "old", 104).source;
+        assert!(
+            store
+                .reaction_target_author(&jid(GROUP), "dup", None, &source, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store.reconcile_chat(&jid(GROUP)).unwrap();
+        store.flush().await.unwrap();
+        feed(
+            &store,
+            [react_to_author(
+                "30003@lid",
+                "dup",
+                Some("20002@lid"),
+                "verified",
+                104,
+                false,
+            )],
+        )
+        .await;
+        let rows = store.reactions(&jid(GROUP), "dup").await.unwrap();
+        assert_eq!(rows.len(), 1, "clear={clear}");
+        assert_eq!(rows[0].target_author.as_deref(), Some("20002@lid"));
+        assert_eq!(rows[0].emoji, "verified");
+        feed(&store, [react_to("30003@lid", "dup", "new", 108, false)]).await;
+        assert_eq!(
+            store
+                .reaction_target_author(&jid(GROUP), "dup", None, &source, false)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("20002@lid")
+        );
     }
+}
+
+#[tokio::test]
+async fn withdrawal_before_the_add_blocks_same_second_replay_after_reopen() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("target"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            react_to("30003@lid", "M", "", 101, false),
+        ],
+    )
+    .await;
+    drop(store);
+    let store = ChatStore::new(&db).await.unwrap();
+    let mut msg = wa::Message::default();
+    let rx = msg.reaction_message.get_or_insert_default();
+    rx.key.get_or_insert_default().id = Some("M".into());
+    rx.sender_timestamp_ms = Some(101100);
+    rx.text = Some("x".into());
+    feed(
+        &store,
+        [message_event(
+            msg,
+            incoming_info(GROUP, "30003@lid", "old", 101),
+        )],
+    )
+    .await;
+    assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
 }

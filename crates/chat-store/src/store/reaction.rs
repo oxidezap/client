@@ -14,32 +14,58 @@ pub(super) struct ReactionWrite<'a> {
     pub target_author: Option<&'a str>,
     pub sender: &'a str,
     pub emoji: &'a str,
-    pub time: ReactionTime,
+    pub time: ReactionTime<'a>,
     pub sticker_fallback: bool,
 }
 
-pub(super) enum ReactionTime {
+pub(super) enum ReactionTime<'a> {
     Exact(i64),
-    WithdrawalSecond(i64),
+    WithdrawalSecond { start: i64, event_id: &'a str },
 }
 
-impl ReactionTime {
-    pub(super) fn incoming(sender_ms: Option<i64>, stanza_ms: i64, removal: bool) -> Self {
+impl<'a> ReactionTime<'a> {
+    pub(super) fn incoming(
+        sender_ms: Option<i64>,
+        stanza_ms: i64,
+        removal: bool,
+        event_id: &'a str,
+    ) -> Self {
         match sender_ms.filter(|&ms| ms > 0) {
             Some(ms) => Self::Exact(crate::types::clamp_ms(ms)),
-            None if removal && stanza_ms.rem_euclid(1000) == 0 => Self::WithdrawalSecond(stanza_ms),
+            None if removal && stanza_ms.rem_euclid(1000) == 0 => Self::WithdrawalSecond {
+                start: stanza_ms,
+                event_id,
+            },
             None => Self::Exact(stanza_ms),
         }
     }
 
-    fn resolve(self, previous: Option<i64>) -> i64 {
+    fn resolve(
+        self,
+        previous: Option<i64>,
+        last_id: Option<&'a str>,
+    ) -> Option<(i64, Option<&'a str>)> {
         match self {
-            Self::Exact(ms) => ms,
-            // An imprecise removal covers the last known add, leaving room
-            // for a later timestamped add in the same second.
-            Self::WithdrawalSecond(ms) => previous
-                .filter(|at| at.div_euclid(1000) == ms.div_euclid(1000))
-                .unwrap_or(ms),
+            Self::Exact(ms) => {
+                let same_second =
+                    previous.is_some_and(|at| at.div_euclid(1000) == ms.div_euclid(1000));
+                Some((ms, last_id.filter(|_| same_second)))
+            }
+            Self::WithdrawalSecond { start, event_id } => {
+                if last_id == Some(event_id)
+                    && previous.is_some_and(|ms| ms.div_euclid(1000) == start.div_euclid(1000))
+                {
+                    return None;
+                }
+                // Without a prior add the whole second is uncertain. With
+                // one, cover that add and accept a later precise timestamp.
+                let at = match previous {
+                    None => crate::types::clamp_ms(start.saturating_add(999)),
+                    Some(at) if at.div_euclid(1000) == start.div_euclid(1000) => at,
+                    _ => start,
+                };
+                Some((at, Some(event_id)))
+            }
         }
     }
 }
@@ -52,6 +78,7 @@ impl<'a> ReactionWrite<'a> {
         from_me: bool,
         emoji: &'a str,
         ts_ms: i64,
+        event_id: &'a str,
     ) -> Self {
         let base = crate::normalized_message(message);
         let reaction = base.reaction_message.as_option();
@@ -77,6 +104,7 @@ impl<'a> ReactionWrite<'a> {
                 reaction.and_then(|r| r.sender_timestamp_ms),
                 ts_ms,
                 emoji.is_empty(),
+                event_id,
             ),
             sticker_fallback: reaction.is_none(),
         }
@@ -125,6 +153,21 @@ pub(crate) struct ReactionKey {
     pub(crate) target: String,
     pub(super) sender: String,
     duplicates: bool,
+    unscoped_cutoff: Option<i64>,
+    stored_at: Option<i64>,
+}
+
+impl ReactionKey {
+    pub(crate) fn visible_author(self) -> Option<String> {
+        if self.target == UNSCOPED
+            || self
+                .unscoped_cutoff
+                .is_some_and(|cutoff| self.stored_at.is_none_or(|at| at <= cutoff))
+        {
+            return None;
+        }
+        Some(self.target)
+    }
 }
 
 /// The writer and the live event must select the same row. An authorless
@@ -148,6 +191,8 @@ pub(crate) fn reaction_key(
             target,
             sender,
             duplicates: false,
+            unscoped_cutoff: None,
+            stored_at: None,
         }));
     }
     let keys = crate::lid::chat_key_candidates(conn, device, &sender)?;
@@ -156,21 +201,29 @@ pub(crate) fn reaction_key(
         .filter(r::chat_jid.eq(chat))
         .filter(r::msg_id.eq(id))
         .filter(r::sender_jid.eq_any(&keys).or(r::sender_jid.like("%:%@%")))
-        .select((r::target_author, r::sender_jid))
+        .select((r::target_author, r::sender_jid, r::ts_ms, r::unscoped_only))
         .order((r::ts_ms.desc(), r::emoji.eq("").desc(), r::sender_jid.asc()))
-        .load::<(String, String)>(conn)?;
+        .load::<(String, String, i64, bool)>(conn)?;
     // Pre-upgrade keys can include a companion device suffix.
-    existing.retain(|(_, held)| {
+    existing.retain(|(_, held, ..)| {
         keys.contains(held) || keys.contains(&super::message_identity::stored_sender(held, false))
     });
+    let unscoped_cutoff = if group && author.is_none() {
+        existing
+            .iter()
+            .find(|(_, _, _, only)| *only)
+            .map(|(_, _, at, _)| *at)
+    } else {
+        None
+    };
     if group && target == UNSCOPED {
-        let mut scoped = existing.iter().filter(|(a, _)| a != UNSCOPED);
+        let mut scoped = existing.iter().filter(|(a, ..)| a != UNSCOPED);
         if removal
-            && let Some((only, _)) = scoped.next()
-            && scoped.all(|(a, _)| a == only)
+            && let Some((only, ..)) = scoped.next()
+            && scoped.all(|(a, ..)| a == only)
         {
             target.clone_from(only);
-        } else if existing.iter().any(|(a, _)| a != UNSCOPED)
+        } else if existing.iter().any(|(a, ..)| a != UNSCOPED)
             && super::message_rows::message_row(device, chat, id)
                 .select(schema::messages::id)
                 .first::<i64>(conn)
@@ -180,23 +233,42 @@ pub(crate) fn reaction_key(
             return Ok(None);
         }
     }
-    if let Some((_, held)) = existing
-        .iter()
-        .find(|(a, _)| *a == target)
-        .or_else(|| existing.iter().find(|(a, _)| a == UNSCOPED))
-    {
-        sender.clone_from(held);
+    let mut matching = existing.iter().filter(|(author, ..)| *author == target);
+    let held = matching.next();
+    let duplicates = matching.next().is_some();
+    let stored_at = held.map(|(_, _, at, _)| *at);
+    if let Some((_, key, ..)) = held.or_else(|| existing.iter().find(|(a, ..)| a == UNSCOPED)) {
+        sender.clone_from(key);
     }
-    let duplicates = existing
-        .iter()
-        .filter(|(author, _)| *author == target)
-        .nth(1)
-        .is_some();
     Ok(Some(ReactionKey {
         target,
         sender,
         duplicates,
+        stored_at,
+        unscoped_cutoff,
     }))
+}
+
+/// Removing a colliding author is not evidence of which message the
+/// withdrawal named. It can only block a replay that also lacks an author.
+pub(super) fn preserve_unscoped_withdrawals(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    ids: &[&str],
+) -> QueryResult<()> {
+    use schema::reactions::dsl as r;
+    diesel::update(
+        r::reactions
+            .filter(r::device_id.eq(device))
+            .filter(r::chat_jid.eq(chat))
+            .filter(r::msg_id.eq_any(ids))
+            .filter(r::target_author.eq(UNSCOPED))
+            .filter(r::emoji.eq("")),
+    )
+    .set(r::unscoped_only.eq(true))
+    .execute(conn)?;
+    Ok(())
 }
 
 /// Rebind early reactions once the target or its PN/LID mapping arrives.
@@ -216,6 +288,7 @@ pub(super) fn bind_pending(
         .filter(r::device_id.eq(device))
         .filter(r::chat_jid.eq(chat))
         .filter(r::msg_id.eq(id))
+        .filter(r::unscoped_only.eq(false))
         .group_by(r::target_author)
         .select((r::target_author, diesel::dsl::count_star()))
         .load::<(String, i64)>(conn)?;
@@ -232,11 +305,11 @@ pub(super) fn bind_pending(
         if old == resolved || resolved == UNSCOPED {
             continue;
         }
-        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author)
-            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,? FROM reactions
-            WHERE device_id=? AND chat_jid=? AND msg_id=? AND target_author=?
+        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author,withdrawal_id)
+            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,?,withdrawal_id FROM reactions
+            WHERE device_id=? AND chat_jid=? AND msg_id=? AND target_author=? AND NOT unscoped_only
             ON CONFLICT(device_id,chat_jid,msg_id,sender_jid,target_author) DO UPDATE
-            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms
+            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms,withdrawal_id=excluded.withdrawal_id
             WHERE excluded.ts_ms>reactions.ts_ms OR (excluded.ts_ms=reactions.ts_ms AND excluded.emoji='')")
             .bind::<Text,_>(&resolved).bind::<Integer,_>(device)
             .bind::<Text,_>(chat).bind::<Text,_>(id).bind::<Text,_>(&old).execute(conn)?;
@@ -245,7 +318,8 @@ pub(super) fn bind_pending(
                 .filter(r::device_id.eq(device))
                 .filter(r::chat_jid.eq(chat))
                 .filter(r::msg_id.eq(id))
-                .filter(r::target_author.eq(&old)),
+                .filter(r::target_author.eq(&old))
+                .filter(r::unscoped_only.eq(false)),
         )
         .execute(conn)?;
         changed = true;
@@ -373,6 +447,8 @@ pub(super) fn apply_reaction(
         target: author,
         sender,
         duplicates,
+        unscoped_cutoff,
+        ..
     }) = reaction_key(
         conn,
         device_id,
@@ -391,7 +467,7 @@ pub(super) fn apply_reaction(
     // there is a single possible owner, replacements use that same row.
     if author != UNSCOPED {
         diesel::sql_query("UPDATE OR IGNORE reactions SET target_author = ?1 WHERE device_id = ?2 AND chat_jid = ?3 \
-            AND msg_id = ?4 AND sender_jid = ?5 AND target_author = '*' AND NOT EXISTS \
+            AND msg_id = ?4 AND sender_jid = ?5 AND target_author = '*' AND NOT unscoped_only AND NOT EXISTS \
             (SELECT 1 FROM messages WHERE device_id = ?2 AND chat_jid = ?3 AND msg_id = ?4 AND sender_jid <> ?1)")
             .bind::<diesel::sql_types::Text,_>(&author).bind::<diesel::sql_types::Integer,_>(device_id)
             .bind::<diesel::sql_types::Text,_>(chat).bind::<diesel::sql_types::Text,_>(target_id)
@@ -400,7 +476,7 @@ pub(super) fn apply_reaction(
     // What this sender already holds, so a redelivery says so rather than
     // buying a reload: an invalidation is a claim that something changed, and
     // the server repeats app-state mutations on every resync.
-    let held: Option<(String, i64)> = dsl::reactions
+    let held: Option<(String, i64, Option<String>)> = dsl::reactions
         .filter(
             dsl::device_id
                 .eq(device_id)
@@ -409,19 +485,27 @@ pub(super) fn apply_reaction(
                 .and(dsl::sender_jid.eq(sender))
                 .and(dsl::target_author.eq(&author)),
         )
-        .select((dsl::emoji, dsl::ts_ms))
+        .select((dsl::emoji, dsl::ts_ms, dsl::withdrawal_id))
         .first(conn)
         .optional()?;
-    let ts_ms = time.resolve(held.as_ref().map(|(_, ts)| *ts));
-    if held.as_ref().is_some_and(|(held, held_ts)| {
-        *held_ts == ts_ms
-            && (held == emoji || (sticker_fallback && held.starts_with("webp:")) || held.is_empty())
-    }) {
+    let resolved = time.resolve(
+        held.as_ref().map(|(_, ts, _)| *ts),
+        held.as_ref().and_then(|(_, _, id)| id.as_deref()),
+    );
+    let Some((ts_ms, withdrawal_id)) = resolved.filter(|(ts_ms, _)| {
+        unscoped_cutoff.is_none_or(|cutoff| *ts_ms > cutoff)
+            && !held.as_ref().is_some_and(|(held, held_ts, _)| {
+                *held_ts == *ts_ms
+                    && (held == emoji
+                        || (sticker_fallback && held.starts_with("webp:"))
+                        || held.is_empty())
+            })
+    }) else {
         if collapsed {
             super::chat_rows::recompute_chat_preview(conn, device_id, chat)?;
         }
         return Ok(collapsed);
-    }
+    };
     // Empty emoji is a removal tombstone, not a deletion: retaining its
     // timestamp prevents an older history chunk from resurrecting the prior
     // reaction. The read API hides these rows.
@@ -434,6 +518,7 @@ pub(super) fn apply_reaction(
             dsl::target_author.eq(&author),
             dsl::emoji.eq(emoji),
             dsl::ts_ms.eq(ts_ms),
+            dsl::withdrawal_id.eq(withdrawal_id),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?;
@@ -450,7 +535,12 @@ pub(super) fn apply_reaction(
                 .and(dsl::ts_ms.le(ts_ms)),
         ),
     )
-    .set((dsl::emoji.eq(emoji), dsl::ts_ms.eq(ts_ms)))
+    .set((
+        dsl::emoji.eq(emoji),
+        dsl::ts_ms.eq(ts_ms),
+        dsl::withdrawal_id.eq(withdrawal_id),
+        dsl::unscoped_only.eq(false),
+    ))
     .execute(conn)?;
     let changed = collapsed || inserted > 0 || updated > 0;
     if changed {

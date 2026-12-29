@@ -191,6 +191,7 @@ pub(super) fn apply_inbound(
                     info.source.is_from_me,
                     &emoji,
                     ts_ms,
+                    &info.id,
                 ),
             )? {
                 cs.message_chats.insert(chat);

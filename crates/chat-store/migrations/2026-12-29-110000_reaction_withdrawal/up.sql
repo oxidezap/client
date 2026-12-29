@@ -1,0 +1,2 @@
+ALTER TABLE reactions ADD COLUMN withdrawal_id TEXT;
+ALTER TABLE reactions ADD COLUMN unscoped_only BOOLEAN NOT NULL DEFAULT FALSE;

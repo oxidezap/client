@@ -517,6 +517,12 @@ pub(super) fn apply_event(
             }
             if message_count > 1 {
                 use schema::reactions::dsl as r;
+                super::reaction::preserve_unscoped_withdrawals(
+                    conn,
+                    device_id,
+                    &chat,
+                    &[&update.message_id],
+                )?;
                 diesel::delete(
                     r::reactions
                         .filter(r::device_id.eq(device_id))
