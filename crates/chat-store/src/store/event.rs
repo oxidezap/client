@@ -463,6 +463,7 @@ pub(super) fn apply_event(
             else {
                 return Ok(());
             };
+            super::read_state::preserve_deleted_slot(conn, target.id)?;
             super::read_state::remove_row_badge(conn, device_id, &chat, target.id)?;
             let message_count: i64 = message_row(device_id, &chat, &update.message_id)
                 .count()

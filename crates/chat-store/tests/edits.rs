@@ -2281,3 +2281,298 @@ async fn split_history_keyed_read_does_not_reclaim_a_siblings_slot() {
             .unread_backfill
     );
 }
+
+#[tokio::test]
+async fn lifecycle_revoke_first_preserves_original_order_and_edit_evidence() {
+    for edit in [false, true] {
+        let (_, store) = test_store().await;
+        let body = if edit {
+            history_edit_message("A", 100000)
+        } else {
+            wa::Message::text("deleted")
+        };
+        feed(
+            &store,
+            [
+                snapshot(Some(1), 101, vec![]),
+                snapshot(
+                    None,
+                    103,
+                    vec![
+                        ("R", 103, history_deletion("A")),
+                        ("B", if edit { 99 } else { 100 }, wa::Message::text("read")),
+                        (if edit { "E" } else { "A" }, 100, body),
+                    ],
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 0, "edit={edit}");
+        let row = store.message(&jid(PEER), "A").await.unwrap().unwrap();
+        assert!(row.revoked && row.message.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_edit_after_early_revoke_never_restores_content() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![]),
+            snapshot(None, 103, vec![("R", 103, history_deletion("A"))]),
+            snapshot(
+                None,
+                100,
+                vec![
+                    ("B", 99, wa::Message::text("read")),
+                    ("E", 100, history_edit_message("A", 100000)),
+                ],
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    let row = store.message(&jid(PEER), "A").await.unwrap().unwrap();
+    assert!(row.revoked && row.message.is_none());
+}
+
+fn group_snapshot(count: Option<u32>, at: u64, rows: Vec<(&str, &str, u64, wa::Message)>) -> Event {
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    conv.conversation_timestamp = Some(at);
+    conv.unread_count = count;
+    for (author, id, at, msg) in rows {
+        let mut hist = wa::HistorySyncMsg::default();
+        let row = hist.message.get_or_insert_default();
+        let key = row.key.get_or_insert_default();
+        key.id = Some(id.into());
+        key.participant = Some(author.into());
+        key.from_me = Some(false);
+        row.message_timestamp = Some(at);
+        row.message = MessageField::some(msg);
+        conv.messages.push(hist);
+    }
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conv);
+    history_sync_event(sync)
+}
+
+async fn map_and_merge(db: &SqliteStore, store: &ChatStore) {
+    add_lid_mapping(db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn lifecycle_placeholder_merge_preserves_the_original_message_time() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            group_snapshot(
+                Some(2),
+                101,
+                vec![
+                    (PEER, "B", 98, wa::Message::text("read")),
+                    (PEER, "C", 99, wa::Message::text("unread")),
+                    (PEER, "A", 100, wa::Message::text("deleted")),
+                ],
+            ),
+            message_event(revoke("A"), incoming_info(GROUP, PEER, "r1", 103)),
+            message_event(revoke("A"), incoming_info(GROUP, PEER_LID, "r2", 104)),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    map_and_merge(&db, &store).await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        store
+            .message(&jid(GROUP), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_pre_snapshot_alias_revoke_cannot_invent_an_unread_slot() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [group_snapshot(
+            Some(1),
+            101,
+            vec![
+                (PEER, "C", 97, wa::Message::text("older")),
+                (PEER, "B", 98, wa::Message::text("unread")),
+                (PEER_LID, "A", 99, wa::Message::text("deleted")),
+                (PEER_LID, "R", 100, history_deletion("A")),
+                (PEER, "A", 99, wa::Message::text("duplicate")),
+            ],
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    map_and_merge(&db, &store).await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        store
+            .message(&jid(GROUP), "C")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn lifecycle_retired_live_alias_does_not_block_a_later_slot() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            group_snapshot(
+                Some(1),
+                101,
+                vec![(PEER, "A", 100, wa::Message::text("deleted"))],
+            ),
+            message_event(revoke("A"), incoming_info(GROUP, PEER, "R", 103)),
+            message_event(
+                wa::Message::text("duplicate"),
+                incoming_info(GROUP, PEER_LID, "A", 100),
+            ),
+        ],
+    )
+    .await;
+    map_and_merge(&db, &store).await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    feed(
+        &store,
+        [group_snapshot(
+            None,
+            101,
+            vec![(PEER, "B", 101, wa::Message::text("unread"))],
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn lifecycle_clear_retires_the_snapshot_even_when_a_star_survives() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+            Event::StarUpdate(
+                wacore::types::events::StarUpdate::builder()
+                    .chat_jid(jid(PEER))
+                    .message_id("A".into())
+                    .from_me(false)
+                    .timestamp(sdk_timestamp(ts(102)))
+                    .action(Box::new({
+                        let mut action = wa::sync_action_value::StarAction::default();
+                        action.starred = Some(true);
+                        action
+                    }))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+            message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(PEER))
+                    .delete_starred(false)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(104)))
+                    .action(Box::default())
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+            snapshot(None, 101, vec![("B", 101, wa::Message::text("cleared"))]),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn lifecycle_delete_for_me_preserves_the_rank_of_a_provisional_revoke() {
+    for before in [true, false] {
+        for at in [99, 101] {
+            let (db, store) = test_store().await;
+            let b = || snapshot(None, 101, vec![("B", at, wa::Message::text("other"))]);
+            feed(
+                &store,
+                [
+                    snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+                    message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+                ],
+            )
+            .await;
+            if before {
+                feed(&store, [b()]).await;
+            }
+            feed(&store, [delete_for_me(jid(PEER), "A", false, ts(104))]).await;
+            drop(store);
+            let store = ChatStore::new(&db).await.unwrap();
+            assert!(store.message(&jid(PEER), "A").await.unwrap().is_none());
+            feed(&store, [b(), b()]).await;
+            assert_eq!(
+                store.unread_total().await.unwrap(),
+                i64::from(at == 101),
+                "before={before},at={at}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_ranged_clear_retires_covered_deleted_positions_but_keeps_newer_messages() {
+    for cutoff in [98, 102] {
+        let (_, store) = test_store().await;
+        let mut clear = wa::sync_action_value::ClearChatAction::default();
+        clear.message_range = range_up_to(cutoff);
+        feed(
+            &store,
+            [
+                snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+                message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+                delete_for_me(jid(PEER), "A", false, ts(104)),
+                message_event(
+                    wa::Message::text("newer"),
+                    incoming_info(PEER, PEER, "LIVE", 105),
+                ),
+                Event::ClearChatUpdate(
+                    wacore::types::events::ClearChatUpdate::builder()
+                        .jid(jid(PEER))
+                        .delete_starred(false)
+                        .delete_media(false)
+                        .timestamp(sdk_timestamp(ts(106)))
+                        .action(Box::new(clear))
+                        .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                        .build(),
+                ),
+                snapshot(None, 101, vec![("B", 101, wa::Message::text("delayed"))]),
+            ],
+        )
+        .await;
+        assert_eq!(
+            store.unread_total().await.unwrap(),
+            if cutoff == 98 { 2 } else { 1 }
+        );
+    }
+}

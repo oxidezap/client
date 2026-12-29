@@ -298,10 +298,28 @@ fn apply_history_conversation(
     } else {
         RowSource::UncountedHistory
     };
-    for hist_msg in &conv.messages {
-        if let Some(wmi) = hist_msg.message.as_option() {
+    // Only originals and edits determine the arrival order within a
+    // timestamp. An earlier revoke must not allocate its target a row first.
+    let mut revokes = Vec::new();
+    for wmi in conv
+        .messages
+        .iter()
+        .filter_map(|row| row.message.as_option())
+    {
+        if wmi.message.as_option().is_some_and(|msg| {
+            crate::normalized_message(msg)
+                .protocol_message
+                .as_option()
+                .and_then(|pm| pm.r#type)
+                == Some(wa::message::protocol_message::Type::REVOKE)
+        }) {
+            revokes.push(wmi);
+        } else {
             apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
         }
+    }
+    for wmi in revokes {
+        apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
     }
     if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
         super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;

@@ -218,13 +218,35 @@ pub(crate) fn merge_rows(
         .max_by_key(|row| MessageStatus::from_raw(row.status).precedence())
         .map_or(survivor.status, |row| row.status);
     let starred = rows.iter().any(|row| row.starred);
-    // Activity and page order follow the newest copy's timestamp while the
-    // stable row id remains the oldest persisted id.
-    let timestamp_ms = rows
+    // An unseen revoke is timestamped at deletion. It cannot move
+    // the original message or supply an unread contribution.
+    let placeholder =
+        |row: &StoredMessage| row.revoked && row.kind == "unknown" && row.seed_revoke_ms.is_none();
+    let positioned = rows
         .iter()
-        .map(|row| row.timestamp_ms)
-        .max()
-        .unwrap_or(survivor.timestamp_ms);
+        .filter(|row| !placeholder(row))
+        .max_by_key(|row| row.timestamp_ms);
+    let timestamp_ms = positioned.unwrap_or(survivor).timestamp_ms;
+    let seed_revoke_ms = rows
+        .iter()
+        .filter_map(|row| {
+            row.seed_revoke_ms
+                .or_else(|| (positioned.is_some() && placeholder(row)).then_some(row.timestamp_ms))
+        })
+        .min();
+    let backfill = if tombstone {
+        // Only the row that paid for a provisional deletion can refund it.
+        !rows.iter().any(|row| {
+            row.revoked
+                && row.seed_revoke_ms.is_some()
+                && !row.unread_live
+                && !row.unread_backfill
+                && !row.received_as_shared_history
+        })
+    } else {
+        rows.iter()
+            .all(|row| row.unread_backfill || row.received_as_shared_history)
+    };
     let edited_at_ms = if tombstone {
         rows.iter().filter_map(|row| row.edited_at_ms).max()
     } else {
@@ -282,7 +304,7 @@ pub(crate) fn merge_rows(
             dsl::sender_jid.eq(&sender_jid),
             dsl::timestamp_ms.eq(timestamp_ms),
             dsl::rendition_parent_id.eq(rows.iter().find_map(|r| r.rendition_parent_id.as_deref())),
-            dsl::kind.eq(content.map_or(survivor.kind.as_str(), |row| row.kind.as_str())),
+            dsl::kind.eq(content.or(positioned).unwrap_or(survivor).kind.as_str()),
             dsl::text_content.eq(if tombstone {
                 None
             } else {
@@ -305,11 +327,9 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder.eq(rows.iter().any(|row| row.local_revoke_placeholder)),
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
-            dsl::unread_live.eq(rows.iter().any(|row| row.unread_live)),
-            dsl::seed_revoke_ms.eq(rows.iter().filter_map(|row| row.seed_revoke_ms).min()),
-            dsl::unread_backfill.eq(rows
-                .iter()
-                .all(|row| row.unread_backfill || row.received_as_shared_history)),
+            dsl::unread_live.eq(!tombstone && rows.iter().any(|row| row.unread_live)),
+            dsl::seed_revoke_ms.eq(seed_revoke_ms),
+            dsl::unread_backfill.eq(backfill),
         ))
         .execute(conn)?;
     Ok(MessageOwner {
@@ -850,10 +870,10 @@ fn refresh_chat_after_merge(
             .first::<(i32, i64)>(conn)
             .optional()?;
         if let Some((count, seed)) = stored
-            && count > 0
+            && count >= 0
             && seed > state.watermark_ms
         {
-            super::read_state::assign_history_unread(conn, device_id, chat, seed)?;
+            return super::read_state::assign_history_unread(conn, device_id, chat, seed);
         }
         let marker_unset = state.watermark_ms == 0 && state.extra_ids.is_empty();
         if marker_unset && matches!(stored, Some((0, _))) {

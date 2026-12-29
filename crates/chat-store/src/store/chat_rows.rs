@@ -516,6 +516,17 @@ pub(super) fn delete_chat_rows(
 ) -> QueryResult<()> {
     use schema::messages::dsl as m;
     super::shared_history::retire_for_deletion(conn, device_id, chat, delete_starred, bound)?;
+    // A keyed boundary covers only selected rows in its final second.
+    let through = match bound {
+        None => i64::MAX,
+        Some(range) if range.keys.is_some() => range.second_start_ms.saturating_sub(1),
+        Some(range) => range.second_end_ms,
+    };
+    diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::unread_seed_ms.between(1, through)),
+    )
+    .set(schema::chats::unread_seed_ms.eq(0))
+    .execute(conn)?;
     // Every branch below deletes from the same set — this chat's rows, minus
     // the starred ones when they are spared — and differs only in the time
     // window it adds. A boxed statement is consumed by `execute`, and the

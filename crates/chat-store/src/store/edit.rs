@@ -57,6 +57,26 @@ pub(super) fn apply_edit(
         ))
         .execute(conn)?;
         if updated == 0 {
+            // An edit may be the only evidence of the original position.
+            // An early revoke still owns the content and deletion time.
+            if source.starts_as_backfill() && !from_me {
+                let repaired = diesel::update(
+                    dsl::messages
+                        .filter(dsl::id.eq(target.id))
+                        .filter(dsl::revoked.eq(true))
+                        .filter(dsl::kind.eq("unknown"))
+                        .filter(dsl::seed_revoke_ms.is_null())
+                        .filter(dsl::proto.is_null()),
+                )
+                .set((
+                    dsl::seed_revoke_ms.eq(dsl::timestamp_ms.nullable()),
+                    dsl::timestamp_ms.eq(ts_ms),
+                    dsl::kind.eq(new_kind),
+                    dsl::unread_backfill.eq(true),
+                ))
+                .execute(conn)?;
+                return Ok(repaired > 0);
+            }
             return Ok(false);
         }
         return refresh_preview_if_latest(

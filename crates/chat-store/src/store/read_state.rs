@@ -6,6 +6,7 @@
 //! after rows appear or disappear.
 
 use diesel::prelude::*;
+use diesel::sql_types::{BigInt, Integer, Text};
 use waproto::whatsapp as wa;
 
 use crate::schema;
@@ -286,6 +287,36 @@ pub(super) fn clear_unread_marker(
     Ok(())
 }
 
+pub(super) fn preserve_deleted_slot(conn: &mut SqliteConnection, row: i64) -> QueryResult<()> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO deleted_seed_slots
+        (device_id,chat_jid,msg_id,sender_jid,timestamp_ms,seq,revoke_ms)
+        SELECT m.device_id,m.chat_jid,m.msg_id,m.sender_jid,m.timestamp_ms,m.id,m.seed_revoke_ms
+        FROM messages m JOIN chats c ON c.device_id=m.device_id AND c.jid=m.chat_jid
+        WHERE m.id=? AND m.revoked AND NOT m.from_me AND NOT m.unread_live
+        AND NOT m.unread_backfill AND NOT m.received_as_shared_history
+        AND c.unread_seed_ms>c.read_boundary_ms AND m.timestamp_ms>c.read_boundary_ms
+        AND m.seed_revoke_ms>=c.unread_seed_ms",
+    )
+    .bind::<BigInt, _>(row)
+    .execute(conn)?;
+    Ok(())
+}
+
+#[derive(QueryableByName)]
+struct DeletedSlot {
+    #[diesel(sql_type = BigInt)]
+    slot_id: i64,
+    #[diesel(sql_type = Text)]
+    msg_id: String,
+    #[diesel(sql_type = BigInt)]
+    timestamp_ms: i64,
+    #[diesel(sql_type = BigInt)]
+    seq: i64,
+    #[diesel(sql_type = BigInt)]
+    revoke_ms: i64,
+}
+
 /// The seed describes the phone's final snapshot, even if its rows arrive
 /// across several chunks. Live arrivals already own their individual slots.
 pub(super) fn assign_history_unread(
@@ -301,7 +332,20 @@ pub(super) fn assign_history_unread(
         return Ok(());
     }
     let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
-    let mut budget = count;
+    // Merge sparse delete-for-me positions with the descending message
+    // cursor. Keep ambiguous boundary deletions behind all surviving rows.
+    let mut deleted_slots = diesel::sql_query(
+        "SELECT rowid AS slot_id,msg_id,timestamp_ms,seq,revoke_ms
+        FROM deleted_seed_slots WHERE device_id=? AND chat_jid=? AND timestamp_ms>?
+        ORDER BY (revoke_ms=?) DESC,timestamp_ms,seq",
+    )
+    .bind::<Integer, _>(device)
+    .bind::<Text, _>(chat)
+    .bind::<BigInt, _>(state.watermark_ms)
+    .bind::<BigInt, _>(frontier_ms)
+    .load::<DeletedSlot>(conn)?;
+    deleted_slots.retain(|slot| !covered.contains(&slot.msg_id));
+    let mut budget = count.saturating_add(i32::try_from(deleted_slots.len()).unwrap_or(i32::MAX));
     let mut live_slots = 0_i32;
     let mut previous = std::collections::HashSet::new();
     let active = m::table
@@ -309,7 +353,7 @@ pub(super) fn assign_history_unread(
         .filter(m::chat_jid.eq(chat))
         .filter(incoming_content())
         .filter(m::unread_backfill.eq(false))
-        .filter(m::revoked.eq(false).or(m::seed_revoke_ms.is_not_null()))
+        .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
         .filter(m::timestamp_ms.gt(state.watermark_ms))
         .select((m::id, m::msg_id, m::unread_live, m::revoked))
         .load_iter::<(i64, String, bool, bool), diesel::connection::DefaultLoadingMode>(conn)?;
@@ -367,6 +411,18 @@ pub(super) fn assign_history_unread(
                 }
                 continue;
             }
+            while slots > 0
+                && deleted_slots.last().is_some_and(|slot| {
+                    slot.revoke_ms > frontier_ms && (slot.timestamp_ms, slot.seq) > (at, row)
+                })
+            {
+                deleted_slots.pop();
+                slots -= 1;
+                retired += 1;
+            }
+            if slots == 0 {
+                break;
+            }
             retired += i32::from(deleted.is_some());
             if !previous.remove(&row) {
                 promote.push(row);
@@ -376,6 +432,15 @@ pub(super) fn assign_history_unread(
                 break;
             }
         }
+    }
+    // Each displaced deletion has returned its slot exactly once.
+    let keep = deleted_slots.len().min(slots.max(0) as usize);
+    retired += keep as i32;
+    slots -= keep as i32;
+    for slot in &deleted_slots[..deleted_slots.len() - keep] {
+        diesel::sql_query("DELETE FROM deleted_seed_slots WHERE rowid=?")
+            .bind::<BigInt, _>(slot.slot_id)
+            .execute(conn)?;
     }
     for row in boundary.into_iter().take(slots.max(0) as usize) {
         retired += 1;
