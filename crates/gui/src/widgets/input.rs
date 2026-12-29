@@ -191,6 +191,16 @@ impl TextInputState {
         let range = self.selection();
         let end = range.start + text.len();
         self.value.replace_range(range, text);
+        // Insertion can join the following combining marks or emoji into a cluster.
+        let end = if end == self.value.len() {
+            end
+        } else {
+            self.value
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .find(|&i| i >= end)
+                .unwrap_or(self.value.len())
+        };
         self.move_cursor(end, false, cx);
         cx.emit(InputEvent::Change(self.value.clone()));
     }
@@ -211,7 +221,7 @@ impl TextInputState {
 
     fn prev_char_boundary(&self, index: usize) -> usize {
         self.value[..index]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i)
     }
@@ -221,9 +231,9 @@ impl TextInputState {
             return self.value.len();
         }
         self.value[index..]
-            .chars()
+            .graphemes(true)
             .next()
-            .map_or(self.value.len(), |c| index + c.len_utf8())
+            .map_or(self.value.len(), |cluster| index + cluster.len())
     }
 
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, masked: bool, cx: &mut Context<Self>) {
@@ -631,6 +641,27 @@ impl RenderOnce for TextInput {
 mod tests {
     use super::*;
     use gpui::AppContext as _;
+
+    #[gpui::test]
+    fn horizontal_editing_and_vertical_motion_share_grapheme_boundaries(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let input = cx.new(|cx| TextInputState::new("", cx).multiline());
+        input.update(cx, |s, cx| {
+            s.set_value("e\u{301}👨‍👩‍👧\nabc", cx);
+            let after = s.next_char_boundary(0);
+            assert_eq!(after, "e\u{301}".len());
+            assert_eq!(s.prev_char_boundary(after), 0);
+            let end = s.value.find('\n').unwrap();
+            assert_eq!(s.next_char_boundary(after), end);
+            assert_eq!(s.prev_char_boundary(end), after);
+            s.move_cursor(after, false, cx);
+            s.move_vertical(false, false, cx);
+            assert_eq!(s.cursor, end + 2);
+            s.move_vertical(true, false, cx);
+            assert_eq!(s.cursor, after);
+        });
+    }
 
     #[gpui::test]
     fn vertical_motion_preserves_grapheme_column_and_anchor(cx: &mut gpui::TestAppContext) {
