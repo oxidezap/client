@@ -459,7 +459,7 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
                 return;
             }
             let is_selected = stores::chats(cx).read(cx).selected_jid() == Some(&chat_jid);
-            let incoming_id = (!message.is_from_me).then(|| message.id.clone());
+            let incoming_id = message.is_unread_incoming().then(|| message.id.clone());
             stores::chats(cx).update(cx, |c, cx| {
                 c.apply_message_received(
                     &chat_jid,
@@ -508,10 +508,18 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             message_id,
             sender,
             emoji,
-            ..
+            target_author,
+            target_author_alt,
         } => {
             stores::timeline(cx).update(cx, |t, cx| {
-                t.apply_reaction_received(&chat_jid, &message_id, &sender, &emoji, cx);
+                t.apply_reaction_received(
+                    &chat_jid,
+                    &message_id,
+                    (target_author.as_deref(), target_author_alt.as_deref()),
+                    &sender,
+                    &emoji,
+                    cx,
+                );
             });
         }
         UiEvent::ChatPinnedMessages { chat_jid, pins } => {

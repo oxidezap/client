@@ -66,6 +66,25 @@ fn refresh_preview(
         LatestTarget::RowId(id) => row_id == id,
     };
     if !matches {
+        // An older target can supply a missing snippet for a newer reaction.
+        let id = match target {
+            LatestTarget::MessageId(id) => id,
+            LatestTarget::RowId(_) => return Ok(false),
+        };
+        use schema::reactions::dsl as r;
+        if r::reactions
+            .filter(r::device_id.eq(device_id))
+            .filter(r::chat_jid.eq(chat))
+            .filter(r::msg_id.eq(id))
+            .filter(r::emoji.ne(""))
+            .select(r::ts_ms)
+            .first::<i64>(conn)
+            .optional()?
+            .is_some()
+        {
+            recompute_chat_preview(conn, device_id, chat)?;
+            return Ok(true);
+        }
         return Ok(false);
     }
     let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);
@@ -310,10 +329,8 @@ fn bump_chat_target(
     target: LatestTarget<'_>,
 ) -> QueryResult<()> {
     use schema::chats::dsl;
-    ensure_chat(conn, device_id, chat)?;
-    diesel::update(chat_row(device_id, chat).filter(dsl::unread_initialized.eq(false)))
-        .set(dsl::unread_initialized.eq(true))
-        .execute(conn)?;
+    // Preview-only updates do not establish the account's unread count.
+    ensure_preference_chat(conn, device_id, chat)?;
     // Ordering timestamp is monotonic on its own, except stub/system notices
     // (`group_membership`, `history_notice`) must not lift a chat above other
     // conversations in the chat list.
@@ -334,7 +351,10 @@ fn bump_chat_target(
         let state = read_state(conn, device_id, chat)?;
         if !state.covers(bump.ts_ms, bump.msg_id) {
             diesel::update(chat_row(device_id, chat).filter(dsl::unread_count.ge(0)))
-                .set(dsl::unread_count.eq(dsl::unread_count + bump.unread_delta))
+                .set((
+                    dsl::unread_count.eq(dsl::unread_count + bump.unread_delta),
+                    dsl::unread_initialized.eq(true),
+                ))
                 .execute(conn)?;
         }
     }
@@ -515,6 +535,28 @@ pub(super) fn delete_chat_rows(
 ) -> QueryResult<()> {
     use schema::messages::dsl as m;
     super::shared_history::retire_for_deletion(conn, device_id, chat, delete_starred, bound)?;
+    // A keyed boundary covers only selected rows in its final second.
+    let through = match bound {
+        None => i64::MAX,
+        Some(range) if range.keys.is_some() => range.second_start_ms.saturating_sub(1),
+        Some(range) => range.second_end_ms,
+    };
+    if bound.is_some() {
+        // Only the scalar prefix remains read for future arrivals. The
+        // clear's keys apply to its boundary second, unlike ReadSelf IDs.
+        super::read_state::advance_read_state(
+            conn,
+            device_id,
+            chat,
+            through.min(wacore::time::now_millis()),
+            &[],
+        )?;
+    }
+    diesel::update(
+        chat_row(device_id, chat).filter(schema::chats::unread_seed_ms.between(1, through)),
+    )
+    .set(schema::chats::unread_seed_ms.eq(0))
+    .execute(conn)?;
     // Every branch below deletes from the same set — this chat's rows, minus
     // the starred ones when they are spared — and differs only in the time
     // window it adds. A boxed statement is consumed by `execute`, and the
@@ -555,7 +597,36 @@ pub(super) fn delete_chat_rows(
                 ),
             },
         };
-        query.select(m::msg_id).load(conn)?
+        if chat.ends_with("@g.us") && (bound.is_some() || !delete_starred) {
+            use diesel::sql_types::{Integer, Text};
+            // Clearing a sibling cannot establish the author of a pending reaction.
+            let victims = query
+                .select((m::msg_id, m::sender_jid))
+                .load::<(String, String)>(conn)?;
+            for chunk in victims.chunks(400) {
+                let ids: Vec<_> = chunk.iter().map(|(id, _)| id.as_str()).collect();
+                super::reaction::preserve_unscoped_withdrawals(conn, device_id, chat, &ids)?;
+                let pairs = vec!["(?, ?)"; chunk.len()].join(",");
+                let mut remove = diesel::sql_query(format!(
+                    "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
+                     AND (target_author <> '*' OR emoji <> '')
+                     AND (msg_id,target_author) IN (
+                         WITH victims(id,author) AS (VALUES {pairs})
+                         SELECT id,author FROM victims UNION ALL SELECT id,'*' FROM victims
+                     )"
+                ))
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .into_boxed();
+                for (id, author) in chunk {
+                    remove = remove.bind::<Text, _>(id).bind::<Text, _>(author);
+                }
+                remove.execute(conn)?;
+            }
+            victims.into_iter().map(|(id, _)| id).collect()
+        } else {
+            query.select(m::msg_id).load(conn)?
+        }
     };
     // A ranged action only covers messages up to its boundary; rows we
     // materialized after it (live/offline traffic) survive. With a keyed
@@ -610,6 +681,7 @@ fn delete_message_satellites(
     // (table, target column, satellite timestamp column if it has one)
     const SATELLITES: &[(&str, &str, Option<&str>)] = &[
         ("reactions", "msg_id", Some("ts_ms")),
+        ("reaction_withdrawals", "msg_id", Some("second_ms")),
         ("message_receipts", "msg_id", Some("ts_ms")),
         ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
         ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),

@@ -14,7 +14,9 @@ impl Chat {
         let Some(position) = self.messages.iter().position(|message| message.id == id) else {
             return false;
         };
-        self.messages.remove(position);
+        if self.messages.remove(position).is_unread_incoming() {
+            self.unread_count = self.unread_count.saturating_sub(1);
+        }
         if let Some(newest) = self.messages.last() {
             self.last_message = Some(newest.preview_text());
         } else {
@@ -71,7 +73,7 @@ impl Chat {
         // badging the chat for an event the user was party to is nonsense. A
         // missed call still arrives unread, which is the one that earns a
         // badge.
-        if !message.is_from_me && !message.is_read {
+        if message.is_unread_incoming() {
             // Saturating for the reason `StateSnapshot::total_unread` gives
             // for its own sum: a pathological count must not render as a
             // small number, and here a raw add would panic in debug and wrap
@@ -239,7 +241,7 @@ impl Chat {
     pub fn mark_messages_as_read(&mut self, message_ids: &[String]) -> usize {
         let mut count = 0;
         for msg in &mut self.messages {
-            if !msg.is_from_me && message_ids.contains(&msg.id) && !msg.is_read {
+            if msg.is_unread_incoming() && message_ids.contains(&msg.id) {
                 msg.is_read = true;
                 count += 1;
                 if self.unread_count > 0 {
@@ -459,6 +461,33 @@ mod tests {
         let peer = make_message("COLLIDING", 1_700_000_000);
         chat.insert_history_message(peer);
         assert!(!chat.messages[0].edited);
+    }
+
+    #[test]
+    fn group_notices_and_revokes_never_badge_or_consume_a_read() {
+        use crate::{GroupMembership, MembershipAction, SystemNotice};
+        let mut chat = Chat::new(fixtures::GROUP.into());
+        chat.add_message(make_message("real", 100));
+        for (id, action) in [
+            ("join", MembershipAction::Add),
+            ("leave", MembershipAction::Remove),
+        ] {
+            let mut notice = make_message(id, 101);
+            notice.system = Some(SystemNotice::GroupMembership(Box::new(GroupMembership {
+                action,
+                actor: None,
+                participants: vec![],
+            })));
+            chat.add_message(notice);
+        }
+        let mut deleted = make_message("gone", 102);
+        deleted.revoked = true;
+        chat.add_message(deleted);
+        assert_eq!(chat.unread_count, 1);
+        chat.mark_messages_as_read(&["join".into(), "gone".into()]);
+        assert_eq!(chat.unread_count, 1);
+        assert!(chat.remove_message_for_me("real"));
+        assert_eq!(chat.unread_count, 0);
     }
 
     /// A row that arrives already read is not unread. The case that made this

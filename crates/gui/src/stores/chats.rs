@@ -1923,7 +1923,7 @@ impl ChatsStore {
             {
                 updated.name = name.to_string();
             }
-            if !message.is_from_me && !is_selected {
+            if message.is_unread_incoming() && !is_selected {
                 updated.unread_count = updated.unread_count.saturating_add(1);
             }
             *slot = Arc::new(updated);
@@ -1936,7 +1936,7 @@ impl ChatsStore {
             }
             chat.last_message = Some(message.content.clone());
             chat.last_message_time = Some(message.timestamp);
-            if !message.is_from_me && !is_selected {
+            if message.is_unread_incoming() && !is_selected {
                 chat.unread_count = 1;
             }
             self.chats.push(Arc::new(chat));

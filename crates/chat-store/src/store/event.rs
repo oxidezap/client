@@ -25,7 +25,7 @@ use crate::store::message_identity::resolve_target;
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message, message_row};
 use crate::store::read_state::{
     UNREAD_MARKER, advance_read_state, clear_unread_marker, count_uncovered_incoming, count_unread,
-    range_bound, read_state, reconcile_unread_counts, set_unread_count,
+    range_bound, reconcile_unread_counts, set_unread_count,
 };
 use crate::store::receipt::apply_receipt;
 use crate::store::writer::{ChangeSet, route_chat};
@@ -463,66 +463,36 @@ pub(super) fn apply_event(
             else {
                 return Ok(());
             };
-            // Capture the victim's read state before it goes: deleting an
-            // unread inbound row must also drop its badge (sentinel -1 and
-            // already-read rows are untouched).
-            #[derive(QueryableByName)]
-            struct Victim {
-                #[diesel(sql_type = diesel::sql_types::Bool)]
-                from_me: bool,
-                #[diesel(sql_type = diesel::sql_types::Bool)]
-                rendition: bool,
-                #[diesel(sql_type = diesel::sql_types::Bool)]
-                local_revoke_placeholder: bool,
-                #[diesel(sql_type = diesel::sql_types::BigInt)]
-                timestamp_ms: i64,
-                #[diesel(sql_type = diesel::sql_types::Text)]
-                kind: String,
-            }
-            let victim: Victim = diesel::sql_query(
-                "SELECT from_me, rendition_parent_id IS NOT NULL AS rendition, local_revoke_placeholder, timestamp_ms, kind FROM messages WHERE device_id = ? AND id = ? LIMIT 1",
-            )
-            .bind::<diesel::sql_types::Integer, _>(device_id)
-            .bind::<diesel::sql_types::BigInt, _>(target.id)
-            .get_result(conn)?;
-            let message_count: i64 = schema::messages::table
-                .filter(
-                    schema::messages::device_id
-                        .eq(device_id)
-                        .and(schema::messages::chat_jid.eq(&chat))
-                        .and(schema::messages::msg_id.eq(&update.message_id)),
-                )
+            super::read_state::preserve_deleted_slot(conn, target.id)?;
+            super::read_state::remove_row_badge(conn, device_id, &chat, target.id)?;
+            let message_count: i64 = message_row(device_id, &chat, &update.message_id)
                 .count()
                 .get_result(conn)?;
-            diesel::sql_query("DELETE FROM messages WHERE device_id = ? AND id = ?")
-                .bind::<diesel::sql_types::Integer, _>(device_id)
-                .bind::<diesel::sql_types::BigInt, _>(target.id)
-                .execute(conn)?;
-            // Only a row that counted toward the badge gives it back: the
-            // kinds every recount excludes contributed nothing to drop.
-            if !victim.from_me
-                && !victim.rendition
-                && !victim.local_revoke_placeholder
-                && victim.kind != crate::materialize::KIND_SCHEDULED_MESSAGE
-                && victim.kind != "history_notice"
-                && victim.kind != "group_membership"
-                && !read_state(conn, device_id, &chat)?
-                    .covers(victim.timestamp_ms, &update.message_id)
             {
-                diesel::update(
-                    chat_row(device_id, &chat).filter(schema::chats::unread_count.gt(0)),
+                use schema::messages::dsl;
+                diesel::delete(
+                    dsl::messages.filter(dsl::device_id.eq(device_id).and(dsl::id.eq(target.id))),
                 )
-                .set(schema::chats::unread_count.eq(schema::chats::unread_count - 1))
                 .execute(conn)?;
             }
             if message_count > 1 {
                 use schema::reactions::dsl as r;
+                super::reaction::preserve_unscoped_withdrawals(
+                    conn,
+                    device_id,
+                    &chat,
+                    &[&update.message_id],
+                )?;
                 diesel::delete(
                     r::reactions
                         .filter(r::device_id.eq(device_id))
                         .filter(r::chat_jid.eq(&chat))
                         .filter(r::msg_id.eq(&update.message_id))
-                        .filter(r::target_author.eq(&target.sender_jid)),
+                        .filter(
+                            r::target_author.eq(&target.sender_jid).or(r::target_author
+                                .eq(super::reaction::UNSCOPED)
+                                .and(r::emoji.ne(""))),
+                        ),
                 )
                 .execute(conn)?;
             }
@@ -536,6 +506,11 @@ pub(super) fn apply_event(
                     ),
                 )
                 .execute(conn)?;
+                diesel::sql_query("DELETE FROM reaction_withdrawals WHERE device_id=? AND chat_jid=? AND msg_id=?")
+                    .bind::<diesel::sql_types::Integer,_>(device_id)
+                    .bind::<diesel::sql_types::Text,_>(&chat)
+                    .bind::<diesel::sql_types::Text,_>(&update.message_id)
+                    .execute(conn)?;
                 diesel::delete(
                     schema::message_receipts::table.filter(
                         schema::message_receipts::device_id
@@ -851,7 +826,7 @@ fn apply_call_log_record(
     };
     let msg_id = format!("call:{call_id}");
     super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
-    insert_message(
+    super::message_rows::insert_with_source(
         conn,
         device_id,
         NewMessage {
@@ -871,6 +846,7 @@ fn apply_call_log_record(
             overwrite: true,
         },
         cs,
+        super::message_rows::RowSource::ReadHistory,
     )?;
     super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
     super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;

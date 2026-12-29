@@ -337,7 +337,7 @@ impl TimelineStore {
     pub fn has_unread_incoming(&self, jid: &str) -> bool {
         self.messages
             .get(jid)
-            .is_some_and(|list| list.iter().any(|m| !m.is_from_me && !m.is_read))
+            .is_some_and(|list| list.iter().any(|m| m.is_unread_incoming()))
     }
 
     pub fn newest_message_id(&self, jid: &str) -> Option<String> {
@@ -355,7 +355,7 @@ impl TimelineStore {
         };
         let mut changed = false;
         for slot in bucket.iter_mut() {
-            if !slot.is_from_me && !slot.is_read {
+            if slot.is_unread_incoming() {
                 let mut updated = (**slot).clone();
                 updated.is_read = true;
                 *slot = Arc::new(updated);
@@ -563,6 +563,7 @@ impl TimelineStore {
         &mut self,
         chat_jid: &str,
         message_id: &str,
+        (author, alternate): (Option<&str>, Option<&str>),
         sender: &str,
         emoji: &str,
         cx: &mut Context<Self>,
@@ -570,20 +571,14 @@ impl TimelineStore {
         let Some(bucket) = self.messages.get_mut(chat_jid) else {
             return;
         };
-        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
-            let mut updated = (**slot).clone();
-            for senders in updated.reactions.values_mut() {
-                senders.retain(|s| s != sender);
-            }
-            updated.reactions.retain(|_, senders| !senders.is_empty());
-            if !emoji.is_empty() {
-                updated
-                    .reactions
-                    .entry(emoji.to_string())
-                    .or_default()
-                    .push(sender.to_string());
-            }
-            *slot = Arc::new(updated);
+        if let Some(slot) = bucket.iter_mut().find(|m| {
+            m.id == message_id
+                && (m.accepts_reaction(author)
+                    || alternate.is_some_and(|alias| {
+                        !alias.is_empty() && !m.is_from_me && m.accepts_reaction(Some(alias))
+                    }))
+        }) {
+            Arc::make_mut(slot).add_reaction(emoji.to_owned(), sender.to_owned());
             cx.notify();
         }
     }
@@ -784,6 +779,30 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn revoked_rows_do_not_take_unread_or_reaction_updates(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |store, cx| {
+            let mut gone = fixtures::message("X", fixtures::PEER, "removed");
+            gone.mark_revoked();
+            let mut read = fixtures::message("X", "10002@lid", "read");
+            read.is_read = true;
+            store.set_test_messages(fixtures::GROUP, vec![gone, read], cx);
+            assert!(!store.has_unread_incoming(fixtures::GROUP));
+            store.apply_reaction_received(
+                fixtures::GROUP,
+                "X",
+                (Some("10002@lid"), None),
+                "10003@lid",
+                "x",
+                cx,
+            );
+            let rows = store.messages_for(fixtures::GROUP);
+            assert!(rows[0].reactions.is_empty());
+            assert!(rows[1].reactions.contains_key("x"));
+        });
+    }
 
     #[gpui::test]
     fn timeline_store_handles_pagination_optimistic_send_and_receipts(

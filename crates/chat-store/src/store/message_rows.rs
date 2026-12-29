@@ -8,6 +8,21 @@ use crate::schema;
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowSource {
+    Live,
+    SeededHistory { frontier_ms: i64 },
+    ReadHistory,
+    UncountedHistory,
+    SharedHistory,
+}
+
+impl RowSource {
+    pub(super) fn starts_as_backfill(self) -> bool {
+        matches!(self, Self::UncountedHistory | Self::SeededHistory { .. })
+    }
+}
+
 pub(super) struct NewMessage<'a> {
     pub(super) chat_jid: &'a str,
     pub(super) msg_id: &'a str,
@@ -53,6 +68,16 @@ pub(super) fn insert_message(
     new: NewMessage<'_>,
     changes: &mut ChangeSet,
 ) -> QueryResult<StoredRow> {
+    insert_with_source(conn, device_id, new, changes, RowSource::Live)
+}
+
+pub(super) fn insert_with_source(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    new: NewMessage<'_>,
+    changes: &mut ChangeSet,
+    source: RowSource,
+) -> QueryResult<StoredRow> {
     use schema::messages::dsl;
     let sender = stored_sender(new.sender_jid, new.from_me);
     if let Some(existing) = resolve_target(
@@ -90,53 +115,102 @@ pub(super) fn insert_message(
         }
         // A revoke that arrived first had no original position. Recover only
         // its kind/time, never the content, after sender-scoped resolution.
-        let (old_ts, old_parent, old_kind, shared, local_tombstone): (
-            i64,
-            Option<String>,
-            String,
-            bool,
-            bool,
-        ) = dsl::messages
+        #[derive(Queryable)]
+        struct Position {
+            old_ts: i64,
+            old_parent: Option<String>,
+            old_kind: String,
+            revoked: bool,
+            revoke_time: Option<i64>,
+            edited_at: Option<i64>,
+            live: bool,
+            backfill: bool,
+        }
+        let Position {
+            old_ts,
+            old_parent,
+            old_kind,
+            revoked,
+            revoke_time,
+            edited_at,
+            live,
+            backfill,
+        } = dsl::messages
             .filter(dsl::id.eq(existing.id))
             .select((
                 dsl::timestamp_ms,
                 dsl::rendition_parent_id,
                 dsl::kind,
-                dsl::received_as_shared_history,
-                dsl::local_revoke_placeholder,
+                dsl::revoked,
+                dsl::seed_revoke_ms,
+                dsl::edited_at_ms,
+                dsl::unread_live,
+                dsl::unread_backfill,
             ))
             .first(conn)?;
         if old_parent.is_some() && old_parent.as_deref() != new.rendition_parent_id {
             return Ok(StoredRow::Skipped);
         }
-        let repaired = diesel::update(
-            dsl::messages
-                .filter(dsl::id.eq(existing.id))
-                .filter(dsl::revoked.eq(true))
-                .filter(dsl::kind.eq("unknown"))
-                .filter(dsl::proto.is_null()),
-        )
-        .set((
-            dsl::timestamp_ms.eq(new.timestamp_ms),
-            dsl::kind.eq(new.kind),
-            dsl::rendition_parent_id.eq(new.rendition_parent_id),
-        ))
-        .execute(conn)?;
-        if repaired > 0 {
-            // Re-derive the activity head too when this placeholder was newest.
-            if new.rendition_parent_id.is_some() {
-                let counted = !new.from_me
-                    && !shared
-                    && !local_tombstone
-                    && !super::read_state::read_state(conn, device_id, new.chat_jid)?
-                        .covers(old_ts, new.msg_id);
-                super::renditions::repair_chat(
+        // An edit can supply a provisional position. A later original
+        // corrects the time without restoring edited or revoked content.
+        let repaired = if edited_at == Some(old_ts) && new.timestamp_ms < old_ts {
+            let state = super::read_state::read_state(conn, device_id, new.chat_jid)?;
+            let crossed = !new.from_me
+                && !backfill
+                && !state.covers(old_ts, new.msg_id)
+                && state.covers(new.timestamp_ms, new.msg_id);
+            if crossed && live {
+                changes.chats |= super::read_state::remove_row_badge(
                     conn,
                     device_id,
                     new.chat_jid,
-                    old_ts,
-                    i32::from(counted),
+                    existing.id,
                 )?;
+            } else if crossed
+                && revoked
+                && let Some(at) = revoke_time
+            {
+                // This provisional deletion had used a phone slot. Once
+                // the original is below the read cursor, return it before
+                // history ranks the remaining candidates.
+                use schema::chats as c;
+                changes.chats |= diesel::update(
+                    super::chat_rows::chat_row(device_id, new.chat_jid)
+                        .filter(c::unread_seed_ms.gt(state.watermark_ms))
+                        .filter(c::unread_seed_ms.le(at))
+                        .filter(c::unread_count.between(0, i32::MAX - 1)),
+                )
+                .set(c::unread_count.eq(c::unread_count + 1))
+                .execute(conn)?
+                    > 0;
+            }
+            diesel::update(dsl::messages.filter(dsl::id.eq(existing.id)))
+                .set((
+                    dsl::timestamp_ms.eq(new.timestamp_ms),
+                    crossed.then(|| dsl::unread_backfill.eq(true)),
+                ))
+                .execute(conn)?
+        } else if revoked && revoke_time.is_none() && old_kind == "unknown" {
+            diesel::update(
+                dsl::messages
+                    .filter(dsl::id.eq(existing.id))
+                    .filter(dsl::proto.is_null()),
+            )
+            .set((
+                dsl::timestamp_ms.eq(new.timestamp_ms),
+                dsl::seed_revoke_ms.eq(source.starts_as_backfill().then_some(old_ts)),
+                dsl::unread_backfill.eq(source.starts_as_backfill()),
+                dsl::kind.eq(new.kind),
+                dsl::rendition_parent_id.eq(new.rendition_parent_id),
+            ))
+            .execute(conn)?
+        } else {
+            0
+        };
+        if repaired > 0 {
+            // Re-derive the activity head too when this placeholder was newest.
+            if new.rendition_parent_id.is_some() {
+                super::renditions::repair_chat(conn, device_id, new.chat_jid, old_ts, 0)?;
             } else {
                 super::chat_rows::reconcile_chat_head_after_timestamp_change(
                     conn,
@@ -199,6 +273,11 @@ pub(super) fn insert_message(
         {
             return Ok(StoredRow::Skipped);
         }
+        let hidden_rendition = old_parent.is_none() && new.rendition_parent_id.is_some();
+        if hidden_rendition || !super::read_state::counts_incoming(new.kind) {
+            changes.chats |=
+                super::read_state::remove_row_badge(conn, device_id, new.chat_jid, existing.id)?;
+        }
         let refreshed = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(existing.id))
@@ -215,37 +294,9 @@ pub(super) fn insert_message(
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
         ))
         .execute(conn)?;
-        if refreshed > 0 && old_parent.is_none() && new.rendition_parent_id.is_some() {
-            let counted = !new.from_me
-                && !shared
-                && !super::read_state::read_state(conn, device_id, new.chat_jid)?
-                    .covers(old_ts, new.msg_id);
-            super::renditions::repair_chat(
-                conn,
-                device_id,
-                new.chat_jid,
-                old_ts,
-                i32::from(counted),
-            )?;
+        if refreshed > 0 && hidden_rendition {
+            super::renditions::repair_chat(conn, device_id, new.chat_jid, old_ts, 0)?;
             changes.chats = true;
-        }
-        // Recovery rewrote a counted placeholder as a sealed envelope: the
-        // placeholder's badge goes away here, or the reveal would add a
-        // second count for the same message when it opens the row.
-        if refreshed > 0 && new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
-            let removed = super::read_state::remove_unread_contribution(
-                conn,
-                device_id,
-                new.chat_jid,
-                &old_kind,
-                new.from_me,
-                old_ts,
-                new.msg_id,
-                local_tombstone,
-                shared,
-                old_parent.is_some(),
-            )?;
-            changes.chats |= removed;
         }
         return Ok(if refreshed > 0 {
             StoredRow::Refreshed
@@ -269,11 +320,15 @@ pub(super) fn insert_message(
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
             dsl::status.eq(new.status),
             dsl::starred.eq(new.starred),
+            dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
+            dsl::unread_live.eq(source == RowSource::Live && !new.from_me),
+            dsl::unread_backfill.eq(source.starts_as_backfill() && !new.from_me),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?
         > 0;
     Ok(if inserted {
+        super::reaction::bind_pending(conn, device_id, new.chat_jid, new.msg_id)?;
         StoredRow::Inserted
     } else {
         StoredRow::Skipped

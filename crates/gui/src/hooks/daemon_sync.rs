@@ -616,7 +616,7 @@ pub fn send_reaction(chat_jid: String, message_id: String, emoji: String, cx: &m
         .and_then(|a| a.jid.clone().or_else(|| a.lid.clone()))
         .unwrap_or_else(|| "me".to_string());
     stores::timeline(cx).update(cx, |tl, cx| {
-        tl.apply_reaction_received(&chat_jid, &message_id, &sender, &emoji, cx);
+        tl.apply_reaction_received(&chat_jid, &message_id, (None, None), &sender, &emoji, cx);
     });
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
         client.send_reaction(&chat_jid, &message_id, &emoji);

@@ -2556,6 +2556,7 @@ impl Bridge {
                             .reactions
                             .into_iter()
                             .map(|r| oxidezap_wire::dto::ReactionDto {
+                                target_author: r.target_author,
                                 sender_jid: r.sender_jid,
                                 sender_name: r.sender_name,
                                 is_contact: r.is_contact,

@@ -52,6 +52,9 @@ diesel::table! {
         received_as_shared_history -> Bool,
         group_membership -> Nullable<Text>,
         rendition_parent_id -> Nullable<Text>,
+        unread_backfill -> Bool,
+        unread_live -> Bool,
+        seed_revoke_ms -> Nullable<BigInt>,
     }
 }
 
@@ -64,6 +67,7 @@ diesel::table! {
         sender_jid -> Text,
         emoji -> Text,
         ts_ms -> BigInt,
+        unscoped_only -> Bool,
     }
 }
 

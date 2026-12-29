@@ -611,6 +611,10 @@ tokens! {
     modal_max_width = scaled(960.0);
     modal_min_height = scaled(460.0);
     modal_max_height = scaled(740.0);
+    status_card_min_width = scaled(320.0);
+    status_card_max_width = scaled(460.0);
+    status_card_min_height = scaled(420.0);
+    status_card_max_height = scaled(780.0);
     /// Fixed table column widths in the Media Hub Docs/Links views.
     gallery_col_chat = dense(210.0);
     gallery_col_date = dense(150.0);

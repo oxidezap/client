@@ -17,6 +17,17 @@ use crate::store::chat_rows::{ChatBump, bump_chat, recompute_chat_preview};
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
+/// The store and live session must classify the same content on arrival.
+/// The SDK only supplies an inline key for an own-device envelope.
+pub fn opened_inbound(inbound: &wacore::types::events::InboundMessage) -> Option<wa::Message> {
+    let metadata = inbound.scheduled_metadata()?;
+    opened_inner(
+        &inbound.message,
+        &metadata.reveal_key_id,
+        metadata.reveal_key.as_ref()?,
+    )
+}
+
 /// Open `message` when it is the scheduled envelope whose reveal key id is
 /// `reveal_key_id`. Used where the key already rides along with the message
 /// (own-device live metadata and own-device history), so those rows never
@@ -143,6 +154,8 @@ pub(super) fn apply_reveal(
             dsl::proto.eq(Some(stored.bytes)),
             dsl::proto_codec.eq(stored.codec),
             dsl::timestamp_ms.eq(ts_ms),
+            dsl::unread_backfill.eq(false),
+            dsl::unread_live.eq(!from_me && !shared),
             dsl::rendition_parent_id.eq(rendition_parent_id),
         ))
         .execute(conn)?;
@@ -165,7 +178,12 @@ pub(super) fn apply_reveal(
                     ts_ms,
                     preview: text.as_deref(),
                     kind: Some(kind),
-                    unread_delta: i32::from(!from_me && !local_tombstone && !shared),
+                    unread_delta: i32::from(
+                        !from_me
+                            && !local_tombstone
+                            && !shared
+                            && super::read_state::counts_incoming(kind),
+                    ),
                 },
             )?;
             cs.chats = true;
@@ -204,25 +222,9 @@ pub(super) fn apply_unschedule(
         sender,
         changes,
     )? {
-        let (kind, proto_is_null, from_me, ts_ms, local_tombstone, shared, parent): (
-            String,
-            bool,
-            bool,
-            i64,
-            bool,
-            bool,
-            Option<String>,
-        ) = dsl::messages
+        let (kind, proto_is_null): (String, bool) = dsl::messages
             .filter(dsl::id.eq(target.id))
-            .select((
-                dsl::kind,
-                dsl::proto.is_null(),
-                dsl::from_me,
-                dsl::timestamp_ms,
-                dsl::local_revoke_placeholder,
-                dsl::received_as_shared_history,
-                dsl::rendition_parent_id,
-            ))
+            .select((dsl::kind, dsl::proto.is_null()))
             .first(conn)?;
         // An undecryptable placeholder with no proto is the same sealed
         // envelope before its first successful decryption: retiring it
@@ -232,6 +234,9 @@ pub(super) fn apply_unschedule(
             || (kind == crate::materialize::KIND_UNDECRYPTABLE && proto_is_null);
         if !cancellable {
             return Ok(false);
+        }
+        if kind == crate::materialize::KIND_UNDECRYPTABLE {
+            super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
         }
         let updated = diesel::update(
             dsl::messages
@@ -253,22 +258,6 @@ pub(super) fn apply_unschedule(
         .execute(conn)?;
         if updated == 0 {
             return Ok(false);
-        }
-        if kind == crate::materialize::KIND_UNDECRYPTABLE {
-            // The placeholder counted as unread on arrival; retiring it
-            // must hand that count back in the same transaction.
-            super::read_state::remove_unread_contribution(
-                conn,
-                device_id,
-                chat,
-                &kind,
-                from_me,
-                ts_ms,
-                target_id,
-                local_tombstone,
-                shared,
-                parent.is_some(),
-            )?;
         }
         // The envelope never badged and may have been the preview head:
         // re-derive the preview from whatever row precedes it now.

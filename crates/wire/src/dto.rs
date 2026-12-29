@@ -153,6 +153,9 @@ pub struct MediaDto {
 /// Emoji reaction to a message.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionDto {
+    /// Group message author. An empty string identifies this account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_author: Option<String>,
     pub sender_jid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
@@ -614,6 +617,16 @@ mod tests {
             serde_json::from_str(r#"{"sender_jid":"1@s.whatsapp.net","emoji":"x"}"#)
                 .expect("decode");
         assert_eq!(reaction.timestamp_ms, None);
+        assert_eq!(reaction.target_author, None);
+        let scoped = ReactionDto {
+            target_author: Some("author@lid".into()),
+            ..reaction
+        };
+        let encoded = serde_json::to_string(&scoped).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReactionDto>(&encoded).unwrap(),
+            scoped
+        );
         // A known zero still round-trips as zero, distinct from unknown.
         let zero = PollOptionDto {
             vote_count: Some(0),

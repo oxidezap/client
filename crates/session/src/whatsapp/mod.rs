@@ -2115,8 +2115,9 @@ impl WhatsAppClient {
                                 )
                             })
                         });
+                    let opened = oxidezap_chat_store::opened_inbound(inbound);
                     Self::handle_inbound_message_with_read(
-                        &inbound.message,
+                        opened.as_ref().unwrap_or(&inbound.message),
                         &inbound.info,
                         &client,
                         &ui_tx,
@@ -2450,8 +2451,37 @@ impl WhatsAppClient {
                 )
                 .await;
 
+                let (target_author, target_author_alt) = reaction_target_author(
+                    client,
+                    names,
+                    &chat,
+                    &info.source,
+                    key,
+                    emoji.is_empty(),
+                )
+                .await;
+                if chat.is_group() && target_author.is_none() {
+                    return;
+                }
+                // The durable batch may already contain a newer event.
+                // Older loaded bubbles are outside the bounded history reload.
+                let emoji = if let Some(store) = names.chat_store() {
+                    match store
+                        .stored_reaction(&chat, target_id, target_author.as_deref(), &info.source)
+                        .await
+                    {
+                        Ok(held) => held.unwrap_or(emoji),
+                        Err(err) => {
+                            warn!("could not read committed reaction: {err}");
+                            return;
+                        }
+                    }
+                } else {
+                    emoji
+                };
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
-                    target_author: reaction_target_author(client, &info.source, key),
+                    target_author,
+                    target_author_alt,
                     chat_jid,
                     message_id: target_id.clone(),
                     sender: reactor,
@@ -2506,10 +2536,7 @@ impl WhatsAppClient {
         // on the inbound message; decode/download the WebP bytes so front ends
         // render the actual sticker image rather than a placeholder icon.
         if let Some(sticker) = base_msg.sticker_message.as_option()
-            && let Some(assoc) = msg
-                .message_context_info
-                .as_option()
-                .and_then(|mci| mci.message_association.as_option())
+            && let Some(assoc) = oxidezap_chat_store::message_association(msg)
             && assoc.association_type
                 == Some(wa::message_association::AssociationType::StickerAnnotation)
             && let Some(parent_key) = assoc.parent_message_key.as_option()
@@ -2521,28 +2548,88 @@ impl WhatsAppClient {
                 .and_then(|jid| jid.parse::<Jid>().ok())
                 .unwrap_or_else(|| info.source.chat.clone());
             if let Some(chat_jid) = names.chat_key(client, &chat).await {
-                // During offline replay (`!eager`), download and upgrade the
-                // sticker reaction in the background so it doesn't stall the
-                // batch ahead of it while still replacing `[sticker]`.
-                if !eager {
-                    let reactor = history::reaction_sender(
-                        client,
-                        names,
-                        &info.source.sender,
-                        info.source.is_from_me,
-                    )
-                    .await;
-                    let target_author = reaction_target_author(client, &info.source, parent_key);
-                    let chat_store = names.chat_store_arc();
+                // `eager` is the batch's contract: an offline replay must
+                // not serialize a download per sticker reaction ahead of
+                // the messages behind it. The store already holds the
+                // placeholder; the bytes are a live enrichment only.
+                let (target_author, target_author_alt) =
+                    reaction_target_author(client, names, &chat, &info.source, parent_key, false)
+                        .await;
+                let downloaded = if eager {
+                    client
+                        .download(sticker, Default::default())
+                        .await
+                        .ok()
+                        .filter(|bytes| !bytes.is_empty())
+                } else {
+                    None
+                };
+                let emoji = if let Some(bytes) = downloaded {
+                    let emoji = format!("webp:{}", oxidezap_core::base64::encode(&bytes));
+                    if let Some(store) = names.chat_store()
+                        && let Err(error) = record_sticker_upgrade(
+                            store,
+                            &chat,
+                            parent_key,
+                            &info.source,
+                            &emoji,
+                            info.timestamp,
+                        )
+                    {
+                        warn!("sticker reaction upgrade could not be queued: {error}");
+                    }
+                    emoji
+                } else {
+                    let held = if let Some(store) = names.chat_store() {
+                        store
+                            .stored_reaction(
+                                &chat,
+                                target_id,
+                                target_author.as_deref(),
+                                &info.source,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    held.unwrap_or_else(|| oxidezap_chat_store::sticker_reaction_emoji(base_msg))
+                };
+                let visible = !chat.is_group() || target_author.is_some();
+                let reactor = history::reaction_sender(
+                    client,
+                    names,
+                    &info.source.sender,
+                    info.source.is_from_me,
+                )
+                .await;
+                let upgrade = !eager
+                    && sticker
+                        .direct_path
+                        .as_deref()
+                        .is_some_and(|path| !path.is_empty())
+                    && emoji == oxidezap_chat_store::sticker_reaction_emoji(base_msg);
+                if visible {
+                    let _ = ui_tx.send(UiEvent::ReactionReceived {
+                        target_author: target_author.clone(),
+                        target_author_alt: target_author_alt.clone(),
+                        chat_jid: chat_jid.clone(),
+                        message_id: target_id.clone(),
+                        sender: reactor.clone(),
+                        emoji,
+                    });
+                }
+                // Offline delivery must not wait for a download. A removal
+                // or replacement can commit while the download runs.
+                if upgrade && let Some(store) = names.chat_store_arc() {
                     let client = client.clone();
                     let ui_tx = ui_tx.clone();
                     let sticker = sticker.clone();
-                    let parent_key = parent_key.clone();
+                    let key = parent_key.clone();
                     let source = info.source.clone();
                     let timestamp = info.timestamp;
-                    let target_id = target_id.clone();
-                    let chat = chat.clone();
-                    let chat_jid = chat_jid.clone();
+                    let message_id = target_id.clone();
                     oxidezap_platform::spawn(async move {
                         let Ok(bytes) = client.download(&sticker, Default::default()).await else {
                             return;
@@ -2551,61 +2638,35 @@ impl WhatsAppClient {
                             return;
                         }
                         let emoji = format!("webp:{}", oxidezap_core::base64::encode(&bytes));
-                        if let Some(store) = chat_store.as_deref()
-                            && let Err(error) = record_sticker_upgrade(
-                                store,
-                                &chat,
-                                &parent_key,
-                                &source,
-                                &emoji,
-                                timestamp,
-                            )
+                        if let Err(error) =
+                            record_sticker_upgrade(&store, &chat, &key, &source, &emoji, timestamp)
                         {
                             warn!("sticker reaction upgrade could not be queued: {error}");
+                            return;
                         }
-                        let _ = ui_tx.send(UiEvent::ReactionReceived {
-                            target_author,
-                            chat_jid,
-                            message_id: target_id,
-                            sender: reactor,
-                            emoji,
-                        });
+                        if visible
+                            && store.flush().await.is_ok()
+                            && let Ok(Some(held)) = store
+                                .stored_reaction(
+                                    &chat,
+                                    &message_id,
+                                    target_author.as_deref(),
+                                    &source,
+                                )
+                                .await
+                            && held == emoji
+                        {
+                            let _ = ui_tx.send(UiEvent::ReactionReceived {
+                                target_author,
+                                target_author_alt,
+                                chat_jid,
+                                message_id,
+                                sender: reactor,
+                                emoji,
+                            });
+                        }
                     });
-                    return;
                 }
-                let Ok(bytes) = client.download(sticker, Default::default()).await else {
-                    return;
-                };
-                if bytes.is_empty() {
-                    return;
-                }
-                let emoji = format!("webp:{}", oxidezap_core::base64::encode(&bytes));
-                if let Some(store) = names.chat_store()
-                    && let Err(error) = record_sticker_upgrade(
-                        store,
-                        &chat,
-                        parent_key,
-                        &info.source,
-                        &emoji,
-                        info.timestamp,
-                    )
-                {
-                    warn!("sticker reaction upgrade could not be queued: {error}");
-                }
-                let reactor = history::reaction_sender(
-                    client,
-                    names,
-                    &info.source.sender,
-                    info.source.is_from_me,
-                )
-                .await;
-                let _ = ui_tx.send(UiEvent::ReactionReceived {
-                    target_author: reaction_target_author(client, &info.source, parent_key),
-                    chat_jid,
-                    message_id: target_id.clone(),
-                    sender: reactor,
-                    emoji,
-                });
             }
             return;
         }
@@ -2633,7 +2694,7 @@ impl WhatsAppClient {
         // is a `[Media]` bubble with an unread badge, and the store writes no
         // row for it, so it vanishes at the next hydration having already
         // raised a count nothing sent a receipt for.
-        if oxidezap_chat_store::is_control_only(msg) || base_msg.message_history_notice.is_set() {
+        if oxidezap_chat_store::is_control_only(msg) {
             return;
         }
 
@@ -2777,14 +2838,10 @@ impl WhatsAppClient {
             }
         };
 
-        // One person, one row in the status feed. The broadcast is grouped by
-        // sender, and the same contact reaches it under a phone number on
-        // some updates and their LID on others — which splits their ring,
-        // their unseen count and their playback run in two until a reload.
-        // Hydration canonicalizes these (`hydrate_sender_names`); the live
-        // path shipped whatever the envelope said, so the split came back
-        // with every update that arrived under the other alias.
-        if info.source.chat.is_status_broadcast() {
+        // Use the same participant identity as typing, album grouping and live reactions.
+        if info.source.chat.is_status_broadcast()
+            || (info.source.chat.is_group() && !info.source.is_from_me)
+        {
             chat_message.sender = names
                 .identity(client, &info.source.sender)
                 .await
@@ -2891,7 +2948,12 @@ impl WhatsAppClient {
         // a durable self-read verdict even though it is not an offline batch.
         // Resolve this after all notification/name I/O, immediately before
         // publication. Offline drains reuse their per-chat batch snapshot.
-        let already_read = if info.source.is_from_me {
+        let already_read = if (base_msg.call_log_messsage.is_set()
+            || base_msg.scheduled_call_creation_message.is_set())
+            && oxidezap_chat_store::message_kind(base_msg) == "call"
+        {
+            Some(true)
+        } else if info.source.is_from_me {
             None
         } else if let Some(read) = cached_read {
             read
@@ -2920,8 +2982,10 @@ impl WhatsAppClient {
         // Name/identity lookups above may await network I/O. A linked-device
         // mute committed while those ran must win before we publish attention.
         if let Some(store) = names.chat_store() {
-            match store.notification_metadata(&info.source.chat).await {
-                Ok(Some(metadata)) => {
+            use oxidezap_chat_store::types::MessagePublication;
+            match store.message_publication(info).await {
+                Ok(MessagePublication::Revoked) => return,
+                Ok(MessagePublication::Visible(Some(metadata))) => {
                     notification_archived = Some(metadata.archived);
                     chat_muted_until_ms = metadata.muted_until_ms;
                     notification_allowed = eager
@@ -2944,7 +3008,7 @@ impl WhatsAppClient {
                         None
                     };
                 }
-                Ok(None) | Err(_) => {
+                Ok(MessagePublication::Visible(None)) | Err(_) => {
                     notification_allowed = false;
                     notification_title = None;
                 }
@@ -3689,7 +3753,38 @@ impl WhatsAppClient {
     }
 }
 
-fn reaction_target_author(
+async fn reaction_target_author(
+    client: &Client,
+    names: &NameBook,
+    chat: &Jid,
+    source: &whatsapp_rust::wacore::types::message::MessageSource,
+    key: &wa::MessageKey,
+    removal: bool,
+) -> (Option<String>, Option<String>) {
+    if !chat.is_group() {
+        return (None, None);
+    }
+    let mut author = wire_reaction_author(client, source, key);
+    if let (Some(store), Some(id)) = (names.chat_store(), key.id.as_deref())
+        && let Ok(resolved) = store
+            .reaction_target_author(chat, id, author.as_deref(), source, removal)
+            .await
+    {
+        author = resolved;
+    }
+    if let Some(jid) = author.as_deref().and_then(|id| id.parse::<Jid>().ok()) {
+        let identity = names.identity(client, &jid).await;
+        let alternate = identity
+            .contact_jids
+            .iter()
+            .map(|other| other.to_non_ad_string())
+            .find(|other| other != &identity.canonical_jid);
+        return (Some(identity.canonical_jid.clone()), alternate);
+    }
+    (author, None)
+}
+
+fn wire_reaction_author(
     client: &Client,
     source: &whatsapp_rust::wacore::types::message::MessageSource,
     key: &wa::MessageKey,

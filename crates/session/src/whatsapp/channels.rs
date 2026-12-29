@@ -397,6 +397,7 @@ pub(super) async fn fetch_and_store_channel_messages(
                 revoked,
                 local_revoke_placeholder: false,
                 received_as_shared_history: false,
+                unread_backfill: false,
                 seq: 0,
                 channel_server_id: Some(msg.server_id),
                 views_count: msg.views_count,

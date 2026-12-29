@@ -32,6 +32,7 @@ mod renditions;
 pub(crate) mod retirement;
 mod revoke;
 mod scheduled;
+pub use scheduled::opened_inbound;
 pub(crate) mod shared_history;
 pub(crate) mod status_posts;
 mod writer;
@@ -581,18 +582,6 @@ struct UnknownKindRow {
     proto: Vec<u8>,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     proto_codec: i32,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    msg_id: String,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    from_me: bool,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    timestamp_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    local_revoke_placeholder: bool,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    received_as_shared_history: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    rendition_parent_id: Option<String>,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -620,9 +609,7 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
         let mut after_id = 0_i64;
         loop {
             let rows = diesel::sql_query(
-                "SELECT id, device_id, chat_jid, proto, proto_codec, msg_id, from_me, \
-                 timestamp_ms, local_revoke_placeholder, received_as_shared_history, \
-                 rendition_parent_id FROM messages \
+                "SELECT id, device_id, chat_jid, proto, proto_codec FROM messages \
                  WHERE id > ? AND kind = 'unknown' AND revoked = 0 AND proto IS NOT NULL \
                  ORDER BY id LIMIT 256",
             )
@@ -653,6 +640,9 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 if kind == "unknown" {
                     continue;
                 }
+                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+                    read_state::remove_row_badge(conn, row.device_id, &row.chat_jid, row.id)?;
+                }
                 let text = crate::materialize::extract_text(
                     crate::materialize::normalized_message(&message),
                 );
@@ -664,24 +654,6 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 .bind::<Nullable<Text>, _>(text)
                 .bind::<BigInt, _>(row.id)
                 .execute(conn)?;
-                // A legacy envelope counted as unread under `unknown`;
-                // sealed rows contribute nothing, so the repair takes the
-                // old contribution back rather than leaving it for the
-                // reveal to count a second time.
-                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
-                    read_state::remove_unread_contribution(
-                        conn,
-                        row.device_id,
-                        &row.chat_jid,
-                        "unknown",
-                        row.from_me,
-                        row.timestamp_ms,
-                        &row.msg_id,
-                        row.local_revoke_placeholder,
-                        row.received_as_shared_history,
-                        row.rendition_parent_id.is_some(),
-                    )?;
-                }
                 affected_chats.insert((row.device_id, row.chat_jid));
             }
             for (device_id, chat) in affected_chats {
@@ -713,10 +685,10 @@ impl ChatStore {
         db.run(|conn| {
             adopt_renumbered(conn).map_err(crate::error::db_err)?;
             conn.run_pending_migrations(MIGRATIONS)
-                .map(|_| ())
                 .map_err(StoreError::Migration)?;
             repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
+            read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
             crate::fts::ensure_fts(conn).map_err(db_err)?;
             Ok(())
@@ -1207,12 +1179,18 @@ impl ChatStore {
                 "reaction target key missing id".into(),
             ))
         })?;
+        // An inbound parent key is relative to the reacting device.
+        let from_reactor = target.from_me == Some(true) && !sender.is_empty() && chat.is_group();
         self.tx
             .send(WriterMsg::Reaction {
                 chat: chat.clone(),
                 target_id,
-                target_from_me: target.from_me.unwrap_or(false),
-                target_participant: target.participant.clone(),
+                target_from_me: target.from_me.unwrap_or(false) && !from_reactor,
+                target_participant: if from_reactor {
+                    Some(sender.clone())
+                } else {
+                    target.participant.clone()
+                },
                 sender,
                 emoji: emoji.to_owned(),
                 timestamp_ms: timestamp.timestamp_millis(),
@@ -1834,6 +1812,31 @@ mod migration_tests {
         }
     }
 
+    #[tokio::test]
+    async fn reaction_downgrade_keeps_the_latest_event_per_legacy_key() {
+        let db = SqliteStore::open("file:reaction-downgrade?mode=memory&cache=shared")
+            .await
+            .unwrap();
+        db.database()
+            .provision_device(db.device_id())
+            .await
+            .unwrap();
+        ChatStore::prepare(&db).await.unwrap();
+        db.shared().run(|conn| {
+            use crate::schema::reactions::dsl as r;
+            rewind_to_migration(conn,"20261228100001")?;
+            diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author) VALUES
+                (1,'group@g.us','first','reactor','a',10,'one'),(1,'group@g.us','first','reactor','b',11,'two'),
+                (1,'group@g.us','second','reactor','',12,'one'),(1,'group@g.us','second','reactor','c',12,'two')")
+                .execute(conn).map_err(crate::error::db_err)?;
+            revert_last_chat_migration(conn)?;
+            let values=r::reactions.order(r::msg_id).select(r::emoji).load::<String>(conn).map_err(crate::error::db_err)?;
+            assert_eq!(values,["b",""]);
+            conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+            Ok(())
+        }).await.unwrap();
+    }
+
     fn rewind_to_retirement_migration(
         conn: &mut diesel::SqliteConnection,
     ) -> std::result::Result<(), StoreError> {
@@ -2191,6 +2194,58 @@ mod migration_tests {
                 .await
                 .expect("inspect cascaded rows");
             assert_eq!(counts, (0, 1), "unexpected rows in {table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn ownership_upgrade_keeps_survivors_and_retries_after_migration() {
+        for interrupted in [false, true] {
+            let db = SqliteStore::open(&format!(
+                "file:upgrade_revoke_seed_{interrupted}?mode=memory&cache=shared"
+            ))
+            .await
+            .unwrap();
+            db.database()
+                .provision_device(db.device_id())
+                .await
+                .unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            db.shared().run(move |conn| {
+                rewind_to_migration(conn, "20261223095959")?;
+                revert_last_chat_migration(conn)?;
+                for sql in [
+                    "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
+                    "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES
+                       (1,'survivor@lid',1,101000),(1,'old@lid',1,101000),(1,'partial@lid',4,101000),(1,'stub@lid',2,101000)",
+                    "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES
+                       (1,'survivor@lid','B','survivor@lid',100000,'text',0),
+                       (1,'survivor@lid','A','survivor@lid',101000,'text',1),
+                       (1,'old@lid','R','old@lid',101000,'unknown',1),
+                       (1,'partial@lid','R','partial@lid',101000,'unknown',1),
+                       (1,'stub@lid','M','stub@lid',100000,'text',0),
+                       (1,'stub@lid','S','stub@lid',101000,'system',0)",
+                ] {
+                    diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
+                }
+                if interrupted {
+                    conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+                }
+                Ok(())
+            }).await.unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+            let counts = db
+                .shared()
+                .run(|conn| {
+                    use crate::schema::chats::dsl;
+                    dsl::chats
+                        .order(dsl::jid)
+                        .select(dsl::unread_count)
+                        .load::<i32>(conn)
+                        .map_err(crate::error::db_err)
+                })
+                .await
+                .unwrap();
+            assert_eq!(counts, [0, 4, 1, 1], "interrupted={interrupted}");
         }
     }
 

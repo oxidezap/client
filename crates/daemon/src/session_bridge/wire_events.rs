@@ -204,6 +204,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
     for (emoji, senders) in msg.reactions {
         for sender in senders {
             reactions.push(oxidezap_wire::dto::ReactionDto {
+                target_author: None,
                 sender_jid: sender,
                 sender_name: None,
                 is_contact: false,

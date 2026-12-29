@@ -50,12 +50,12 @@ pub use contacts_text::{ParsedContact, parse_shared_contacts, shared_contacts_te
 pub use error::{ChatStoreError, Result, db_err};
 pub use materialize::{
     is_control_only, message_association, message_kind, normalized_message, poll_creation_message,
-    rendition_parent_key, supported_poll_creation_message,
+    rendition_parent_key, sticker_reaction_emoji, supported_poll_creation_message,
 };
 pub use queries::{ChatMediaStats, MessageReadState};
-pub use store::ChatStore;
 pub use store::retirement::AccountRetirement;
 pub use store::shared_history::PendingHistoryBundle;
+pub use store::{ChatStore, opened_inbound};
 pub use types::{
     ArrivalCursor, AvatarDescriptor, ChannelFollowSnapshot, ChannelMuteSnapshot, ChatArchiveFilter,
     ChatCursor, ChatEntry, ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry,

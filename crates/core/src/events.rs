@@ -138,6 +138,9 @@ pub enum UiEvent {
         /// Group message author. An empty string identifies this account.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_author: Option<String>,
+        /// An older loaded row can still use the other verified address.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_author_alt: Option<String>,
         message_id: String,
         sender: String,
         emoji: String,

@@ -902,7 +902,15 @@ fn execute_command(
                             if !reactions.is_empty() {
                                 println!("Reactions ({}):", reactions.len());
                                 for rx in &reactions {
-                                    println!("  {} from {}", rx.emoji, rx.sender_jid);
+                                    if let Some(author) = rx.target_author.as_deref() {
+                                        let label = if author.is_empty() { "you" } else { author };
+                                        println!(
+                                            "  {} from {} on message by {label}",
+                                            rx.emoji, rx.sender_jid
+                                        );
+                                    } else {
+                                        println!("  {} from {}", rx.emoji, rx.sender_jid);
+                                    }
                                 }
                             }
                         },
