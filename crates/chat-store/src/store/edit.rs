@@ -71,11 +71,23 @@ pub(super) fn apply_edit(
                 .set((
                     dsl::seed_revoke_ms.eq(dsl::timestamp_ms.nullable()),
                     dsl::timestamp_ms.eq(ts_ms),
+                    dsl::edited_at_ms.eq(Some(ts_ms)),
                     dsl::kind.eq(new_kind),
                     dsl::unread_backfill.eq(true),
                 ))
                 .execute(conn)?;
-                return Ok(repaired > 0);
+                if repaired > 0 {
+                    let old_ts = dsl::messages
+                        .filter(dsl::id.eq(target.id))
+                        .select(dsl::seed_revoke_ms)
+                        .first::<Option<i64>>(conn)?;
+                    if let Some(old_ts) = old_ts {
+                        super::chat_rows::reconcile_chat_head_after_timestamp_change(
+                            conn, device_id, chat, old_ts, ts_ms,
+                        )?;
+                    }
+                    return Ok(true);
+                }
             }
             return Ok(false);
         }

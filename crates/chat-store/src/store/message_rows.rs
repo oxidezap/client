@@ -115,29 +115,59 @@ pub(super) fn insert_with_source(
         }
         // A revoke that arrived first had no original position. Recover only
         // its kind/time, never the content, after sender-scoped resolution.
-        let (old_ts, old_parent, old_kind): (i64, Option<String>, String) = dsl::messages
+        #[derive(Queryable)]
+        struct Position {
+            old_ts: i64,
+            old_parent: Option<String>,
+            old_kind: String,
+            revoked: bool,
+            revoke_time: Option<i64>,
+            edited_at: Option<i64>,
+        }
+        let Position {
+            old_ts,
+            old_parent,
+            old_kind,
+            revoked,
+            revoke_time,
+            edited_at,
+        } = dsl::messages
             .filter(dsl::id.eq(existing.id))
-            .select((dsl::timestamp_ms, dsl::rendition_parent_id, dsl::kind))
+            .select((
+                dsl::timestamp_ms,
+                dsl::rendition_parent_id,
+                dsl::kind,
+                dsl::revoked,
+                dsl::seed_revoke_ms,
+                dsl::edited_at_ms,
+            ))
             .first(conn)?;
         if old_parent.is_some() && old_parent.as_deref() != new.rendition_parent_id {
             return Ok(StoredRow::Skipped);
         }
-        let repaired = diesel::update(
-            dsl::messages
-                .filter(dsl::id.eq(existing.id))
-                .filter(dsl::revoked.eq(true))
-                .filter(dsl::seed_revoke_ms.is_null())
-                .filter(dsl::kind.eq("unknown"))
-                .filter(dsl::proto.is_null()),
-        )
-        .set((
-            dsl::timestamp_ms.eq(new.timestamp_ms),
-            dsl::seed_revoke_ms.eq(source.starts_as_backfill().then_some(old_ts)),
-            dsl::unread_backfill.eq(source.starts_as_backfill()),
-            dsl::kind.eq(new.kind),
-            dsl::rendition_parent_id.eq(new.rendition_parent_id),
-        ))
-        .execute(conn)?;
+        // An edit can supply a provisional position. A later original
+        // corrects the time without restoring edited or revoked content.
+        let repaired = if edited_at == Some(old_ts) && new.timestamp_ms < old_ts {
+            diesel::update(dsl::messages.filter(dsl::id.eq(existing.id)))
+                .set(dsl::timestamp_ms.eq(new.timestamp_ms))
+                .execute(conn)?
+        } else if revoked && revoke_time.is_none() && old_kind == "unknown" {
+            diesel::update(
+                dsl::messages
+                    .filter(dsl::id.eq(existing.id))
+                    .filter(dsl::proto.is_null()),
+            )
+            .set((
+                dsl::timestamp_ms.eq(new.timestamp_ms),
+                dsl::seed_revoke_ms.eq(source.starts_as_backfill().then_some(old_ts)),
+                dsl::unread_backfill.eq(source.starts_as_backfill()),
+                dsl::kind.eq(new.kind),
+                dsl::rendition_parent_id.eq(new.rendition_parent_id),
+            ))
+            .execute(conn)?
+        } else {
+            0
+        };
         if repaired > 0 {
             // Re-derive the activity head too when this placeholder was newest.
             if new.rendition_parent_id.is_some() {

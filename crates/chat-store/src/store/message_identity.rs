@@ -227,11 +227,14 @@ pub(crate) fn merge_rows(
         .filter(|row| !placeholder(row))
         .max_by_key(|row| row.timestamp_ms);
     let timestamp_ms = positioned.unwrap_or(survivor).timestamp_ms;
+    let history_position = rows
+        .iter()
+        .any(|row| !row.unread_live && !placeholder(row) && !row.received_as_shared_history);
     let seed_revoke_ms = rows
         .iter()
         .filter_map(|row| {
             row.seed_revoke_ms
-                .or_else(|| (positioned.is_some() && placeholder(row)).then_some(row.timestamp_ms))
+                .or_else(|| (history_position && placeholder(row)).then_some(row.timestamp_ms))
         })
         .min();
     let backfill = if tombstone {
@@ -247,6 +250,12 @@ pub(crate) fn merge_rows(
         rows.iter()
             .all(|row| row.unread_backfill || row.received_as_shared_history)
     };
+    let rendition = rows.iter().find_map(|r| r.rendition_parent_id.as_deref());
+    let kind = content.or(positioned).unwrap_or(survivor).kind.as_str();
+    let retains_live = !tombstone
+        && rendition.is_none()
+        && super::read_state::counts_incoming(kind)
+        && rows.iter().any(|row| row.unread_live);
     let edited_at_ms = if tombstone {
         rows.iter().filter_map(|row| row.edited_at_ms).max()
     } else {
@@ -278,7 +287,7 @@ pub(crate) fn merge_rows(
                 .into_iter()
                 .filter(|&ts| !state.covers(ts, msg_id))
                 .count();
-            let lost = counted.saturating_sub(usize::from(!tombstone));
+            let lost = counted.saturating_sub(usize::from(retains_live));
             if lost > 0 {
                 let lost = i32::try_from(lost).unwrap_or(i32::MAX);
                 diesel::update(
@@ -303,8 +312,8 @@ pub(crate) fn merge_rows(
             dsl::chat_jid.eq(destination_chat),
             dsl::sender_jid.eq(&sender_jid),
             dsl::timestamp_ms.eq(timestamp_ms),
-            dsl::rendition_parent_id.eq(rows.iter().find_map(|r| r.rendition_parent_id.as_deref())),
-            dsl::kind.eq(content.or(positioned).unwrap_or(survivor).kind.as_str()),
+            dsl::rendition_parent_id.eq(rendition),
+            dsl::kind.eq(kind),
             dsl::text_content.eq(if tombstone {
                 None
             } else {
@@ -327,7 +336,7 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder.eq(rows.iter().any(|row| row.local_revoke_placeholder)),
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
-            dsl::unread_live.eq(!tombstone && rows.iter().any(|row| row.unread_live)),
+            dsl::unread_live.eq(retains_live),
             dsl::seed_revoke_ms.eq(seed_revoke_ms),
             dsl::unread_backfill.eq(backfill),
         ))

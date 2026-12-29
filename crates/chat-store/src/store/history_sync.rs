@@ -18,6 +18,97 @@ use crate::store::read_state::UNREAD_MARKER;
 use crate::store::revoke::apply_revoke;
 use crate::store::writer::ChangeSet;
 
+struct PendingRevoke {
+    target: String,
+    author: String,
+    from_me: bool,
+    at: i64,
+}
+
+#[derive(Default)]
+pub(super) struct HistoryBatch {
+    quotes: Vec<PendingQuote>,
+    revokes: Vec<PendingRevoke>,
+    deleted: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl HistoryBatch {
+    fn load_deleted(
+        &mut self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        chat: &str,
+    ) -> QueryResult<()> {
+        use diesel::sql_types::{Integer, Text};
+        #[derive(QueryableByName)]
+        struct Deleted {
+            #[diesel(sql_type = Text)]
+            msg_id: String,
+            #[diesel(sql_type = Text)]
+            sender_jid: String,
+        }
+        let rows = diesel::sql_query(
+            "SELECT msg_id,sender_jid FROM deleted_seed_slots WHERE device_id=? AND chat_jid=?",
+        )
+        .bind::<Integer, _>(device)
+        .bind::<Text, _>(chat)
+        .load::<Deleted>(conn)?;
+        for row in rows {
+            self.deleted
+                .entry(row.msg_id)
+                .or_default()
+                .push(row.sender_jid);
+        }
+        Ok(())
+    }
+
+    fn was_deleted(
+        &self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        id: &str,
+        author: &str,
+        from_me: bool,
+    ) -> QueryResult<bool> {
+        if !from_me && let Some(senders) = self.deleted.get(id) {
+            for held in senders {
+                if super::message_identity::authors_match(conn, device, false, held, false, author)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub(super) fn finish(
+        self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        chat: &str,
+        source: RowSource,
+        cs: &mut ChangeSet,
+    ) -> QueryResult<()> {
+        // Only row deletion waits for originals. Contact and reaction updates
+        // follow the order in which the phone supplied them.
+        for revoke in self.revokes {
+            cs.chats |= apply_revoke(
+                conn,
+                device,
+                chat,
+                &revoke.target,
+                &revoke.author,
+                revoke.from_me,
+                revoke.at,
+                false,
+                source,
+                cs,
+            )?;
+        }
+        strip_pending_quotes(conn, device, chat, &self.quotes)
+    }
+}
+
 pub(super) fn sync_debug_log(msg: &str) {
     log::info!(target: "oxidezap_sync_diag", "{msg}");
     #[cfg(not(target_family = "wasm"))]
@@ -90,7 +181,7 @@ pub(super) fn apply_history_sync(
                     rest.status_v3_messages.len()
                 );
                 crate::store::chat_rows::ensure_chat(conn, device_id, "status@broadcast")?;
-                let mut pending_quotes = Vec::new();
+                let mut batch = HistoryBatch::default();
                 for wmi in &rest.status_v3_messages {
                     apply_history_message(
                         conn,
@@ -98,11 +189,17 @@ pub(super) fn apply_history_sync(
                         "status@broadcast",
                         wmi,
                         cs,
-                        &mut pending_quotes,
+                        &mut batch,
                         RowSource::UncountedHistory,
                     )?;
                 }
-                strip_pending_quotes(conn, device_id, "status@broadcast", &pending_quotes)?;
+                batch.finish(
+                    conn,
+                    device_id,
+                    "status@broadcast",
+                    RowSource::UncountedHistory,
+                    cs,
+                )?;
                 recompute_chat_preview(conn, device_id, "status@broadcast")?;
                 cs.chats = true;
                 cs.message_chats.insert("status@broadcast".to_string());
@@ -283,7 +380,7 @@ fn apply_history_conversation(
     // Replies whose parent lands later in this same conversation keep their
     // inline snapshot at insert time (the parent is not visible yet); the
     // post-pass strips them once everything is in.
-    let mut pending_quotes: Vec<PendingQuote> = Vec::new();
+    let mut batch = HistoryBatch::default();
     let frontier_ms = if stored_unread.is_none() && unread_count > 0 {
         seed_frontier_ms
     } else {
@@ -298,33 +395,20 @@ fn apply_history_conversation(
     } else {
         RowSource::UncountedHistory
     };
-    // Only originals and edits determine the arrival order within a
-    // timestamp. An earlier revoke must not allocate its target a row first.
-    let mut revokes = Vec::new();
+    if frontier_ms > 0 && !conv.messages.is_empty() {
+        batch.load_deleted(conn, device_id, chat)?;
+    }
     for wmi in conv
         .messages
         .iter()
         .filter_map(|row| row.message.as_option())
     {
-        if wmi.message.as_option().is_some_and(|msg| {
-            crate::normalized_message(msg)
-                .protocol_message
-                .as_option()
-                .and_then(|pm| pm.r#type)
-                == Some(wa::message::protocol_message::Type::REVOKE)
-        }) {
-            revokes.push(wmi);
-        } else {
-            apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
-        }
+        apply_history_message(conn, device_id, chat, wmi, cs, &mut batch, source)?;
     }
-    for wmi in revokes {
-        apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
-    }
+    batch.finish(conn, device_id, chat, source, cs)?;
     if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
         super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
     }
-    strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
     // Backfill the denormalized preview from the newest materialized row, so a
     // freshly-paired client's chat list isn't blank until live traffic.
     recompute_chat_preview(conn, device_id, chat)?;
@@ -428,7 +512,7 @@ pub(super) fn apply_history_message(
     chat: &str,
     wmi: &wa::WebMessageInfo,
     cs: &mut ChangeSet,
-    pending_quotes: &mut Vec<PendingQuote>,
+    batch: &mut HistoryBatch,
     source: RowSource,
 ) -> QueryResult<()> {
     let shared = source == RowSource::SharedHistory;
@@ -457,6 +541,9 @@ pub(super) fn apply_history_message(
         cs.contacts |= upsert_contact_push_name(conn, device_id, sender, name)?;
     }
 
+    if batch.was_deleted(conn, device_id, msg_id, sender, from_me)? {
+        return Ok(());
+    }
     if let Some(message) = wmi.message.as_option() {
         // Own-device history carries the reveal key inline for a scheduled
         // message, so its envelope opens here instead of sitting pending
@@ -519,7 +606,7 @@ pub(super) fn apply_history_message(
                 if stored_row == StoredRow::Inserted
                     && let Some(target) = kept_quote
                 {
-                    pending_quotes.push(PendingQuote {
+                    batch.quotes.push(PendingQuote {
                         msg_id: msg_id.to_string(),
                         sender: crate::store::message_identity::stored_sender(sender, from_me),
                         target,
@@ -581,6 +668,9 @@ pub(super) fn apply_history_message(
                 new_proto,
                 sender_timestamp_ms,
             } => {
+                if batch.was_deleted(conn, device_id, &target_id, sender, from_me)? {
+                    return Ok(());
+                }
                 if apply_edit(
                     conn,
                     device_id,
@@ -603,19 +693,14 @@ pub(super) fn apply_history_message(
                 target_from_me,
                 target_participant,
             } => {
-                if apply_revoke(
-                    conn,
-                    device_id,
-                    chat,
-                    &target_id,
-                    target_participant.as_deref().unwrap_or(sender),
-                    target_from_me,
-                    ts_ms,
-                    false,
-                    source,
-                    cs,
-                )? {
-                    cs.chats = true;
+                let author = target_participant.unwrap_or_else(|| sender.to_owned());
+                if !batch.was_deleted(conn, device_id, &target_id, &author, target_from_me)? {
+                    batch.revokes.push(PendingRevoke {
+                        target: target_id,
+                        author,
+                        from_me: target_from_me,
+                        at: ts_ms,
+                    });
                 }
             }
             MessageOp::Unschedule {

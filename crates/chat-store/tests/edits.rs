@@ -2576,3 +2576,264 @@ async fn lifecycle_ranged_clear_retires_covered_deleted_positions_but_keeps_newe
         );
     }
 }
+
+#[tokio::test]
+async fn replay_edit_repairs_activity_and_original_can_refine_the_position() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![]),
+            snapshot(None, 104, vec![("R", 104, history_deletion("A"))]),
+            snapshot(
+                None,
+                103,
+                vec![("E", 103, history_edit_message("A", 103000))],
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_at,
+        Some(ts(103))
+    );
+    feed(
+        &store,
+        [snapshot(
+            None,
+            100,
+            vec![("A", 100, wa::Message::text("removed"))],
+        )],
+    )
+    .await;
+    let row = store.message(&jid(PEER), "A").await.unwrap().unwrap();
+    assert_eq!(row.timestamp, ts(100));
+    assert!(row.revoked && row.message.is_none());
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn replay_original_after_revoked_edit_restores_only_its_time() {
+    let (_, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![]),
+            snapshot(None, 104, vec![("R", 104, history_deletion("A"))]),
+            snapshot(
+                None,
+                103,
+                vec![("E", 103, history_edit_message("A", 103000))],
+            ),
+            snapshot(None, 100, vec![("A", 100, wa::Message::text("removed"))]),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    assert_eq!(
+        store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .timestamp,
+        ts(100)
+    );
+}
+
+#[tokio::test]
+async fn replay_revoke_does_not_reorder_sender_names() {
+    let (_, store) = test_store().await;
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    for (id, at, name, msg) in [
+        ("R", 102, "Old", history_deletion("A")),
+        ("B", 103, "New", wa::Message::text("later")),
+    ] {
+        let mut hist = wa::HistorySyncMsg::default();
+        let row = hist.message.get_or_insert_default();
+        row.push_name = Some(name.into());
+        let key = row.key.get_or_insert_default();
+        key.id = Some(id.into());
+        key.participant = Some(PEER.into());
+        key.from_me = Some(false);
+        row.message_timestamp = Some(at);
+        row.message = MessageField::some(msg);
+        conv.messages.push(hist);
+    }
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conv);
+    feed(&store, [history_sync_event(sync)]).await;
+    assert_eq!(
+        store
+            .contact(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .push_name
+            .as_deref(),
+        Some("New")
+    );
+}
+
+#[tokio::test]
+async fn replay_deleted_original_cannot_take_its_own_slot() {
+    let (db, store) = test_store().await;
+    let original = || snapshot(None, 100, vec![("A", 100, wa::Message::text("deleted"))]);
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![]),
+            original(),
+            message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+            delete_for_me(jid(PEER), "A", false, ts(104)),
+        ],
+    )
+    .await;
+    drop(store);
+    let store = ChatStore::new(&db).await.unwrap();
+    feed(&store, [original(), original()]).await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+    assert!(store.message(&jid(PEER), "A").await.unwrap().is_none());
+    feed(
+        &store,
+        [snapshot(
+            None,
+            101,
+            vec![("B", 101, wa::Message::text("unread"))],
+        )],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn replay_live_alias_with_revoke_cannot_spend_a_history_slot() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            group_snapshot(
+                Some(1),
+                101,
+                vec![(PEER, "B", 99, wa::Message::text("unread"))],
+            ),
+            message_event(
+                wa::Message::text("delayed"),
+                incoming_info(GROUP, PEER, "A", 100),
+            ),
+            message_event(revoke("A"), incoming_info(GROUP, PEER_LID, "R", 103)),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    map_and_merge(&db, &store).await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    assert!(
+        !store
+            .message(&jid(GROUP), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn replay_hidden_alias_retires_its_live_placeholder() {
+    let (db, store) = test_store().await;
+    let placeholder = wacore::types::events::UndecryptableMessage::builder()
+        .info(Arc::new(incoming_info(GROUP, PEER, "HD", 102)))
+        .is_unavailable(false)
+        .unavailable_type(wacore::types::events::UnavailableType::Unknown)
+        .decrypt_fail_mode(wacore::types::events::DecryptFailMode::Show)
+        .build();
+    let mut hd = wa::Message::default();
+    let assoc = hd
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::HD_IMAGE_DUAL_UPLOAD);
+    assoc.parent_message_key.get_or_insert_default().id = Some("B".into());
+    hd.associated_child_message
+        .get_or_insert_default()
+        .message
+        .get_or_insert_default()
+        .image_message
+        .get_or_insert_default()
+        .caption = Some("hidden".into());
+    feed(
+        &store,
+        [
+            group_snapshot(
+                Some(1),
+                101,
+                vec![(PEER, "B", 100, wa::Message::text("unread"))],
+            ),
+            Event::UndecryptableMessage(placeholder),
+            message_event(hd, incoming_info(GROUP, PEER_LID, "HD", 102)),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    map_and_merge(&db, &store).await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn replay_clear_blocks_same_second_backfill_below_a_newer_seed() {
+    let (_, store) = test_store().await;
+    let mut clear = wa::sync_action_value::ClearChatAction::default();
+    clear.message_range = range_up_to(100);
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("deleted"))]),
+            message_event(revoke("A"), incoming_info(PEER, PEER, "R", 103)),
+            delete_for_me(jid(PEER), "A", false, ts(104)),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(PEER))
+                    .delete_starred(false)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(106)))
+                    .action(Box::new(clear))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+            snapshot(None, 101, vec![("B", 100, wa::Message::text("cleared"))]),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn replay_edit_before_the_original_keeps_its_content_and_the_original_position() {
+    for deleted in [false, true] {
+        let (_, store) = test_store().await;
+        let mut rows = vec![
+            ("E", 103, history_edit_message("A", 103000)),
+            ("A", 100, wa::Message::text("original")),
+        ];
+        if deleted {
+            rows.push(("R", 104, history_deletion("A")));
+        }
+        feed(
+            &store,
+            [snapshot(Some(1), 101, vec![]), snapshot(None, 104, rows)],
+        )
+        .await;
+        let row = store.message(&jid(PEER), "A").await.unwrap().unwrap();
+        assert_eq!(row.timestamp, ts(100));
+        assert_eq!(row.text.as_deref(), (!deleted).then_some("edited"));
+        assert_eq!(store.unread_total().await.unwrap(), i64::from(!deleted));
+    }
+}

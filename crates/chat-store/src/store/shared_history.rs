@@ -189,7 +189,7 @@ pub(super) fn apply(
         return Ok(());
     };
     let own = own_participant_jids(conn, device)?;
-    let mut quotes = Vec::new();
+    let mut batch = super::history_sync::HistoryBatch::default();
     for original in &history.messages {
         let mut message = original.clone();
         let Some(key) = message.key.as_option_mut() else {
@@ -307,11 +307,17 @@ pub(super) fn apply(
             &bundle.chat_jid,
             &message,
             cs,
-            &mut quotes,
+            &mut batch,
             super::message_rows::RowSource::SharedHistory,
         )?;
     }
-    crate::storage_proto::strip_pending_quotes(conn, device, &bundle.chat_jid, &quotes)?;
+    batch.finish(
+        conn,
+        device,
+        &bundle.chat_jid,
+        super::message_rows::RowSource::SharedHistory,
+        cs,
+    )?;
     // History fills gaps without adding unread attention or overwriting a live head.
     super::chat_rows::bump_chat(
         conn,
