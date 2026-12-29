@@ -3303,7 +3303,7 @@ impl WhatsAppApp {
         let page = self.shared_media.entry((jid.clone(), tab)).or_default();
         page.generation = generation;
         let Some(client) = &self.client else {
-            page.disconnected(cursor);
+            page.fail("The daemon did not respond.".into(), cursor);
             cx.notify();
             return;
         };
@@ -3340,7 +3340,7 @@ impl WhatsAppApp {
                         return None;
                     }
                     let Some(client) = &app.client else {
-                        page.disconnected(None);
+                        page.fail("The daemon did not respond.".into(), None);
                         cx.notify();
                         return None;
                     };
@@ -3429,8 +3429,7 @@ impl WhatsAppApp {
         let result = match result {
             Ok(result) => result,
             Err((error, failed_cursor)) => {
-                page.error = Some(error);
-                page.failed_cursor = failed_cursor;
+                page.fail(error, failed_cursor);
                 return false;
             }
         };
@@ -7629,10 +7628,13 @@ impl SharedMediaPage {
         self.alias.as_deref() == Some(jid) || self.items.iter().any(|item| item.chat_jid == jid)
     }
 
-    fn disconnected(&mut self, cursor: Option<SharedMediaCursor>) {
+    fn fail(&mut self, error: String, cursor: Option<SharedMediaCursor>) {
         self.loading = false;
+        // A page-one retry already includes any queued history changes.
+        // An older-page retry still owes a refresh of the loaded range.
+        self.refresh_pending &= cursor.is_some();
         self.failed_cursor = cursor;
-        self.error = Some("The daemon did not respond.".into());
+        self.error = Some(error);
     }
 }
 
@@ -8712,12 +8714,22 @@ mod tests {
             ));
             assert_eq!(app.media_hub_selected.len(), 1);
             assert!(app.shared_message(phone, "m1").is_some());
-            app.finish_shared_page(
+            app.shared_media
+                .get_mut(&(phone.into(), MediaHubTab::Media))
+                .unwrap()
+                .refresh_pending = true;
+            assert!(!app.finish_shared_page(
                 phone,
                 MediaHubTab::Media,
                 true,
-                empty(oxidezap_core::SharedMediaTab::Media),
-            );
+                Err(("offline".into(), None))
+            ));
+            assert!(!app.finish_shared_page(
+                phone,
+                MediaHubTab::Media,
+                true,
+                empty(oxidezap_core::SharedMediaTab::Media)
+            ));
             assert!(app.media_hub_selected.is_empty());
             assert!(
                 app.shared_media_page("123@lid", MediaHubTab::Media)
