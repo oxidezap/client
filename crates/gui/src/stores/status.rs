@@ -192,16 +192,22 @@ pub struct StatusViewerState {
     pub slide_forward: bool,
 }
 
+enum FeedPage {
+    Latest,
+    Older(PageCursor),
+    RefreshAfterLoss(PageCursor),
+}
+
 #[derive(Default)]
 enum FeedRequest {
     #[default]
     Idle,
     Loading {
-        before: Option<PageCursor>,
+        page: FeedPage,
         refresh_pending: bool,
     },
     Ready,
-    Failed(Option<PageCursor>),
+    Failed(FeedPage),
 }
 
 /// Pure headless GPUI entity holding all Status-page state.
@@ -379,26 +385,38 @@ impl StatusStore {
         matches!(self.feed_request, FeedRequest::Loading { .. })
     }
 
-    pub fn failed_page(&self) -> Option<&Option<PageCursor>> {
+    pub fn failed_page(&self) -> Option<Option<&PageCursor>> {
         match &self.feed_request {
-            FeedRequest::Failed(before) => Some(before),
+            FeedRequest::Failed(FeedPage::Latest) => Some(None),
+            FeedRequest::Failed(FeedPage::Older(cursor) | FeedPage::RefreshAfterLoss(cursor)) => {
+                Some(Some(cursor))
+            }
             _ => None,
         }
     }
 
     pub fn mark_status_requested(&mut self, before: Option<PageCursor>, cx: &mut Context<Self>) {
-        // A continuation serves older rows, so it still owes any refresh
-        // that arrived while an earlier page was in flight.
-        let refresh_pending = before.is_some()
-            && matches!(
-                self.feed_request,
-                FeedRequest::Loading {
-                    refresh_pending: true,
-                    ..
-                }
-            );
+        // A refresh can fail too. Retry the older page first in that case,
+        // then fetch the latest statuses once after the retry finishes.
+        let (page, refresh_pending) = match (before, std::mem::take(&mut self.feed_request)) {
+            (
+                None,
+                FeedRequest::Failed(FeedPage::Older(cursor) | FeedPage::RefreshAfterLoss(cursor)),
+            ) => (FeedPage::RefreshAfterLoss(cursor), false),
+            (None, _) => (FeedPage::Latest, false),
+            (Some(cursor), previous) => {
+                let refresh = matches!(
+                    previous,
+                    FeedRequest::Loading {
+                        refresh_pending: true,
+                        ..
+                    } | FeedRequest::Failed(FeedPage::RefreshAfterLoss(_))
+                );
+                (FeedPage::Older(cursor), refresh)
+            }
+        };
         self.feed_request = FeedRequest::Loading {
-            before,
+            page,
             refresh_pending,
         };
         cx.notify();
@@ -430,14 +448,14 @@ impl StatusStore {
 
     pub fn lose_status_page(&mut self, cx: &mut Context<Self>) -> bool {
         let FeedRequest::Loading {
-            before,
+            page,
             refresh_pending,
         } = &mut self.feed_request
         else {
             return false;
         };
         let refresh = *refresh_pending;
-        self.feed_request = FeedRequest::Failed(before.take());
+        self.feed_request = FeedRequest::Failed(std::mem::replace(page, FeedPage::Latest));
         cx.notify();
         refresh
     }
@@ -929,6 +947,25 @@ mod tests {
     use oxidezap_core::{MediaContent, fixtures};
 
     #[gpui::test]
+    fn lost_refresh_preserves_the_failed_older_page_for_retry(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let older = PageCursor::new("older");
+            s.mark_status_requested(Some(older.clone()), cx);
+            assert!(s.defer_status_refresh());
+            assert!(s.lose_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.lose_status_page(cx));
+            assert_eq!(s.failed_page(), Some(Some(&older)));
+            s.mark_status_requested(Some(older), cx);
+            assert!(s.finish_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.finish_status_page(cx));
+            assert!(s.failed_page().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn refresh_survives_continuations_and_is_consumed_once_on_failure(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -940,7 +977,7 @@ mod tests {
             let third = PageCursor::new("third");
             s.mark_status_requested(Some(third.clone()), cx);
             assert!(s.lose_status_page(cx));
-            assert_eq!(s.failed_page(), Some(&Some(third)));
+            assert_eq!(s.failed_page(), Some(Some(&third)));
             assert!(!s.lose_status_page(cx));
             s.mark_status_requested(None, cx);
             assert!(!s.finish_status_page(cx));

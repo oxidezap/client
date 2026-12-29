@@ -815,7 +815,7 @@ mod tests {
             assert!(status.read(cx).status_requested());
             handle_account_frame(lost(current), cx);
             assert!(!status.read(cx).status_requested());
-            assert_eq!(status.read(cx).failed_page(), Some(&None));
+            assert_eq!(status.read(cx).failed_page(), Some(None));
             let retry = tl.update(cx, |t, _| t.request_page(jid));
             status.update(cx, |s, cx| s.mark_status_requested(None, cx));
             handle_account_frame(lost(current), cx);
@@ -836,7 +836,7 @@ mod tests {
                 s.mark_status_requested(Some(before.clone()), cx)
             });
             abandon_pages(cx);
-            assert_eq!(status.read(cx).failed_page(), Some(&Some(before)));
+            assert_eq!(status.read(cx).failed_page(), Some(Some(&before)));
         });
     }
 

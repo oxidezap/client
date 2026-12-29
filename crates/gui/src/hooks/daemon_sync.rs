@@ -1501,7 +1501,11 @@ pub fn reply_to_status(
 }
 
 pub fn retry_status_page(cx: &mut App) {
-    let Some(before) = stores::status(cx).read(cx).failed_page().cloned() else {
+    let Some(before) = stores::status(cx)
+        .read(cx)
+        .failed_page()
+        .map(|page| page.cloned())
+    else {
         return;
     };
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
