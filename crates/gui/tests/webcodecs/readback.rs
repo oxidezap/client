@@ -506,6 +506,65 @@ async fn sink_can_read_decoder_getters_with_diagnostics_enabled() {
 }
 
 #[wasm_bindgen_test]
+async fn late_opening_copy_survives_a_newer_attachment_picture() {
+    let s = Scenario::new(false);
+    s.emit(0);
+    s.emit(1);
+    s.browser.wait_for_copies(2).await.unwrap();
+    s.browser.settle(1, false).await.unwrap();
+    assert!(s.decoder().attachment_picture(0).is_none());
+    s.browser.settle(0, false).await.unwrap();
+    assert_eq!(
+        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
+        0
+    );
+    assert_eq!(
+        s.decoder().attachment_picture(1).unwrap().timestamp_micros,
+        1
+    );
+}
+
+#[wasm_bindgen_test]
+async fn a_startup_burst_keeps_the_first_picture_until_the_clock_advances() {
+    let s = Scenario::new(false);
+    s.emit(0);
+    s.emit(1);
+    s.browser.wait_for_copies(2).await.unwrap();
+    assert!(!s.decoder().needs_first_input());
+    s.browser.settle(0, false).await.unwrap();
+    s.browser.settle(1, false).await.unwrap();
+    assert_eq!(
+        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
+        0
+    );
+    assert_eq!(
+        s.decoder().attachment_picture(1).unwrap().timestamp_micros,
+        1
+    );
+    s.decoder().reset();
+    assert!(s.decoder().attachment_picture(0).is_none());
+    assert!(s.decoder().needs_first_input());
+}
+
+#[wasm_bindgen_test]
+async fn reset_rejects_an_opening_copy_from_the_previous_generation() {
+    let s = Scenario::new(false);
+    s.emit(0);
+    s.browser.wait_for_copies(1).await.unwrap();
+    s.decoder().reset();
+    s.browser.settle(0, false).await.unwrap();
+    assert!(s.decoder().attachment_picture(0).is_none());
+    assert_eq!(s.images(), 0);
+    s.emit(0);
+    s.browser.wait_for_copies(2).await.unwrap();
+    s.browser.settle(1, false).await.unwrap();
+    assert_eq!(
+        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
+        0
+    );
+}
+
+#[wasm_bindgen_test]
 async fn attachment_stale_completion_skips_to_vec_and_image_creation() {
     let s = Scenario::new(false);
     s.decoder().enable_diagnostics(|_, _| {});

@@ -271,7 +271,16 @@ impl VideoPlayer {
             .unwrap_or(Duration::ZERO);
         self.completed = false;
         if let Some(decoder) = &mut self.decoder {
+            let recovering = self.state.is_error();
+            if recovering {
+                // A WebCodecs error can close the session permanently.
+                decoder.release();
+            }
             decoder.seek(target);
+            if recovering && decoder.failure().is_none() {
+                self.error = None;
+                self.state = VideoPlayerState::Paused;
+            }
         }
         self.playback_origin = target;
         if self.state == VideoPlayerState::Playing {
@@ -424,6 +433,27 @@ mod tests {
         assert_eq!(seek_in_loaded_audio(6.0, 6.0), Some(0.0));
         assert_eq!(seek_in_loaded_audio(6.0, 7.0), None);
         assert_eq!(seek_in_loaded_audio(0.0, 1.0), None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn successful_backward_seek_clears_the_decoder_error() {
+        let mut player = VideoPlayer::new();
+        player.set_error("no download".into());
+        player.seek_fraction(0.0);
+        assert!(player.state().is_error());
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        player.seek_fraction(0.75);
+        player.set_error("decode failed".into());
+        player.play();
+        assert!(player.state().is_error());
+        let target = player.seek_fraction(0.25);
+        assert!(player.state().is_paused());
+        assert_eq!(player.error(), None);
+        assert_eq!(player.current_time(), target);
+        player.play();
+        assert!(player.state().is_playing());
     }
 
     #[test]

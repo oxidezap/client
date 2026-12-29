@@ -47,6 +47,8 @@ use super::geometry::{
 /// on the browser's own callback rather than on any call this side makes.
 #[derive(Default)]
 struct Slot {
+    // Only attachments need rank zero after a later copy has finished.
+    opening: Option<Picture>,
     /// The newest picture, overwriting whatever it found.
     ///
     /// A slot rather than a queue for the reason `LatestFrames` is one: a
@@ -244,12 +246,14 @@ impl Decoder {
                 }
                 let seq = submitted.get().wrapping_add(1);
                 submitted.set(seq);
+                let opening = sink.is_none() && frame.timestamp() == 0.0;
                 let work = PendingFrame {
                     frame,
                     rotation: turn,
                     stamp: Stamp {
                         generation: Rc::clone(&generation),
                         born: generation.get(),
+                        opening,
                         seq,
                     },
                 };
@@ -391,6 +395,20 @@ impl Decoder {
         });
     }
 
+    pub fn attachment_picture(&self, through: i32) -> Option<Picture> {
+        let mut slot = self.slot.borrow_mut();
+        let opening = slot.opening.take();
+        slot.newest
+            .as_ref()
+            .filter(|picture| picture.timestamp_micros <= i64::from(through))
+            .cloned()
+            .or(opening)
+    }
+
+    pub fn needs_first_input(&self) -> bool {
+        self.submitted.get() == 0 && self.queued() == 0
+    }
+
     /// The newest picture, if one has arrived.
     ///
     /// Cloned rather than taken: a caller drawing every frame would otherwise
@@ -449,6 +467,7 @@ impl Decoder {
         self.turns.borrow_mut().clear();
         {
             let mut slot = self.slot.borrow_mut();
+            slot.opening = None;
             slot.newest = None;
             slot.accepted = 0;
         }
@@ -546,6 +565,7 @@ impl Drop for Outstanding {
 struct Stamp {
     generation: Rc<Cell<u64>>,
     born: u64,
+    opening: bool,
     seq: u64,
 }
 
@@ -557,7 +577,7 @@ impl Stamp {
     }
 
     fn wanted(&self, slot: &Slot) -> bool {
-        self.current() && self.seq > slot.accepted && slot.failed.is_none()
+        self.current() && (self.opening || self.seq > slot.accepted) && slot.failed.is_none()
     }
 }
 
@@ -899,8 +919,13 @@ async fn read_frame(
             readback.count(|s| s.dropped_obsolete = s.dropped_obsolete.saturating_add(1));
             return;
         }
-        slot.accepted = stamp.seq;
-        slot.newest = Some(picture.clone());
+        if stamp.opening {
+            slot.opening = Some(picture.clone());
+        }
+        if stamp.seq > slot.accepted {
+            slot.accepted = stamp.seq;
+            slot.newest = Some(picture.clone());
+        }
     }
     readback.count(|s| {
         s.materialized = s.materialized.saturating_add(1);
@@ -969,6 +994,7 @@ mod tests {
         let stamp = Stamp {
             generation: Rc::clone(&generation),
             born: 4,
+            opening: false,
             seq: 2,
         };
         let mut slot = Slot::default();
@@ -987,6 +1013,7 @@ mod tests {
         let stamp = Stamp {
             generation: Rc::new(Cell::new(0)),
             born: 0,
+            opening: false,
             seq: 1,
         };
         let slot = Slot {
