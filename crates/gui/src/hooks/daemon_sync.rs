@@ -2125,7 +2125,7 @@ mod phone_tests {
                 s.toggle_privacy_draft_jid(fixtures::PEER, cx);
             });
             save_status_privacy(OnlyShareWith, vec![fixtures::PEER.into()], cx);
-            assert_eq!(status.read(cx).privacy_mode(), MyContacts);
+            assert_eq!(status.read(cx).privacy_mode(), Some(MyContacts));
             assert_eq!(status.read(cx).privacy_picker_mode(), Some(OnlyShareWith));
             assert_eq!(
                 status.read(cx).privacy_picker_draft(),

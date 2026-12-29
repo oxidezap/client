@@ -64,7 +64,7 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
                subtitle: String,
                with_heart: bool,
                on_pick: Box<dyn Fn(&mut App)>| {
-        let selected = editable && active == option;
+        let selected = editable && active == Some(option);
         div()
             .id(id)
             .w_full()
@@ -177,6 +177,9 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
                     PrivacyState::Unloaded => crate::tr!(StatusPrivacyLoadFailed),
                     PrivacyState::Saving => crate::tr!(Saving),
                     PrivacyState::SaveFailed => crate::tr!(StatusPrivacySaveFailed),
+                    PrivacyState::Ready if active == Some(StatusPrivacyOption::CloseFriends) => {
+                        crate::tr!(CloseFriendsPublishUnavailable)
+                    }
                     PrivacyState::Ready => crate::tr!(WhoCanSeeStatuses),
                 })
                 .scale(TextScale::Meta)

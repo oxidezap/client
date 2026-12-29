@@ -190,6 +190,9 @@ catalog! {
     Message => ("Message", "Mensagem", "Mensaje");
     StartingANewConversationIsNotAvailableYet => ("Starting a new conversation is not available yet", "Iniciar uma nova conversa ainda não está disponível", "Aún no se pueden iniciar conversaciones nuevas");
     Settings => ("Settings", "Configurações", "Ajustes");
+    VideoSeekTimedOut => ("The video took too long to seek.", "O vídeo demorou demais para ir até esse ponto.", "El vídeo tardó demasiado en llegar a ese punto.");
+    ChooseAudienceToPost => ("Choose an audience to post", "Escolha o público para publicar", "Elige el público para publicar");
+    CloseFriendsPublishUnavailable => ("This app cannot post to Close Friends yet. Choose another audience to post.", "Este aplicativo ainda não publica para Amigos próximos. Escolha outro público para publicar.", "Esta aplicación aún no permite publicar para Mejores amigos. Elige otro público para publicar.");
     StatusPrivacySaveFailed => ("Could not save status privacy. Try again.", "Não foi possível salvar a privacidade do status. Tente novamente.", "No se pudo guardar la privacidad del estado. Inténtalo de nuevo.");
     StatusPrivacyLoadFailed => ("Could not load status privacy. Try again.", "Não foi possível carregar a privacidade do status. Tente novamente.", "No se pudo cargar la privacidad del estado. Inténtalo de nuevo.");
     Loading => ("Loading...", "Carregando...", "Cargando...");

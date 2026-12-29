@@ -45,12 +45,13 @@ impl StatusPrivacyOption {
     }
 
     /// Parse a daemon `StatusPrivacyDto.mode` string.
-    pub fn from_daemon_mode(mode: &str) -> Self {
+    pub fn from_daemon_mode(mode: &str) -> Option<Self> {
         match mode {
-            "blacklist" => Self::MyContactsExcept,
-            "allowlist" => Self::OnlyShareWith,
-            "close_friends" => Self::CloseFriends,
-            _ => Self::MyContacts,
+            "blacklist" => Some(Self::MyContactsExcept),
+            "allowlist" => Some(Self::OnlyShareWith),
+            "close_friends" => Some(Self::CloseFriends),
+            "contacts" => Some(Self::MyContacts),
+            _ => None,
         }
     }
 }
@@ -222,7 +223,7 @@ enum FeedRequest {
 /// Pure headless GPUI entity holding all Status-page state.
 pub struct StatusStore {
     sub_page: StatusSubPage,
-    privacy_mode: StatusPrivacyOption,
+    privacy_mode: Option<StatusPrivacyOption>,
     excluded_jids: Vec<String>,
     included_jids: Vec<String>,
     close_friends_jids: Vec<String>,
@@ -250,7 +251,7 @@ impl StatusStore {
     pub fn new() -> Self {
         Self {
             sub_page: StatusSubPage::Main,
-            privacy_mode: StatusPrivacyOption::MyContacts,
+            privacy_mode: None,
             excluded_jids: Vec::new(),
             included_jids: Vec::new(),
             close_friends_jids: Vec::new(),
@@ -306,7 +307,7 @@ impl StatusStore {
         }
     }
 
-    pub fn privacy_mode(&self) -> StatusPrivacyOption {
+    pub fn privacy_mode(&self) -> Option<StatusPrivacyOption> {
         self.privacy_mode
     }
 
@@ -581,23 +582,38 @@ impl StatusStore {
         self.muted_authors.contains(&bare)
     }
 
+    /// The session cannot resolve a custom list for an implicit publish.
+    pub fn can_publish_personal(&self) -> bool {
+        self.privacy_state == PrivacyState::Ready
+            && match self.privacy_mode {
+                Some(StatusPrivacyOption::MyContacts | StatusPrivacyOption::MyContactsExcept) => {
+                    true
+                }
+                Some(StatusPrivacyOption::OnlyShareWith) => !self.included_jids.is_empty(),
+                Some(StatusPrivacyOption::CloseFriends) | None => false,
+            }
+    }
+
     /// Short privacy pill label shown in the Status Composers.
     pub fn privacy_pill_label(&self) -> String {
         match self.privacy_state {
             PrivacyState::Loading => return crate::tr!(Loading).into(),
             PrivacyState::Unloaded => return crate::tr!(StatusPrivacyLoadFailed).into(),
             PrivacyState::Saving => return crate::tr!(Saving).into(),
-            PrivacyState::Ready | PrivacyState::SaveFailed => {}
+            PrivacyState::SaveFailed => return crate::tr!(StatusPrivacySaveFailed).into(),
+            PrivacyState::Ready => {}
         }
         match self.privacy_mode {
-            StatusPrivacyOption::MyContacts => crate::tr!(StatusPrivacyMyContactsPill).to_string(),
-            StatusPrivacyOption::MyContactsExcept => {
+            Some(StatusPrivacyOption::MyContacts) => {
+                crate::tr!(StatusPrivacyMyContactsPill).to_string()
+            }
+            Some(StatusPrivacyOption::MyContactsExcept) => {
                 crate::tr!(status_privacy_excluded_pill, self.excluded_jids.len())
             }
-            StatusPrivacyOption::OnlyShareWith => {
+            Some(StatusPrivacyOption::OnlyShareWith) if !self.included_jids.is_empty() => {
                 crate::tr!(status_privacy_included_pill, self.included_jids.len())
             }
-            StatusPrivacyOption::CloseFriends => crate::tr!(CloseFriends).to_string(),
+            _ => crate::tr!(ChooseAudienceToPost).into(),
         }
     }
 
@@ -649,24 +665,20 @@ impl StatusStore {
     }
 
     fn apply_privacy_dto(&mut self, dto: StatusPrivacyDto, cx: &mut Context<Self>) {
-        if let Some(cf) = dto
+        self.privacy_mode = StatusPrivacyOption::from_daemon_mode(&dto.mode);
+        if let Some(list) = dto
             .custom_lists
-            .iter()
+            .into_iter()
             .find(|l| l.list_id.as_deref() == Some("close_friends"))
         {
-            self.close_friends_jids = cf.user_jids.clone();
+            self.close_friends_jids = list.user_jids;
+        } else if self.privacy_mode == Some(StatusPrivacyOption::CloseFriends) {
+            self.close_friends_jids = dto.user_jids.clone();
         }
-        let option = StatusPrivacyOption::from_daemon_mode(&dto.mode);
-        self.privacy_mode = option;
-        match option {
-            StatusPrivacyOption::MyContactsExcept => self.excluded_jids = dto.user_jids,
-            StatusPrivacyOption::OnlyShareWith => self.included_jids = dto.user_jids,
-            StatusPrivacyOption::CloseFriends => {
-                if !dto.user_jids.is_empty() {
-                    self.close_friends_jids = dto.user_jids;
-                }
-            }
-            StatusPrivacyOption::MyContacts => {}
+        match self.privacy_mode {
+            Some(StatusPrivacyOption::MyContactsExcept) => self.excluded_jids = dto.user_jids,
+            Some(StatusPrivacyOption::OnlyShareWith) => self.included_jids = dto.user_jids,
+            _ => {}
         }
         self.privacy_state = PrivacyState::Ready;
         cx.notify();
@@ -679,7 +691,7 @@ impl StatusStore {
         cx: &mut Context<Self>,
     ) {
         self.parked_privacy = None;
-        self.privacy_mode = option;
+        self.privacy_mode = Some(option);
         match option {
             StatusPrivacyOption::MyContactsExcept => self.excluded_jids = user_jids,
             StatusPrivacyOption::OnlyShareWith => self.included_jids = user_jids,
@@ -1029,8 +1041,9 @@ impl StatusStore {
             .map(|c| c.jid.clone())
             .collect();
         match self.privacy_mode {
-            StatusPrivacyOption::MyContacts => all_contacts,
-            StatusPrivacyOption::MyContactsExcept => {
+            None => Vec::new(),
+            Some(StatusPrivacyOption::MyContacts) => all_contacts,
+            Some(StatusPrivacyOption::MyContactsExcept) => {
                 let excluded: HashSet<String> = self
                     .excluded_jids
                     .iter()
@@ -1041,8 +1054,8 @@ impl StatusStore {
                     .filter(|j| !excluded.contains(&super::chats::bare_jid(j)))
                     .collect()
             }
-            StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
-            StatusPrivacyOption::CloseFriends => self.close_friends_jids.clone(),
+            Some(StatusPrivacyOption::OnlyShareWith) => self.included_jids.clone(),
+            Some(StatusPrivacyOption::CloseFriends) => self.close_friends_jids.clone(),
         }
     }
 
@@ -1112,7 +1125,7 @@ mod tests {
                 )),
                 cx,
             );
-            assert_eq!(s.privacy_mode(), StatusPrivacyOption::OnlyShareWith);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::OnlyShareWith));
             assert!(s.composer().is_some());
             assert_eq!(s.sub_page(), StatusSubPage::Main);
         });
@@ -1162,7 +1175,7 @@ mod tests {
                 }),
                 cx,
             );
-            assert_eq!(s.privacy_mode(), StatusPrivacyOption::OnlyShareWith);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::OnlyShareWith));
         });
     }
 
@@ -1217,7 +1230,7 @@ mod tests {
             s.close_composer(cx);
             s.set_privacy_selection(StatusPrivacyOption::MyContacts, Vec::new(), cx);
             s.resume_drafts(cx);
-            assert_eq!(s.privacy_mode(), StatusPrivacyOption::MyContacts);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::MyContacts));
             assert!(s.privacy_picker_mode().is_none());
             assert!(s.privacy_picker_draft().is_empty());
         });
@@ -1447,6 +1460,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_unknown_audience_is_not_advertised_as_all_contacts(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            let generation = s.mark_privacy_requested(cx);
+            s.finish_privacy_load(
+                generation,
+                Some(StatusPrivacyDto {
+                    mode: "unknown".into(),
+                    user_jids: vec![],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            assert!(!s.can_publish_personal());
+            assert_ne!(
+                s.privacy_pill_label(),
+                crate::tr!(StatusPrivacyMyContactsPill)
+            );
+        });
+    }
+
+    #[gpui::test]
     fn close_friends_mode_round_trips_and_loads_custom_lists(cx: &mut gpui::TestAppContext) {
         assert_eq!(
             StatusPrivacyOption::CloseFriends.daemon_mode(),
@@ -1454,7 +1489,7 @@ mod tests {
         );
         assert_eq!(
             StatusPrivacyOption::from_daemon_mode("close_friends"),
-            StatusPrivacyOption::CloseFriends
+            Some(StatusPrivacyOption::CloseFriends)
         );
 
         let status = cx.new(|_| StatusStore::new());
@@ -1469,7 +1504,7 @@ mod tests {
             s.apply_privacy_dto(
                 StatusPrivacyDto {
                     mode: "close_friends".into(),
-                    user_jids: Vec::new(),
+                    user_jids: vec!["10042@s.whatsapp.net".into()],
                     custom_lists: vec![oxidezap_ipc::StatusPrivacyCustomListDto {
                         list_id: Some("close_friends".into()),
                         name: Some("Close friends".into()),
@@ -1483,7 +1518,7 @@ mod tests {
         });
 
         status.read_with(cx, |s, _| {
-            assert_eq!(s.privacy_mode(), StatusPrivacyOption::CloseFriends);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::CloseFriends));
             assert_eq!(s.close_friends_jids(), &[fixtures::PEER.to_string()]);
         });
     }
