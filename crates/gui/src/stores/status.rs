@@ -338,6 +338,14 @@ impl StatusStore {
         )
     }
 
+    pub fn can_retry_privacy(&self) -> bool {
+        self.privacy_state == PrivacyState::Unloaded
+            || (self.privacy_state == PrivacyState::Ready
+                && self.privacy_mode.is_none()
+                && self.privacy_picker_mode.is_none()
+                && self.parked_privacy.is_none())
+    }
+
     pub fn mark_privacy_requested(&mut self, cx: &mut Context<Self>) -> u64 {
         self.privacy_state = PrivacyState::Loading;
         cx.notify();
@@ -922,8 +930,9 @@ impl StatusStore {
     }
 
     pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
-        if !self.resume_post(cx)
-            && self.can_resume_privacy()
+        if self.drafts_suspended {
+            self.resume_post(cx);
+        } else if self.can_resume_privacy()
             && let Some((mode, draft)) = self.parked_privacy.take()
         {
             self.privacy_picker_mode = Some(mode);
@@ -933,7 +942,7 @@ impl StatusStore {
     }
 
     pub fn resume_post(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.drafts_suspended {
+        if self.composer.is_none() || self.composer().is_some() {
             return false;
         }
         self.drafts_suspended = false;
@@ -958,7 +967,7 @@ impl StatusStore {
     }
 
     pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) -> bool {
-        if self.resume_post(cx) {
+        if self.resume_post(cx) || self.composer.is_some() {
             return false;
         }
         self.begin_media_pick();
@@ -996,7 +1005,7 @@ impl StatusStore {
             let next_ix = existing.len();
             existing.extend(items);
             *active_index = next_ix;
-        } else {
+        } else if self.composer.is_none() {
             self.composer = Some(StatusComposerState::Media {
                 for_channel,
                 selected_channel_jid: None,
@@ -1024,6 +1033,7 @@ impl StatusStore {
 
     pub fn close_composer(&mut self, cx: &mut Context<Self>) {
         self.begin_media_pick();
+        self.drafts_suspended = false;
         if self.composer.take().is_some() {
             cx.notify();
         }
@@ -1323,20 +1333,63 @@ mod tests {
         assert!(StatusStore::is_audible_media(&audio));
     }
 
+    fn edited_photo() -> PickedStatusMedia {
+        PickedStatusMedia {
+            file_name: "photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            kind: OutgoingMedia::Image,
+            bytes: Arc::new(vec![1, 2, 3]),
+            filter: StatusMediaFilter::None,
+            rotation_quarters: 1,
+            text_overlay: "caption".into(),
+            hd: true,
+        }
+    }
+
+    #[gpui::test]
+    fn channel_actions_resume_the_personal_post_hidden_by_privacy(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let photo = edited_photo();
+            s.open_media_composer(false, vec![photo.clone()], cx);
+            for text in [true, false] {
+                s.set_sub_page(StatusSubPage::Privacy, cx);
+                s.resume_drafts(cx);
+                assert!(s.composer().is_none());
+                if text {
+                    assert!(!s.open_text_composer(true, cx));
+                } else {
+                    s.open_media_composer(true, vec![photo.clone()], cx);
+                }
+                let Some(StatusComposerState::Media {
+                    for_channel: false,
+                    items,
+                    ..
+                }) = s.composer()
+                else {
+                    panic!("lost personal post")
+                };
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].text_overlay, "caption");
+                assert!(Arc::ptr_eq(&items[0].bytes, &photo.bytes));
+                assert!(!s.open_text_composer(true, cx));
+                s.open_media_composer(true, vec![photo.clone()], cx);
+                assert!(matches!(
+                    s.composer(),
+                    Some(StatusComposerState::Media {
+                        for_channel: false,
+                        ..
+                    })
+                ));
+            }
+        });
+    }
+
     #[gpui::test]
     fn suspended_post_keeps_edited_media_and_audience(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| StatusStore::new());
         store.update(cx, |s, cx| {
-            let photo = PickedStatusMedia {
-                file_name: "photo.jpg".into(),
-                mime_type: "image/jpeg".into(),
-                kind: OutgoingMedia::Image,
-                bytes: Arc::new(vec![1, 2, 3]),
-                filter: StatusMediaFilter::None,
-                rotation_quarters: 1,
-                text_overlay: "caption".into(),
-                hd: true,
-            };
+            let photo = edited_photo();
             s.open_media_composer(true, vec![photo], cx);
             s.update_composer(
                 |state| {
@@ -1478,6 +1531,24 @@ mod tests {
                 s.privacy_pill_label(),
                 crate::tr!(StatusPrivacyMyContactsPill)
             );
+            assert!(s.can_retry_privacy());
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            assert!(!s.can_retry_privacy());
+            s.close_privacy_picker(cx);
+            assert!(s.can_retry_privacy());
+            let generation = s.mark_privacy_requested(cx);
+            assert!(!s.can_retry_privacy());
+            s.finish_privacy_load(
+                generation,
+                Some(StatusPrivacyDto {
+                    mode: "contacts".into(),
+                    user_jids: vec![],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            assert!(s.can_publish_personal());
+            assert!(!s.can_retry_privacy());
         });
     }
 

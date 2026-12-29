@@ -35,6 +35,7 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
 
     let state = stores::status(cx).read(cx).privacy_state();
     let editable = stores::status(cx).read(cx).privacy_loaded();
+    let can_retry = stores::status(cx).read(cx).can_retry_privacy();
     let radio = |selected: bool| {
         div()
             .size(metrics.checkbox_size())
@@ -161,7 +162,7 @@ pub(super) fn render_privacy_subpage(cx: &App) -> gpui::AnyElement {
                 )
                 .child(Heading::subtitle(crate::tr!(StatusPrivacy))),
         )
-        .when(state == PrivacyState::Unloaded, |el| {
+        .when(can_retry, |el| {
             el.child(
                 crate::widgets::Button::new("retry-status-privacy", crate::tr!(TryAgain))
                     .secondary()

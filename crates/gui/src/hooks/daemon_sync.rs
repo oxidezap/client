@@ -1436,7 +1436,7 @@ pub fn sync_status_data(cx: &mut App) -> bool {
         stores::status(cx).update(cx, |st, cx| {
             let nm = !st.status_requested();
 
-            let np = st.privacy_state() == stores::status::PrivacyState::Unloaded;
+            let np = st.can_retry_privacy();
             if np {
                 st.mark_privacy_requested(cx);
             }
