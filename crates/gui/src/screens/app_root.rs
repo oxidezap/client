@@ -26,6 +26,18 @@ impl AppRoot {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&chats, |_, _, cx| cx.notify()).detach();
 
+        cx.observe(&stores::nav(cx), |_, _, cx| {
+            crate::hooks::attention::read_visible(cx)
+        })
+        .detach();
+        cx.observe(&stores::ui(cx), |_, _, cx| {
+            crate::hooks::attention::read_visible(cx)
+        })
+        .detach();
+        cx.observe(&stores::status(cx), |_, _, cx| {
+            crate::hooks::attention::read_visible(cx)
+        })
+        .detach();
         Self {
             intro: cx.new(IntroScreen::new),
             workspace: cx.new(WorkspaceScreen::new),

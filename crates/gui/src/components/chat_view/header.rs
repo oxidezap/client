@@ -472,39 +472,9 @@ pub fn render_chat_header(
                             !is_self
                                 && !is_channel
                                 && !is_announcement
+                                && !chat.is_group
                                 && !crate::stores::chats::is_bot_jid(&chat.jid),
-                            |el| {
-                                el.child(
-                                    div()
-                                        .id("chat-hdr-video")
-                                        .h(metrics.icon_button())
-                                        .px(metrics.space_sm())
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.list_hover))
-                                        .flex()
-                                        .items_center()
-                                        .gap(metrics.space_xxs())
-                                        .child(
-                                            svg()
-                                                .path(IconName::Video.path())
-                                                .size(icon_md)
-                                                .text_color(theme.foreground),
-                                        )
-                                        .child(
-                                            svg()
-                                                .path(IconName::ChevronDown.path())
-                                                .size(icon_sm)
-                                                .text_color(theme.muted_foreground),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(metrics.hairline())
-                                        .h(metrics.space_xl())
-                                        .bg(theme.border_subtle),
-                                )
-                            },
+                            |el| el.child(crate::components::calls_page::call_buttons(&chat.jid)),
                         )
                         .when(is_channel && !is_channel_following, |el| {
                             el.child(

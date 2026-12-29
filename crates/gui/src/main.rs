@@ -57,13 +57,14 @@ fn main() {
     crate::platform::with_downloaded_fonts(move || open_the_window(launch_intent));
 }
 
-fn open_the_window(_launch_intent: Option<oxidezap_core::SendIntent>) {
+fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
     let launch = move |cx: &mut App| {
         crate::platform::fonts(cx);
         cx.set_app_identity(crate::platform::window_identity::APP_ID, "OxideZap");
         theme::init(cx);
         stores::init(cx);
         hooks::init(cx);
+        cx.global_mut::<hooks::HooksRuntime>().pending_link = launch_intent.clone();
         install_menus(cx);
 
         let bounds = Bounds::centered(None, opening_size(cx), cx);
@@ -118,11 +119,32 @@ fn open_the_window(_launch_intent: Option<oxidezap_core::SendIntent>) {
                 true
             });
 
+            let handle = window.window_handle();
+            cx.global_mut::<hooks::HooksRuntime>().window = Some(handle);
+            cx.on_system_notification_response(move |response, cx| {
+                cx.dismiss_system_notification(&response.tag);
+                hooks::attention::activate(&response.tag, cx);
+            });
+            cx.spawn(async move |cx| {
+                loop {
+                    let tag = crate::platform::next_notification_activation().await;
+                    cx.update(|cx| hooks::attention::activate(&tag, cx));
+                }
+            })
+            .detach();
             crate::platform::request_notification_authorization();
 
             hooks::start_all(cx);
 
-            cx.new(AppRoot::new)
+            cx.new(|cx| {
+                cx.global_mut::<hooks::HooksRuntime>().focused = window.is_window_active();
+                cx.observe_window_activation(window, |_, window, cx| {
+                    cx.global_mut::<hooks::HooksRuntime>().focused = window.is_window_active();
+                    hooks::attention::read_visible(cx);
+                })
+                .detach();
+                AppRoot::new(cx)
+            })
         }) {
             log::error!("Failed to open main window: {error}");
             cx.quit();

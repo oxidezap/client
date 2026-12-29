@@ -463,6 +463,35 @@ impl ChatsStore {
         self.loading_more
     }
 
+    pub fn link_choice(
+        &self,
+        phone: &str,
+        checked: Option<&oxidezap_core::CheckedNumber>,
+    ) -> oxidezap_core::OpenChatChoice {
+        oxidezap_core::open_chat_choice(&self.chats, phone, checked)
+    }
+
+    pub fn ensure_chat(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if self.chat_by_jid(jid).is_none() {
+            self.chats.push(Arc::new(Chat::new(jid.into())));
+            cx.notify();
+        }
+    }
+
+    pub fn apply_alert_policy(&mut self, jid: &str, archived: bool, muted_until: Option<i64>) {
+        if let Some(chat) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            let chat = Arc::make_mut(chat);
+            chat.archived = archived;
+            chat.muted_until = muted_until.and_then(|ms| {
+                if ms == i64::MAX {
+                    Some(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+                } else {
+                    chrono::DateTime::from_timestamp_millis(ms)
+                }
+            });
+        }
+    }
+
     pub fn hydrated(&self) -> bool {
         self.hydrated
     }

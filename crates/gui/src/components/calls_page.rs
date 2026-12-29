@@ -3,7 +3,8 @@
 use gpui::{
     App, AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, svg,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div,
+    prelude::FluentBuilder as _, svg,
 };
 
 use crate::stores::{self, ChatListSubPage, NavPage};
@@ -16,6 +17,7 @@ use crate::widgets::{
 pub struct CallsPage {
     search_input: Entity<TextInputState>,
     search_query: String,
+    picking: bool,
     scroll: ScrollHandle,
 }
 
@@ -39,6 +41,7 @@ impl CallsPage {
         Self {
             search_input,
             search_query: String::new(),
+            picking: false,
             scroll: ScrollHandle::new(),
         }
     }
@@ -75,16 +78,18 @@ impl Render for CallsPage {
         let favourites = {
             let c = stores::chats(cx);
             let store = c.read(cx);
-            store
-                .favourite_chats()
-                .into_iter()
-                .map(|chat| {
-                    let name =
-                        store.display_name_for(&chat, own_jid.as_deref(), own_lid.as_deref());
-                    (chat, name)
-                })
-                .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
-                .collect::<Vec<_>>()
+            if self.picking || !q.is_empty() {
+                store.contacts_for_new_chat(own_jid.as_deref(), own_lid.as_deref(), &q)
+            } else {
+                store.favourite_chats()
+            }
+            .into_iter()
+            .map(|chat| {
+                let name = store.display_name_for(&chat, own_jid.as_deref(), own_lid.as_deref());
+                (chat, name)
+            })
+            .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
+            .collect::<Vec<_>>()
         };
 
         let icon_sm = Pixels::from(f32::from(metrics.space_xl()).round());
@@ -124,13 +129,17 @@ impl Render for CallsPage {
                                     .bg(theme.primary)
                                     .cursor_pointer()
                                     .hover(|s| s.opacity(0.9))
-                                    .on_click(|_, _, cx| {
-                                        stores::nav(cx)
-                                            .update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
-                                        stores::chats(cx).update(cx, |c, cx| {
-                                            c.push_sub_page(ChatListSubPage::PhoneNumber, cx);
-                                        });
-                                    })
+                                    .on_click(cx.listener(|v, _, w, cx| {
+                                        v.picking = !v.picking;
+                                        if v.picking {
+                                            gpui::Focusable::focus_handle(
+                                                v.search_input.read(cx),
+                                                cx,
+                                            )
+                                            .focus(w, cx);
+                                        }
+                                        cx.notify();
+                                    }))
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -167,51 +176,19 @@ impl Render for CallsPage {
                             .gap(metrics.space_sm())
                             .child(
                                 div().px(metrics.space_md()).pt(metrics.space_sm()).child(
-                                    Text::new(crate::tr!(FilterFavourites))
-                                        .scale(TextScale::Body)
-                                        .semibold()
-                                        .relevancy(Relevancy::Primary),
+                                    Text::new(if self.picking || !q.is_empty() {
+                                        crate::tr!(StartCall)
+                                    } else {
+                                        crate::tr!(FilterFavourites)
+                                    })
+                                    .scale(TextScale::Body)
+                                    .semibold()
+                                    .relevancy(Relevancy::Primary),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .id("calls-add-fav")
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .px(metrics.space_md())
-                                    .py(metrics.space_sm())
-                                    .rounded(theme.radius_md)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .gap(metrics.space_md())
-                                    .child(
-                                        div()
-                                            .size(metrics.avatar_row())
-                                            .rounded_full()
-                                            .bg(theme.primary)
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                svg()
-                                                    .path(IconName::UserPlus.path())
-                                                    .size(icon_sm)
-                                                    .text_color(theme.primary_foreground),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(metrics.text_strong())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.foreground)
-                                            .child(crate::tr!(AddFavourite)),
-                                    ),
                             )
                             .children(favourites.into_iter().map(|(chat, name)| {
                                 let jid = chat.jid.clone();
+                                let buttons = call_buttons(&jid);
                                 let photo = crate::hooks::resolve_avatar_image(
                                     chat.avatar_cache_key.as_deref(),
                                     cx,
@@ -250,6 +227,10 @@ impl Render for CallsPage {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.foreground)
                                             .child(name),
+                                    )
+                                    .when(
+                                        !chat.is_group && !stores::chats::is_bot_jid(&chat.jid),
+                                        |el| el.child(buttons),
                                     )
                             }))
                             .child(
@@ -372,7 +353,7 @@ fn quick_call_action(
 }
 
 /// Right-hand Calls overview pane (`Voice and video calling` card + 4 quick actions).
-pub fn render_calls_detail(cx: &App) -> impl IntoElement + use<> {
+pub fn render_calls_detail(page: Entity<CallsPage>, cx: &App) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let metrics = cx.product().metrics;
 
@@ -468,7 +449,14 @@ pub fn render_calls_detail(cx: &App) -> impl IntoElement + use<> {
                             crate::tr!(StartCall),
                             true,
                             cx,
-                            |_, _| {},
+                            move |w, cx| {
+                                page.update(cx, |v, cx| {
+                                    v.picking = true;
+                                    gpui::Focusable::focus_handle(v.search_input.read(cx), cx)
+                                        .focus(w, cx);
+                                    cx.notify();
+                                })
+                            },
                         ))
                         .child(quick_call_action(
                             "calls-action-link",
@@ -502,4 +490,189 @@ pub fn render_calls_detail(cx: &App) -> impl IntoElement + use<> {
                 ),
         )
         .child(div().pb(metrics.space_lg()).child(e2e_calls_footer(cx)))
+}
+
+pub fn call_buttons(jid: &str) -> impl IntoElement + use<> {
+    let voice = jid.to_owned();
+    let video = jid.to_owned();
+    div()
+        .flex()
+        .items_center()
+        .child(
+            crate::widgets::IconButton::new("voice-call", IconName::Phone)
+                .circular()
+                .on_click(move |_, cx| {
+                    cx.stop_propagation();
+                    start(&voice, false, cx);
+                }),
+        )
+        .child(
+            crate::widgets::IconButton::new("video-call", IconName::Video)
+                .circular()
+                .on_click(move |_, cx| {
+                    cx.stop_propagation();
+                    start(&video, true, cx);
+                }),
+        )
+}
+
+pub fn start(jid: &str, video: bool, cx: &mut App) {
+    let session = stores::session(cx);
+    let session = session.read(cx);
+    let Some(client) = session.client_arc() else {
+        return;
+    };
+    let Some(chat) = stores::chats(cx).read(cx).chat_by_jid(jid) else {
+        return;
+    };
+    if !matches!(session.app_state(), oxidezap_core::AppState::Connected)
+        || stores::calls(cx).read(cx).calls.is_busy()
+        || chat.is_group
+        || stores::chats::is_bot_jid(jid)
+        || !(jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid"))
+        || session.matches_account_jid(jid)
+        || crate::platform::calls_unavailable().is_some()
+        || crate::platform::calls_belong_to_another_tab().is_some()
+        || (video && crate::platform::video_decode_unavailable().is_some())
+    {
+        return;
+    }
+    let id = format!("ui-call-{}", wacore::time::now_millis());
+    client.start_call(jid, video, id);
+}
+
+impl Render for stores::calls::CallsStore {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::widgets::Button;
+        use oxidezap_core::Stage;
+        let Some(stage) = self.calls.stage() else {
+            return div().absolute().into_any_element();
+        };
+        let Some(client) = stores::session(cx).read(cx).client_arc() else {
+            return div().absolute().into_any_element();
+        };
+        let id = stage.call_id().to_owned();
+        let theme = cx.theme();
+        let metrics = cx.product().metrics;
+        let mut controls = div()
+            .flex()
+            .flex_wrap()
+            .justify_center()
+            .gap(metrics.space_sm());
+        let label = match stage {
+            Stage::Incoming(call) => {
+                let answer = client.clone();
+                let key = id.clone();
+                if crate::platform::calls_belong_to_another_tab().is_none()
+                    && crate::platform::calls_unavailable().is_none()
+                {
+                    controls = controls.child(
+                        Button::new("answer", crate::tr!(Accept))
+                            .primary()
+                            .on_click(move |_, _| answer.accept_call(&key)),
+                    );
+                }
+                let decline = client.clone();
+                controls = controls.child(
+                    Button::new("decline", crate::tr!(Decline))
+                        .danger()
+                        .on_click(move |_, _| decline.decline_call(&id)),
+                );
+                if call.is_video {
+                    crate::tr!(IncomingVideoCall)
+                } else {
+                    crate::tr!(IncomingVoiceCall)
+                }
+            }
+            Stage::Outgoing(_) | Stage::Active(_) => {
+                if let Some(call) = stage.active() {
+                    let mute = client.clone();
+                    let key = id.clone();
+                    let muted = call.muted;
+                    controls = controls.child(
+                        Button::new(
+                            "toggle-mic",
+                            if muted {
+                                crate::tr!(Unmute)
+                            } else {
+                                crate::tr!(Mute)
+                            },
+                        )
+                        .secondary()
+                        .on_click(move |_, _| mute.set_call_muted(&key, !muted)),
+                    );
+                    let camera = client.clone();
+                    let key = id.clone();
+                    let video = call.video.local;
+                    controls = controls.child(
+                        Button::new(
+                            "toggle-camera",
+                            if video {
+                                crate::tr!(TurnTheCameraOff)
+                            } else {
+                                crate::tr!(TurnTheCameraOn)
+                            },
+                        )
+                        .secondary()
+                        .on_click(move |_, _| camera.set_call_video(&key, !video)),
+                    );
+                }
+                let end = client.clone();
+                controls = controls.child(
+                    Button::new("hangup", crate::tr!(EndCall))
+                        .danger()
+                        .on_click(move |_, _| end.cancel_call(&id)),
+                );
+                if stage.active().is_some() {
+                    crate::tr!(OnCall)
+                } else {
+                    crate::tr!(Calling)
+                }
+            }
+        };
+        let mut card = div()
+            .w(metrics.call_card_width_wide())
+            .max_w_full()
+            .p(metrics.space_lg())
+            .rounded(theme.radius_md)
+            .bg(theme.elevated)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(metrics.space_md())
+            .child(Heading::title(stage.peer_name().to_owned()))
+            .child(Text::new(label));
+        for image in [&self.remote, &self.local].into_iter().flatten() {
+            card = card.child(
+                gpui::img(crate::video::video_image(image.clone()))
+                    .w_full()
+                    .h(metrics.avatar_call() * 2.0)
+                    .object_fit(gpui::ObjectFit::Contain),
+            );
+        }
+        if let Some(waiting) = self.calls.waiting() {
+            let key = waiting.call_id().to_owned();
+            card = card
+                .child(Text::new(waiting.caller_name().to_owned()))
+                .child(
+                    Button::new("decline-waiting", crate::tr!(DeclineTheWaitingCall))
+                        .secondary()
+                        .on_click(move |_, _| client.decline_call(&key)),
+                );
+        }
+        gpui::deferred(
+            div()
+                .id("call-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(theme.canvas.opacity(0.82))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(card.child(controls)),
+        )
+        .with_priority(90)
+        .into_any_element()
+    }
 }

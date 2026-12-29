@@ -3,6 +3,7 @@
 //! Keeping runtime loops and daemon side effects here leaves `stores/` as pure
 //! headless state slices and `components/` / `screens/` focused strictly on UI.
 
+pub mod attention;
 pub mod daemon_pump;
 pub mod daemon_sync;
 pub mod media_queue;
@@ -39,6 +40,12 @@ pub use media_queue::{enqueue_priority as enqueue_media_priority, ensure_video_p
 /// Active continuous tasks owned outside UI entities and pure state stores.
 #[derive(Default)]
 pub struct HooksRuntime {
+    pub(crate) focused: bool,
+    pub(crate) window: Option<gpui::AnyWindowHandle>,
+    pub(crate) pending_link: Option<oxidezap_core::SendIntent>,
+    pub(crate) link_lookup: Option<Task<()>>,
+    pub(crate) alerts: indexmap::IndexMap<(String, String, String), String>,
+    pub(crate) alert_seq: u64,
     pub(crate) account_pump: Option<Task<()>>,
     pub(crate) control_pump: Option<Task<()>>,
     pub(crate) retry_task: Option<Task<()>>,

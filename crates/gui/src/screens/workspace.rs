@@ -356,7 +356,7 @@ impl Render for WorkspaceScreen {
                         .min_h(Pixels::ZERO)
                         .child(self.calls_page.clone())
                         .child(sash_el)
-                        .child(render_calls_detail(cx))
+                        .child(render_calls_detail(self.calls_page.clone(), cx))
                         .into_any_element()
                 }
             }
@@ -684,6 +684,7 @@ impl Render for WorkspaceScreen {
             )
             .when(media_open, |el| el.child(self.media_modal.clone()))
             .child(self.status_overlay.clone())
+            .when(!app_locked, |el| el.child(stores::calls(cx)))
             .when_some(lock_overlay, |el, overlay| el.child(overlay))
     }
 }

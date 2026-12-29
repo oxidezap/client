@@ -2,6 +2,7 @@
 //!
 //! `stores` is 100% headless: it never imports `hooks/`, `widgets/`, `components/`, or `screens/`.
 
+pub mod calls;
 pub mod chats;
 pub mod intro;
 pub mod nav;
@@ -33,6 +34,7 @@ pub use ui::UiStore;
 
 /// Central registry of independent, observable store slices.
 pub struct AppStores {
+    pub calls: Entity<calls::CallsStore>,
     pub session: Entity<SessionStore>,
     pub intro: Entity<IntroStore>,
     pub nav: Entity<NavStore>,
@@ -67,7 +69,9 @@ pub fn init(cx: &mut App) {
     })
     .detach();
 
+    let calls = cx.new(|_| calls::CallsStore::default());
     cx.set_global(AppStores {
+        calls,
         session,
         intro,
         nav,
@@ -117,4 +121,8 @@ pub fn status(cx: &App) -> Entity<StatusStore> {
 /// Access the [`TimelineStore`] slice.
 pub fn timeline(cx: &App) -> Entity<TimelineStore> {
     cx.global::<AppStores>().timeline.clone()
+}
+
+pub fn calls(cx: &App) -> Entity<calls::CallsStore> {
+    cx.global::<AppStores>().calls.clone()
 }

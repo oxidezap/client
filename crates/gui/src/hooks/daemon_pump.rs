@@ -32,6 +32,10 @@ pub fn start_account_pump(mut events: Events, cx: &mut App) {
 
 fn handle_control_frame(msg: FromDaemon, cx: &mut App) {
     match msg {
+        FromDaemon::ShowWindow => super::attention::bring_forward(cx),
+        FromDaemon::OpenChat { phone, text } => {
+            super::attention::queue_link(oxidezap_core::SendIntent { phone, text }, cx)
+        }
         FromDaemon::AccountRetired { account, successor } => {
             let switched =
                 stores::session(cx).update(cx, |store, _| store.retire_account(account, successor));
@@ -49,6 +53,30 @@ fn handle_control_frame(msg: FromDaemon, cx: &mut App) {
 
 fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
     match msg {
+        FromDaemon::OpenChat { phone, text } => {
+            super::attention::queue_link(oxidezap_core::SendIntent { phone, text }, cx)
+        }
+        FromDaemon::ShowWindow => super::attention::bring_forward(cx),
+        FromDaemon::Calls(calls) => {
+            let client = stores::session(cx).read(cx).client_arc();
+            stores::calls(cx).update(cx, |store, cx| {
+                store.adopt(*calls);
+                if let Some(client) = client {
+                    store.drain(client.call_frames());
+                }
+                cx.notify();
+            });
+            super::attention::read_visible(cx);
+        }
+        FromDaemon::CallFrames => {
+            if let Some(client) = stores::session(cx).read(cx).client_arc() {
+                stores::calls(cx).update(cx, |store, cx| {
+                    if store.drain(client.call_frames()) {
+                        cx.notify();
+                    }
+                });
+            }
+        }
         FromDaemon::Session(event) => dispatch_ui_event(*event, cx),
         FromDaemon::Account(account) => {
             stores::session(cx).update(cx, |store, cx| store.set_account(account, cx));
@@ -133,6 +161,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             let should_page = has_chats && next.is_some();
             seed_status_from_chats(&chats, cx);
             stores::chats(cx).update(cx, |c, cx| c.apply_chats_page(chats, next, cx));
+            super::attention::retry_link(cx);
             let total = stores::chats(cx).read(cx).total_count();
             stores::session(cx).update(cx, |store, cx| store.note_chat_count(total, has_chats, cx));
             daemon_sync::sync_unresolved_lids(cx);
@@ -253,6 +282,10 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             }
         }
         FromDaemon::Ended(fault) => {
+            stores::calls(cx).update(cx, |s, cx| {
+                s.adopt(Default::default());
+                cx.notify();
+            });
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
             let should_retry = fault.recovery != Recovery::Nothing;
             stores::session(cx).update(cx, |store, cx| {
@@ -379,6 +412,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
                 s.set_retry_in(None, cx);
                 s.set_app_state(AppState::Connected, cx);
             });
+            super::attention::retry_link(cx);
             daemon_sync::sync_account_avatar_if_needed(cx);
             daemon_sync::sync_unresolved_lids(cx);
             daemon_sync::sync_visible_chat_avatars(cx);
@@ -442,6 +476,7 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             stores::chats(cx).update(cx, |c, cx| {
                 c.apply_history_loaded(chats, complete, next, cx);
             });
+            super::attention::retry_link(cx);
             let total = stores::chats(cx).read(cx).total_count();
             stores::session(cx).update(cx, |s, cx| s.note_chat_count(total, has_chats, cx));
             daemon_sync::sync_unresolved_lids(cx);
@@ -460,7 +495,11 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             chat_jid,
             message,
             chat_name,
-            ..
+            notification_allowed,
+            notification_title,
+            notification_archived,
+            chat_muted_until_ms,
+            sender_name,
         } => {
             if chat_jid == oxidezap_core::STATUS_BROADCAST_JID {
                 let sender = message.sender.clone();
@@ -475,7 +514,11 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
                 daemon_sync::sync_unresolved_lids(cx);
                 return;
             }
-            let is_selected = stores::chats(cx).read(cx).selected_jid() == Some(&chat_jid);
+            let mut message = message;
+            if sender_name.is_some() {
+                message.sender_name = sender_name;
+            }
+            let is_selected = super::attention::visible(&chat_jid, cx);
             let incoming_id = message.is_unread_incoming().then(|| message.id.clone());
             stores::chats(cx).update(cx, |c, cx| {
                 c.apply_message_received(
@@ -485,7 +528,17 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
                     is_selected,
                     cx,
                 );
+                if let Some(archived) = notification_archived {
+                    c.apply_alert_policy(&chat_jid, archived, chat_muted_until_ms);
+                }
             });
+            super::attention::notify(
+                &chat_jid,
+                &message,
+                notification_allowed,
+                notification_title,
+                cx,
+            );
             stores::timeline(cx).update(cx, |t, cx| {
                 t.apply_message_received(chat_jid.clone(), *message, cx);
             });

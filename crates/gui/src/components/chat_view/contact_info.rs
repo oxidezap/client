@@ -292,6 +292,8 @@ pub fn render_contact_info_panel(
                 .into_any_element(),
         )
     } else if props.is_saved_contact {
+        let voice = props.jid.clone();
+        let video = props.jid.clone();
         let on_search = cb.on_open_search.clone();
         Some(
             div()
@@ -305,14 +307,14 @@ pub fn render_contact_info_panel(
                     IconName::Phone,
                     crate::tr!(VoiceLabel),
                     cx,
-                    |_, _| {},
+                    move |_, cx| crate::components::calls_page::start(&voice, false, cx),
                 ))
                 .child(action_circle(
                     "ci-act-video",
                     IconName::Video,
                     crate::tr!(Video),
                     cx,
-                    |_, _| {},
+                    move |_, cx| crate::components::calls_page::start(&video, true, cx),
                 ))
                 .child(action_circle(
                     "ci-act-search",

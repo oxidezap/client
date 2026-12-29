@@ -95,6 +95,7 @@ pub fn connect_session(cx: &mut App) {
 pub fn retry_connection(cx: &mut App) {
     {
         let rt = cx.global_mut::<HooksRuntime>();
+        rt.link_lookup = None;
         rt.account_pump = None;
         rt.retry_task = None;
         rt.pairing_tick_task = None;
@@ -111,12 +112,23 @@ pub fn retry_connection(cx: &mut App) {
 pub fn switch_account(next_account: AccountId, cx: &mut App) {
     {
         let rt = cx.global_mut::<HooksRuntime>();
+        rt.pending_link = None;
+        rt.link_lookup = None;
+        rt.message_prefetch_task = None;
+        rt.media_worker_task = None;
+        rt.media_queue.clear();
+        rt.alerts.clear();
+        crate::platform::clear_notifications();
         rt.account_pump = None;
         rt.retry_task = None;
         rt.pairing_tick_task = None;
     }
     crate::session::avatar::set_active_account(Some(next_account));
     stores::session(cx).update(cx, |s, cx| s.reset_for_account_switch(next_account, cx));
+    stores::calls(cx).update(cx, |s, cx| {
+        s.adopt(Default::default());
+        cx.notify();
+    });
     stores::chats(cx).update(cx, |c, cx| c.clear(cx));
     stores::status(cx).update(cx, |s, cx| s.clear(cx));
     stores::stickers(cx).update(cx, |s, cx| s.clear(cx));
@@ -337,6 +349,9 @@ pub fn pair_again(cx: &mut App) {
 /// Send a WhatsApp read receipt for the active conversation when it has unread
 /// messages (or an explicit newly arrived message id) and clear local unread state.
 pub fn mark_active_chat_read(jid: &str, through_override: Option<String>, cx: &mut App) {
+    if !super::attention::visible(jid, cx) {
+        return;
+    }
     if jid.ends_with("@newsletter") || jid == oxidezap_core::STATUS_BROADCAST_JID {
         return;
     }
@@ -378,11 +393,6 @@ pub fn select_chat(jid: Option<String>, cx: &mut App) {
     });
     stores::chats(cx).update(cx, |chats, cx| {
         chats.select_chat(jid.clone(), cx);
-        if let Some(ref id) = jid
-            && has_unread
-        {
-            chats.clear_unread(id, cx);
-        }
     });
 
     let Some(jid) = jid else {
