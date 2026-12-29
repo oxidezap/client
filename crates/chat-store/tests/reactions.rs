@@ -866,3 +866,128 @@ async fn one_reactor_can_address_two_group_authors_with_the_same_id() {
         Some("Someone reacted 👍 to: \"first\"")
     );
 }
+
+#[tokio::test]
+async fn early_group_reaction_tracks_the_stored_author_alias() {
+    for late_mapping in [false, true] {
+        let (db, store) = test_store().await;
+        if !late_mapping {
+            add_lid_mapping(&db).await;
+        }
+        let group = jid(GROUP);
+        feed(
+            &store,
+            [
+                react_to_author("30003@lid", "early", Some(PEER), "x", 105, false),
+                message_event(
+                    wa::Message::text("original"),
+                    incoming_info(GROUP, PEER_LID, "early", 100),
+                ),
+            ],
+        )
+        .await;
+        if late_mapping {
+            add_lid_mapping(&db).await;
+            store.reconcile_chat(&group).unwrap();
+            store.flush().await.unwrap();
+        }
+        let rows = store.reactions(&group, "early").await.unwrap();
+        assert_eq!(rows[0].target_author.as_deref(), Some(PEER_LID));
+        assert!(
+            store
+                .chat(&group)
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .unwrap()
+                .contains("original")
+        );
+        feed(
+            &store,
+            [react_to_author(
+                "30003@lid",
+                "early",
+                Some(PEER_LID),
+                "",
+                106,
+                false,
+            )],
+        )
+        .await;
+        assert!(store.reactions(&group, "early").await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn early_removal_with_missing_author_does_not_resurrect_on_replay() {
+    let (_db, store) = test_store().await;
+    let add = || react_to_author("30003@lid", "early", Some(PEER), "x", 105, false);
+    feed(
+        &store,
+        [
+            add(),
+            react_to("30003@lid", "early", "", 106, false),
+            add(),
+            message_event(
+                wa::Message::text("original"),
+                incoming_info(GROUP, PEER, "early", 100),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .reactions(&jid(GROUP), "early")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn partial_clear_removes_only_the_deleted_authors_reaction() {
+    let (_db, store) = test_store().await;
+    let other = "20002@lid";
+    let mut action = wa::sync_action_value::ClearChatAction::default();
+    action.message_range = range_up_to(100);
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("gone"),
+                incoming_info(GROUP, PEER, "dup", 100),
+            ),
+            message_event(
+                wa::Message::text("keep"),
+                incoming_info(GROUP, other, "dup", 101),
+            ),
+            react_to_author("30003@lid", "dup", Some(other), "x", 105, false),
+            react_to_author("30003@lid", "dup", Some(PEER), "y", 106, false),
+            Event::ClearChatUpdate(
+                wacore::types::events::ClearChatUpdate::builder()
+                    .jid(jid(GROUP))
+                    .delete_starred(true)
+                    .delete_media(false)
+                    .timestamp(sdk_timestamp(ts(107)))
+                    .action(Box::new(action))
+                    .sync_origin(wacore::types::events::AppStateSyncOrigin::Incremental)
+                    .build(),
+            ),
+        ],
+    )
+    .await;
+    let rows = store.reactions(&jid(GROUP), "dup").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].target_author.as_deref(), Some(other));
+    assert!(
+        store
+            .chat(&jid(GROUP))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .unwrap()
+            .contains("keep")
+    );
+}

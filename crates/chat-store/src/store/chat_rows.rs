@@ -555,7 +555,31 @@ pub(super) fn delete_chat_rows(
                 ),
             },
         };
-        query.select(m::msg_id).load(conn)?
+        if chat.ends_with("@g.us") && (bound.is_some() || !delete_starred) {
+            use diesel::sql_types::{Integer, Text};
+            // A surviving sibling protects ID-only metadata, but does not
+            // own the reactions explicitly addressed to another author.
+            let victims = query
+                .select((m::msg_id, m::sender_jid))
+                .load::<(String, String)>(conn)?;
+            for chunk in victims.chunks(400) {
+                let pairs = vec!["(?, ?)"; chunk.len()].join(",");
+                let mut remove = diesel::sql_query(format!(
+                    "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
+                     AND (msg_id,target_author) IN (VALUES {pairs})"
+                ))
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(chat)
+                .into_boxed();
+                for (id, author) in chunk {
+                    remove = remove.bind::<Text, _>(id).bind::<Text, _>(author);
+                }
+                remove.execute(conn)?;
+            }
+            victims.into_iter().map(|(id, _)| id).collect()
+        } else {
+            query.select(m::msg_id).load(conn)?
+        }
     };
     // A ranged action only covers messages up to its boundary; rows we
     // materialized after it (live/offline traffic) survive. With a keyed

@@ -3225,6 +3225,80 @@ impl ChatStore {
         Ok(secret)
     }
 
+    /// Resolve the same stored target author as a durable group reaction.
+    pub async fn reaction_target_author(
+        &self,
+        chat: &Jid,
+        id: &str,
+        author: Option<&str>,
+    ) -> Result<Option<String>> {
+        let device = self.device_id();
+        let chat = chat.to_string();
+        let id = id.to_owned();
+        let author = author.map(str::to_owned);
+        let resolved = self
+            .db()
+            .read(move |conn| {
+                crate::store::reaction::target_author(conn, device, &chat, &id, author.as_deref())
+                    .map_err(db_err)
+            })
+            .await?;
+        Ok((resolved != crate::store::reaction::UNSCOPED).then_some(resolved))
+    }
+
+    /// An empty reaction is a removal. Keep it visible to the replay path
+    /// so a stale sticker cannot replace the removal with its thumbnail.
+    pub async fn stored_reaction(
+        &self,
+        chat: &Jid,
+        id: &str,
+        target_author: Option<&str>,
+        source: &wacore::types::message::MessageSource,
+    ) -> Result<Option<String>> {
+        use schema::reactions::dsl as r;
+        let device = self.device_id();
+        let chat = chat.to_string();
+        let id = id.to_owned();
+        let author = target_author
+            .unwrap_or(crate::store::reaction::UNSCOPED)
+            .to_owned();
+        let sender = if source.is_from_me {
+            String::new()
+        } else {
+            source.sender.to_non_ad_string()
+        };
+        Ok(self
+            .db()
+            .read(move |conn| {
+                let keys = crate::lid::chat_key_candidates(conn, device, &chat).map_err(db_err)?;
+                let rows = r::reactions
+                    .filter(r::device_id.eq(device))
+                    .filter(r::chat_jid.eq_any(keys))
+                    .filter(r::msg_id.eq(id))
+                    .filter(r::target_author.eq(author))
+                    .order(r::ts_ms.desc())
+                    .select((r::sender_jid, r::emoji))
+                    .load::<(String, String)>(conn)
+                    .map_err(db_err)?;
+                for (reactor, emoji) in rows {
+                    if crate::store::message_identity::authors_match(
+                        conn,
+                        device,
+                        reactor.is_empty(),
+                        &reactor,
+                        sender.is_empty(),
+                        &sender,
+                    )
+                    .map_err(db_err)?
+                    {
+                        return Ok(Some(emoji));
+                    }
+                }
+                Ok(None)
+            })
+            .await?)
+    }
+
     /// Every reaction on one message.
     ///
     /// The page query with a page of one, so there is a single statement to

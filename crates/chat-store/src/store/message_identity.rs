@@ -785,7 +785,7 @@ fn reconcile_groups(
         changes.chats = true;
         changes.message_chats.insert(chat);
     }
-    Ok(())
+    super::reaction::reconcile_targets(conn, device_id, chat, senders, changes)
 }
 
 fn refresh_chat_after_merge(

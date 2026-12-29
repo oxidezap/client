@@ -5245,3 +5245,89 @@ async fn hydrated_reaction_uses_the_original_author_even_when_ids_collide() {
     assert!(messages[0].reactions.is_empty());
     assert!(messages[1].reactions.contains_key("👍"));
 }
+
+#[tokio::test]
+async fn offline_sticker_reaction_reaches_an_older_loaded_bubble() {
+    let (store, client) = test_session("offline-sticker-reaction").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1, 2, 3]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("older".into());
+    let info = live_info(TEST_PEER, TEST_PEER, None, "sticker", 105);
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{message_id,emoji,..}) if message_id=="older" && emoji=="webp:AQID")
+    );
+    let mut remove = wa::Message::default();
+    let reaction = remove.reaction_message.get_or_insert_default();
+    reaction.key.get_or_insert_default().id = Some("older".into());
+    reaction.text = Some(String::new());
+    feed(&store, incoming(remove, "removed", 110)).await;
+    WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &book_with(&store), false)
+        .await;
+    assert!(
+        matches!(rx.try_recv(),Ok(oxidezap_core::UiEvent::ReactionReceived{emoji,..}) if emoji.is_empty())
+    );
+}
+
+#[tokio::test]
+async fn live_reaction_alias_matches_the_loaded_group_sender() {
+    let (store, client) = test_session("live-reaction-alias").await;
+    client
+        .add_lid_pn_mapping(
+            "111000011112222",
+            "559900000001",
+            whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let lid = "111000011112222@lid";
+    feed(
+        &store,
+        from(
+            TEST_GROUP,
+            lid,
+            None,
+            wa::Message::text("target"),
+            "older",
+            100,
+        ),
+    )
+    .await;
+    let names = book_with(&store);
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for text in ["x", ""] {
+        let mut msg = wa::Message::default();
+        let reaction = msg.reaction_message.get_or_insert_default();
+        reaction.text = Some(text.to_string());
+        let key = reaction.key.get_or_insert_default();
+        key.id = Some("older".into());
+        key.participant = Some(TEST_PEER.into());
+        let mut info = live_info(TEST_GROUP, "30003@lid", None, "reaction", 105);
+        info.source.is_group = true;
+        WhatsAppClient::handle_inbound_message(&msg, &info, &client, &tx, &names, false).await;
+        let Ok(oxidezap_core::UiEvent::ReactionReceived {
+            target_author,
+            emoji,
+            ..
+        }) = rx.try_recv()
+        else {
+            panic!("missing reaction");
+        };
+        assert_eq!(target_author.as_deref(), Some(lid));
+        assert_eq!(emoji, text);
+    }
+}

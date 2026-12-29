@@ -508,6 +508,7 @@ pub struct MessageReceiptView {
 /// does not say when it happened; the fetch time is not that time.
 #[derive(Debug, Clone)]
 pub struct ReactionView {
+    pub target_author: Option<String>,
     pub sender_jid: String,
     pub sender_name: Option<String>,
     pub is_contact: bool,
@@ -2330,6 +2331,7 @@ impl WhatsAppClient {
                         .or(c.business_name)
                 });
                 reactions.push(ReactionView {
+                    target_author: r.target_author,
                     sender_jid: r.sender_jid.to_string(),
                     sender_name,
                     is_contact,
@@ -5844,6 +5846,7 @@ async fn channel_reaction_breakdown(
                 sender_name = live.names.known(&live.client, j, None).await;
             }
             reactions.push(ReactionView {
+                target_author: None,
                 sender_jid: jid_str.to_string(),
                 sender_name,
                 is_contact,
@@ -5895,6 +5898,7 @@ async fn channel_reaction_breakdown(
         if total_count > known {
             let anon = total_count - known;
             reactions.push(ReactionView {
+                target_author: None,
                 sender_jid: format!("anonymous:{anon}"),
                 sender_name: Some(format!("{anon} anonymous")),
                 is_contact: false,

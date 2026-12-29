@@ -1834,6 +1834,31 @@ mod migration_tests {
         }
     }
 
+    #[tokio::test]
+    async fn reaction_downgrade_keeps_the_latest_event_per_legacy_key() {
+        let db = SqliteStore::open("file:reaction-downgrade?mode=memory&cache=shared")
+            .await
+            .unwrap();
+        db.database()
+            .provision_device(db.device_id())
+            .await
+            .unwrap();
+        ChatStore::prepare(&db).await.unwrap();
+        db.shared().run(|conn| {
+            use crate::schema::reactions::dsl as r;
+            rewind_to_migration(conn,"20261228100001")?;
+            diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author) VALUES
+                (1,'group@g.us','first','reactor','a',10,'one'),(1,'group@g.us','first','reactor','b',11,'two'),
+                (1,'group@g.us','second','reactor','',12,'one'),(1,'group@g.us','second','reactor','c',12,'two')")
+                .execute(conn).map_err(crate::error::db_err)?;
+            revert_last_chat_migration(conn)?;
+            let values=r::reactions.order(r::msg_id).select(r::emoji).load::<String>(conn).map_err(crate::error::db_err)?;
+            assert_eq!(values,["b",""]);
+            conn.run_pending_migrations(MIGRATIONS).map_err(StoreError::Migration)?;
+            Ok(())
+        }).await.unwrap();
+    }
+
     fn rewind_to_retirement_migration(
         conn: &mut diesel::SqliteConnection,
     ) -> std::result::Result<(), StoreError> {
