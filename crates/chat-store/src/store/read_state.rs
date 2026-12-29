@@ -72,6 +72,7 @@ fn incoming_content() -> _ {
         .and(m::rendition_parent_id.is_null())
         .and(m::kind.ne("history_notice"))
         .and(m::kind.ne("group_membership"))
+        .and(m::kind.ne("system"))
         .and(m::kind.ne("scheduled_message"))
 }
 
@@ -593,7 +594,7 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
                     .filter(
                         m::revoked
                             .eq(true)
-                            .or(m::kind.eq_any(["group_membership", "history_notice"])),
+                            .or(m::kind.eq_any(["group_membership", "history_notice", "system"])),
                     ),
             ))
             .select((c::device_id, c::jid, c::unread_count))
@@ -686,6 +687,44 @@ pub(super) fn reconcile_unread_counts(
         }
         let unread = count_unread(conn, device_id, &chat, &state)?;
         set_unread_count(conn, device_id, &chat, unread, cs)?;
+    }
+    Ok(())
+}
+
+/// A legacy bot watermark covers only the bot rows. Raising the phone watermark
+/// to it would also clear earlier, unread phone messages.
+pub(crate) fn copy_bot_reads(
+    conn: &mut SqliteConnection,
+    device: i32,
+    source: &str,
+    phone: &str,
+) -> QueryResult<()> {
+    use schema::messages::dsl;
+    if chat_row(device, phone)
+        .select(schema::chats::jid)
+        .first::<String>(conn)
+        .optional()?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let state = read_state(conn, device, source)?;
+    let mut ids = state.extra_ids;
+    if state.watermark_ms > 0 {
+        let phone_state = read_state(conn, device, phone)?;
+        ids.extend(
+            dsl::messages
+                .filter(dsl::device_id.eq(device))
+                .filter(dsl::chat_jid.eq(source))
+                .filter(dsl::from_me.eq(false))
+                .filter(dsl::timestamp_ms.gt(phone_state.watermark_ms))
+                .filter(dsl::timestamp_ms.le(state.watermark_ms))
+                .select(dsl::msg_id)
+                .load::<String>(conn)?,
+        );
+    }
+    if !ids.is_empty() {
+        advance_read_state(conn, device, phone, 0, &ids)?;
     }
     Ok(())
 }

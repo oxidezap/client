@@ -37,12 +37,93 @@ mod cpal_output {
         time_scale: f32,
     }
 
+    enum StreamCmd {
+        Pause(std::sync::mpsc::SyncSender<Result<(), String>>),
+        Resume(std::sync::mpsc::SyncSender<Result<(), String>>),
+        Stop(std::sync::mpsc::SyncSender<()>),
+    }
+
+    /// One clip's playback state, owned by its stream's callback.
+    ///
+    /// A fresh one per track: the previous stream's callback may still
+    /// run while it closes, and with shared flags it advanced the new
+    /// track's position or marked it finished before it started. Here
+    /// it can only ever write its own clip's state.
+    struct TrackState {
+        position: AtomicUsize,
+        is_playing: AtomicBool,
+        finished: AtomicBool,
+        started: PlaybackStart,
+        completion: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl TrackState {
+        fn new(completion: Option<oneshot::Sender<()>>) -> Arc<Self> {
+            Arc::new(Self {
+                position: AtomicUsize::new(0),
+                is_playing: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                started: PlaybackStart::default(),
+                completion: Mutex::new(completion),
+            })
+        }
+
+        fn finish(&self) {
+            if self.is_playing.swap(false, Ordering::Relaxed) {
+                self.finished.store(true, Ordering::Relaxed);
+                if let Ok(mut guard) = self.completion.lock()
+                    && let Some(tx) = guard.take()
+                {
+                    let _ = tx.send(());
+                }
+            }
+        }
+    }
+
+    /// Owns a `cpal::Stream` on a dedicated OS thread so Windows WASAPI can
+    /// initialize its COM apartment (`COINIT_MULTITHREADED`) without colliding
+    /// with the GPUI main thread's STA apartment (`RPC_E_CHANGED_MODE`).
+    struct StreamHandle {
+        cmd_tx: std::sync::mpsc::Sender<StreamCmd>,
+    }
+
+    impl StreamHandle {
+        fn pause(&self) -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.cmd_tx
+                .send(StreamCmd::Pause(tx))
+                .map_err(|_| "audio output thread exited".to_string())?;
+            rx.recv()
+                .map_err(|_| "audio output thread exited".to_string())?
+        }
+
+        fn play(&self) -> Result<(), String> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.cmd_tx
+                .send(StreamCmd::Resume(tx))
+                .map_err(|_| "audio output thread exited".to_string())?;
+            rx.recv()
+                .map_err(|_| "audio output thread exited".to_string())?
+        }
+    }
+
+    impl Drop for StreamHandle {
+        fn drop(&mut self) {
+            // Wait for the stream to actually close: queueing Stop and
+            // starting the next track over a still-open device is how
+            // two clips overlapped.
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if self.cmd_tx.send(StreamCmd::Stop(tx)).is_ok() {
+                let _ = rx.recv();
+            }
+        }
+    }
+
     /// Audio player for PTT voice messages.
     pub struct AudioPlayer {
-        stream: Option<Stream>,
-        started: Arc<PlaybackStart>,
-        is_playing: Arc<AtomicBool>,
-        position: Arc<AtomicUsize>,
+        stream: Option<StreamHandle>,
+        /// The current clip's state; replaced whole per track.
+        track: Arc<TrackState>,
         total_samples: u64,
         sample_rate: u32,
         /// Interleaved channels in the output stream.
@@ -52,14 +133,6 @@ mod cpal_output {
         /// `sample_rate`s worth of them. Without this the clock ran at double
         /// speed on any stereo device and passed the clip's stated length.
         channels: usize,
-        /// Whether the clip ran to its end.
-        ///
-        /// Distinct from `!is_playing`, which is also true while paused. The
-        /// stream is still open after a natural completion — the callback only
-        /// clears the flag — so rewinding `position` would set it playing again
-        /// with nobody listening and no completion left to fire. Seeks are refused
-        /// while this is set; the caller starts the clip over instead.
-        finished: Arc<AtomicBool>,
         /// How fast the next clip is played, pitch preserved.
         ///
         /// Applied when the samples are prepared rather than by reading the stream
@@ -86,10 +159,7 @@ mod cpal_output {
         pub fn new() -> Self {
             Self {
                 stream: None,
-                started: Arc::new(PlaybackStart::default()),
-                is_playing: Arc::new(AtomicBool::new(false)),
-                position: Arc::new(AtomicUsize::new(0)),
-                finished: Arc::new(AtomicBool::new(false)),
+                track: TrackState::new(None),
                 channels: 1,
                 total_samples: 0,
                 sample_rate: 48000,
@@ -124,11 +194,11 @@ mod cpal_output {
 
         /// True once per loaded clip, after the output callback consumed samples.
         pub fn take_started(&mut self) -> bool {
-            self.started.take(self.stream.is_some())
+            self.track.started.take(self.stream.is_some())
         }
 
         pub fn is_playing(&self) -> bool {
-            self.is_playing.load(Ordering::Relaxed)
+            self.track.is_playing.load(Ordering::Relaxed)
         }
 
         /// Never here: this decoder is synchronous, so `play` returns with the
@@ -158,7 +228,7 @@ mod cpal_output {
             if self.total_samples == 0 {
                 return 0.0;
             }
-            (self.position.load(Ordering::Relaxed) as f32 / self.total_samples as f32)
+            (self.track.position.load(Ordering::Relaxed) as f32 / self.total_samples as f32)
                 .clamp(0.0, 1.0)
         }
 
@@ -170,7 +240,7 @@ mod cpal_output {
         /// frame boundary — landing mid-frame on a stereo stream swaps the
         /// channels for the rest of the clip.
         pub fn seek(&self, fraction: f32) -> bool {
-            if self.total_samples == 0 || self.finished.load(Ordering::Relaxed) {
+            if self.total_samples == 0 || self.track.finished.load(Ordering::Relaxed) {
                 return false;
             }
             let channels = self.channels.max(1);
@@ -180,13 +250,15 @@ mod cpal_output {
             // callback fire completion for a seek the user meant as "replay the
             // last moment".
             let last = (self.total_samples as usize).saturating_sub(channels);
-            self.position.store(aligned.min(last), Ordering::Relaxed);
+            self.track
+                .position
+                .store(aligned.min(last), Ordering::Relaxed);
             true
         }
 
         /// Whether the loaded clip played to its end.
         pub fn is_finished(&self) -> bool {
-            self.finished.load(Ordering::Relaxed)
+            self.track.finished.load(Ordering::Relaxed)
         }
 
         /// Interleaved samples in one second of output.
@@ -203,7 +275,7 @@ mod cpal_output {
             if per_sec == 0 {
                 return 0.0;
             }
-            self.position.load(Ordering::Relaxed) as f32 / per_sec as f32 * self.time_scale
+            self.track.position.load(Ordering::Relaxed) as f32 / per_sec as f32 * self.time_scale
         }
 
         /// Total length in seconds, or zero when nothing is loaded.
@@ -328,94 +400,109 @@ mod cpal_output {
             self.time_scale = time_scale;
             self.total_samples = resampled.len() as u64;
 
-            let device = cpal::default_host()
-                .default_output_device()
-                .ok_or(PlayerError::NoOutputDevice)?;
-
             info!(
                 "Output config: {} Hz, {} channels, {:?}",
                 config.sample_rate, output_channels, sample_format
             );
 
-            self.started = Arc::new(PlaybackStart::default());
-            let is_playing = self.is_playing.clone();
-            let position = self.position.clone();
-            position.store(0, Ordering::Relaxed);
-            let finished = self.finished.clone();
-            finished.store(false, Ordering::Relaxed);
-
-            let completion_tx: Arc<Mutex<Option<oneshot::Sender<()>>>> =
-                Arc::new(Mutex::new(self.completion_tx.take()));
-            // Kept out of the closures so a failed start can hand the sender back
-            // instead of stranding whoever is awaiting completion.
-            let completion_handle = completion_tx.clone();
+            // A fresh state for this clip; the previous stream's callback
+            // keeps writing its own, never this one's.
+            self.track = TrackState::new(self.completion_tx.take());
+            let track = self.track.clone();
             let audio_data = Arc::new(resampled);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), PlayerError>>(1);
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<StreamCmd>();
 
-            let stream = match sample_format {
-                SampleFormat::F32 => build_stream::<f32>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                SampleFormat::I16 => build_stream::<i16>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                SampleFormat::U16 => build_stream::<u16>(
-                    &device,
-                    config,
-                    audio_data,
-                    position,
-                    is_playing,
-                    finished,
-                    completion_tx,
-                    self.started.clone(),
-                ),
-                other => Err(PlayerError::StreamError(format!(
-                    "unsupported output sample format {other:?}"
-                ))),
-            };
-            let stream = match stream {
-                Ok(stream) => stream,
-                Err(e) => {
-                    self.completion_tx = completion_handle.lock().ok().and_then(|mut g| g.take());
-                    return Err(e);
-                }
+            // Build and start the stream on a fresh OS thread so Windows WASAPI
+            // never hits `RPC_E_CHANGED_MODE` on the UI thread's STA apartment.
+            let spawn_res = std::thread::Builder::new()
+                .name("oxidezap-audio-out".to_string())
+                .spawn(move || {
+                    let Some(device) = pick_output_device() else {
+                        let _ = ready_tx.send(Err(PlayerError::NoOutputDevice));
+                        return;
+                    };
+                    let stream = match sample_format {
+                        SampleFormat::F32 => {
+                            build_stream::<f32>(&device, config, audio_data, track.clone())
+                        }
+                        SampleFormat::I16 => {
+                            build_stream::<i16>(&device, config, audio_data, track.clone())
+                        }
+                        SampleFormat::U16 => {
+                            build_stream::<u16>(&device, config, audio_data, track.clone())
+                        }
+                        other => Err(PlayerError::StreamError(format!(
+                            "unsupported output sample format {other:?}"
+                        ))),
+                    };
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    track.is_playing.store(true, Ordering::Relaxed);
+                    if let Err(e) = stream.play() {
+                        track.is_playing.store(false, Ordering::Relaxed);
+                        let _ = ready_tx.send(Err(PlayerError::StreamError(e.to_string())));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(()));
+                    let mut stream = Some(stream);
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            StreamCmd::Pause(reply) => {
+                                let result = stream
+                                    .as_ref()
+                                    .map(|stream| stream.pause().map_err(|e| e.to_string()))
+                                    .unwrap_or_else(|| Err("audio stream closed".to_string()));
+                                let _ = reply.send(result);
+                            }
+                            StreamCmd::Resume(reply) => {
+                                let result = stream
+                                    .as_ref()
+                                    .map(|stream| stream.play().map_err(|e| e.to_string()))
+                                    .unwrap_or_else(|| Err("audio stream closed".to_string()));
+                                let _ = reply.send(result);
+                            }
+                            StreamCmd::Stop(reply) => {
+                                drop(stream.take());
+                                let _ = reply.send(());
+                                break;
+                            }
+                        }
+                    }
+                });
+
+            let result = match spawn_res {
+                Ok(_) => ready_rx.recv().unwrap_or_else(|_| {
+                    Err(PlayerError::StreamError("audio thread failed".into()))
+                }),
+                Err(e) => Err(PlayerError::StreamError(e.to_string())),
             };
 
-            // Only now: the callback reads `is_playing` to decide whether it still
-            // owes a completion, and it cannot run before `play()` succeeds. Set it
-            // earlier and a failed start leaves the player claiming to play.
-            self.is_playing.store(true, Ordering::Relaxed);
-            if let Err(e) = stream.play() {
-                self.is_playing.store(false, Ordering::Relaxed);
-                self.completion_tx = completion_handle.lock().ok().and_then(|mut g| g.take());
-                return Err(PlayerError::StreamError(e.to_string()));
+            if let Err(e) = result {
+                self.track.is_playing.store(false, Ordering::Relaxed);
+                // Hand the completion sender back instead of stranding
+                // whoever is awaiting it.
+                self.completion_tx = self.track.completion.lock().ok().and_then(|mut g| g.take());
+                return Err(e);
             }
 
-            self.stream = Some(stream);
+            self.stream = Some(StreamHandle { cmd_tx });
             info!("Audio playback started");
 
             Ok(())
         }
 
         pub fn stop(&mut self) {
+            // Dropping the handle waits for the stream to close; the old
+            // track's state is then discarded whole, so nothing it does
+            // late can touch the next clip.
             self.stream.take();
-            self.started = Arc::new(PlaybackStart::default());
-            self.is_playing.store(false, Ordering::Relaxed);
-            self.finished.store(false, Ordering::Relaxed);
-            self.position.store(0, Ordering::Relaxed);
+            self.track = TrackState::new(None);
             self.total_samples = 0;
             self.channels = 1;
             self.completion_tx = None;
@@ -427,7 +514,7 @@ mod cpal_output {
         pub fn pause(&mut self) {
             if let Some(ref stream) = self.stream {
                 match stream.pause() {
-                    Ok(()) => self.is_playing.store(false, Ordering::Relaxed),
+                    Ok(()) => self.track.is_playing.store(false, Ordering::Relaxed),
                     Err(e) => error!("Audio pause failed: {e}"),
                 }
             }
@@ -438,74 +525,89 @@ mod cpal_output {
         pub fn resume(&mut self) {
             if let Some(ref stream) = self.stream {
                 match stream.play() {
-                    Ok(()) => self.is_playing.store(true, Ordering::Relaxed),
+                    Ok(()) => self.track.is_playing.store(true, Ordering::Relaxed),
                     Err(e) => error!("Audio resume failed: {e}"),
                 }
             }
         }
     }
 
+    /// Fill one output buffer from `audio`, advancing only this track's
+    /// state. Separated from the stream so the isolation is testable
+    /// without a sound card.
+    fn fill_output<T: SizedSample + FromSample<f32>>(
+        data: &mut [T],
+        audio: &[f32],
+        track: &TrackState,
+    ) {
+        let mut pos = track.position.load(Ordering::Relaxed);
+        let before = pos;
+        for sample in data.iter_mut() {
+            let s = if pos < audio.len() {
+                let s = audio[pos];
+                if pos == before {
+                    track.started.samples(1);
+                }
+                pos += 1;
+                s
+            } else {
+                track.finish();
+                0.0
+            };
+            *sample = T::from_sample(s);
+        }
+        track.position.store(pos, Ordering::Relaxed);
+    }
+
+    fn pick_output_device() -> Option<cpal::Device> {
+        let host = cpal::default_host();
+        #[cfg(windows)]
+        {
+            // cpal 0.18.2's `DefaultOutput` path initializes STA before calling
+            // `activate_audio_interface_sync` (which needs MTA), triggering
+            // `RPC_E_CHANGED_MODE` even on a fresh thread. Picking the matching
+            // enumerated device uses `IMMDevice::Activate`, which works in STA.
+            if let Ok(mut devices) = host.output_devices()
+                && let Some(first) = devices.next()
+            {
+                let wanted = host.default_output_device().and_then(|d| d.id().ok());
+                if let Some(wanted) = wanted {
+                    if first.id().ok().as_ref() == Some(&wanted) {
+                        return Some(first);
+                    }
+                    for dev in devices {
+                        if dev.id().ok().as_ref() == Some(&wanted) {
+                            return Some(dev);
+                        }
+                    }
+                }
+                return Some(first);
+            }
+        }
+        host.default_output_device()
+    }
+
     /// Build the output stream for the device's sample format, converting our
     /// f32 samples in the callback (same dispatch as call_device's speaker path).
-    #[allow(clippy::too_many_arguments)]
     fn build_stream<T: SizedSample + FromSample<f32>>(
         device: &cpal::Device,
         config: StreamConfig,
         audio: Arc<Vec<f32>>,
-        position: Arc<AtomicUsize>,
-        is_playing: Arc<AtomicBool>,
-        finished: Arc<AtomicBool>,
-        completion_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
-        started: Arc<PlaybackStart>,
+        track: Arc<TrackState>,
     ) -> Result<Stream, PlayerError> {
-        let err_is_playing = is_playing.clone();
-        let err_finished = finished.clone();
-        let err_completion = completion_tx.clone();
+        let err_track = track.clone();
         device
             .build_output_stream(
                 config,
                 move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-                    let mut pos = position.load(Ordering::Relaxed);
-                    let before = pos;
-
-                    for sample in data.iter_mut() {
-                        let s = if pos < audio.len() {
-                            let s = audio[pos];
-                            if pos == before {
-                                started.samples(1);
-                            }
-                            pos += 1;
-                            s
-                        } else {
-                            // Mark as done and notify completion (only once)
-                            if is_playing.swap(false, Ordering::Relaxed) {
-                                finished.store(true, Ordering::Relaxed);
-                                if let Ok(mut guard) = completion_tx.lock()
-                                    && let Some(tx) = guard.take()
-                                {
-                                    let _ = tx.send(());
-                                }
-                            }
-                            0.0
-                        };
-                        *sample = T::from_sample(s);
-                    }
-
-                    position.store(pos, Ordering::Relaxed);
+                    fill_output(data, &audio, &track);
                 },
                 move |err| {
                     error!("Audio output error: {}", err);
-                    // A dead stream produces no further callbacks, so clearing the
-                    // flag and settling the completion here is the only thing that
+                    // A dead stream produces no further callbacks, so
+                    // settling the completion here is the only thing that
                     // keeps a waiter from hanging on audio that stopped.
-                    if err_is_playing.swap(false, Ordering::Relaxed) {
-                        err_finished.store(true, Ordering::Relaxed);
-                        if let Ok(mut guard) = err_completion.lock()
-                            && let Some(tx) = guard.take()
-                        {
-                            let _ = tx.send(());
-                        }
-                    }
+                    err_track.finish();
                 },
                 None,
             )
@@ -663,13 +765,22 @@ mod cpal_output {
     /// background executor. The device is looked up again only when the
     /// prepared samples are installed, where CPAL needs its handle.
     fn output_config() -> Result<(StreamConfig, SampleFormat), PlayerError> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or(PlayerError::NoOutputDevice)?;
+        let device = pick_output_device().ok_or(PlayerError::NoOutputDevice)?;
 
-        // Prefer F32 (native to our samples), but i16/u16-only devices still
-        // play: the callback converts per sample. Formats build_stream can't
+        // Try the device's own default shared-mode output config first so WASAPI
+        // (and other backends) never reject a synthesized rate/channel combination.
+        if let Ok(default_cfg) = device.default_output_config() {
+            let sample_format = default_cfg.sample_format();
+            if matches!(
+                sample_format,
+                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
+            ) {
+                return Ok((default_cfg.into(), sample_format));
+            }
+        }
+
+        // Fallback: prefer F32 (native to our samples), but i16/u16-only devices
+        // still play: the callback converts per sample.
         // dispatch (i32/f64/...) are filtered out up front.
         let supported_configs: Vec<_> = device
             .supported_output_configs()
@@ -722,6 +833,25 @@ mod cpal_output {
             assert_eq!(player.elapsed_secs(), 0.0);
         }
 
+        /// The old track's callback running late writes only its own
+        /// state: the new track neither advances nor finishes.
+        #[test]
+        fn a_late_callback_from_the_old_track_cannot_touch_the_new_one() {
+            let mut player = AudioPlayer::new();
+            let old = player.track.clone();
+            old.is_playing.store(true, Ordering::Relaxed);
+            // Switching tracks installs a fresh state.
+            player.track = TrackState::new(None);
+            player.track.is_playing.store(true, Ordering::Relaxed);
+
+            let mut buffer = [0.0f32; 8];
+            fill_output(&mut buffer, &[1.0, 2.0], &old);
+            assert!(old.finished.load(Ordering::Relaxed));
+            assert_eq!(player.track.position.load(Ordering::Relaxed), 0);
+            assert!(player.is_playing());
+            assert!(!player.is_finished());
+        }
+
         #[test]
         fn preparing_empty_audio_fails_before_touching_the_output_device() {
             assert!(matches!(
@@ -756,7 +886,7 @@ mod cpal_output {
             player.sample_rate = 100;
 
             player.seek(0.25);
-            assert_eq!(player.position.load(Ordering::Relaxed), 250);
+            assert_eq!(player.track.position.load(Ordering::Relaxed), 250);
             assert!((player.progress() - 0.25).abs() < f32::EPSILON);
             assert!((player.elapsed_secs() - 2.5).abs() < f32::EPSILON);
             assert!((player.total_secs() - 10.0).abs() < f32::EPSILON);
@@ -770,7 +900,7 @@ mod cpal_output {
             player.total_samples = 1000;
 
             player.seek(1.0);
-            assert_eq!(player.position.load(Ordering::Relaxed), 999);
+            assert_eq!(player.track.position.load(Ordering::Relaxed), 999);
         }
 
         #[test]
@@ -779,10 +909,10 @@ mod cpal_output {
             player.total_samples = 1000;
 
             player.seek(-3.0);
-            assert_eq!(player.position.load(Ordering::Relaxed), 0);
+            assert_eq!(player.track.position.load(Ordering::Relaxed), 0);
 
             player.seek(7.5);
-            assert_eq!(player.position.load(Ordering::Relaxed), 999);
+            assert_eq!(player.track.position.load(Ordering::Relaxed), 999);
         }
 
         /// The resampler writes one sample per channel per frame, so a stereo
@@ -822,12 +952,12 @@ mod cpal_output {
 
             // 0.3335 * 1000 = 333 samples, which is mid-frame.
             player.seek(0.3335);
-            let position = player.position.load(Ordering::Relaxed);
+            let position = player.track.position.load(Ordering::Relaxed);
             assert_eq!(position % 2, 0, "a stereo position is a whole frame");
             assert_eq!(position, 332);
 
             player.seek(1.0);
-            let end = player.position.load(Ordering::Relaxed);
+            let end = player.track.position.load(Ordering::Relaxed);
             assert_eq!(end % 2, 0);
             assert_eq!(end, 998, "one whole frame short of the end");
         }

@@ -12,25 +12,20 @@
 //! [`ProductTheme`], reached through [`ActiveProductTheme::product`], and are
 //! tokens in exactly the same sense — not an excuse for a literal.
 //!
-//! ```ignore
-//! let palette = &cx.product().palette;
-//! div().bg(palette.hsla(palette.message_sent))
-//! ```
-//!
 //! Values come from `~/.config/oxidezap/theme.json` layered over a named
-//! preset; see [`config`]. Loading cannot fail, so a hand-edited file can
-//! never leave the window unreadable.
+//! preset and brightness mode; see [`config`]. Loading cannot fail, so a
+//! hand-edited file can never leave the window unreadable.
 
 mod apply;
 pub mod config;
 pub mod metrics;
 pub mod palette;
 
-use gpui::{App, Global, Hsla, Pixels, Size, rgb};
+use gpui::{App, Global, Hsla, Pixels, Size, WindowAppearance, rgb};
 
 pub use config::ThemeSettings;
 pub use metrics::Metrics;
-pub use palette::{Palette, Preset, Rgb};
+pub use palette::{Palette, Preset, Rgb, ThemeMode};
 
 /// The product tokens that gpui-component's `Theme` has no field for, plus the
 /// resolved scale and the provenance Settings needs to explain itself.
@@ -49,6 +44,10 @@ pub struct ProductTheme {
     /// scale the screen has no room for.
     fit: f32,
     pub preset: Preset,
+    pub mode: ThemeMode,
+    overrides: config::ThemeOverrides,
+    /// Live dark/light polarity reported by the OS/browser window.
+    system_is_dark: bool,
     /// Whatever the config file asked for that could not be honoured. Empty
     /// when the file is absent or fully applied.
     pub problems: Vec<String>,
@@ -71,6 +70,7 @@ impl ProductTheme {
         fit: f32,
         metrics: Metrics,
         loaded_at: Option<config::Revision>,
+        system_is_dark: bool,
     ) -> Self {
         let location = config::config_location();
         Self {
@@ -80,10 +80,23 @@ impl ProductTheme {
             fit,
             palette: settings.palette,
             preset: settings.preset,
+            mode: settings.mode,
+            overrides: settings.overrides,
+            system_is_dark,
             problems: settings.problems,
             location,
             loaded_at,
         }
+    }
+
+    /// Live OS/browser dark polarity observed by the window.
+    pub fn system_is_dark(&self) -> bool {
+        self.system_is_dark
+    }
+
+    /// Effective resolved dark polarity (`mode` resolved against `system_is_dark`).
+    pub fn is_dark(&self) -> bool {
+        self.mode.resolves_dark(self.system_is_dark)
     }
 
     /// The settings that produced this theme, for the Settings editor to show
@@ -91,7 +104,9 @@ impl ProductTheme {
     pub fn settings(&self) -> ThemeSettings {
         ThemeSettings {
             preset: self.preset,
+            mode: self.mode,
             palette: self.palette,
+            overrides: self.overrides.clone(),
             density: self.metrics.density(),
             font_size: self.base_font_size,
             language: self.language,
@@ -102,6 +117,92 @@ impl ProductTheme {
     /// A palette colour as gpui's colour type.
     pub fn hsla(&self, colour: Rgb) -> Hsla {
         rgb(colour.0).into()
+    }
+
+    /// Subtle divider / inner hairline border colour.
+    pub fn border_subtle(&self) -> Hsla {
+        self.hsla(self.palette.border_subtle)
+    }
+
+    /// Outermost navigation rail / mobile bottom bar surface.
+    pub fn rail(&self) -> Hsla {
+        self.hsla(self.palette.rail)
+    }
+
+    /// Interactive input field surface.
+    pub fn input(&self) -> Hsla {
+        self.hsla(self.palette.input)
+    }
+
+    /// Soft primary wash calibrated over `sidebar`.
+    pub fn primary_soft(&self) -> Hsla {
+        let ratio = if self.is_dark() { 0.16 } else { 0.11 };
+        self.hsla(self.palette.sidebar.mix(self.palette.primary, ratio))
+    }
+
+    pub fn message_sent(&self) -> Hsla {
+        self.hsla(self.palette.message_sent)
+    }
+
+    pub fn on_message_sent(&self) -> Hsla {
+        self.hsla(self.palette.on_message_sent)
+    }
+
+    pub fn message_sent_meta(&self) -> Hsla {
+        self.hsla(self.palette.message_sent_meta())
+    }
+
+    pub fn message_sent_link(&self) -> Hsla {
+        self.hsla(self.palette.bubble_link(true))
+    }
+
+    pub fn message_received(&self) -> Hsla {
+        self.hsla(self.palette.message_received)
+    }
+
+    pub fn on_message_received(&self) -> Hsla {
+        self.hsla(self.palette.on_message_received)
+    }
+
+    pub fn message_received_meta(&self) -> Hsla {
+        self.hsla(self.palette.message_received_meta())
+    }
+
+    pub fn message_received_link(&self) -> Hsla {
+        self.hsla(self.palette.bubble_link(false))
+    }
+
+    pub fn bubble_quote_bg(&self, from_me: bool) -> Hsla {
+        self.hsla(self.palette.bubble_quote_bg(from_me))
+    }
+
+    pub fn bubble_quote_speaker(&self, identity: &str, from_me: bool) -> Hsla {
+        self.hsla(self.palette.bubble_quote_speaker(identity, from_me))
+    }
+
+    pub fn unread_badge(&self) -> Hsla {
+        self.hsla(self.palette.unread_badge)
+    }
+
+    /// Verified channel/business badge colour derived from the active palette's `info` role.
+    pub fn verified_badge(&self) -> Hsla {
+        self.hsla(self.palette.info)
+    }
+
+    pub fn on_unread_badge(&self) -> Hsla {
+        self.hsla(self.palette.on_unread_badge)
+    }
+
+    pub fn read_tick(&self) -> Hsla {
+        self.hsla(self.palette.read_tick)
+    }
+
+    pub fn bubble_read_tick(&self, from_me: bool) -> Hsla {
+        self.hsla(self.palette.bubble_read_tick(from_me))
+    }
+
+    pub fn online(&self) -> Hsla {
+        self.hsla(self.palette.online)
     }
 
     /// The hue standing for an identity — a group sender, an avatar, a
@@ -134,11 +235,35 @@ pub fn init(cx: &mut App) {
     // by the next poll, where a stamp taken afterwards would have claimed to
     // have already read it.
     let loaded_at = config::revision();
-    let settings = config::load();
+    let system_is_dark = true;
+    let settings = config::load_for_appearance(system_is_dark);
     for problem in &settings.problems {
         log::warn!("theme.json: {problem}");
     }
-    install_resolved(settings, 1.0, loaded_at, cx);
+    install_resolved(settings, 1.0, loaded_at, system_is_dark, cx);
+}
+
+/// Synchronize the active theme with the live OS/browser window appearance.
+///
+/// Returns `true` when the resolved system dark polarity changed and the theme
+/// was re-applied.
+#[allow(
+    dead_code,
+    reason = "called by M3a main.rs and root.rs appearance hooks"
+)]
+pub fn sync_window_appearance(appearance: WindowAppearance, cx: &mut App) -> bool {
+    let system_is_dark = matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let current = cx.global::<ProductTheme>();
+    if current.system_is_dark == system_is_dark {
+        return false;
+    }
+    let (mut settings, fit, loaded_at) = (current.settings(), current.fit, current.loaded_at);
+    settings.resolve_for_appearance(system_is_dark);
+    install_resolved(settings, fit, loaded_at, system_is_dark, cx);
+    true
 }
 
 /// Install a resolved theme, replacing whatever is active.
@@ -146,7 +271,7 @@ pub fn init(cx: &mut App) {
 /// Used by startup, by the Settings editor, and by [`reload_if_changed`]. The
 /// caller refreshes the window: the base font is the rem reference, so frames
 /// already laid out against the previous one are stale.
-pub fn install(settings: ThemeSettings, cx: &mut App) {
+pub fn install(mut settings: ThemeSettings, cx: &mut App) {
     for problem in &settings.problems {
         log::warn!("theme.json: {problem}");
     }
@@ -160,7 +285,9 @@ pub fn install(settings: ThemeSettings, cx: &mut App) {
     // in the editor, a font size stepped — not from a read of the file. See
     // [`install_resolved`].
     let loaded_at = current.loaded_at;
-    install_resolved(settings, fit, loaded_at, cx);
+    let system_is_dark = current.system_is_dark;
+    settings.resolve_for_appearance(system_is_dark);
+    install_resolved(settings, fit, loaded_at, system_is_dark, cx);
 }
 
 /// Fold a window's size into the design scale.
@@ -172,34 +299,27 @@ pub fn install(settings: ThemeSettings, cx: &mut App) {
 pub fn fit_to_viewport(viewport: Size<Pixels>, cx: &mut App) -> bool {
     let fit = metrics::viewport_fit(viewport);
     let current = cx.global::<ProductTheme>();
-    if (current.fit - fit).abs() < f32::EPSILON {
+    if (current.fit - fit).abs() < 0.025 {
         return false;
     }
-    let (settings, loaded_at) = (current.settings(), current.loaded_at);
-    install_resolved(settings, fit, loaded_at, cx);
+    let (settings, loaded_at, system_is_dark) = (
+        current.settings(),
+        current.loaded_at,
+        current.system_is_dark,
+    );
+    install_resolved(settings, fit, loaded_at, system_is_dark, cx);
     true
 }
 
 /// Install settings that are already resolved, at a known fit and under a
 /// known stamp.
-///
-/// The stamp is passed in rather than taken from the file here, because only
-/// a *read* of the file may claim to have read it: a reinstall of settings
-/// this process already had — a viewport fit crossing a step, a preset picked
-/// in the editor — that stamped itself with the document's current version would
-/// answer "already loaded" for an edit it never looked at, and
-/// [`reload_if_changed`] would skip it for the life of the process.
 fn install_resolved(
     settings: ThemeSettings,
     fit: f32,
     loaded_at: Option<config::Revision>,
+    system_is_dark: bool,
     cx: &mut App,
 ) {
-    // Resolved once and handed to both. `Metrics` is what bounds a base font
-    // — the fit can take the smallest configurable one under the floor where
-    // every hairline and focus ring stops resolving — and a second multiplied
-    // value computed beside it is a second answer: the library's buttons
-    // would then sit at 7.7px in a header our own chrome drew at 10.
     if crate::i18n::Language::current() != settings.language {
         settings.language.activate();
     }
@@ -211,9 +331,14 @@ fn install_resolved(
         crate::i18n::Language::Spanish => "es",
     });
     let metrics = Metrics::new(settings.font_size * fit, settings.density);
-    apply::apply(&settings, metrics.rem_size(), cx);
+    let is_dark = settings.mode.resolves_dark(system_is_dark);
+    apply::apply(&settings, is_dark, metrics.rem_size(), cx);
     cx.set_global(ProductTheme::from_settings(
-        settings, fit, metrics, loaded_at,
+        settings,
+        fit,
+        metrics,
+        loaded_at,
+        system_is_dark,
     ));
 }
 
@@ -226,11 +351,6 @@ pub fn watches_a_file(cx: &App) -> bool {
 
 /// Reinstall the theme if the file changed on disk since it was last read.
 ///
-/// Polling rather than watching is deliberate: a watcher would be a new
-/// dependency and a platform surface of its own for a file that changes when a
-/// person saves it in an editor. The check is a `stat`, and it only reparses
-/// when the stamp actually moves.
-///
 /// Returns whether the theme was replaced, so the caller knows to refresh.
 pub fn reload_if_changed(cx: &mut App) -> bool {
     if cx.global::<ProductTheme>().location.is_none() {
@@ -240,14 +360,13 @@ pub fn reload_if_changed(cx: &mut App) -> bool {
     if modified == cx.global::<ProductTheme>().loaded_at {
         return false;
     }
-    let settings = config::load();
+    let current = cx.global::<ProductTheme>();
+    let fit = current.fit;
+    let system_is_dark = current.system_is_dark;
+    let settings = config::load_for_appearance(system_is_dark);
     for problem in &settings.problems {
         log::warn!("theme.json: {problem}");
     }
-    // The stamp this decision was made against, not a second `stat` after the
-    // read: a save landing between the two would otherwise be recorded as
-    // read and never picked up.
-    let fit = cx.global::<ProductTheme>().fit;
-    install_resolved(settings, fit, modified, cx);
+    install_resolved(settings, fit, modified, system_is_dark, cx);
     true
 }

@@ -396,6 +396,38 @@ pub(super) fn media_of(msg: &wa::Message, fetched: Option<Vec<u8>>) -> Option<Me
         );
     }
 
+    // ExtendedTextMessage link preview HQ banner (channel/chat link cards).
+    if let Some(ext) = msg.extended_text_message.as_option()
+        && let Some(path) = ext
+            .thumbnail_direct_path
+            .as_deref()
+            .filter(|p| !p.is_empty())
+        && let Some(sha) = ext.thumbnail_sha256.as_deref().filter(|h| h.len() == 32)
+    {
+        let media_key = ext.media_key.clone().unwrap_or_default();
+        let file_enc_sha256 = ext.thumbnail_enc_sha256.clone().unwrap_or_default();
+        let dl = DownloadableMedia {
+            direct_path: path.to_string(),
+            media_key,
+            file_enc_sha256,
+            file_sha256: sha.to_vec(),
+            static_url: None,
+            is_thumbnail: true,
+            file_length: 0,
+            mime_type: "image/jpeg".into(),
+            duration_secs: None,
+            download_type: whatsapp_rust::wacore::download::MediaType::Image,
+        };
+        let thumb = thumbnail_bytes(ext.jpeg_thumbnail.as_deref());
+        let mut media = MediaContent::image(Arc::new(thumb), "image/jpeg".into(), true)
+            .with_size(ext.thumbnail_width, ext.thumbnail_height)
+            .with_download(Some(dl.clone()));
+        if dl.media_key.is_empty() {
+            media.preview_downloadable = Some(dl);
+        }
+        return Some(media);
+    }
+
     None
 }
 

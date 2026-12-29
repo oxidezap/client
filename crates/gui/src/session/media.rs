@@ -43,16 +43,36 @@ pub trait MediaCache: Send + Sync {
     /// gigabyte against a budget that had counted it once.
     fn read(&self, key: &str) -> Result<Arc<Vec<u8>>, String>;
 
-    /// Native message payloads can be read later, when a view owns them.
-    /// Remote caches keep frame-time hydration until they have that capability.
+    /// Native message payloads can be read later, when a view owns them,
+    /// so frames naming them stay unfilled until then. Remote caches
+    /// fill at frame time, because their bytes were fetched for that
+    /// frame and the map holding them is cleared with it.
     fn defers_message_media(&self) -> bool {
         false
     }
 
-    /// Read a deferred payload on a background executor, within a byte ceiling.
-    /// Only called for a cache that opts in through `defers_message_media`.
-    fn read_deferred(&self, _key: &str, _most: usize) -> Result<Arc<Vec<u8>>, String> {
-        Err("this cache does not support deferred reads".into())
+    /// Read a payload by key after its frame, within a byte ceiling:
+    /// the refill behind releasing resident bytes. Every cache can
+    /// answer — a directory by reading, a page by fetching the key
+    /// again — but only the directory can answer synchronously, so
+    /// the answer arrives on a channel the implementation spawns
+    /// whatever it needs onto. Without this, a web gallery's pages
+    /// held their media forever: releasing it was irreversible, so
+    /// nothing ever released it.
+    ///
+    /// Called on the UI thread, always: the page implementation
+    /// spawns onto the browser event loop and fetches through
+    /// `window`, neither of which a background worker has, so
+    /// asking from one never answers. Implementations that need
+    /// a thread spawn their own inside the call.
+    fn read_deferred(
+        &self,
+        _key: &str,
+        _most: usize,
+    ) -> tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Err("this cache does not support deferred reads".into()));
+        rx
     }
 
     #[allow(dead_code)]
@@ -123,6 +143,7 @@ pub trait MediaCache: Send + Sync {
 impl super::Session {
     /// The native directory outlives the IPC connection. A retained-history
     /// view can still hydrate its account-qualified keys after that link ends.
+    #[allow(dead_code)]
     pub(crate) fn retained_media_cache() -> Option<Arc<dyn MediaCache>> {
         imp::retained_cache()
     }
@@ -133,6 +154,7 @@ mod imp {
     use super::{Arc, Directory, MediaCache};
     use std::sync::OnceLock;
 
+    #[allow(dead_code)]
     pub(super) fn retained_cache() -> Option<Arc<dyn MediaCache>> {
         static CACHE: OnceLock<Arc<dyn MediaCache>> = OnceLock::new();
         Some(Arc::clone(CACHE.get_or_init(|| Arc::new(Directory))))
@@ -143,6 +165,7 @@ mod imp {
 mod imp {
     use super::{Arc, MediaCache};
 
+    #[allow(dead_code)]
     pub(super) fn retained_cache() -> Option<Arc<dyn MediaCache>> {
         None
     }
@@ -313,10 +336,22 @@ impl MediaCache for Directory {
         true
     }
 
-    fn read_deferred(&self, key: &str, most: usize) -> Result<Arc<Vec<u8>>, String> {
-        let path = oxidezap_ipc::media_path(key)
-            .ok_or_else(|| format!("the daemon named an unusable cache key: {key}"))?;
-        read_bounded(&path, most).map(Arc::new)
+    fn read_deferred(
+        &self,
+        key: &str,
+        most: usize,
+    ) -> tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let key = key.to_string();
+        // Off the caller's thread: the caller is the UI, and a
+        // payload can be tens of megabytes of disk.
+        std::thread::spawn(move || {
+            let answer = oxidezap_ipc::media_path(&key)
+                .ok_or_else(|| format!("the daemon named an unusable cache key: {key}"))
+                .and_then(|path| read_bounded(&path, most).map(Arc::new));
+            let _ = tx.send(answer);
+        });
+        rx
     }
 
     fn read(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
@@ -747,6 +782,30 @@ impl MediaCache for Fetched {
         self.held.read(key)
     }
 
+    /// The frame's map is long cleared, so a refill fetches the
+    /// key from the bridge again, under the same ceiling a
+    /// frame's media is rationed by.
+    fn read_deferred(
+        &self,
+        key: &str,
+        most: usize,
+    ) -> tokio::sync::oneshot::Receiver<Result<Arc<Vec<u8>>, String>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let key = key.to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let answer = oxidezap_ipc::web::fetch_media_within(
+                &oxidezap_ipc::web::media_base_url(),
+                &key,
+                15_000,
+                most as u64,
+            )
+            .await
+            .map(Arc::new);
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
     fn read_once(&self, key: &str) -> Result<Arc<Vec<u8>>, String> {
         self.held.read_once(key)
     }
@@ -932,7 +991,13 @@ mod tests {
         assert!(read_bounded(&path, 0).unwrap().is_empty());
         std::fs::remove_file(&path).unwrap();
         assert!(read_bounded(&path, 4).is_err());
-        assert!(Directory.read_deferred("not/a/key", 4).is_err());
+        assert!(
+            Directory
+                .read_deferred("not/a/key", 4)
+                .blocking_recv()
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]

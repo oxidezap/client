@@ -50,6 +50,16 @@ pub(super) fn apply_event(
         }
         Event::Messages(batch) => {
             for inbound in batch.iter() {
+                if inbound.info.is_status_stanza || inbound.info.source.chat.is_status_broadcast() {
+                    super::history_sync::sync_debug_log(&format!(
+                        "LIVE_STATUS device={device_id} id={} chat={} sender={} is_status_stanza={} ts_ms={}",
+                        inbound.info.id,
+                        inbound.info.source.chat,
+                        inbound.info.source.sender,
+                        inbound.info.is_status_stanza,
+                        inbound.info.timestamp.as_millis()
+                    ));
+                }
                 apply_inbound(conn, device_id, inbound, cs)?;
             }
             Ok(())
@@ -360,13 +370,23 @@ pub(super) fn apply_event(
         Event::DeleteChatUpdate(update) => {
             let chat = crate::lid::route_chat_key(conn, device_id, &update.jid.to_string(), cs)?;
             let bound = range_bound(&update.action.message_range);
+            let update_ts_ms = update.timestamp.as_millis();
+            let stored_pinned: Option<i64> = chat_row(device_id, &chat)
+                .select(schema::chats::pinned_at)
+                .first(conn)
+                .optional()?
+                .flatten();
+            let pinned_after_delete = stored_pinned.is_some_and(|p| p > update_ts_ms);
+            if pinned_after_delete && bound.is_none() {
+                return Ok(());
+            }
             delete_chat_rows(conn, device_id, &chat, true, bound.as_ref())?;
             // A delayed delete only covers up to its range: when newer
             // messages were already materialized locally, the chat survives
             // with them instead of vanishing.
             let survivors = remaining_messages(conn, device_id, &chat)?;
             match &bound {
-                Some(bound) if survivors > 0 => {
+                Some(bound) if survivors > 0 || pinned_after_delete => {
                     recompute_chat_preview(conn, device_id, &chat)?;
                     let unread = count_uncovered_incoming(conn, device_id, &chat, bound)?;
                     diesel::update(chat_row(device_id, &chat))
@@ -387,6 +407,15 @@ pub(super) fn apply_event(
         Event::ClearChatUpdate(update) => {
             let chat = crate::lid::route_chat_key(conn, device_id, &update.jid.to_string(), cs)?;
             let bound = range_bound(&update.action.message_range);
+            let update_ts_ms = update.timestamp.as_millis();
+            let stored_pinned: Option<i64> = chat_row(device_id, &chat)
+                .select(schema::chats::pinned_at)
+                .first(conn)
+                .optional()?
+                .flatten();
+            if bound.is_none() && stored_pinned.is_some_and(|p| p > update_ts_ms) {
+                return Ok(());
+            }
             delete_chat_rows(
                 conn,
                 device_id,
@@ -445,6 +474,17 @@ pub(super) fn apply_event(
                 )
                 .execute(conn)?;
             }
+            if message_count > 1 {
+                use schema::reactions::dsl as r;
+                diesel::delete(
+                    r::reactions
+                        .filter(r::device_id.eq(device_id))
+                        .filter(r::chat_jid.eq(&chat))
+                        .filter(r::msg_id.eq(&update.message_id))
+                        .filter(r::target_author.eq(&target.sender_jid)),
+                )
+                .execute(conn)?;
+            }
             if message_count == 1 {
                 diesel::delete(
                     schema::reactions::table.filter(
@@ -464,6 +504,15 @@ pub(super) fn apply_event(
                     ),
                 )
                 .execute(conn)?;
+                diesel::delete(
+                    schema::pin_in_chat_message::table.filter(
+                        schema::pin_in_chat_message::device_id
+                            .eq(device_id)
+                            .and(schema::pin_in_chat_message::chat_jid.eq(&chat))
+                            .and(schema::pin_in_chat_message::target_msg_id.eq(&update.message_id)),
+                    ),
+                )
+                .execute(conn)?;
             }
             // The deleted row may have been the chat's preview.
             recompute_chat_preview(conn, device_id, &chat)?;
@@ -471,6 +520,320 @@ pub(super) fn apply_event(
             cs.message_chats.insert(chat);
             Ok(())
         }
+        Event::FavoritesUpdate(update) => {
+            use schema::app_favorites::dsl;
+            let updated_ms = update.timestamp.as_millis();
+            let mut desired: Vec<String> = Vec::with_capacity(update.action.favorites.len());
+            for fav in &update.action.favorites {
+                let Some(raw_jid) = fav.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let routed = crate::lid::route_chat_key(conn, device_id, raw_jid, cs)?;
+                if !desired.contains(&routed) {
+                    desired.push(routed);
+                }
+            }
+            let existing: Vec<(String, i32)> = dsl::app_favorites
+                .filter(dsl::device_id.eq(device_id))
+                .order(dsl::position.asc())
+                .select((dsl::chat_jid, dsl::position))
+                .load(conn)?;
+            let matches_existing = existing.len() == desired.len()
+                && existing
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, (jid, pos))| *pos == idx as i32 && jid == &desired[idx]);
+            if matches_existing {
+                return Ok(());
+            }
+            diesel::delete(dsl::app_favorites.filter(dsl::device_id.eq(device_id)))
+                .execute(conn)?;
+            for (idx, chat_jid) in desired.into_iter().enumerate() {
+                diesel::insert_into(dsl::app_favorites)
+                    .values((
+                        dsl::device_id.eq(device_id),
+                        dsl::chat_jid.eq(chat_jid),
+                        dsl::position.eq(idx as i32),
+                        dsl::updated_ms.eq(updated_ms),
+                    ))
+                    .execute(conn)?;
+            }
+            cs.chats = true;
+            Ok(())
+        }
+        Event::LabelEditUpdate(update) => {
+            use schema::app_labels::dsl;
+            let updated_ms = update.timestamp.as_millis();
+            let existing: Option<(String, i32, Option<i32>, i32)> = dsl::app_labels
+                .filter(
+                    dsl::device_id
+                        .eq(device_id)
+                        .and(dsl::label_id.eq(&update.label_id)),
+                )
+                .select((dsl::name, dsl::color, dsl::predefined_id, dsl::deleted))
+                .first(conn)
+                .optional()?;
+
+            let name = update
+                .action
+                .name
+                .clone()
+                .or_else(|| existing.as_ref().map(|e| e.0.clone()))
+                .unwrap_or_default();
+            let color = update
+                .action
+                .color
+                .or_else(|| existing.as_ref().map(|e| e.1))
+                .unwrap_or(0);
+            let predefined_id = update
+                .action
+                .predefined_id
+                .or_else(|| existing.as_ref().and_then(|e| e.2));
+            let deleted = i32::from(
+                update
+                    .action
+                    .deleted
+                    .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.3 != 0)),
+            );
+
+            if existing.as_ref().is_some_and(|(n, c, p, d)| {
+                n == &name && *c == color && *p == predefined_id && *d == deleted
+            }) {
+                return Ok(());
+            }
+
+            diesel::insert_into(dsl::app_labels)
+                .values((
+                    dsl::device_id.eq(device_id),
+                    dsl::label_id.eq(&update.label_id),
+                    dsl::name.eq(&name),
+                    dsl::color.eq(color),
+                    dsl::predefined_id.eq(predefined_id),
+                    dsl::deleted.eq(deleted),
+                    dsl::updated_ms.eq(updated_ms),
+                ))
+                .on_conflict((dsl::device_id, dsl::label_id))
+                .do_update()
+                .set((
+                    dsl::name.eq(&name),
+                    dsl::color.eq(color),
+                    dsl::predefined_id.eq(predefined_id),
+                    dsl::deleted.eq(deleted),
+                    dsl::updated_ms.eq(updated_ms),
+                ))
+                .execute(conn)?;
+            cs.chats = true;
+            Ok(())
+        }
+        Event::LabelAssociationUpdate(update) => {
+            use schema::chat_label_associations::dsl;
+            let Some(labeled) = update.action.labeled else {
+                return Ok(());
+            };
+            let updated_ms = update.timestamp.as_millis();
+            let chat =
+                crate::lid::route_chat_key(conn, device_id, &update.chat_jid.to_string(), cs)?;
+            if labeled {
+                let inserted = diesel::insert_into(dsl::chat_label_associations)
+                    .values((
+                        dsl::device_id.eq(device_id),
+                        dsl::label_id.eq(&update.label_id),
+                        dsl::chat_jid.eq(&chat),
+                        dsl::updated_ms.eq(updated_ms),
+                    ))
+                    .on_conflict((dsl::device_id, dsl::label_id, dsl::chat_jid))
+                    .do_nothing()
+                    .execute(conn)?;
+                if inserted > 0 {
+                    cs.chats = true;
+                    cs.message_chats.insert(chat);
+                }
+            } else {
+                let keys = crate::lid::chat_key_candidates(conn, device_id, &chat)?;
+                let deleted = diesel::delete(
+                    dsl::chat_label_associations.filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::label_id.eq(&update.label_id))
+                            .and(dsl::chat_jid.eq_any(keys)),
+                    ),
+                )
+                .execute(conn)?;
+                if deleted > 0 {
+                    cs.chats = true;
+                    cs.message_chats.insert(chat);
+                }
+            }
+            Ok(())
+        }
+        Event::CallLogSync(sync) => {
+            let ts_ms = sync
+                .record
+                .start_time
+                .and_then(|s| u64::try_from(s).ok())
+                .map(crate::types::wire_secs_to_ms)
+                .unwrap_or_else(|| sync.timestamp.as_millis());
+            apply_call_log_record(
+                conn,
+                device_id,
+                &sync.call_id,
+                Some(&sync.call_creator_jid),
+                sync.from_me,
+                ts_ms,
+                &sync.record,
+                cs,
+            )
+        }
+        Event::CallLogHistory(hist) => {
+            let call_id = match hist.record.call_id.as_deref() {
+                Some(id) if !id.is_empty() => id,
+                _ => return Ok(()),
+            };
+            let Some(ts_ms) = hist.timestamp.map(|t| t.as_millis()).or_else(|| {
+                hist.record
+                    .start_time
+                    .and_then(|s| u64::try_from(s).ok())
+                    .map(crate::types::wire_secs_to_ms)
+            }) else {
+                return Ok(());
+            };
+            apply_call_log_record(
+                conn,
+                device_id,
+                call_id,
+                hist.call_creator_jid.as_ref(),
+                hist.from_me.unwrap_or(false),
+                ts_ms,
+                &hist.record,
+                cs,
+            )
+        }
         _ => Ok(()),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_call_log_record(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    call_id: &str,
+    creator_jid: Option<&wacore_binary::jid::Jid>,
+    from_me: bool,
+    ts_ms: i64,
+    record: &wa::CallLogRecord,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use wa::call_log_record::CallResult;
+
+    let group_jid = record
+        .group_jid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let creator_str = creator_jid.map(|j| j.to_string()).or_else(|| {
+        record
+            .call_creator_jid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let raw_chat = if let Some(g) = group_jid {
+        g.to_owned()
+    } else if from_me {
+        match record.participants.iter().find_map(|p| {
+            let u = p
+                .user_jid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if creator_str.as_deref() == Some(u) {
+                None
+            } else {
+                Some(u.to_owned())
+            }
+        }) {
+            Some(peer) => peer,
+            None => match creator_str.clone() {
+                Some(c) => c,
+                None => return Ok(()),
+            },
+        }
+    } else {
+        match creator_str.clone() {
+            Some(c) => c,
+            None => return Ok(()),
+        }
+    };
+
+    let chat = crate::lid::route_chat_key(conn, device_id, &raw_chat, cs)?;
+    let sender = creator_str.unwrap_or_else(|| chat.clone());
+    let is_group = group_jid.is_some();
+    let is_video = record.is_video.unwrap_or(false);
+    let label = if is_group {
+        "Group call"
+    } else if is_video {
+        "Video call"
+    } else {
+        "Voice call"
+    };
+    let preview = match record.call_result {
+        Some(CallResult::ONGOING) => format!("{label} · In call"),
+        Some(CallResult::MISSED) => format!(
+            "Missed {}",
+            if is_group {
+                "group call"
+            } else if is_video {
+                "video call"
+            } else {
+                "voice call"
+            }
+        ),
+        Some(CallResult::REJECTED) => format!(
+            "Declined {}",
+            if is_video { "video call" } else { "voice call" }
+        ),
+        Some(CallResult::CANCELLED) => format!(
+            "Cancelled {}",
+            if is_video { "video call" } else { "voice call" }
+        ),
+        Some(CallResult::CONNECTED) => {
+            let dur = record.duration.unwrap_or(0);
+            if dur > 0 {
+                format!("{label} ({dur}s)")
+            } else {
+                label.to_string()
+            }
+        }
+        _ => label.to_string(),
+    };
+    let msg_id = format!("call:{call_id}");
+    super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
+    insert_message(
+        conn,
+        device_id,
+        NewMessage {
+            chat_jid: &chat,
+            msg_id: &msg_id,
+            sender_jid: &sender,
+            from_me,
+            timestamp_ms: ts_ms,
+            kind: "call",
+            text: Some(&preview),
+            proto: None,
+            proto_codec: 0,
+            rendition_parent_id: None,
+            status: wa::web_message_info::Status::READ as i32,
+            history_status: None,
+            starred: false,
+            overwrite: true,
+        },
+        cs,
+    )?;
+    super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
+    super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
+    cs.chats = true;
+    cs.message_chats.insert(chat);
+    Ok(())
 }

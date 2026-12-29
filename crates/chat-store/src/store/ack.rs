@@ -491,9 +491,13 @@ pub(super) fn apply_server_ack(
         // Nack: the server rejected the send. Only a still-pending row fails —
         // the server emits one ack per stanza, so a row past PENDING already
         // got its positive answer and a stray nack must not regress it.
-        diesel::update(target.filter(dsl::status.eq(wa::web_message_info::Status::PENDING as i32)))
-            .set(dsl::status.eq(wa::web_message_info::Status::ERROR as i32))
-            .execute(conn)?
+        diesel::update(
+            target
+                .filter(dsl::status.eq(wa::web_message_info::Status::PENDING as i32))
+                .filter(dsl::kind.ne(crate::materialize::KIND_SCHEDULED_MESSAGE)),
+        )
+        .set(dsl::status.eq(wa::web_message_info::Status::ERROR as i32))
+        .execute(conn)?
             > 0
     } else {
         // `lt(SERVER_ACK)` covers PENDING and, because `ERROR` is 0, also a

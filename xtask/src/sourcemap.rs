@@ -1506,6 +1506,7 @@ mod tests {
         fs::write(&outside, "the text of a file that is not ours\n").expect("write");
         fs::write(root.join("ours.rs"), "ours\n").expect("write");
 
+        #[allow(unused_mut)]
         let mut rows = vec![
             // Out of the checkout and back down, which `starts_with` reads as
             // a path inside it.

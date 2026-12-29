@@ -470,8 +470,10 @@ pub(super) fn retire_for_deletion(
     conn: &mut SqliteConnection,
     device: i32,
     chat: &str,
+    delete_starred: bool,
     bound: Option<&super::read_state::RangeBound>,
 ) -> QueryResult<()> {
+    use crate::schema::messages::dsl;
     let pending = diesel::sql_query("SELECT chat_jid, msg_id, sender_jid, timestamp_ms, proto FROM shared_group_history WHERE device_id = ? AND chat_jid = ? AND completed = FALSE")
         .bind::<Integer, _>(device).bind::<Text, _>(chat).load::<PendingHistoryBundle>(conn)?;
     for bundle in pending {
@@ -483,7 +485,19 @@ pub(super) fn retire_for_deletion(
                         .as_ref()
                         .is_none_or(|keys| keys.contains(&bundle.msg_id)))
         });
-        if covered {
+        // A starred bundle the clear spares keeps its pending import, the
+        // same survivor rule its satellites get.
+        let spared = covered
+            && !delete_starred
+            && diesel::select(diesel::dsl::exists(
+                dsl::messages
+                    .filter(dsl::device_id.eq(device))
+                    .filter(dsl::chat_jid.eq(chat))
+                    .filter(dsl::msg_id.eq(&bundle.msg_id))
+                    .filter(dsl::starred.eq(true)),
+            ))
+            .get_result::<bool>(conn)?;
+        if covered && !spared {
             complete(conn, device, &bundle)?;
         }
     }

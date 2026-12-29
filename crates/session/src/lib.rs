@@ -24,9 +24,11 @@ pub use store::{
 };
 pub use video::{CameraPreview, set_camera_preferences};
 pub use whatsapp::{
-    AvatarRecorder, BackfillFile, BackfillReport, ChannelView, ContactCheckView, ContactView,
-    ForwardFailure, GroupDetails, GroupListEntry, GroupParticipantView, HistoryCoverage,
-    JoinGroupView, JoinRequestView, OutgoingFile, ParticipantChange, PollView, ProfileView,
-    ReadBoundary, UiEventReceiver, UiEventTryRecvError, WhatsAppClient, prepare_store,
-    resolve_database_path, wipe_local_state,
+    AvatarRecorder, BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView,
+    CommunitySubgroupView, ContactCheckView, ContactView, ForwardFailure, GroupDetails,
+    GroupListEntry, GroupParticipantView, HistoryCoverage, JoinGroupView, JoinRequestView,
+    MessageReceiptView, MessageReceiptsView, OutgoingFile, ParticipantChange, PollTallyView,
+    PollView, PrivacySettingsView, ProfileView, ReactionView, ReadBoundary, StatusItemView,
+    StatusMusicView, UiEventReceiver, UiEventTryRecvError, WhatsAppClient, channel_view_to_chat,
+    prepare_store, resolve_database_path, wipe_local_state,
 };
