@@ -16,19 +16,13 @@ use crate::error::{ChatStoreError, Result, db_err};
 use crate::schema;
 use crate::store::ChatStore;
 use crate::store::status_posts::{POSTS, storage_key};
+use crate::types::MessagePublication;
 use crate::types::{
     ArrivalCursor, AvatarDescriptor, ChatArchiveFilter, ChatCursor, ChatEntry,
     ChatNotificationMetadata, ContactEntry, MediaRef, MessageCoverage, MessageCursor, MessageKind,
     MessageStatus, ReactionEntry, ReceiptEntry, StoredMessage,
 };
 use oxidezap_core::{STATUS_BROADCAST_JID, StatusPostKey};
-
-/// The last store check before publishing a decrypted message to a front end.
-/// A missing chat has no notification policy. A revoked row must stay hidden.
-pub enum MessagePublication {
-    Revoked,
-    Visible(Option<ChatNotificationMetadata>),
-}
 
 /// A conversation's durable read verdicts at one point in time.
 /// Reuse within an offline batch; live arrivals should request fresh state.

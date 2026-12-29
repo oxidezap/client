@@ -288,6 +288,13 @@ pub struct ChatNotificationMetadata {
     pub name: Option<String>,
 }
 
+/// The last store check before publishing a decrypted message to a front end.
+/// A missing chat has no notification policy. A revoked row must stay hidden.
+pub enum MessagePublication {
+    Revoked,
+    Visible(Option<ChatNotificationMetadata>),
+}
+
 /// A stored message. `message` is the decoded proto when the row has one and
 /// it decodes cleanly; the denormalized columns (`kind`, `text`) always work
 /// even when it doesn't.

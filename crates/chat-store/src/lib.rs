@@ -52,7 +52,7 @@ pub use materialize::{
     is_control_only, message_association, message_kind, normalized_message, poll_creation_message,
     rendition_parent_key, supported_poll_creation_message,
 };
-pub use queries::{MessagePublication, MessageReadState};
+pub use queries::MessageReadState;
 pub use store::ChatStore;
 pub use store::retirement::AccountRetirement;
 pub use store::shared_history::PendingHistoryBundle;
