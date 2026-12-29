@@ -127,6 +127,28 @@ impl PickedStatusMedia {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostTarget {
+    Personal,
+    Channel(String),
+}
+
+impl PostTarget {
+    pub fn resolve(
+        for_channel: bool,
+        selected: Option<&str>,
+        admin_channels: &[Arc<Chat>],
+    ) -> Option<Self> {
+        match (for_channel, selected) {
+            (false, None) => Some(Self::Personal),
+            (true, Some(jid)) if admin_channels.iter().any(|c| c.jid == jid) => {
+                Some(Self::Channel(jid.into()))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// State of the full-window Status Composer overlay.
 #[derive(Clone, Debug)]
 pub enum StatusComposerState {
@@ -657,10 +679,12 @@ impl StatusStore {
             return;
         }
         if let Some(StatusComposerState::Media {
+            for_channel: current_mode,
             items: existing,
             active_index,
             ..
         }) = &mut self.composer
+            && *current_mode == for_channel
         {
             let next_ix = existing.len();
             existing.extend(items);
@@ -743,6 +767,23 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::{MediaContent, fixtures};
+
+    #[test]
+    fn channel_mode_never_falls_back_to_personal_status() {
+        let channel = "123@newsletter";
+        assert_eq!(PostTarget::resolve(true, None, &[]), None);
+        assert_eq!(PostTarget::resolve(true, Some(channel), &[]), None);
+        assert_eq!(PostTarget::resolve(false, Some(channel), &[]), None);
+        assert_eq!(
+            PostTarget::resolve(false, None, &[]),
+            Some(PostTarget::Personal)
+        );
+        let channels = [Arc::new(Chat::new(channel.into()))];
+        assert_eq!(
+            PostTarget::resolve(true, Some(channel), &channels),
+            Some(PostTarget::Channel(channel.into()))
+        );
+    }
 
     fn make_media(
         media_type: MediaType,

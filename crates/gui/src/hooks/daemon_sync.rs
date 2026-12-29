@@ -9,6 +9,7 @@ use oxidezap_core::{AccountId, AppState, Fault, Issued, Recovery};
 use super::{HooksRuntime, daemon_pump};
 use crate::session::Session;
 use crate::stores;
+use crate::stores::status::PostTarget;
 use crate::stores::timeline::HistoryRemoval;
 
 const RETRY_SECS: u64 = 5;
@@ -1304,7 +1305,7 @@ pub fn save_status_privacy(
 /// Publish a text status (or send as a post into a selected owned/admin channel).
 pub fn publish_text_status(
     text: String,
-    channel_jid: Option<String>,
+    target: PostTarget,
     background_argb: Option<u32>,
     font: Option<i32>,
     cx: &mut App,
@@ -1313,7 +1314,7 @@ pub fn publish_text_status(
     if trimmed.is_empty() {
         return;
     }
-    if let Some(ch) = channel_jid {
+    if let PostTarget::Channel(ch) = target {
         send_text(ch, trimmed, None, cx);
         return;
     }
@@ -1384,7 +1385,7 @@ pub fn load_status_viewers(status_id: String, cx: &mut App) {
 pub fn publish_media_status(
     items: Vec<stores::PickedStatusMedia>,
     caption: String,
-    channel_jid: Option<String>,
+    target: PostTarget,
     cx: &mut App,
 ) {
     if items.is_empty() {
@@ -1397,7 +1398,7 @@ pub fn publish_media_status(
         let t = caption.trim();
         (!t.is_empty()).then(|| t.to_string())
     };
-    if let Some(ch) = channel_jid {
+    if let PostTarget::Channel(ch) = target {
         for (idx, item) in items.into_iter().enumerate() {
             let local_id = format!("st_ch_{}_{}", wacore::time::now_millis(), idx);
             let file = crate::session::Attachment {
@@ -1440,6 +1441,7 @@ pub fn publish_media_status(
 
 /// Open the native/browser media picker for photos & videos and launch the Status Media Composer.
 pub fn pick_status_media_and_open_composer(for_channel: bool, cx: &mut App) {
+    let account = stores::session(cx).read(cx).active_account();
     let pick_fut = crate::platform::picker::choose_category(
         cx,
         crate::platform::picker::AttachmentCategory::PhotosVideos,
@@ -1463,6 +1465,9 @@ pub fn pick_status_media_and_open_composer(for_channel: bool, cx: &mut App) {
                 })
                 .collect();
             cx.update(|cx| {
+                if stores::session(cx).read(cx).active_account() != account {
+                    return;
+                }
                 stores::status(cx).update(cx, |st, cx| {
                     st.open_media_composer(for_channel, items, cx);
                 });

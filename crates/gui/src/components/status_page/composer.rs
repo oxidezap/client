@@ -12,9 +12,34 @@ use gpui::{
 use oxidezap_core::{Chat, OutgoingMedia};
 
 use super::overlay::StatusOverlay;
+use crate::stores::status::PostTarget;
 use crate::stores::{self, StatusComposerState, StatusMediaFilter, StatusMediaTool};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{Heading, IconButton, IconName, Relevancy, Text, TextInput, TextScale};
+
+fn current_target(account: oxidezap_core::AccountId, target: &PostTarget, cx: &gpui::App) -> bool {
+    if stores::session(cx).read(cx).active_account() != account {
+        return false;
+    }
+    let status = stores::status(cx);
+    let Some(composer) = status.read(cx).composer() else {
+        return false;
+    };
+    let (for_channel, selected) = match composer {
+        StatusComposerState::Media {
+            for_channel,
+            selected_channel_jid,
+            ..
+        }
+        | StatusComposerState::Text {
+            for_channel,
+            selected_channel_jid,
+            ..
+        } => (*for_channel, selected_channel_jid.as_deref()),
+    };
+    let channels = stores::chats(cx).read(cx).owned_or_admin_channels();
+    PostTarget::resolve(for_channel, selected, &channels).as_ref() == Some(target)
+}
 
 const COMPOSER_EMOJIS: [&str; 12] = [
     "😊", "🔥", "🎉", "❤️", "😂", "🙌", "✨", "🚀", "😎", "🥳", "💯", "🙏",
@@ -107,9 +132,10 @@ fn render_text_composer(
     let bg_argb = cx.product().status_bg_argb(bg_index);
     let send_font = font_index as i32;
     let text_input = page.composer_text_input.clone();
-    let can_send = !text_input.read(cx).value().trim().is_empty()
-        && (!for_channel || selected_channel_jid.is_some());
-    let send_channel = selected_channel_jid.map(str::to_owned);
+    let account = stores::session(cx).read(cx).active_account();
+    let destination = PostTarget::resolve(for_channel, selected_channel_jid, admin_channels)
+        .filter(|_| !text_input.read(cx).value().trim().is_empty());
+    let can_send = destination.is_some();
     let send_input = text_input.clone();
 
     let weight = match font_index % 3 {
@@ -391,13 +417,16 @@ fn render_text_composer(
                                     } else {
                                         fg.opacity(0.25)
                                     })
-                                    .when(can_send, |el| {
+                                    .when_some(destination, |el, target| {
                                         el.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
                                             cx.listener(move |_, _, _, cx| {
+                                                if !current_target(account, &target, cx) {
+                                                    return;
+                                                }
                                                 let body = send_input.read(cx).value().to_string();
                                                 crate::hooks::publish_text_status(
                                                     body,
-                                                    send_channel.clone(),
+                                                    target.clone(),
                                                     Some(bg_argb),
                                                     Some(send_font),
                                                     cx,
@@ -554,7 +583,8 @@ fn render_media_composer(
     };
 
     let send_items = items.to_vec();
-    let send_channel = selected_channel_jid.map(str::to_owned);
+    let account = stores::session(cx).read(cx).active_account();
+    let destination = PostTarget::resolve(for_channel, selected_channel_jid, admin_channels);
     let send_caption_input = page.composer_caption_input.clone();
 
     deferred(
@@ -907,22 +937,32 @@ fn render_media_composer(
                                     .id("smc-send")
                                     .size(metrics.media_control())
                                     .rounded_full()
-                                    .bg(theme.primary)
-                                    .cursor_pointer()
-                                    .hover(|s| s.opacity(0.92))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        let cap = send_caption_input.read(cx).value().to_string();
-                                        crate::hooks::publish_media_status(
-                                            send_items.clone(),
-                                            cap,
-                                            send_channel.clone(),
-                                            cx,
-                                        );
-                                        send_caption_input.update(cx, |i, cx| i.clear(cx));
-                                        stores::status(cx).update(cx, |st, cx| {
-                                            st.close_composer(cx);
-                                        });
-                                    }))
+                                    .bg(if destination.is_some() {
+                                        theme.primary
+                                    } else {
+                                        theme.foreground.opacity(0.25)
+                                    })
+                                    .when_some(destination, |el, target| {
+                                        el.cursor_pointer().hover(|s| s.opacity(0.92)).on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                if !current_target(account, &target, cx) {
+                                                    return;
+                                                }
+                                                let cap =
+                                                    send_caption_input.read(cx).value().to_string();
+                                                crate::hooks::publish_media_status(
+                                                    send_items.clone(),
+                                                    cap,
+                                                    target.clone(),
+                                                    cx,
+                                                );
+                                                send_caption_input.update(cx, |i, cx| i.clear(cx));
+                                                stores::status(cx).update(cx, |st, cx| {
+                                                    st.close_composer(cx);
+                                                });
+                                            }),
+                                        )
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
