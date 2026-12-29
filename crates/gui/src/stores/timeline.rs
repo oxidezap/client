@@ -230,9 +230,8 @@ impl TimelineStore {
         cx.notify();
     }
 
-    pub fn evict_all_videos(&mut self, cx: &mut Context<Self>) {
-        if !self.downloaded_videos.is_empty() {
-            self.downloaded_videos.clear();
+    pub fn evict_video(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.downloaded_videos.shift_remove(id).is_some() {
             cx.notify();
         }
     }
@@ -1019,6 +1018,18 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn closing_media_only_evicts_its_own_video(cx: &mut gpui::TestAppContext) {
+        let timeline = cx.new(|_| TimelineStore::new());
+        timeline.update(cx, |t, cx| {
+            t.apply_video_downloaded("video".into(), Arc::new(vec![1]), cx);
+            t.evict_video("photo", cx);
+            assert!(t.downloaded_video_for("video").is_some());
+            t.evict_video("video", cx);
+            assert!(t.downloaded_video_for("video").is_none());
+        });
+    }
 
     #[gpui::test]
     fn reconnect_only_reopens_transient_media_failures(cx: &mut gpui::TestAppContext) {

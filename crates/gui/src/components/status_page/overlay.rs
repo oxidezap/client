@@ -264,7 +264,6 @@ impl StatusOverlay {
         self.video_player = None;
         self.audio_player.stop();
         self.active_video_msg_id = None;
-        stores::timeline(cx).update(cx, |tl, cx| tl.evict_all_videos(cx));
         stores::status(cx).update(cx, |st, cx| st.close_viewer(cx));
         cx.notify();
     }
@@ -538,7 +537,12 @@ impl StatusOverlay {
 
         let is_new = self.active_video_msg_id.as_deref() != Some(msg.id.as_str());
         if is_new {
-            let downloaded = stores::timeline(cx).read(cx).downloaded_video_for(&msg.id);
+            let downloaded = stores::timeline(cx)
+                .read(cx)
+                .downloaded_media_for(&msg.id)
+                .or_else(|| {
+                    (!media.data_is_preview && !media.data.is_empty()).then(|| media.data.clone())
+                });
             if downloaded.is_none() {
                 crate::hooks::ensure_video_poster(
                     msg.id.clone(),
@@ -715,6 +719,39 @@ mod tests {
     use super::*;
     use crate::stores::{NavPage, StatusPrivacyOption};
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn automatic_status_cleanup_preserves_a_chat_video(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let _overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        let timeline = cx.update(|cx| stores::timeline(cx));
+        let mut slide = fixtures::message("text", fixtures::PEER, "text");
+        slide.timestamp = oxidezap_core::time::now_utc();
+        timeline.update(cx, |t, cx| {
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide.clone()], cx)
+        });
+        status.update(cx, |s, cx| {
+            s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx)
+        });
+        status.read_with(cx, |s, _| assert!(s.viewer().is_some()));
+        let video = std::sync::Arc::new(vec![1, 2, 3]);
+        timeline.update(cx, |t, cx| {
+            slide.mark_revoked();
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide], cx);
+            t.apply_video_downloaded("chat-video".into(), video.clone(), cx);
+        });
+        status.read_with(cx, |s, _| assert!(s.viewer().is_none()));
+        timeline.read_with(cx, |t, _| {
+            assert!(
+                t.downloaded_video_for("chat-video")
+                    .is_some_and(|bytes| std::sync::Arc::ptr_eq(&bytes, &video))
+            )
+        });
+    }
 
     #[gpui::test]
     fn a_removed_paused_slide_releases_the_privacy_picker(cx: &mut gpui::TestAppContext) {

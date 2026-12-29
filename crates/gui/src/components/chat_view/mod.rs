@@ -812,9 +812,9 @@ impl ChatView {
         self.video_fullscreen = false;
         self.video_pip = false;
         self.caption_expanded = false;
-        if self.media_viewer_msg_id.take().is_some() {
+        if let Some(id) = self.media_viewer_msg_id.take() {
             stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
-            stores::timeline(cx).update(cx, |tl, cx| tl.evict_all_videos(cx));
+            stores::timeline(cx).update(cx, |tl, cx| tl.evict_video(&id, cx));
             cx.notify();
         }
     }
@@ -837,6 +837,7 @@ impl ChatView {
         let client = stores::session(cx).read(cx).client_arc();
 
         cx.spawn(async move |this, cx| {
+            let cache_on_success = cached_bytes.is_none();
             let bytes = if let Some(b) = cached_bytes {
                 b
             } else {
@@ -850,16 +851,7 @@ impl ChatView {
                     return;
                 };
                 match client.download_downloadable_media(dl).await {
-                    Ok(Ok(b)) => {
-                        let b_store = b.clone();
-                        let mid_store = msg_id.clone();
-                        cx.update(|cx| {
-                            stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_video_downloaded(mid_store, b_store, cx);
-                            });
-                        });
-                        b
-                    }
+                    Ok(Ok(b)) => b,
                     _ => {
                         let _ = this.update(cx, |v, cx| {
                             if v.video_load_seq == seq {
@@ -876,6 +868,11 @@ impl ChatView {
             let ok = this
                 .update(cx, |v, cx| {
                     if v.video_load_seq == seq && v.video_player.owns_preparation(&prep) {
+                        if cache_on_success {
+                            stores::timeline(cx).update(cx, |tl, cx| {
+                                tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx)
+                            });
+                        }
                         v.video_player.set_decoding();
                         cx.notify();
                         true
