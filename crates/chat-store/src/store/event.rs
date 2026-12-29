@@ -522,7 +522,11 @@ pub(super) fn apply_event(
                         .filter(r::device_id.eq(device_id))
                         .filter(r::chat_jid.eq(&chat))
                         .filter(r::msg_id.eq(&update.message_id))
-                        .filter(r::target_author.eq(&target.sender_jid)),
+                        .filter(
+                            r::target_author
+                                .eq(&target.sender_jid)
+                                .or(r::target_author.eq(super::reaction::UNSCOPED)),
+                        ),
                 )
                 .execute(conn)?;
             }

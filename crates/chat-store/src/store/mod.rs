@@ -1207,12 +1207,18 @@ impl ChatStore {
                 "reaction target key missing id".into(),
             ))
         })?;
+        // An inbound parent key is relative to the reacting device.
+        let from_reactor = target.from_me == Some(true) && !sender.is_empty() && chat.is_group();
         self.tx
             .send(WriterMsg::Reaction {
                 chat: chat.clone(),
                 target_id,
-                target_from_me: target.from_me.unwrap_or(false),
-                target_participant: target.participant.clone(),
+                target_from_me: target.from_me.unwrap_or(false) && !from_reactor,
+                target_participant: if from_reactor {
+                    Some(sender.clone())
+                } else {
+                    target.participant.clone()
+                },
                 sender,
                 emoji: emoji.to_owned(),
                 timestamp_ms: timestamp.timestamp_millis(),

@@ -18,6 +18,19 @@ pub(super) struct ReactionWrite<'a> {
     pub sticker_fallback: bool,
 }
 
+pub(super) fn event_time(sender_ms: Option<i64>, stanza_ms: i64, removal: bool) -> i64 {
+    if let Some(ms) = sender_ms.filter(|&ms| ms > 0) {
+        return crate::types::clamp_ms(ms);
+    }
+    // A withdrawal with only second precision wins over a replay in that
+    // second. Precise sender times can order a later re-add within it.
+    if removal && stanza_ms.rem_euclid(1000) == 0 {
+        crate::types::clamp_ms(stanza_ms.saturating_add(999))
+    } else {
+        stanza_ms
+    }
+}
+
 impl<'a> ReactionWrite<'a> {
     pub(super) fn incoming(
         message: &'a waproto::whatsapp::Message,
@@ -47,11 +60,11 @@ impl<'a> ReactionWrite<'a> {
             target_author,
             sender,
             emoji,
-            ts_ms: reaction
-                .and_then(|r| r.sender_timestamp_ms)
-                .filter(|&ms| ms > 0)
-                .map(crate::types::clamp_ms)
-                .unwrap_or(ts_ms),
+            ts_ms: event_time(
+                reaction.and_then(|r| r.sender_timestamp_ms),
+                ts_ms,
+                emoji.is_empty(),
+            ),
             sticker_fallback: reaction.is_none(),
         }
     }
@@ -95,6 +108,12 @@ pub(crate) fn target_author(
     Ok(bare)
 }
 
+pub(crate) struct ReactionKey {
+    pub(crate) target: String,
+    pub(super) sender: String,
+    duplicates: bool,
+}
+
 /// The writer and the live event must select the same row. An authorless
 /// removal can use a reactor's sole target, but a new reaction cannot guess
 /// between colliding messages. Before either message arrives it can wait.
@@ -106,13 +125,17 @@ pub(crate) fn reaction_key(
     author: Option<&str>,
     reactor: &str,
     removal: bool,
-) -> QueryResult<Option<(String, String)>> {
+) -> QueryResult<Option<ReactionKey>> {
     use schema::reactions::dsl as r;
     let mut target = target_author(conn, device, chat, id, author)?;
     let mut sender = super::message_identity::stored_sender(reactor, reactor.is_empty());
     let group = chat.ends_with("@g.us");
     if !group && !chat.ends_with("@lid") && !chat.ends_with("@s.whatsapp.net") {
-        return Ok(Some((target, sender)));
+        return Ok(Some(ReactionKey {
+            target,
+            sender,
+            duplicates: false,
+        }));
     }
     let keys = crate::lid::chat_key_candidates(conn, device, &sender)?;
     let mut existing = r::reactions
@@ -121,7 +144,7 @@ pub(crate) fn reaction_key(
         .filter(r::msg_id.eq(id))
         .filter(r::sender_jid.eq_any(&keys).or(r::sender_jid.like("%:%@%")))
         .select((r::target_author, r::sender_jid))
-        .order(r::ts_ms.desc())
+        .order((r::ts_ms.desc(), r::emoji.eq("").desc(), r::sender_jid.asc()))
         .load::<(String, String)>(conn)?;
     // Pre-upgrade keys can include a companion device suffix.
     existing.retain(|(_, held)| {
@@ -151,7 +174,16 @@ pub(crate) fn reaction_key(
     {
         sender.clone_from(held);
     }
-    Ok(Some((target, sender)))
+    let duplicates = existing
+        .iter()
+        .filter(|(author, _)| *author == target)
+        .nth(1)
+        .is_some();
+    Ok(Some(ReactionKey {
+        target,
+        sender,
+        duplicates,
+    }))
 }
 
 /// Rebind early reactions once the target or its PN/LID mapping arrives.
@@ -324,7 +356,11 @@ pub(super) fn apply_reaction(
         ts_ms,
         sticker_fallback,
     } = write;
-    let Some((author, sender)) = reaction_key(
+    let Some(ReactionKey {
+        target: author,
+        sender,
+        duplicates,
+    }) = reaction_key(
         conn,
         device_id,
         chat,
@@ -336,6 +372,7 @@ pub(super) fn apply_reaction(
     else {
         return Ok(false);
     };
+    let collapsed = duplicates && merge_reactors(conn, device_id, chat, target_id)?;
     let sender = sender.as_str();
     // A reaction can predate both the message and its participant. Once
     // there is a single possible owner, replacements use that same row.
@@ -366,7 +403,10 @@ pub(super) fn apply_reaction(
         *held_ts == ts_ms
             && (held == emoji || (sticker_fallback && held.starts_with("webp:")) || held.is_empty())
     }) {
-        return Ok(false);
+        if collapsed {
+            super::chat_rows::recompute_chat_preview(conn, device_id, chat)?;
+        }
+        return Ok(collapsed);
     }
     // Empty emoji is a removal tombstone, not a deletion: retaining its
     // timestamp prevents an older history chunk from resurrecting the prior
@@ -398,7 +438,7 @@ pub(super) fn apply_reaction(
     )
     .set((dsl::emoji.eq(emoji), dsl::ts_ms.eq(ts_ms)))
     .execute(conn)?;
-    let changed = inserted > 0 || updated > 0;
+    let changed = collapsed || inserted > 0 || updated > 0;
     if changed {
         use schema::chats::dsl as chats;
         let current: Option<(i64, Option<String>)> = super::chat_rows::chat_row(device_id, chat)

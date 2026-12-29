@@ -576,8 +576,7 @@ pub(super) fn delete_chat_rows(
         };
         if chat.ends_with("@g.us") && (bound.is_some() || !delete_starred) {
             use diesel::sql_types::{Integer, Text};
-            // A surviving sibling protects ID-only metadata, but does not
-            // own the reactions explicitly addressed to another author.
+            // Clearing a sibling cannot establish the author of a pending reaction.
             let victims = query
                 .select((m::msg_id, m::sender_jid))
                 .load::<(String, String)>(conn)?;
@@ -585,7 +584,10 @@ pub(super) fn delete_chat_rows(
                 let pairs = vec!["(?, ?)"; chunk.len()].join(",");
                 let mut remove = diesel::sql_query(format!(
                     "DELETE FROM reactions WHERE device_id = ? AND chat_jid = ?
-                     AND (msg_id,target_author) IN (VALUES {pairs})"
+                     AND (msg_id,target_author) IN (
+                         WITH victims(id,author) AS (VALUES {pairs})
+                         SELECT id,author FROM victims UNION ALL SELECT id,'*' FROM victims
+                     )"
                 ))
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(chat)

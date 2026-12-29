@@ -962,6 +962,7 @@ async fn partial_clear_removes_only_the_deleted_authors_reaction() {
                 wa::Message::text("keep"),
                 incoming_info(GROUP, other, "dup", 101),
             ),
+            react_to("40004@lid", "dup", "unverified", 104, false),
             react_to_author("30003@lid", "dup", Some(other), "x", 105, false),
             react_to_author("30003@lid", "dup", Some(PEER), "y", 106, false),
             Event::ClearChatUpdate(
@@ -1135,6 +1136,31 @@ async fn legacy_device_reaction_withdrawal_updates_the_direct_chat() {
     )
     .await;
     assert!(store.reactions(&jid(PEER), "M").await.unwrap().is_empty());
+    db.shared().run(|conn| {
+        diesel::sql_query("INSERT INTO reactions(device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms)
+            SELECT device_id,chat_jid,msg_id,sender_jid,'old',101000 FROM messages WHERE msg_id='M'").execute(conn).map_err(db_err)?;
+        Ok(())
+    }).await.unwrap();
+    let mut remove = wa::Message::default();
+    let rx = remove.reaction_message.get_or_insert_default();
+    rx.key.get_or_insert_default().id = Some("M".into());
+    rx.text = Some(String::new());
+    feed(
+        &store,
+        [message_event(remove, incoming_info(PEER, PEER, "R2", 103))],
+    )
+    .await;
+    assert!(store.reactions(&jid(PEER), "M").await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .chat(&jid(PEER))
+            .await
+            .unwrap()
+            .unwrap()
+            .last_message_preview
+            .as_deref(),
+        Some("original")
+    );
 }
 
 #[tokio::test]
@@ -1250,4 +1276,76 @@ async fn pending_group_sticker_can_be_enriched_before_its_target() {
     let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
     assert_eq!(rows[0].emoji, "webp:UklGRg==");
     assert_eq!(rows[0].target_author.as_deref(), Some(PEER));
+}
+
+#[tokio::test]
+async fn withdrawal_without_milliseconds_wins_its_stanza_second() {
+    let (_, store) = test_store().await;
+    let add = || {
+        let mut msg = wa::Message::default();
+        let rx = msg.reaction_message.get_or_insert_default();
+        rx.key.get_or_insert_default().id = Some("M".into());
+        rx.sender_timestamp_ms = Some(101100);
+        rx.text = Some("x".into());
+        message_event(msg, incoming_info(GROUP, "30003@lid", "add", 101))
+    };
+    feed(
+        &store,
+        [
+            message_event(
+                wa::Message::text("target"),
+                incoming_info(GROUP, PEER, "M", 100),
+            ),
+            add(),
+            react_to("30003@lid", "M", "", 101, false),
+            add(),
+        ],
+    )
+    .await;
+    assert!(store.reactions(&jid(GROUP), "M").await.unwrap().is_empty());
+    feed(&store, [react_to("30003@lid", "M", "new", 102, false)]).await;
+    assert_eq!(
+        store.reactions(&jid(GROUP), "M").await.unwrap()[0].emoji,
+        "new"
+    );
+}
+
+#[tokio::test]
+async fn inbound_sticker_enrichment_uses_the_reactors_perspective() {
+    let (_, store) = test_store().await;
+    let reactor = "30003@lid";
+    let mut key = wa::MessageKey::default();
+    key.id = Some("M".into());
+    key.from_me = Some(true);
+    let mut msg = wa::Message::default();
+    msg.sticker_message.get_or_insert_default().png_thumbnail = Some(vec![1]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key = MessageField::some(key.clone());
+    feed(
+        &store,
+        [
+            react_to_author(reactor, "M", Some(""), "[sticker]", 101, false),
+            message_event(msg, incoming_info(GROUP, reactor, "S", 101)),
+        ],
+    )
+    .await;
+    store
+        .record_reaction_from(&jid(GROUP), &key, &jid(reactor), "webp:full", ts(101))
+        .unwrap();
+    store.flush().await.unwrap();
+    let rows = store.reactions(&jid(GROUP), "M").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|r| r.target_author.as_deref() == Some(reactor) && r.emoji == "webp:full")
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.target_author.as_deref() == Some("") && r.emoji == "[sticker]")
+    );
 }

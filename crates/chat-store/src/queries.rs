@@ -3256,7 +3256,7 @@ impl ChatStore {
                 )
                 .map_err(db_err)?;
                 Ok(key
-                    .map(|(author, _)| author)
+                    .map(|key| key.target)
                     .filter(|a| a != crate::store::reaction::UNSCOPED))
             })
             .await

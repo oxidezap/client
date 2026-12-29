@@ -627,7 +627,7 @@ fn apply_writer_msg(
             // Only enrich an existing placeholder for this exact event.
             if !matches
                 && emoji.starts_with("webp:")
-                && let Some((target, reactor)) = super::reaction::reaction_key(
+                && let Some(key) = super::reaction::reaction_key(
                     conn, device_id, &chat_str, target_id, author, sender, false,
                 )?
             {
@@ -636,8 +636,8 @@ fn apply_writer_msg(
                     .filter(r::device_id.eq(device_id))
                     .filter(r::chat_jid.eq(&chat_str))
                     .filter(r::msg_id.eq(target_id))
-                    .filter(r::sender_jid.eq(reactor))
-                    .filter(r::target_author.eq(target))
+                    .filter(r::sender_jid.eq(key.sender))
+                    .filter(r::target_author.eq(key.target))
                     .filter(r::ts_ms.eq(*timestamp_ms))
                     .filter(r::emoji.eq("[sticker]").or(r::emoji.like("webp:%")))
                     .select(r::ts_ms)
