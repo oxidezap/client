@@ -151,7 +151,11 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             jid,
             messages,
             next,
+            generation,
         } => {
+            if !stores::timeline(cx).update(cx, |t, _| t.accept_page(&jid, generation)) {
+                return;
+            }
             let is_status = jid == oxidezap_core::STATUS_BROADCAST_JID;
             let status_has_rows = !messages.is_empty();
             let oldest_ts = messages.iter().map(|m| m.timestamp).min();
@@ -184,7 +188,12 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                     && let Some(cursor) = next_status_cursor
                     && let Some(client) = stores::session(cx).read(cx).client_arc()
                 {
-                    client.load_messages(oxidezap_core::STATUS_BROADCAST_JID.into(), Some(cursor));
+                    daemon_sync::request_messages(
+                        &client,
+                        oxidezap_core::STATUS_BROADCAST_JID.into(),
+                        Some(cursor),
+                        cx,
+                    );
                 }
             }
             daemon_sync::sync_sender_avatars(senders, cx);
@@ -198,9 +207,17 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
         FromDaemon::MembersLost { jid } => {
             stores::chats(cx).update(cx, |c, _| c.clear_roster_request(&jid));
         }
-        FromDaemon::PageLost { jid, archived } => match jid {
+        FromDaemon::PageLost {
+            jid,
+            archived,
+            generation,
+        } => match jid {
             Some(jid) => {
-                stores::timeline(cx).update(cx, |t, cx| t.finish_page_lost(&jid, cx));
+                stores::timeline(cx).update(cx, |t, cx| {
+                    if t.accept_page(&jid, generation) {
+                        t.finish_page_lost(&jid, cx);
+                    }
+                });
             }
             None if archived => {
                 log::warn!("[archived] page lost from daemon");
@@ -633,6 +650,52 @@ fn handle_account_event(
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn stale_pages_and_failures_cannot_replace_a_reopened_chat(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let tl = stores::timeline(cx);
+            let jid = fixtures::PEER;
+            let old = tl.update(cx, |t, _| t.request_page(jid));
+            let new = tl.update(cx, |t, cx| {
+                let token = t.begin_removal(jid).unwrap();
+                t.finish_removal(
+                    jid,
+                    token,
+                    Some(stores::timeline::HistoryRemoval::Delete),
+                    cx,
+                );
+                t.open_chat(jid.into(), cx);
+                t.request_page(jid)
+            });
+            handle_account_frame(
+                FromDaemon::PageLost {
+                    jid: Some(jid.into()),
+                    archived: false,
+                    generation: old,
+                },
+                cx,
+            );
+            assert!(tl.read(cx).is_loading(jid));
+            for (generation, id) in [(old, "stale"), (new, "new")] {
+                handle_account_frame(
+                    FromDaemon::Messages {
+                        jid: jid.into(),
+                        generation,
+                        next: None,
+                        messages: vec![fixtures::message(id, jid, "text")],
+                    },
+                    cx,
+                );
+            }
+            let rows = tl.read(cx).messages_for(jid);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, "new");
+            assert!(!tl.read(cx).is_loading(jid));
+        });
+    }
 
     #[gpui::test]
     fn dispatch_ui_event_routes_lifecycle_and_messaging_events(cx: &mut gpui::TestAppContext) {

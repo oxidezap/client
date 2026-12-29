@@ -283,7 +283,8 @@ pub struct ChatsStore {
     requested_chat_info: HashSet<String>,
     requested_pins: HashSet<String>,
     shared_media: HashMap<String, Vec<oxidezap_core::SharedMediaItem>>,
-    requested_shared_media: HashSet<String>,
+    requested_shared_media: HashMap<String, u64>,
+    media_seq: u64,
     pending_open_info_jid: Option<String>,
 }
 
@@ -353,7 +354,8 @@ impl ChatsStore {
             requested_chat_info: HashSet::new(),
             requested_pins: HashSet::new(),
             shared_media: HashMap::new(),
-            requested_shared_media: HashSet::new(),
+            requested_shared_media: HashMap::new(),
+            media_seq: 0,
             pending_open_info_jid: None,
         }
     }
@@ -582,16 +584,35 @@ impl ChatsStore {
         self.requested_pins.insert(bare_jid(jid));
     }
 
-    pub fn apply_shared_media(
+    pub fn begin_shared_media(&mut self, jid: &str) -> Option<u64> {
+        let key = bare_jid(jid);
+        if self.shared_media.contains_key(&key) || self.requested_shared_media.contains_key(&key) {
+            return None;
+        }
+        self.media_seq = self
+            .media_seq
+            .checked_add(1)
+            .expect("media sequence exhausted");
+        self.requested_shared_media.insert(key, self.media_seq);
+        Some(self.media_seq)
+    }
+
+    pub fn finish_shared_media(
         &mut self,
         jid: &str,
-        items: Vec<oxidezap_core::SharedMediaItem>,
+        generation: u64,
+        items: Option<Vec<oxidezap_core::SharedMediaItem>>,
         cx: &mut Context<Self>,
     ) {
         let key = bare_jid(jid);
+        if self.requested_shared_media.get(&key) != Some(&generation) {
+            return;
+        }
         self.requested_shared_media.remove(&key);
-        self.shared_media.insert(key, items);
-        cx.notify();
+        if let Some(items) = items {
+            self.shared_media.insert(key, items);
+            cx.notify();
+        }
     }
 
     pub fn shared_media_for(&self, jid: &str) -> &[oxidezap_core::SharedMediaItem] {
@@ -601,17 +622,10 @@ impl ChatsStore {
             .unwrap_or(&[])
     }
 
-    pub fn needs_shared_media(&self, jid: &str) -> bool {
+    fn invalidate_shared_media(&mut self, jid: &str) {
         let key = bare_jid(jid);
-        !self.shared_media.contains_key(&key) && !self.requested_shared_media.contains(&key)
-    }
-
-    pub fn mark_shared_media_requested(&mut self, jid: &str) {
-        self.requested_shared_media.insert(bare_jid(jid));
-    }
-
-    pub fn clear_shared_media_request(&mut self, jid: &str) {
-        self.requested_shared_media.remove(&bare_jid(jid));
+        self.shared_media.remove(&key);
+        self.requested_shared_media.remove(&key);
     }
 
     pub fn is_business_chat(&self, jid: &str) -> bool {
@@ -1574,7 +1588,34 @@ impl ChatsStore {
         }
     }
 
+    pub fn apply_history_cleared(
+        &mut self,
+        jid: &str,
+        kept: &[Arc<ChatMessage>],
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_shared_media(jid);
+        let Some(slot) = self.chats.iter_mut().find(|c| c.jid == jid) else {
+            return;
+        };
+        let chat = Arc::make_mut(slot);
+        chat.last_message = kept.last().map(|m| m.preview_text());
+        chat.last_message_time = kept.last().map(|m| m.timestamp);
+        chat.unread_count = kept
+            .iter()
+            .filter(|m| !m.starred && m.is_unread_incoming())
+            .count() as u32;
+        chat.manually_unread = false;
+        let ids: std::collections::HashSet<_> = kept.iter().map(|m| m.id.as_str()).collect();
+        chat.messages.retain(|m| ids.contains(m.id.as_str()));
+        chat.pinned_messages
+            .retain(|pin| ids.contains(pin.message_id.as_str()));
+        self.sort_chats();
+        cx.notify();
+    }
+
     pub fn apply_chat_removed(&mut self, jid: &str, cx: &mut Context<Self>) {
+        self.invalidate_shared_media(jid);
         self.chats.retain(|c| c.jid != jid);
         if self.selected_jid.as_deref() == Some(jid) {
             self.selected_jid = None;
@@ -2063,6 +2104,24 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn clearing_history_rejects_old_media_and_resets_the_preview(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |c, cx| {
+            let jid = fixtures::PEER;
+            c.set_test_chats(vec![fixtures::chat(jid, 2)], cx);
+            let old = c.begin_shared_media(jid).unwrap();
+            c.apply_history_cleared(jid, &[], cx);
+            let chat = c.chat_by_jid(jid).unwrap();
+            assert_eq!(chat.unread_count, 0);
+            assert!(chat.last_message.is_none());
+            let new = c.begin_shared_media(jid).unwrap();
+            c.finish_shared_media(jid, old, Some(vec![]), cx);
+            c.finish_shared_media(jid, new, None, cx);
+            assert!(c.begin_shared_media(jid).is_some());
+        });
+    }
 
     #[gpui::test]
     fn filters_only_normal_and_group_chats_excluding_channels_and_status(

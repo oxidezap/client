@@ -9,6 +9,7 @@ use oxidezap_core::{AccountId, AppState, Fault, Issued, Recovery};
 use super::{HooksRuntime, daemon_pump};
 use crate::session::Session;
 use crate::stores;
+use crate::stores::timeline::HistoryRemoval;
 
 const RETRY_SECS: u64 = 5;
 
@@ -413,7 +414,7 @@ pub fn select_chat(jid: Option<String>, cx: &mut App) {
 
     if let Some(client) = client {
         if needs_load {
-            client.load_messages(jid.clone(), None);
+            request_messages(&client, jid.clone(), None, cx);
         }
         if needs_roster {
             client.load_group_members(jid.clone());
@@ -681,6 +682,16 @@ pub fn load_archived_chats(force: bool, cx: &mut App) {
     }
 }
 
+pub(super) fn request_messages(
+    client: &Session,
+    jid: String,
+    cursor: Option<oxidezap_ipc::PageCursor>,
+    cx: &mut App,
+) {
+    let generation = stores::timeline(cx).update(cx, |t, _| t.request_page(&jid));
+    client.load_messages(jid, cursor, generation);
+}
+
 /// Request an older page of messages for the given chat.
 #[allow(dead_code)]
 pub fn load_older_messages(jid: String, cx: &mut App) {
@@ -688,7 +699,7 @@ pub fn load_older_messages(jid: String, cx: &mut App) {
     if let Some(cursor) = cursor
         && let Some(client) = stores::session(cx).read(cx).client_arc()
     {
-        client.load_messages(jid, Some(cursor));
+        request_messages(&client, jid, Some(cursor), cx);
     }
 }
 
@@ -878,35 +889,18 @@ pub fn vote_poll(chat_jid: String, poll_id: String, selected: Vec<u32>, cx: &mut
 
 /// Fetch shared media (images/videos/docs) for `jid` into `ChatsStore` once.
 pub fn load_shared_media(jid: String, cx: &mut App) {
-    let should_fetch = stores::chats(cx).update(cx, |c, _| {
-        if c.needs_shared_media(&jid) {
-            c.mark_shared_media_requested(&jid);
-            true
-        } else {
-            false
-        }
-    });
-    if !should_fetch {
-        return;
-    }
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
-        stores::chats(cx).update(cx, |c, _| c.clear_shared_media_request(&jid));
+        return;
+    };
+    let Some(token) = stores::chats(cx).update(cx, |c, _| c.begin_shared_media(&jid)) else {
         return;
     };
     let rx = client.load_shared_media(jid.clone(), oxidezap_core::SharedMediaTab::Media, None);
-    cx.spawn(async move |cx| match rx.await {
-        Ok(Ok(res)) => {
-            cx.update(|cx| {
-                stores::chats(cx).update(cx, |c, cx| {
-                    c.apply_shared_media(&jid, res.items, cx);
-                });
-            });
-        }
-        _ => {
-            cx.update(|cx| {
-                stores::chats(cx).update(cx, |c, _| c.clear_shared_media_request(&jid));
-            });
-        }
+    cx.spawn(async move |cx| {
+        let items = rx.await.ok().and_then(Result::ok).map(|page| page.items);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.finish_shared_media(&jid, token, items, cx));
+        });
     })
     .detach();
 }
@@ -1008,16 +1002,42 @@ pub fn create_chat_list(name: String, cx: &mut App) {
 }
 
 pub fn clear_chat(jid: String, cx: &mut App) {
-    if let Some(client) = stores::session(cx).read(cx).client_arc() {
-        drop(client.clear_chat(jid));
-    }
+    remove_history(jid, HistoryRemoval::Clear, cx);
 }
 
 pub fn delete_chat(jid: String, cx: &mut App) {
-    stores::chats(cx).update(cx, |c, cx| c.apply_chat_removed(&jid, cx));
-    if let Some(client) = stores::session(cx).read(cx).client_arc() {
-        drop(client.delete_chat(jid));
-    }
+    remove_history(jid, HistoryRemoval::Delete, cx);
+}
+
+fn remove_history(jid: String, removal: HistoryRemoval, cx: &mut App) {
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        return;
+    };
+    let Some(token) = stores::timeline(cx).update(cx, |t, _| t.begin_removal(&jid)) else {
+        return;
+    };
+    let result = match removal {
+        HistoryRemoval::Clear => client.clear_chat(jid.clone()),
+        HistoryRemoval::Delete => client.delete_chat(jid.clone()),
+    };
+    cx.spawn(async move |cx| {
+        let success = matches!(result.await, Ok(Ok(()))).then_some(removal);
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            if !tl.update(cx, |t, cx| t.finish_removal(&jid, token, success, cx)) {
+                return;
+            }
+            let kept = tl.read(cx).messages_for(&jid);
+            stores::chats(cx).update(cx, |c, cx| {
+                if matches!(removal, HistoryRemoval::Delete) && kept.is_empty() {
+                    c.apply_chat_removed(&jid, cx);
+                } else {
+                    c.apply_history_cleared(&jid, &kept, cx);
+                }
+            });
+        });
+    })
+    .detach();
 }
 
 pub fn leave_group(jid: String, cx: &mut App) {
@@ -1165,7 +1185,12 @@ pub fn sync_status_data(cx: &mut App) {
     });
 
     if need_messages {
-        client.load_messages(oxidezap_core::STATUS_BROADCAST_JID.to_string(), None);
+        request_messages(
+            &client,
+            oxidezap_core::STATUS_BROADCAST_JID.to_string(),
+            None,
+            cx,
+        );
     }
 
     if need_privacy {
@@ -1237,7 +1262,12 @@ pub fn reply_to_status(
 /// Force-reload the `status@broadcast` feed (e.g. after publishing a new status).
 pub fn reload_status_messages(cx: &mut App) {
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
-        client.load_messages(oxidezap_core::STATUS_BROADCAST_JID.to_string(), None);
+        request_messages(
+            &client,
+            oxidezap_core::STATUS_BROADCAST_JID.to_string(),
+            None,
+            cx,
+        );
     }
 }
 

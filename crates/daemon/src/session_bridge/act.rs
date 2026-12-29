@@ -41,6 +41,17 @@ use oxidezap_wire::response::DaemonResponse;
 /// request is sitting in a queue it cannot see.
 pub(super) const MAX_IN_FLIGHT: usize = 64;
 
+fn reaction_dto(r: oxidezap_session::ReactionView) -> oxidezap_wire::dto::ReactionDto {
+    oxidezap_wire::dto::ReactionDto {
+        target_author: r.target_author,
+        sender_jid: r.sender_jid,
+        sender_name: r.sender_name,
+        is_contact: r.is_contact,
+        emoji: r.emoji,
+        timestamp_ms: r.timestamp_ms,
+    }
+}
+
 impl Bridge {
     /// Act on one client command, and answer the connection that asked.
     ///
@@ -360,17 +371,7 @@ impl Bridge {
                                     timestamp_ms: r.timestamp_ms,
                                 })
                                 .collect(),
-                            reactions: view
-                                .reactions
-                                .into_iter()
-                                .map(|r| oxidezap_wire::dto::ReactionDto {
-                                    sender_jid: r.sender_jid,
-                                    sender_name: r.sender_name,
-                                    is_contact: r.is_contact,
-                                    emoji: r.emoji,
-                                    timestamp_ms: r.timestamp_ms,
-                                })
-                                .collect(),
+                            reactions: view.reactions.into_iter().map(reaction_dto).collect(),
                         }),
                         other => mutation_answer(id, other),
                     };
@@ -2552,18 +2553,7 @@ impl Bridge {
                                 timestamp_ms: r.timestamp_ms,
                             })
                             .collect(),
-                        reactions: view
-                            .reactions
-                            .into_iter()
-                            .map(|r| oxidezap_wire::dto::ReactionDto {
-                                target_author: r.target_author,
-                                sender_jid: r.sender_jid,
-                                sender_name: r.sender_name,
-                                is_contact: r.is_contact,
-                                emoji: r.emoji,
-                                timestamp_ms: r.timestamp_ms,
-                            })
-                            .collect(),
+                        reactions: view.reactions.into_iter().map(reaction_dto).collect(),
                     }
                 });
             }
@@ -4715,6 +4705,20 @@ mod tests {
 
     use super::super::tests::{bridge, loaded, message, received, saturate, stored_chat};
     use super::*;
+
+    #[test]
+    fn receipt_reaction_keeps_target_separate_from_sender() {
+        let dto = reaction_dto(oxidezap_session::ReactionView {
+            target_author: Some(fixtures::PEER.into()),
+            sender_jid: "10002@lid".into(),
+            sender_name: None,
+            is_contact: false,
+            emoji: "👍".into(),
+            timestamp_ms: None,
+        });
+        assert_eq!(dto.target_author.as_deref(), Some(fixtures::PEER));
+        assert_eq!(dto.sender_jid, "10002@lid");
+    }
 
     #[test]
     fn partial_forward_answer_keeps_the_delivered_prefix_as_data() {

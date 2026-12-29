@@ -76,15 +76,8 @@ futures-lite = { version = "2.6.1", default-features = false, features = ["std"]
 # needs a runtime to drive it.
 tokio = { workspace = true, features = ["sync"] }
 
-# `wacore::time` rather than std clocks, which /clippy.toml disallows, and
-# `Jid` parsing for the header. The satellites directly rather than through
-# `whatsapp-rust`, which re-exports both: a front end has not owned a session
-# since the daemon took it over, and depending on the client to reach two type
-# modules dragged the whole Tokio runtime, transport and VoIP stack in behind
-# them — none of which a browser has, and none of which the window ever
-# called.
+# Use the shared clock without pulling the full client into the browser.
 wacore = { workspace = true }
-wacore-binary = { workspace = true }
 
 # The desktop window. Everything here needs an operating system underneath it:
 # a windowing system to draw on, a sound card to open, a C decoder to link.

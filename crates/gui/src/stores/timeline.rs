@@ -1,6 +1,6 @@
 //! Headless per-conversation message timeline, pagination cursors, and drafts store.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::Context;
@@ -47,6 +47,52 @@ pub struct MediaHubEntry {
     pub message: Arc<ChatMessage>,
 }
 
+#[derive(Clone, Copy)]
+pub enum HistoryRemoval {
+    Clear,
+    Delete,
+}
+
+#[derive(Eq, PartialEq, Hash)]
+struct RowKey {
+    id: String,
+    author: Option<String>,
+}
+
+impl RowKey {
+    fn author(scoped: bool, message: &ChatMessage) -> Option<String> {
+        (!message.is_from_me).then(|| {
+            if scoped {
+                super::chats::bare_jid(&message.sender)
+            } else {
+                String::new()
+            }
+        })
+    }
+
+    fn scoped(jid: &str) -> bool {
+        jid.ends_with("@g.us") || jid == oxidezap_core::STATUS_BROADCAST_JID
+    }
+
+    fn new(jid: &str, message: &ChatMessage) -> Self {
+        Self {
+            id: message.id.clone(),
+            author: Self::author(Self::scoped(jid), message),
+        }
+    }
+}
+
+fn merge_row(slot: &mut Arc<ChatMessage>, message: ChatMessage) {
+    if !slot.revoked || message.revoked {
+        Arc::make_mut(slot).merge(message);
+    }
+}
+
+struct PendingRemoval {
+    generation: u64,
+    arrivals: HashSet<RowKey>,
+}
+
 /// Headless GPUI entity holding loaded messages per chat JID, cursors,
 /// loading indicators, and unsent composer drafts.
 pub struct TimelineStore {
@@ -54,6 +100,9 @@ pub struct TimelineStore {
     messages: HashMap<String, Vec<Arc<ChatMessage>>>,
     cursors: HashMap<String, Option<PageCursor>>,
     loading_jid: Option<String>,
+    request_seq: u64,
+    removals: HashMap<String, PendingRemoval>,
+    pending_pages: HashMap<String, u64>,
     drafts: HashMap<String, String>,
     reply_targets: HashMap<String, QuotedMessage>,
     downloaded_media: IndexMap<String, Arc<Vec<u8>>>,
@@ -73,6 +122,9 @@ impl TimelineStore {
             messages: HashMap::new(),
             cursors: HashMap::new(),
             loading_jid: None,
+            request_seq: 0,
+            removals: HashMap::new(),
+            pending_pages: HashMap::new(),
             drafts: HashMap::new(),
             reply_targets: HashMap::new(),
             downloaded_media: IndexMap::new(),
@@ -481,6 +533,77 @@ impl TimelineStore {
         Some(cursor)
     }
 
+    fn next_request(&mut self) -> u64 {
+        self.request_seq = self
+            .request_seq
+            .checked_add(1)
+            .expect("request sequence exhausted");
+        self.request_seq
+    }
+
+    pub fn request_page(&mut self, jid: &str) -> u64 {
+        let generation = self.next_request();
+        self.pending_pages.insert(jid.into(), generation);
+        generation
+    }
+
+    pub fn accept_page(&mut self, jid: &str, generation: u64) -> bool {
+        if self.pending_pages.get(jid) != Some(&generation) {
+            return false;
+        }
+        self.pending_pages.remove(jid);
+        true
+    }
+
+    pub fn begin_removal(&mut self, jid: &str) -> Option<u64> {
+        if self.removals.contains_key(jid) {
+            return None;
+        }
+        let generation = self.next_request();
+        self.removals.insert(
+            jid.into(),
+            PendingRemoval {
+                generation,
+                arrivals: HashSet::new(),
+            },
+        );
+        Some(generation)
+    }
+
+    pub fn finish_removal(
+        &mut self,
+        jid: &str,
+        generation: u64,
+        success: Option<HistoryRemoval>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self
+            .removals
+            .get(jid)
+            .is_none_or(|r| r.generation != generation)
+        {
+            return false;
+        }
+        let pending = self.removals.remove(jid).unwrap();
+        let Some(removal) = success else { return false };
+        self.pending_pages.remove(jid);
+        self.cursors.remove(jid);
+        self.reply_targets.remove(jid);
+        if let Some(rows) = self.messages.get_mut(jid) {
+            rows.retain(|m| {
+                (matches!(removal, HistoryRemoval::Clear) && m.starred)
+                    || (!pending.arrivals.is_empty()
+                        && pending.arrivals.contains(&RowKey::new(jid, m)))
+            });
+            if rows.is_empty() {
+                self.messages.remove(jid);
+            }
+        }
+        self.finish_page_lost(jid, cx);
+        cx.notify();
+        true
+    }
+
     pub fn finish_page_lost(&mut self, jid: &str, cx: &mut Context<Self>) {
         if self.loading_jid.as_deref() == Some(jid) {
             self.loading_jid = None;
@@ -496,17 +619,18 @@ impl TimelineStore {
         cx: &mut Context<Self>,
     ) {
         let bucket = self.messages.entry(jid.clone()).or_default();
-        let mut by_id: HashMap<String, usize> = bucket
+        let mut by_id: HashMap<RowKey, usize> = bucket
             .iter()
             .enumerate()
-            .map(|(i, m)| (m.id.clone(), i))
+            .map(|(i, m)| (RowKey::new(&jid, m), i))
             .collect();
 
         for message in incoming {
-            if let Some(&idx) = by_id.get(&message.id) {
-                bucket[idx] = Arc::new(message);
+            let key = RowKey::new(&jid, &message);
+            if let Some(&idx) = by_id.get(&key) {
+                merge_row(&mut bucket[idx], message);
             } else {
-                by_id.insert(message.id.clone(), bucket.len());
+                by_id.insert(key, bucket.len());
                 bucket.push(Arc::new(message));
             }
         }
@@ -524,10 +648,20 @@ impl TimelineStore {
         message: ChatMessage,
         cx: &mut Context<Self>,
     ) {
+        let pending = self.removals.get_mut(&chat_jid);
+        let scoped = RowKey::scoped(&chat_jid);
         let bucket = self.messages.entry(chat_jid).or_default();
-        if let Some(existing) = bucket.iter_mut().find(|m| m.id == message.id) {
-            *existing = Arc::new(message);
+        if let Some(existing) = bucket.iter_mut().find(|m| {
+            m.id == message.id && RowKey::author(scoped, m) == RowKey::author(scoped, &message)
+        }) {
+            merge_row(existing, message);
         } else {
+            if let Some(pending) = pending {
+                pending.arrivals.insert(RowKey {
+                    id: message.id.clone(),
+                    author: RowKey::author(scoped, &message),
+                });
+            }
             bucket.push(Arc::new(message));
             bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
         }
@@ -553,6 +687,12 @@ impl TimelineStore {
 
         let bucket = self.messages.entry(chat_jid.to_string()).or_default();
         bucket.push(Arc::new(msg));
+        if let Some(pending) = self.removals.get_mut(chat_jid) {
+            pending.arrivals.insert(RowKey {
+                id: local_id.clone(),
+                author: None,
+            });
+        }
         self.drafts.remove(chat_jid);
         self.reply_targets.remove(chat_jid);
         cx.notify();
@@ -672,6 +812,17 @@ impl TimelineStore {
         if let Some(slot) = bucket.iter_mut().find(|m| m.id == local_id) {
             let mut updated = (**slot).clone();
             updated.id = message_id.to_string();
+            if let Some(pending) = self.removals.get_mut(chat_jid)
+                && pending.arrivals.remove(&RowKey {
+                    id: local_id.into(),
+                    author: None,
+                })
+            {
+                pending.arrivals.insert(RowKey {
+                    id: updated.id.clone(),
+                    author: None,
+                });
+            }
             if updated.status == MessageStatus::Pending {
                 updated.status = MessageStatus::Sent;
             }
@@ -739,6 +890,8 @@ impl TimelineStore {
         self.active_jid = None;
         self.messages.clear();
         self.cursors.clear();
+        self.pending_pages.clear();
+        self.removals.clear();
         self.loading_jid = None;
         self.drafts.clear();
         self.reply_targets.clear();
@@ -781,6 +934,32 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn clear_keeps_stars_and_live_arrivals_but_discards_backfill(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |s, cx| {
+            let jid = fixtures::PEER;
+            let message = |id| fixtures::message(id, jid, "message");
+            let mut star = message("star");
+            star.starred = true;
+            s.set_test_messages(jid, vec![star, message("old")], cx);
+            let request = s.begin_removal(jid).unwrap();
+            assert!(s.begin_removal(jid).is_none());
+            s.apply_message_received(jid.into(), message("live"), cx);
+            s.apply_messages_page(jid.into(), vec![message("backfill")], None, cx);
+            let (local, _) = s.push_optimistic_text(jid, "sent", None, cx);
+            s.rename_message_id(jid, &local, "sent", cx);
+            assert!(s.finish_removal(jid, request, Some(HistoryRemoval::Clear), cx));
+            let rows = s.messages_for(jid);
+            let mut ids: Vec<_> = rows.iter().map(|m| m.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["live", "sent", "star"]);
+            let request = s.begin_removal(jid).unwrap();
+            assert!(!s.finish_removal(jid, request, None, cx));
+            assert_eq!(s.messages_for(jid).len(), 3);
+        });
+    }
+
+    #[gpui::test]
     fn revoked_rows_do_not_take_unread_or_reaction_updates(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| TimelineStore::new());
         store.update(cx, |store, cx| {
@@ -788,7 +967,11 @@ mod tests {
             gone.mark_revoked();
             let mut read = fixtures::message("X", "10002@lid", "read");
             read.is_read = true;
-            store.set_test_messages(fixtures::GROUP, vec![gone, read], cx);
+            gone.timestamp = fixtures::at(1);
+            read.timestamp = fixtures::at(2);
+            store.apply_messages_page(fixtures::GROUP.into(), vec![gone, read.clone()], None, cx);
+            store.apply_message_received(fixtures::GROUP.into(), read, cx);
+            assert_eq!(store.messages_for(fixtures::GROUP).len(), 2);
             assert!(!store.has_unread_incoming(fixtures::GROUP));
             store.apply_reaction_received(
                 fixtures::GROUP,

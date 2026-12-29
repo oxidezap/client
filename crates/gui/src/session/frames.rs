@@ -2011,23 +2011,18 @@ mod tests {
                     match event {
                         FromDaemon::ShowWindow => {}
                         FromDaemon::CallFrames => {
-                            if let Some(frame) = client
-                                .call_frames()
-                                .take(VideoStream::Remote)
-                                .filter(|f| current_calls.wants_video(&f.call_id, f.stream))
-                            {
-                                current_picture = Some(frame.image);
-                            }
+                            assert!(client.call_frames().take_for(&current_calls).is_empty());
                             assert!(current_picture.is_none());
                             retired = after_readiness.take().expect("only one readiness wake")();
                         }
                         FromDaemon::Calls(calls) => {
                             current_calls = *calls;
-                            if current_calls.active_id().is_none_or(|id| {
-                                !current_calls.wants_video(id, VideoStream::Remote)
-                            }) {
-                                current_picture = None;
-                            }
+                            current_picture = client
+                                .call_frames()
+                                .take_for(&current_calls)
+                                .into_iter()
+                                .find(|frame| frame.stream == VideoStream::Remote)
+                                .map(|frame| frame.image);
                             if retired {
                                 assert!(current_picture.is_none());
                             }

@@ -407,6 +407,7 @@ mod tests {
                 t.apply_reaction_received(
                     &group_jid,
                     "GM1",
+                    (Some(oxidezap_core::fixtures::PEER), None),
                     oxidezap_core::fixtures::PEER,
                     "😂",
                     cx,

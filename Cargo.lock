@@ -6202,7 +6202,6 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "wacore",
- "wacore-binary",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

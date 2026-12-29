@@ -59,7 +59,7 @@ pub fn start_background_prefetch(cx: &mut App) {
             });
 
             if let Some(client) = should_load {
-                client.load_messages(jid, None);
+                cx.update(|cx| super::daemon_sync::request_messages(&client, jid, None, cx));
             }
             crate::platform::sleep(PREFETCH_INTERVAL).await;
         }
