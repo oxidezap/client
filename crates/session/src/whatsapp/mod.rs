@@ -2394,7 +2394,7 @@ impl WhatsAppClient {
                 )
                 .await;
 
-                let target_author = reaction_target_author(
+                let (target_author, target_author_alt) = reaction_target_author(
                     client,
                     names,
                     &chat,
@@ -2408,6 +2408,7 @@ impl WhatsAppClient {
                 }
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
                     target_author,
+                    target_author_alt,
                     chat_jid,
                     message_id: target_id.clone(),
                     sender: reactor,
@@ -2444,7 +2445,7 @@ impl WhatsAppClient {
                 // not serialize a download per sticker reaction ahead of
                 // the messages behind it. The store already holds the
                 // placeholder; the bytes are a live enrichment only.
-                let target_author =
+                let (target_author, target_author_alt) =
                     reaction_target_author(client, names, &chat, &info.source, parent_key, false)
                         .await;
                 let downloaded = if eager {
@@ -2502,6 +2503,7 @@ impl WhatsAppClient {
                 .await;
                 let _ = ui_tx.send(UiEvent::ReactionReceived {
                     target_author,
+                    target_author_alt,
                     chat_jid,
                     message_id: target_id.clone(),
                     sender: reactor,
@@ -3597,9 +3599,9 @@ async fn reaction_target_author(
     source: &whatsapp_rust::wacore::types::message::MessageSource,
     key: &wa::MessageKey,
     removal: bool,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
     if !chat.is_group() {
-        return None;
+        return (None, None);
     }
     let mut author = wire_reaction_author(client, source, key);
     if let (Some(store), Some(id)) = (names.chat_store(), key.id.as_deref())
@@ -3609,11 +3611,16 @@ async fn reaction_target_author(
     {
         author = resolved;
     }
-    let author = author?;
-    if let Ok(jid) = author.parse::<Jid>() {
-        return Some(names.identity(client, &jid).await.canonical_jid.clone());
+    if let Some(jid) = author.as_deref().and_then(|id| id.parse::<Jid>().ok()) {
+        let identity = names.identity(client, &jid).await;
+        let alternate = identity
+            .contact_jids
+            .iter()
+            .map(|other| other.to_non_ad_string())
+            .find(|other| other != &identity.canonical_jid);
+        return (Some(identity.canonical_jid.clone()), alternate);
     }
-    Some(author)
+    (author, None)
 }
 
 fn wire_reaction_author(

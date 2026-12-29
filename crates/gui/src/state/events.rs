@@ -369,6 +369,7 @@ impl WhatsAppApp {
             }
             UiEvent::ReactionReceived {
                 target_author,
+                target_author_alt,
                 chat_jid,
                 message_id,
                 sender,
@@ -377,7 +378,7 @@ impl WhatsAppApp {
                 self.handle_reaction_received(
                     chat_jid,
                     message_id,
-                    target_author.as_deref(),
+                    (target_author.as_deref(), target_author_alt.as_deref()),
                     sender,
                     emoji,
                     cx,

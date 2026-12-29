@@ -5462,7 +5462,7 @@ async fn redelivered_group_message_and_reactions_use_the_presence_identity() {
     let mut target = wa::MessageKey::default();
     target.id = Some("same".into());
     target.participant = Some(TEST_PEER.into());
-    let author = super::reaction_target_author(
+    let (author, alt) = super::reaction_target_author(
         &client,
         &names,
         &info.source.chat,
@@ -5472,6 +5472,7 @@ async fn redelivered_group_message_and_reactions_use_the_presence_identity() {
     )
     .await;
     assert_eq!(author.as_deref(), Some(lid));
+    assert_eq!(alt.as_deref(), Some(TEST_PEER));
     assert!(message.accepts_reaction(author.as_deref()));
     let mut rows = [
         ChatMessage::new_incoming("album".into(), TEST_PEER.into(), "parent".into()),

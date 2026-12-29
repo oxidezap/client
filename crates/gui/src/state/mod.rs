@@ -3426,7 +3426,6 @@ impl WhatsAppApp {
             return false;
         };
         page.loading = false;
-        let again = std::mem::take(&mut page.refresh_pending);
         let result = match result {
             Ok(result) => result,
             Err((error, failed_cursor)) => {
@@ -3435,14 +3434,17 @@ impl WhatsAppApp {
                 return false;
             }
         };
+        let again = std::mem::take(&mut page.refresh_pending);
         page.error = None;
         page.has_more = result.has_more;
         page.failed_cursor = None;
         if let Some(item) = result.items.iter().find(|item| item.chat_jid != jid) {
             page.alias = Some(item.chat_jid.clone());
         }
+        let mut retained = Vec::new();
         if replace {
-            if self.media_hub_open
+            if !self.media_hub_selected.is_empty()
+                && self.media_hub_open
                 && self.media_hub_tab == tab
                 && self
                     .media_hub_chat
@@ -3454,12 +3456,23 @@ impl WhatsAppApp {
                     .iter()
                     .map(|item| item.message_id.as_str())
                     .collect();
-                for old in &page.items {
-                    if !ids.contains(old.message_id.as_str()) {
-                        self.media_hub_selected
-                            .remove(&(old.chat_jid.clone(), old.message_id.clone()));
-                        self.media_hub_selected
-                            .remove(&(jid.to_owned(), old.message_id.clone()));
+                for old in page.items.drain(..) {
+                    if ids.contains(old.message_id.as_str()) {
+                        continue;
+                    }
+                    let canonical = (old.chat_jid.clone(), old.message_id.clone());
+                    let requested = (jid.to_owned(), old.message_id.clone());
+                    if again {
+                        // A queued edit can restore the selected item. Keep it
+                        // available for forwarding until the current response.
+                        if self.media_hub_selected.contains(&canonical)
+                            || self.media_hub_selected.contains(&requested)
+                        {
+                            retained.push(old);
+                        }
+                    } else {
+                        self.media_hub_selected.remove(&canonical);
+                        self.media_hub_selected.remove(&requested);
                     }
                 }
             }
@@ -3476,6 +3489,11 @@ impl WhatsAppApp {
                 .into_iter()
                 .filter(|item| seen.insert(item.message_id.clone())),
         );
+        if !retained.is_empty() {
+            page.items.extend(retained);
+            page.items
+                .sort_by_key(|item| std::cmp::Reverse((item.timestamp_ms, item.seq)));
+        }
         again
     }
 
@@ -7282,16 +7300,19 @@ impl WhatsAppApp {
         &mut self,
         chat_jid: String,
         message_id: String,
-        target_author: Option<&str>,
+        (author, alias): (Option<&str>, Option<&str>),
         sender: String,
         emoji: String,
         cx: &mut App,
     ) {
         if let Some(chat) = self.find_chat_mut(&chat_jid)
-            && let Some(row) = chat
-                .messages
-                .iter_mut()
-                .find(|row| row.id == message_id && row.accepts_reaction(target_author))
+            && let Some(row) = chat.messages.iter_mut().find(|row| {
+                row.id == message_id
+                    && (row.accepts_reaction(author)
+                        || alias.is_some_and(|alt| {
+                            !alt.is_empty() && !row.is_from_me && row.accepts_reaction(Some(alt))
+                        }))
+            })
         {
             row.add_reaction(emoji, sender);
             self.invalidate_message_cache(&chat_jid, cx);
@@ -7610,7 +7631,6 @@ impl SharedMediaPage {
 
     fn disconnected(&mut self, cursor: Option<SharedMediaCursor>) {
         self.loading = false;
-        self.refresh_pending = false;
         self.failed_cursor = cursor;
         self.error = Some("The daemon did not respond.".into());
     }
@@ -8509,6 +8529,32 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_mapped_reaction_reaches_a_loaded_phone_author(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            let mut chat = fixtures::chat(fixtures::GROUP, 0);
+            chat.messages = vec![
+                fixtures::message("M", "40004@lid", "other"),
+                fixtures::message("M", fixtures::PEER, "old"),
+            ];
+            app.chats.push(Arc::new(chat));
+            let event = serde_json::from_value(serde_json::json!({"reaction_received":{
+                "chat_jid":fixtures::GROUP,"message_id":"M","target_author":"111000011112222@lid",
+                "target_author_alt":fixtures::PEER,"sender":"30003@lid","emoji":"x"
+            }}))
+            .unwrap();
+            app.handle_event(event, cx);
+            let rows = &app.find_chat(fixtures::GROUP).unwrap().messages;
+            assert!(rows[0].reactions.is_empty());
+            assert!(rows[1].reactions.contains_key("x"));
+        });
+    }
+
+    #[gpui::test]
     fn gallery_updates_do_not_restart_a_page_in_flight(cx: &mut TestAppContext) {
         let app = cx.update(|cx| {
             gpui_component::init(cx);
@@ -8544,7 +8590,18 @@ mod tests {
                 })
             };
             assert!(page.loading);
-            assert!(app.finish_shared_page(fixtures::PEER, MediaHubTab::Media, true, empty()));
+            let cursor = (1, Some(2), "older".into());
+            assert!(!app.finish_shared_page(
+                fixtures::PEER,
+                MediaHubTab::Media,
+                false,
+                Err(("offline".into(), Some(cursor.clone())))
+            ));
+            assert_eq!(
+                shared_retry_cursor(app.shared_media_page(fixtures::PEER, MediaHubTab::Media)),
+                Some(Some(cursor))
+            );
+            assert!(app.finish_shared_page(fixtures::PEER, MediaHubTab::Media, false, empty()));
             assert!(!app.finish_shared_page(fixtures::PEER, MediaHubTab::Media, true, empty()));
         });
     }
@@ -8643,6 +8700,18 @@ mod tests {
                 empty(oxidezap_core::SharedMediaTab::Links),
             );
             assert_eq!(app.media_hub_selected.len(), 1);
+            app.shared_media
+                .get_mut(&(phone.into(), MediaHubTab::Media))
+                .unwrap()
+                .refresh_pending = true;
+            assert!(app.finish_shared_page(
+                phone,
+                MediaHubTab::Media,
+                true,
+                empty(oxidezap_core::SharedMediaTab::Media)
+            ));
+            assert_eq!(app.media_hub_selected.len(), 1);
+            assert!(app.shared_message(phone, "m1").is_some());
             app.finish_shared_page(
                 phone,
                 MediaHubTab::Media,
