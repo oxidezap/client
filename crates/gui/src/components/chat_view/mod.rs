@@ -4486,7 +4486,9 @@ impl Render for ChatView {
                                     });
                                     let target = ch_for_text.clone();
                                     stores::status(cx).update(cx, |st, cx| {
-                                        st.open_text_composer(true, cx);
+                                        if !st.open_text_composer(true, cx) {
+                                            return;
+                                        }
                                         st.update_composer(
                                             |c| {
                                                 if let stores::StatusComposerState::Text {

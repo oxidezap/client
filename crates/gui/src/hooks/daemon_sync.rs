@@ -1617,7 +1617,15 @@ pub fn publish_media_status(
 /// Open the native/browser media picker for photos & videos and launch the Status Media Composer.
 pub fn pick_status_media_and_open_composer(for_channel: bool, cx: &mut App) {
     let account = stores::session(cx).read(cx).active_account();
-    let ticket = stores::status(cx).update(cx, |st, _| st.begin_media_pick());
+    let Some(ticket) = stores::status(cx).update(cx, |st, cx| {
+        if st.resume_drafts(cx) {
+            None
+        } else {
+            Some(st.begin_media_pick())
+        }
+    }) else {
+        return;
+    };
     let pick_fut = crate::platform::picker::choose_category(
         cx,
         crate::platform::picker::AttachmentCategory::PhotosVideos,

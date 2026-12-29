@@ -680,11 +680,13 @@ impl StatusStore {
         }
     }
 
-    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
-        if self.drafts_suspended {
-            self.drafts_suspended = false;
-            cx.notify();
+    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.drafts_suspended {
+            return false;
         }
+        self.drafts_suspended = false;
+        cx.notify();
+        true
     }
 
     pub fn begin_media_pick(&mut self) -> u64 {
@@ -700,9 +702,11 @@ impl StatusStore {
         true
     }
 
-    pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) {
+    pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) -> bool {
+        if self.resume_drafts(cx) {
+            return false;
+        }
         self.begin_media_pick();
-        self.drafts_suspended = false;
         self.composer = Some(StatusComposerState::Text {
             for_channel,
             selected_channel_jid: None,
@@ -712,6 +716,7 @@ impl StatusStore {
             emoji_open: false,
         });
         cx.notify();
+        true
     }
 
     pub fn open_media_composer(
@@ -720,10 +725,9 @@ impl StatusStore {
         items: Vec<PickedStatusMedia>,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
+        if items.is_empty() || self.resume_drafts(cx) {
             return;
         }
-        self.drafts_suspended = false;
         if let Some(StatusComposerState::Media {
             for_channel: current_mode,
             items: existing,
@@ -909,7 +913,7 @@ mod tests {
             );
             s.suspend_drafts(cx);
             assert!(s.composer().is_none());
-            s.resume_drafts(cx);
+            s.open_text_composer(true, cx);
             let Some(StatusComposerState::Media {
                 selected_channel_jid,
                 items,
