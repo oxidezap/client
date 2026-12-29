@@ -310,10 +310,8 @@ fn bump_chat_target(
     target: LatestTarget<'_>,
 ) -> QueryResult<()> {
     use schema::chats::dsl;
-    ensure_chat(conn, device_id, chat)?;
-    diesel::update(chat_row(device_id, chat).filter(dsl::unread_initialized.eq(false)))
-        .set(dsl::unread_initialized.eq(true))
-        .execute(conn)?;
+    // Preview-only updates do not establish the account's unread count.
+    ensure_preference_chat(conn, device_id, chat)?;
     // Ordering timestamp is monotonic on its own, except stub/system notices
     // (`group_membership`, `history_notice`) must not lift a chat above other
     // conversations in the chat list.
@@ -334,7 +332,10 @@ fn bump_chat_target(
         let state = read_state(conn, device_id, chat)?;
         if !state.covers(bump.ts_ms, bump.msg_id) {
             diesel::update(chat_row(device_id, chat).filter(dsl::unread_count.ge(0)))
-                .set(dsl::unread_count.eq(dsl::unread_count + bump.unread_delta))
+                .set((
+                    dsl::unread_count.eq(dsl::unread_count + bump.unread_delta),
+                    dsl::unread_initialized.eq(true),
+                ))
                 .execute(conn)?;
         }
     }

@@ -298,13 +298,38 @@ fn apply_history_conversation(
     } else {
         RowSource::UncountedHistory
     };
+    // A later chunk can carry both a missing target and its deletion.
+    // Assign the earlier phone count before applying subsequent revokes.
+    let mut deferred = Vec::new();
     for hist_msg in &conv.messages {
         let Some(wmi) = hist_msg.message.as_option() else {
             continue;
         };
+        if stored_seed_ms > 0
+            && wmi
+                .message_timestamp
+                .map(crate::types::wire_secs_to_ms)
+                .is_some_and(|ts| ts >= stored_seed_ms)
+            && wmi.message.as_option().is_some_and(|message| {
+                crate::normalized_message(message)
+                    .protocol_message
+                    .as_option()
+                    .and_then(|pm| pm.r#type)
+                    == Some(wa::message::protocol_message::Type::REVOKE)
+            })
+        {
+            deferred.push(wmi);
+            continue;
+        }
         apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
     }
     if frontier_ms > 0 && (!conv.messages.is_empty() || stored_unread.is_none()) {
+        super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
+    }
+    if !deferred.is_empty() {
+        for wmi in deferred {
+            apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
+        }
         super::read_state::assign_history_unread(conn, device_id, chat, frontier_ms)?;
     }
     strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
@@ -764,10 +789,10 @@ fn format_stub_message(
             ),
         ),
         StubType::CALL_MISSED_VOICE | StubType::CALL_MISSED_GROUP_VOICE => {
-            ("call", "Missed voice call".to_string())
+            ("missed_call", "Missed voice call".to_string())
         }
         StubType::CALL_MISSED_VIDEO | StubType::CALL_MISSED_GROUP_VIDEO => {
-            ("call", "Missed video call".to_string())
+            ("missed_call", "Missed video call".to_string())
         }
         StubType::LINKED_GROUP_CALL_START => ("call", "Group call started".to_string()),
         StubType::SCHEDULED_CALL_START_MESSAGE => ("call", "Scheduled call started".to_string()),

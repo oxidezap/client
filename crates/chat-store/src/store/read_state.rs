@@ -73,6 +73,7 @@ fn incoming_content() -> _ {
         .and(m::kind.ne("history_notice"))
         .and(m::kind.ne("group_membership"))
         .and(m::kind.ne("system"))
+        .and(m::kind.ne("call"))
         .and(m::kind.ne("scheduled_message"))
 }
 
@@ -93,7 +94,8 @@ pub(super) fn coverable_future_ids(
             msgs::device_id
                 .eq(device_id)
                 .and(msgs::chat_jid.eq(chat))
-                .and(unread_candidate())
+                .and(incoming_content())
+                .and(msgs::revoked.eq(false))
                 .and(msgs::timestamp_ms.gt(frontier_ms)),
         )
         .select(msgs::msg_id)
@@ -213,7 +215,8 @@ pub(super) fn advance_read_state(
                                 .eq(device_id)
                                 .and(dsl::chat_jid.eq(chat))
                                 .and(dsl::msg_id.eq_any(chunk))
-                                .and(unread_candidate())
+                                .and(incoming_content())
+                                .and(dsl::revoked.eq(false))
                                 .and(dsl::timestamp_ms.gt(state.watermark_ms)),
                         )
                         .select(dsl::msg_id)
@@ -316,7 +319,11 @@ pub(super) fn assign_history_unread(
             .filter(m::revoked.eq(false))
             .filter(m::unread_live.eq(false))
             .filter(m::timestamp_ms.gt(state.watermark_ms))
-            .filter(m::timestamp_ms.le(frontier_ms))
+            // Edit envelopes can carry millisecond precision inside a
+            // WebMessageInfo whose frontier only identifies a second.
+            .filter(
+                m::timestamp_ms.le(frontier_ms.saturating_add(999 - frontier_ms.rem_euclid(1000))),
+            )
             .order((m::timestamp_ms.desc(), m::id.desc()))
             .select((m::id, m::msg_id))
             .load_iter::<(i64, String), diesel::connection::DefaultLoadingMode>(conn)?;
@@ -350,7 +357,7 @@ pub(super) fn remove_row_badge(
     chat: &str,
     row: i64,
 ) -> QueryResult<bool> {
-    remove_badge_before_revoke(conn, device, chat, row, false)
+    remove_badge_before_revoke(conn, device, chat, row, None)
 }
 
 /// A history revoke covered by the phone snapshot is already reflected
@@ -360,7 +367,7 @@ pub(super) fn remove_badge_before_revoke(
     device: i32,
     chat: &str,
     row: i64,
-    reflected: bool,
+    history_revoke: Option<(i64, i64)>,
 ) -> QueryResult<bool> {
     use schema::chats as c;
     let Some((ts, id, live)) = m::table
@@ -372,7 +379,13 @@ pub(super) fn remove_badge_before_revoke(
     else {
         return Ok(false);
     };
-    if reflected && !live {
+    // Timestamps on the wire have second precision. A later chunk can
+    // revoke a message that was itself counted in the boundary second.
+    if let Some((revoke_ms, frontier_ms)) = history_revoke
+        && !live
+        && (revoke_ms < frontier_ms
+            || (revoke_ms == frontier_ms && ts.div_euclid(1000) < frontier_ms.div_euclid(1000)))
+    {
         return Ok(false);
     }
     let Some(count) = chat_row(device, chat)
@@ -572,7 +585,9 @@ pub(super) fn set_unread_count(
 pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryResult<()> {
     use schema::chats as c;
     conn.transaction(|conn| {
-        let upgraded_seeds = diesel::sql_query("DELETE FROM chat_store_meta WHERE key = 'before_unread_seed'").execute(conn)? > 0;
+        let upgraded_seeds = diesel::sql_query(
+            "DELETE FROM chat_store_meta WHERE key = 'before_unread_seed'",
+        ).execute(conn)? > 0;
         if diesel::sql_query(
             "INSERT OR IGNORE INTO chat_store_meta(key,value) VALUES ('unread_non_messages','1')",
         )
@@ -583,10 +598,7 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
         }
         let mut affected = c::table.filter(c::unread_count.gt(0)).into_boxed();
         if !upgraded_seeds {
-            affected = affected.filter(c::unread_seed_ms.eq(0));
-        }
-        let affected = affected
-            .filter(diesel::dsl::exists(
+            affected = affected.filter(c::unread_seed_ms.eq(0)).filter(diesel::dsl::exists(
                 m::table
                     .filter(m::device_id.eq(c::device_id))
                     .filter(m::chat_jid.eq(c::jid))
@@ -594,46 +606,56 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
                     .filter(
                         m::revoked
                             .eq(true)
-                            .or(m::kind.eq_any(["group_membership", "history_notice", "system"])),
+                            .or(m::kind.eq_any(["group_membership", "history_notice", "system", "call"])),
                     ),
-            ))
-            .select((c::device_id, c::jid, c::unread_count))
+            ));
+        }
+        let affected = affected.select((c::device_id, c::jid, c::unread_count))
             .load::<(i32, String, i32)>(conn)?;
         for (device, chat, count) in affected {
             let state = read_state(conn, device, &chat)?;
             // Old databases did not record ownership. Preserve surviving
-            // candidates first. An early revoke has no original row and
-            // must not transfer its slot to pending, uncounted history.
+            // candidates first. Neither a revoke placeholder nor a deleted
+            // live row should transfer a badge to pending history.
             let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
             let mut eligible = 0_i64;
-            let mut early = 0_i64;
+            let mut removed = 0_i64;
+            let mut newest_incoming = None;
             let mut delivered = 0_i64;
             let mut seen = 0_i64;
             let count = i64::from(count);
             let rows = m::table.filter(m::device_id.eq(device))
                 .filter(m::chat_jid.eq(&chat))
-                .filter(incoming_content())
+                .filter(incoming_content().or(m::from_me.eq(false).and(m::kind.eq_any(["system","call"]))))
                 .filter(m::timestamp_ms.gt(state.watermark_ms))
                 .order((m::timestamp_ms.desc(), m::id.desc()))
-                .select((m::msg_id,m::revoked,m::kind,m::status,m::unread_backfill))
-                .load_iter::<(String,bool,String,i32,bool),diesel::connection::DefaultLoadingMode>(conn)?;
+                .select((m::msg_id,m::revoked,m::kind,m::status,m::unread_backfill,m::timestamp_ms))
+                .load_iter::<(String,bool,String,i32,bool,i64),diesel::connection::DefaultLoadingMode>(conn)?;
             for row in rows {
-                let (id, revoked, kind, status, backfill) = row?;
+                let (id, revoked, kind, status, backfill, at) = row?;
                 if covered.contains(&id) || backfill { continue; }
-                if !revoked {
+                let was_delivered = status == wa::web_message_info::Status::DELIVERY_ACK as i32;
+                if !revoked && !matches!(kind.as_str(), "system" | "call") {
+                    newest_incoming.get_or_insert(at);
                     eligible += 1;
-                    delivered += i64::from(status == wa::web_message_info::Status::DELIVERY_ACK as i32);
-                } else if seen < count && kind == "unknown" {
-                    early += 1;
+                    delivered += i64::from(was_delivered);
+                } else if seen < count && (kind == "unknown" || was_delivered) {
+                    removed += 1;
                 }
                 seen += 1;
-                if eligible == count && (early == 0 || upgraded_seeds) { break; }
+                if eligible == count && (removed == 0 || upgraded_seeds) { break; }
             }
             if upgraded_seeds && seen < count {
                 continue;
             }
-            if !upgraded_seeds && early > 0 {
-                eligible = eligible.min((count - early).max(delivered));
+            if upgraded_seeds && let Some(newest) = newest_incoming {
+                // The old migration used chat activity, which may belong to
+                // an outgoing row later than the actual incoming snapshot.
+                diesel::update(chat_row(device, &chat).filter(c::unread_seed_ms.gt(newest)))
+                    .set(c::unread_seed_ms.eq(newest)).execute(conn)?;
+            }
+            if !upgraded_seeds && removed > 0 {
+                eligible = eligible.min((count - removed).max(delivered));
             }
             if count > eligible {
                 diesel::update(chat_row(device, &chat))

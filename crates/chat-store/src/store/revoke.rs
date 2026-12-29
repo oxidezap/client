@@ -35,10 +35,16 @@ pub(super) fn apply_revoke(
         sender,
         changes,
     )? {
-        let reflected =
-            matches!(source, RowSource::SeededHistory { frontier_ms } if ts_ms <= frontier_ms);
+        let history_revoke = match source {
+            RowSource::SeededHistory { frontier_ms } => Some((ts_ms, frontier_ms)),
+            _ => None,
+        };
         changes.chats |= super::read_state::remove_badge_before_revoke(
-            conn, device_id, chat, target.id, reflected,
+            conn,
+            device_id,
+            chat,
+            target.id,
+            history_revoke,
         )?;
         let updated = diesel::update(
             dsl::messages

@@ -2185,12 +2185,14 @@ mod migration_tests {
                 for sql in [
                     "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
                     "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES
-                       (1,'survivor@lid',1,101000),(1,'old@lid',1,101000),(1,'partial@lid',4,101000)",
+                       (1,'survivor@lid',1,101000),(1,'old@lid',1,101000),(1,'partial@lid',4,101000),(1,'stub@lid',2,101000)",
                     "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES
                        (1,'survivor@lid','B','survivor@lid',100000,'text',0),
                        (1,'survivor@lid','A','survivor@lid',101000,'text',1),
                        (1,'old@lid','R','old@lid',101000,'unknown',1),
-                       (1,'partial@lid','R','partial@lid',101000,'unknown',1)",
+                       (1,'partial@lid','R','partial@lid',101000,'unknown',1),
+                       (1,'stub@lid','M','stub@lid',100000,'text',0),
+                       (1,'stub@lid','S','stub@lid',101000,'system',0)",
                 ] {
                     diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
                 }
@@ -2212,7 +2214,7 @@ mod migration_tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(counts, [0, 4, 1], "interrupted={interrupted}");
+            assert_eq!(counts, [0, 4, 1, 1], "interrupted={interrupted}");
         }
     }
 

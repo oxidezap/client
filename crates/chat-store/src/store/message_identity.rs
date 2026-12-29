@@ -441,7 +441,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
            AND c.read_boundary_ms = 0
            AND c.read_boundary_ids IS NULL
            AND m.from_me = FALSE
-           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.unread_backfill = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'system' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
+           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.unread_backfill = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'call' AND m.kind != 'system' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
            AND m.timestamp_ms > ?",
     )
     .bind::<Integer, _>(device_id)
@@ -460,7 +460,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'call' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
          )
          WHERE chats.device_id = ?
            AND chats.unread_count = 0
@@ -471,7 +471,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'call' AND messages.kind != 'system' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
            )
 ",
     )
@@ -814,12 +814,18 @@ fn refresh_chat_after_merge(
         // cannot be hiding unread live traffic). Recounting from the unset
         // boundary would only resurrect it — the legacy first-repair shape
         // the seed never ran for — so the stored count stands.
-        let stored: Option<i32> = crate::store::chat_rows::chat_row(device_id, chat)
-            .select(dsl::unread_count)
-            .first(conn)
+        let stored = crate::store::chat_rows::chat_row(device_id, chat)
+            .select((dsl::unread_count, dsl::unread_seed_ms))
+            .first::<(i32, i64)>(conn)
             .optional()?;
+        if let Some((count, seed)) = stored
+            && count > 0
+            && seed > state.watermark_ms
+        {
+            super::read_state::assign_history_unread(conn, device_id, chat, seed)?;
+        }
         let marker_unset = state.watermark_ms == 0 && state.extra_ids.is_empty();
-        if marker_unset && stored == Some(0) {
+        if marker_unset && matches!(stored, Some((0, _))) {
             // Make the preserved zero durable: backfill the same baseline
             // the startup sweep would have written, so a later merge after
             // genuine live traffic recounts against it instead of the

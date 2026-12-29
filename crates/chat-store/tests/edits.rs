@@ -1669,3 +1669,246 @@ async fn ownership_legacy_history_cannot_steal_a_live_badge() {
         assert_eq!(store.unread_total().await.unwrap(), 1, "revoked={revoked}");
     }
 }
+
+fn history_edit_message(id: &str, at: i64) -> wa::Message {
+    let mut msg = wa::Message::default();
+    let protocol = msg.protocol_message.get_or_insert_default();
+    protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_EDIT);
+    protocol.key.get_or_insert_default().id = Some(id.into());
+    protocol.edited_message = MessageField::from_box(Box::new(wa::Message::text("edited")));
+    protocol.timestamp_ms = Some(at);
+    msg
+}
+
+fn history_deletion(id: &str) -> wa::Message {
+    let mut key = wa::MessageKey::default();
+    key.id = Some(id.into());
+    key.from_me = Some(false);
+    revoke_key(key)
+}
+
+#[tokio::test]
+async fn snapshot_edit_can_be_claimed_by_the_same_or_later_count() {
+    for first in [None, Some(1)] {
+        let (_db, store) = test_store().await;
+        feed(
+            &store,
+            [snapshot(
+                first,
+                101,
+                vec![("EDIT", 101, history_edit_message("A", 101123))],
+            )],
+        )
+        .await;
+        if first.is_none() {
+            feed(&store, [snapshot(Some(1), 101, vec![])]).await;
+        }
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+        assert!(
+            !store
+                .message(&jid(PEER), "A")
+                .await
+                .unwrap()
+                .unwrap()
+                .unread_backfill
+        );
+        feed(&store, [delete_for_me(jid(PEER), "A", false, ts(102))]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_later_revokes_spend_only_the_original_unread_slot() {
+    for (original, deletion, together) in [(100, 103, true), (101, 101, false), (100, 103, false)] {
+        let (_db, store) = test_store().await;
+        let mut rows = vec![
+            ("OLD", 99, wa::Message::text("old")),
+            ("A", original, wa::Message::text("new")),
+        ];
+        let first = if together {
+            vec![]
+        } else {
+            std::mem::take(&mut rows)
+        };
+        feed(&store, [snapshot(Some(1), 101, first)]).await;
+        rows.push(("R", deletion, history_deletion("A")));
+        feed(&store, [snapshot(None, deletion, rows)]).await;
+        assert_eq!(
+            store.unread_total().await.unwrap(),
+            0,
+            "{original} {deletion}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn snapshot_completed_call_cannot_own_a_message_badge() {
+    let (_db, store) = test_store().await;
+    let mut call = wa::CallLogRecord::default();
+    call.call_id = Some("past".into());
+    call.call_creator_jid = Some(PEER.to_string());
+    call.start_time = Some(90);
+    call.call_result = Some(wa::call_log_record::CallResult::CONNECTED);
+    feed(
+        &store,
+        [
+            snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("real"))]),
+            Event::CallLogHistory(
+                wacore::types::events::CallLogHistory::builder()
+                    .record(Box::new(call))
+                    .build(),
+            ),
+            snapshot(None, 99, vec![("B", 99, wa::Message::text("older"))]),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .message(&jid(PEER), "call:past")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+    feed(&store, [delete_for_me(jid(PEER), "A", false, ts(102))]).await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_zero_covers_future_rows_from_uncounted_chunks() {
+    let (_db, store) = test_store().await;
+    let future = wacore::time::now_millis() as u64 / 1000 + 3600;
+    feed(
+        &store,
+        [
+            snapshot(
+                None,
+                future,
+                vec![("F", future, wa::Message::text("future"))],
+            ),
+            snapshot(Some(0), future, vec![]),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .message_is_read(&jid(PEER), "F", ts(future as i64))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn snapshot_duplicate_authors_release_a_slot_when_aliases_merge() {
+    let (db, store) = test_store().await;
+    let mut conv = wa::Conversation::default();
+    conv.id = GROUP.into();
+    conv.unread_count = Some(2);
+    for (id, sender, at) in [("B", PEER, 100), ("A", PEER, 101), ("A", PEER_LID, 101)] {
+        let mut hist = wa::HistorySyncMsg::default();
+        let row = hist.message.get_or_insert_default();
+        let key = row.key.get_or_insert_default();
+        key.id = Some(id.into());
+        key.participant = Some(sender.into());
+        key.from_me = Some(false);
+        row.message_timestamp = Some(at);
+        row.message = MessageField::some(wa::Message::text(id));
+        conv.messages.push(hist);
+    }
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conv);
+    feed(&store, [history_sync_event(sync)]).await;
+    add_lid_mapping(&db).await;
+    store.reconcile_chat(&jid(GROUP)).unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(
+        store.messages(&jid(GROUP), None, 10).await.unwrap().len(),
+        2
+    );
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    assert!(
+        !store
+            .message(&jid(GROUP), "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+}
+
+#[tokio::test]
+async fn snapshot_legacy_delivered_revoke_does_not_badge_pending_history() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(None, 99, vec![("OLD", 99, wa::Message::text("older"))]),
+            message_event(
+                wa::Message::text("removed"),
+                incoming_info(PEER, PEER, "A", 100),
+            ),
+            message_event(revoke("A"), incoming_info(PEER, PEER, "R", 101)),
+        ],
+    )
+    .await;
+    drop(store);
+    db.shared()
+        .run(|conn| {
+            for sql in [
+                "UPDATE messages SET unread_backfill=0,unread_live=0",
+                "UPDATE chats SET unread_count=1",
+                "DELETE FROM chat_store_meta WHERE key='unread_non_messages'",
+            ] {
+                diesel::sql_query(sql).execute(conn).map_err(db_err)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reopened = ChatStore::new(&db).await.unwrap();
+    assert_eq!(reopened.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn snapshot_migrated_outgoing_activity_does_not_cover_a_revoke() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("removed"),
+            incoming_info(PEER, PEER, "A", 100),
+        )],
+    )
+    .await;
+    store
+        .record_outgoing(&jid(PEER), "OWN", &wa::Message::text("outgoing"), ts(105))
+        .unwrap();
+    store.flush().await.unwrap();
+    drop(store);
+    db.shared().run(|conn| {
+        for sql in [
+            "UPDATE messages SET unread_live=0",
+            "UPDATE chats SET unread_seed_ms=last_message_ts",
+            "INSERT OR REPLACE INTO chat_store_meta(key,value) VALUES('before_unread_seed','1')",
+            "DELETE FROM chat_store_meta WHERE key='unread_non_messages'",
+        ] {
+            diesel::sql_query(sql).execute(conn).map_err(db_err)?;
+        }
+        Ok(())
+    }).await.unwrap();
+    let reopened = ChatStore::new(&db).await.unwrap();
+    feed(
+        &reopened,
+        [snapshot(None, 104, vec![("R", 104, history_deletion("A"))])],
+    )
+    .await;
+    assert_eq!(reopened.unread_total().await.unwrap(), 0);
+}

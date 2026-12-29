@@ -31,6 +31,7 @@ pub enum MessageKind {
     /// A locally materialized membership notification.
     GroupMembership,
     System,
+    CallLog,
     /// WhatsApp product/catalog message.
     Product,
     Event,
@@ -113,6 +114,7 @@ impl MessageKind {
             Self::HistoryNotice => "history_notice",
             Self::GroupMembership => "group_membership",
             Self::System => "system",
+            Self::CallLog => "call",
             Self::Unknown => "unknown",
             Self::Other(label) => label,
         }
@@ -163,6 +165,7 @@ impl MessageKind {
             "history_notice" => Self::HistoryNotice,
             "group_membership" => Self::GroupMembership,
             "system" => Self::System,
+            "call" => Self::CallLog,
             "unknown" => Self::Unknown,
             _ => Self::Other(label),
         }

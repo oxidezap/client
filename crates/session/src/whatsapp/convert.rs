@@ -35,6 +35,7 @@ pub(super) fn stored_with_unread_tail(
                 && !row.local_revoke_placeholder
                 && !row.received_as_shared_history
                 && !row.unread_backfill
+                && row.kind != oxidezap_chat_store::MessageKind::CallLog
                 && row.kind != oxidezap_chat_store::MessageKind::System
                 && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
                 && row.kind != oxidezap_chat_store::MessageKind::GroupMembership

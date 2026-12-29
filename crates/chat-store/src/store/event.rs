@@ -810,7 +810,7 @@ fn apply_call_log_record(
     };
     let msg_id = format!("call:{call_id}");
     super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
-    insert_message(
+    super::message_rows::insert_with_source(
         conn,
         device_id,
         NewMessage {
@@ -830,6 +830,7 @@ fn apply_call_log_record(
             overwrite: true,
         },
         cs,
+        super::message_rows::RowSource::ReadHistory,
     )?;
     super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
     super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
