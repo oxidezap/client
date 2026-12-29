@@ -484,6 +484,25 @@ pub(super) fn render_status_viewer(
                 ),
             ))
             .into_any_element()
+    } else if !media_ready
+        && stores::timeline(cx).read(cx).media_failed(&msg.id)
+        && let Some(media) = msg.media.as_ref().and_then(|m| m.downloadable.clone())
+    {
+        let id = msg.id.clone();
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                crate::widgets::Button::new("status-retry", crate::tr!(TryAgain))
+                    .primary()
+                    .on_click(move |_, cx| {
+                        cx.stop_propagation();
+                        crate::hooks::enqueue_media_priority(id.clone(), media.clone(), cx);
+                    }),
+            )
+            .into_any_element()
     } else if !media_ready {
         let thumb_bg = media_src.clone();
         div()

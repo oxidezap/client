@@ -8,6 +8,12 @@ use indexmap::IndexMap;
 use oxidezap_core::{ChatMessage, MessageStatus, QuotedMessage, ReceiptType, SystemNotice};
 use oxidezap_ipc::PageCursor;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DownloadOutcome {
+    Loaded,
+    Failed,
+}
+
 const MAX_DOWNLOADED_MEDIA_BYTES: u64 = 6 * 1024 * 1024;
 const MAX_DOWNLOADED_MEDIA_ENTRIES: usize = 32;
 const MAX_DOWNLOADED_VIDEOS: usize = 1;
@@ -110,7 +116,7 @@ pub struct TimelineStore {
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
     video_posters: IndexMap<String, gpui::ImageSource>,
     requested_video_posters: std::collections::HashSet<String>,
-    settled_media: indexmap::IndexSet<String>,
+    settled_media: IndexMap<String, DownloadOutcome>,
     requested_downloads: std::collections::HashSet<String>,
     downloading_media: std::collections::HashSet<String>,
     local_seq: u64,
@@ -133,7 +139,7 @@ impl TimelineStore {
             downloaded_audio: IndexMap::new(),
             video_posters: IndexMap::new(),
             requested_video_posters: std::collections::HashSet::new(),
-            settled_media: indexmap::IndexSet::new(),
+            settled_media: IndexMap::new(),
             requested_downloads: std::collections::HashSet::new(),
             downloading_media: std::collections::HashSet::new(),
             local_seq: 1,
@@ -276,12 +282,7 @@ impl TimelineStore {
         self.requested_downloads.remove(&message_id);
         self.downloading_media.remove(&message_id);
         self.downloaded_media.shift_remove(&message_id);
-        // Several visible photos can exceed the cache together. Eviction must
-        // not schedule another automatic fetch of the same visible set.
-        self.settled_media.insert(message_id.clone());
-        if self.settled_media.len() > 256 {
-            self.settled_media.shift_remove_index(0);
-        }
+        self.settle_download(&message_id, DownloadOutcome::Loaded);
         self.downloaded_media.insert(message_id, bytes);
         evict_byte_map(
             &mut self.downloaded_media,
@@ -355,13 +356,26 @@ impl TimelineStore {
         changed
     }
 
+    fn settle_download(&mut self, id: &str, outcome: DownloadOutcome) {
+        self.settled_media.shift_remove(id);
+        self.settled_media.insert(id.into(), outcome);
+        if self.settled_media.len() > 256 {
+            self.settled_media.shift_remove_index(0);
+        }
+    }
+
+    pub fn media_failed(&self, id: &str) -> bool {
+        self.settled_media.get(id) == Some(&DownloadOutcome::Failed)
+    }
+
     pub fn needs_viewer_download(&self, message_id: &str) -> bool {
         !self.downloaded_media.contains_key(message_id)
             && !self.requested_downloads.contains(message_id)
+            && !self.media_failed(message_id)
     }
 
     pub fn needs_media_download(&self, message_id: &str) -> bool {
-        self.needs_viewer_download(message_id) && !self.settled_media.contains(message_id)
+        self.needs_viewer_download(message_id) && !self.settled_media.contains_key(message_id)
     }
 
     pub fn has_media(&self, jid: &str, id: &str) -> bool {
@@ -372,6 +386,7 @@ impl TimelineStore {
     }
 
     pub fn mark_media_download_requested(&mut self, message_id: &str) {
+        self.settled_media.shift_remove(message_id);
         self.requested_downloads.insert(message_id.to_string());
     }
 
@@ -395,11 +410,11 @@ impl TimelineStore {
         }
     }
 
-    pub fn clear_media_download_request(&mut self, message_id: &str, cx: &mut Context<Self>) {
+    pub fn fail_media_download(&mut self, message_id: &str, cx: &mut Context<Self>) {
         self.requested_downloads.remove(message_id);
-        if self.downloading_media.remove(message_id) {
-            cx.notify();
-        }
+        self.downloading_media.remove(message_id);
+        self.settle_download(message_id, DownloadOutcome::Failed);
+        cx.notify();
     }
 
     pub fn has_loaded_chat(&self, jid: &str) -> bool {
@@ -957,6 +972,23 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn failed_priority_download_does_not_requeue_on_redraw(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |s, cx| {
+            s.mark_media_download_requested("expired");
+            s.set_media_downloading("expired", true, cx);
+            s.fail_media_download("expired", cx);
+            assert!(!s.needs_viewer_download("expired"));
+            assert!(!s.needs_media_download("expired"));
+            assert!(s.needs_viewer_download("other"));
+            s.mark_media_download_requested("expired");
+            s.apply_media_downloaded("expired".into(), Arc::new(vec![1]), cx);
+            s.downloaded_media.clear();
+            assert!(s.needs_viewer_download("expired"));
+        });
+    }
 
     #[gpui::test]
     fn reopening_an_evicted_status_reloads_once(cx: &mut gpui::TestAppContext) {

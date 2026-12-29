@@ -200,7 +200,7 @@ fn spawn_worker(cx: &mut App) {
             let Some(rx) = rx else {
                 cx.update(|cx| {
                     stores::timeline(cx).update(cx, |tl, cx| {
-                        tl.clear_media_download_request(&item.message_id, cx);
+                        tl.fail_media_download(&item.message_id, cx);
                     });
                 });
                 continue;
@@ -230,7 +230,7 @@ fn spawn_worker(cx: &mut App) {
                 _ => {
                     cx.update(|cx| {
                         stores::timeline(cx).update(cx, |tl, cx| {
-                            tl.clear_media_download_request(&item.message_id, cx);
+                            tl.fail_media_download(&item.message_id, cx);
                         });
                     });
                 }
