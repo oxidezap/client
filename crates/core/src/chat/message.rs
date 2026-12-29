@@ -199,6 +199,18 @@ impl ChatMessage {
         self.is_from_me && self.status.is_failed()
     }
 
+    /// Only a missed incoming call can badge a conversation among system rows.
+    pub fn is_unread_incoming(&self) -> bool {
+        !self.is_from_me
+            && !self.is_read
+            && !self.revoked
+            && match &self.system {
+                None => true,
+                Some(SystemNotice::Call(call)) => call.is_missed_inbound(),
+                Some(SystemNotice::GroupChanged(_) | SystemNotice::GroupMembership(_)) => false,
+            }
+    }
+
     /// Apply an accepted deletion without retaining displayable original content.
     pub fn mark_revoked(&mut self) {
         self.revoked = true;

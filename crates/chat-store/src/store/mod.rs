@@ -533,18 +533,6 @@ struct UnknownKindRow {
     proto: Vec<u8>,
     #[diesel(sql_type = diesel::sql_types::Integer)]
     proto_codec: i32,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    msg_id: String,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    from_me: bool,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    timestamp_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    local_revoke_placeholder: bool,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    received_as_shared_history: bool,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    rendition_parent_id: Option<String>,
 }
 
 #[derive(diesel::QueryableByName)]
@@ -572,9 +560,7 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
         let mut after_id = 0_i64;
         loop {
             let rows = diesel::sql_query(
-                "SELECT id, device_id, chat_jid, proto, proto_codec, msg_id, from_me, \
-                 timestamp_ms, local_revoke_placeholder, received_as_shared_history, \
-                 rendition_parent_id FROM messages \
+                "SELECT id, device_id, chat_jid, proto, proto_codec FROM messages \
                  WHERE id > ? AND kind = 'unknown' AND revoked = 0 AND proto IS NOT NULL \
                  ORDER BY id LIMIT 256",
             )
@@ -605,6 +591,9 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 if kind == "unknown" {
                     continue;
                 }
+                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+                    read_state::remove_row_badge(conn, row.device_id, &row.chat_jid, row.id)?;
+                }
                 let text = crate::materialize::extract_text(
                     crate::materialize::normalized_message(&message),
                 );
@@ -616,24 +605,6 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 .bind::<Nullable<Text>, _>(text)
                 .bind::<BigInt, _>(row.id)
                 .execute(conn)?;
-                // A legacy envelope counted as unread under `unknown`;
-                // sealed rows contribute nothing, so the repair takes the
-                // old contribution back rather than leaving it for the
-                // reveal to count a second time.
-                if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
-                    read_state::remove_unread_contribution(
-                        conn,
-                        row.device_id,
-                        &row.chat_jid,
-                        "unknown",
-                        row.from_me,
-                        row.timestamp_ms,
-                        &row.msg_id,
-                        row.local_revoke_placeholder,
-                        row.received_as_shared_history,
-                        row.rendition_parent_id.is_some(),
-                    )?;
-                }
                 affected_chats.insert((row.device_id, row.chat_jid));
             }
             for (device_id, chat) in affected_chats {
@@ -669,6 +640,7 @@ impl ChatStore {
                 .map_err(StoreError::Migration)?;
             repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
+            read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
             crate::fts::ensure_fts(conn).map_err(db_err)?;
             Ok(())

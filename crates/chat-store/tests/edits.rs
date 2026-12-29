@@ -595,11 +595,11 @@ async fn redelivery_after_edit_keeps_edited_content() {
 }
 
 #[tokio::test]
-async fn early_tombstone_materializes_and_badges_the_chat() {
+async fn early_tombstone_materializes_without_badging_the_chat() {
     let (_store, chat_store) = test_store().await;
 
     // A revoke for a message we never saw, in a chat we never saw: the chat
-    // must still appear (the deleted message DID happen) and badge.
+    // must still appear without claiming an unread message.
     let revoke = revoke("MSG-GHOST");
     feed(
         &chat_store,
@@ -615,7 +615,7 @@ async fn early_tombstone_materializes_and_badges_the_chat() {
     assert_eq!(chats[0].jid, jid(PEER));
     assert!(chats[0].last_message_at.is_some());
     assert!(chats[0].last_message_preview.is_none());
-    assert_eq!(chats[0].unread_count, 1);
+    assert_eq!(chats[0].unread_count, 0);
 }
 
 #[tokio::test]
@@ -1184,4 +1184,92 @@ async fn delayed_local_and_incoming_edits_use_sender_ordering_not_arrival_time()
         .unwrap();
     assert_eq!(own.text.as_deref(), Some("newer linked edit"));
     assert_eq!(own.edited_at.unwrap().timestamp_millis(), 1_700_000_050_123);
+}
+
+#[tokio::test]
+async fn tombstone_does_not_spend_an_unread_slot_or_steal_one_twice() {
+    let (db, store) = test_store().await;
+    let chat = jid(PEER);
+    let incoming =
+        |id, t| message_event(wa::Message::text("body"), incoming_info(PEER, PEER, id, t));
+    let remove = || message_event(revoke("B"), incoming_info(PEER, PEER, "REVOKE", 103));
+    feed(
+        &store,
+        [
+            incoming("A", 100),
+            incoming("B", 101),
+            incoming("C", 102),
+            remove(),
+            remove(),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    let (page, _) = store.page_with_unread(&chat, None, 2).await.unwrap();
+    assert!(page[1].revoked);
+    let (_, unread) = store
+        .page_with_unread(&chat, Some((&page[1]).into()), 1)
+        .await
+        .unwrap();
+    assert_eq!(unread, 1);
+    store.reconcile_chat(&chat).unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.unread_total().await.unwrap(), 2);
+    feed(&store, [delete_for_me(chat.clone(), "B", false, ts(104))]).await;
+    drop(store);
+    let reopened = ChatStore::new(&db).await.unwrap();
+    assert_eq!(reopened.unread_total().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn revoking_a_read_message_preserves_newer_unread_and_manual_badge() {
+    let (_db, store) = test_store().await;
+    let incoming =
+        |id, t| message_event(wa::Message::text("body"), incoming_info(PEER, PEER, id, t));
+    let remove = |id| message_event(revoke(id), incoming_info(PEER, PEER, "REVOKE", 105));
+    feed(
+        &store,
+        [
+            incoming("A", 100),
+            mark_read_event(PEER, true, 101),
+            incoming("B", 102),
+            remove("A"),
+        ],
+    )
+    .await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    feed(&store, [mark_read_event(PEER, false, 104), remove("B")]).await;
+    assert_eq!(
+        store.chat(&jid(PEER)).await.unwrap().unwrap().unread_count,
+        -1
+    );
+}
+
+#[tokio::test]
+async fn an_older_history_row_cannot_spend_the_phones_unread_tail() {
+    let (_db, store) = test_store().await;
+    let mut conversation = wa::Conversation::default();
+    conversation.id = PEER.into();
+    conversation.unread_count = Some(1);
+    for (id, timestamp) in [("OLD", 100), ("NEW", 101)] {
+        let mut key = wa::MessageKey::default();
+        key.id = Some(id.into());
+        key.from_me = Some(false);
+        let mut row = wa::WebMessageInfo::default();
+        row.key = MessageField::some(key);
+        row.message_timestamp = Some(timestamp);
+        row.message = MessageField::some(wa::Message::text("body"));
+        let mut message = wa::HistorySyncMsg::default();
+        message.message = MessageField::some(row);
+        conversation.messages.push(message);
+    }
+    let mut sync = wa::HistorySync::default();
+    sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    sync.conversations.push(conversation);
+    feed(&store, [history_sync_event(sync)]).await;
+    let remove = |id| message_event(revoke(id), incoming_info(PEER, PEER, "R", 103));
+    feed(&store, [remove("OLD")]).await;
+    assert_eq!(store.unread_total().await.unwrap(), 1);
+    feed(&store, [remove("NEW")]).await;
+    assert_eq!(store.unread_total().await.unwrap(), 0);
 }

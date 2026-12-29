@@ -204,25 +204,9 @@ pub(super) fn apply_unschedule(
         sender,
         changes,
     )? {
-        let (kind, proto_is_null, from_me, ts_ms, local_tombstone, shared, parent): (
-            String,
-            bool,
-            bool,
-            i64,
-            bool,
-            bool,
-            Option<String>,
-        ) = dsl::messages
+        let (kind, proto_is_null): (String, bool) = dsl::messages
             .filter(dsl::id.eq(target.id))
-            .select((
-                dsl::kind,
-                dsl::proto.is_null(),
-                dsl::from_me,
-                dsl::timestamp_ms,
-                dsl::local_revoke_placeholder,
-                dsl::received_as_shared_history,
-                dsl::rendition_parent_id,
-            ))
+            .select((dsl::kind, dsl::proto.is_null()))
             .first(conn)?;
         // An undecryptable placeholder with no proto is the same sealed
         // envelope before its first successful decryption: retiring it
@@ -232,6 +216,9 @@ pub(super) fn apply_unschedule(
             || (kind == crate::materialize::KIND_UNDECRYPTABLE && proto_is_null);
         if !cancellable {
             return Ok(false);
+        }
+        if kind == crate::materialize::KIND_UNDECRYPTABLE {
+            super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
         }
         let updated = diesel::update(
             dsl::messages
@@ -253,22 +240,6 @@ pub(super) fn apply_unschedule(
         .execute(conn)?;
         if updated == 0 {
             return Ok(false);
-        }
-        if kind == crate::materialize::KIND_UNDECRYPTABLE {
-            // The placeholder counted as unread on arrival; retiring it
-            // must hand that count back in the same transaction.
-            super::read_state::remove_unread_contribution(
-                conn,
-                device_id,
-                chat,
-                &kind,
-                from_me,
-                ts_ms,
-                target_id,
-                local_tombstone,
-                shared,
-                parent.is_some(),
-            )?;
         }
         // The envelope never badged and may have been the preview head:
         // re-derive the preview from whatever row precedes it now.

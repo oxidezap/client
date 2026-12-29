@@ -419,7 +419,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
            AND c.read_boundary_ms = 0
            AND c.read_boundary_ids IS NULL
            AND m.from_me = FALSE
-           AND m.local_revoke_placeholder = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
+           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
            AND m.timestamp_ms > ?",
     )
     .bind::<Integer, _>(device_id)
@@ -438,7 +438,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
          )
          WHERE chats.device_id = ?
            AND chats.unread_count = 0
@@ -449,7 +449,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
            )
 ",
     )
@@ -788,9 +788,7 @@ fn refresh_chat_after_merge(
                     schema::messages::device_id
                         .eq(device_id)
                         .and(schema::messages::chat_jid.eq(chat))
-                        .and(schema::messages::from_me.eq(false))
-                        .and(schema::messages::rendition_parent_id.is_null())
-                        .and(schema::messages::local_revoke_placeholder.eq(false)),
+                        .and(super::read_state::unread_candidate()),
                 )
                 .select(diesel::dsl::max(schema::messages::timestamp_ms))
                 .first(conn)?;

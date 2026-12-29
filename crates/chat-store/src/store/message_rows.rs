@@ -90,21 +90,9 @@ pub(super) fn insert_message(
         }
         // A revoke that arrived first had no original position. Recover only
         // its kind/time, never the content, after sender-scoped resolution.
-        let (old_ts, old_parent, old_kind, shared, local_tombstone): (
-            i64,
-            Option<String>,
-            String,
-            bool,
-            bool,
-        ) = dsl::messages
+        let (old_ts, old_parent, old_kind): (i64, Option<String>, String) = dsl::messages
             .filter(dsl::id.eq(existing.id))
-            .select((
-                dsl::timestamp_ms,
-                dsl::rendition_parent_id,
-                dsl::kind,
-                dsl::received_as_shared_history,
-                dsl::local_revoke_placeholder,
-            ))
+            .select((dsl::timestamp_ms, dsl::rendition_parent_id, dsl::kind))
             .first(conn)?;
         if old_parent.is_some() && old_parent.as_deref() != new.rendition_parent_id {
             return Ok(StoredRow::Skipped);
@@ -125,18 +113,7 @@ pub(super) fn insert_message(
         if repaired > 0 {
             // Re-derive the activity head too when this placeholder was newest.
             if new.rendition_parent_id.is_some() {
-                let counted = !new.from_me
-                    && !shared
-                    && !local_tombstone
-                    && !super::read_state::read_state(conn, device_id, new.chat_jid)?
-                        .covers(old_ts, new.msg_id);
-                super::renditions::repair_chat(
-                    conn,
-                    device_id,
-                    new.chat_jid,
-                    old_ts,
-                    i32::from(counted),
-                )?;
+                super::renditions::repair_chat(conn, device_id, new.chat_jid, old_ts, 0)?;
             } else {
                 super::chat_rows::reconcile_chat_head_after_timestamp_change(
                     conn,
@@ -199,6 +176,16 @@ pub(super) fn insert_message(
         {
             return Ok(StoredRow::Skipped);
         }
+        let hidden_rendition = old_parent.is_none() && new.rendition_parent_id.is_some();
+        if hidden_rendition
+            || matches!(
+                new.kind,
+                crate::materialize::KIND_SCHEDULED_MESSAGE | "history_notice"
+            )
+        {
+            changes.chats |=
+                super::read_state::remove_row_badge(conn, device_id, new.chat_jid, existing.id)?;
+        }
         let refreshed = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(existing.id))
@@ -215,37 +202,9 @@ pub(super) fn insert_message(
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
         ))
         .execute(conn)?;
-        if refreshed > 0 && old_parent.is_none() && new.rendition_parent_id.is_some() {
-            let counted = !new.from_me
-                && !shared
-                && !super::read_state::read_state(conn, device_id, new.chat_jid)?
-                    .covers(old_ts, new.msg_id);
-            super::renditions::repair_chat(
-                conn,
-                device_id,
-                new.chat_jid,
-                old_ts,
-                i32::from(counted),
-            )?;
+        if refreshed > 0 && hidden_rendition {
+            super::renditions::repair_chat(conn, device_id, new.chat_jid, old_ts, 0)?;
             changes.chats = true;
-        }
-        // Recovery rewrote a counted placeholder as a sealed envelope: the
-        // placeholder's badge goes away here, or the reveal would add a
-        // second count for the same message when it opens the row.
-        if refreshed > 0 && new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
-            let removed = super::read_state::remove_unread_contribution(
-                conn,
-                device_id,
-                new.chat_jid,
-                &old_kind,
-                new.from_me,
-                old_ts,
-                new.msg_id,
-                local_tombstone,
-                shared,
-                old_parent.is_some(),
-            )?;
-            changes.chats |= removed;
         }
         return Ok(if refreshed > 0 {
             StoredRow::Refreshed

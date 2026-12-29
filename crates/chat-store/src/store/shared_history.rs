@@ -440,6 +440,7 @@ pub(super) fn repair_legacy(
             dsl::from_me,
         ))
         .first(conn)?;
+    super::read_state::remove_row_badge(conn, device, chat, row_id)?;
     if base.message_history_notice.is_set() && notice_visible(conn, device, message, own)? {
         diesel::update(dsl::messages.filter(dsl::id.eq(row_id)))
             .set((
@@ -450,13 +451,6 @@ pub(super) fn repair_legacy(
     } else {
         persist(conn, device, chat, &id, &sender, ts, own, message)?;
         diesel::delete(dsl::messages.filter(dsl::id.eq(row_id))).execute(conn)?;
-    }
-    // Remove only the carrier's unread contribution, respecting a read cursor
-    // and the negative manual-unread marker.
-    let state = super::read_state::read_state(conn, device, chat)?;
-    if !own && !state.covers(ts, &id) {
-        diesel::sql_query("UPDATE chats SET unread_count = MAX(0, unread_count - 1) WHERE device_id = ? AND jid = ? AND unread_count > 0")
-            .bind::<Integer, _>(device).bind::<Text, _>(chat).execute(conn)?;
     }
     let head: Option<i64> = dsl::messages
         .filter(dsl::device_id.eq(device))

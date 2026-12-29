@@ -2362,7 +2362,7 @@ impl WhatsAppClient {
         // is a `[Media]` bubble with an unread badge, and the store writes no
         // row for it, so it vanishes at the next hydration having already
         // raised a count nothing sent a receipt for.
-        if oxidezap_chat_store::is_control_only(msg) || base_msg.message_history_notice.is_set() {
+        if oxidezap_chat_store::is_control_only(msg) {
             return;
         }
 

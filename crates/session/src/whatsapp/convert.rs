@@ -18,7 +18,7 @@ use super::media;
 use crate::quoting::quoted_from;
 
 /// Hydrate an oldest-first page, assigning unread slots only to incoming
-/// rows that contributed to the durable counter. Local revoke placeholders
+/// rows that contributed to the durable counter. Revoked rows
 /// stay read and cannot displace a real unread message or its receipt.
 pub(super) fn stored_with_unread_tail(
     rows: Vec<oxidezap_chat_store::StoredMessage>,
@@ -31,6 +31,7 @@ pub(super) fn stored_with_unread_tail(
         .map(|row| {
             let eligible = !row.chat_jid.is_status_broadcast()
                 && !row.from_me
+                && !row.revoked
                 && !row.local_revoke_placeholder
                 && !row.received_as_shared_history
                 && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
@@ -377,6 +378,21 @@ mod tests {
             Some(oxidezap_core::SystemNotice::GroupChanged(_))
         ));
         assert!(!rendered.content.contains("unknown"));
+    }
+
+    #[test]
+    fn tombstones_and_membership_do_not_displace_unread_messages() {
+        let incoming = stored_poll_creation();
+        let mut deleted = stored_poll_creation();
+        deleted.id = "REVOKED".into();
+        deleted.revoked = true;
+        let mut notice = stored_poll_creation();
+        notice.id = "GROUP".into();
+        notice.kind = oxidezap_chat_store::MessageKind::GroupMembership;
+        let messages = stored_with_unread_tail(vec![incoming, deleted, notice], 1);
+        assert!(!messages[0].is_read);
+        assert!(messages[1].is_read);
+        assert!(messages[2].is_read);
     }
 
     #[test]

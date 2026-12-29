@@ -10,17 +10,7 @@ use crate::store::writer::ChangeSet;
 
 /// Tombstone the target row. A revoke arriving before its content (offline
 /// drain reordering) inserts the tombstone up front, so the content's later
-/// arrival can't resurrect it. Returns whether the chat-list preview changed.
-///
-/// Deliberately not shared with `apply_edit`, which traces the same route —
-/// update, else insert a placeholder — and agrees with it on nothing along the
-/// way. This update takes every row an edit's monotonicity and tombstone
-/// filters refuse, sets three columns where the edit sets four, leaves the
-/// placeholder's `status` to the column default where the edit picks one by
-/// authorship, and previews as nothing rather than as new text. What is left
-/// to share is the `bump_chat` call, which is already a function.
-/// `shared` marks only a newly inserted placeholder as read backfill. An
-/// existing live target keeps its original unread eligibility.
+/// arrival can't resurrect it. Returns whether the preview or count changed.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_revoke(
     conn: &mut SqliteConnection,
@@ -44,6 +34,7 @@ pub(super) fn apply_revoke(
         sender,
         changes,
     )? {
+        let removed = super::read_state::remove_row_badge(conn, device_id, chat, target.id)?;
         let updated = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(target.id))
@@ -61,7 +52,9 @@ pub(super) fn apply_revoke(
         if updated == 0 {
             return Ok(false);
         }
-        return refresh_preview_if_latest_row(conn, device_id, chat, target.id, None, None);
+        let refreshed =
+            refresh_preview_if_latest_row(conn, device_id, chat, target.id, None, None)?;
+        return Ok(removed || refreshed);
     }
 
     let sender = stored_sender(sender, target_from_me);
@@ -76,18 +69,13 @@ pub(super) fn apply_revoke(
             dsl::kind.eq("unknown"),
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
             dsl::revoked.eq(true),
-            // The user just performed this deletion. If its content has not
-            // arrived, retain that origin separately from the target author
-            // so future badge recounts cannot turn it into unread attention.
             dsl::local_revoke_placeholder.eq(locally_sent),
             dsl::received_as_shared_history.eq(shared),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?
         > 0;
-    // The tombstone may be the chat's first/newest row: the chat must exist
-    // and order by it (the deleted message DID happen), and an unseen deletion
-    // still counts as unread. A deletion sent here adds no attention.
+    // Keep the original timeline position without adding unread attention.
     if !inserted || chat == super::status_posts::POSTS {
         return Ok(false);
     }
@@ -111,7 +99,7 @@ pub(super) fn apply_revoke(
             ts_ms,
             preview: None,
             kind: None,
-            unread_delta: i32::from(!target_from_me && !locally_sent && !shared),
+            unread_delta: 0,
         },
         row_id,
     )?;

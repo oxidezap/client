@@ -416,6 +416,11 @@ pub fn is_control_only(msg: &wa::Message) -> bool {
     is_control_carrier(base)
         || base.message_history_bundle.is_set()
         || rendition_parent_key(msg).is_some()
+        || match message_kind(base) {
+            KIND_SCHEDULED_MESSAGE | "history_notice" => true,
+            "unknown" => !has_any_content(base),
+            _ => false,
+        }
 }
 
 #[cfg(test)]
@@ -882,6 +887,7 @@ mod tests {
         let msg = scheduled_envelope();
         assert_eq!(message_kind(&msg), "scheduled_message");
         assert_eq!(MessageKind::of(&msg), MessageKind::ScheduledMessage);
+        assert!(is_control_only(&msg));
         assert_eq!(store_result(&msg), ("scheduled_message", None));
     }
 
@@ -913,6 +919,7 @@ mod tests {
             constructed
         };
         assert!(matches!(classify(&skdm_only), MessageOp::Ignore));
+        assert!(is_control_only(&skdm_only));
 
         let key_share = {
             let mut constructed: wa::Message = Default::default();
@@ -954,6 +961,8 @@ mod tests {
             constructed
         };
         assert!(matches!(classify(&carrier_only), MessageOp::Ignore));
+        assert!(is_control_only(&carrier_only));
+        assert!(!is_control_only(&msg));
     }
 
     #[test]

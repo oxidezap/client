@@ -98,6 +98,7 @@ async fn relay_revoke_identity_matrix_survives_redelivery_and_reopen() {
             assert!(row.text.is_none());
             assert!(row.message.is_none());
             let unread = chat_store.unread_total().await.unwrap();
+            assert_eq!(unread, 0, "{chat} {participant:?} before={before_target}");
             chat_store.close().await.unwrap();
             drop(chat_store);
             let reopened = ChatStore::new(&store).await.unwrap();

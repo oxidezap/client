@@ -1022,17 +1022,11 @@ impl ChatStore {
                     return Ok((messages, unread));
                 };
                 let ahead: i64 = dsl::messages
-                    .filter(dsl::rendition_parent_id.is_null())
+                    .filter(crate::store::read_state::unread_candidate())
                     .filter(
                         dsl::device_id
                             .eq(device_id)
                             .and(dsl::chat_jid.eq_any(keys))
-                            .and(dsl::from_me.eq(false))
-                            .and(dsl::local_revoke_placeholder.eq(false))
-                            .and(dsl::received_as_shared_history.eq(false))
-                            .and(dsl::kind.ne("history_notice"))
-                            .and(dsl::kind.ne("group_membership"))
-                            .and(dsl::kind.ne("scheduled_message"))
                             .and(
                                 dsl::timestamp_ms
                                     .gt(cursor.timestamp_ms)
