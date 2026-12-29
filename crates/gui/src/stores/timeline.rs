@@ -30,6 +30,7 @@ const MAX_DOWNLOADED_VIDEOS: usize = 1;
 const MAX_DOWNLOADED_AUDIO_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DOWNLOADED_AUDIO_ENTRIES: usize = 8;
 pub(crate) const MAX_VIDEO_POSTERS: usize = 16;
+pub(crate) const AUTO_DOWNLOAD_WINDOW: usize = 18;
 const MAX_LOADED_CHATS: usize = 10;
 const MAX_INACTIVE_CHAT_MESSAGES: usize = 50;
 
@@ -132,9 +133,20 @@ impl VideoCache {
         self.payloads.shift_remove(id);
     }
 
-    fn trim_posters(&mut self, limit: usize) {
+    fn trim_posters(&mut self, limit: usize, active: &[Arc<ChatMessage>]) {
         while self.posters.len() > limit {
-            let Some((id, _)) = self.posters.shift_remove_index(0) else {
+            // Completion order can be the reverse of message order. Keep
+            // the incoming poster for other views such as the Status viewer.
+            let mut priority = [0; MAX_VIDEO_POSTERS + 1];
+            let last = self.posters.len() - 1;
+            priority[last] = usize::MAX;
+            for (i, row) in active.iter().rev().take(AUTO_DOWNLOAD_WINDOW).enumerate() {
+                if let Some(slot) = self.posters.get_index_of(&row.id) {
+                    priority[slot] = AUTO_DOWNLOAD_WINDOW - i;
+                }
+            }
+            let oldest = (0..=last).min_by_key(|&i| priority[i]).unwrap_or(0);
+            let Some((id, _)) = self.posters.shift_remove_index(oldest) else {
                 break;
             };
             // Rebuilding an evicted poster on every repaint would evict another live one.
@@ -303,13 +315,32 @@ impl TimelineStore {
         self.videos.requests.remove(&message_id);
         self.videos.posters.shift_remove(&message_id);
         self.videos.posters.insert(message_id, image);
-        self.videos.trim_posters(MAX_VIDEO_POSTERS);
+        self.trim_video_posters(MAX_VIDEO_POSTERS);
         cx.notify();
+    }
+
+    fn trim_video_posters(&mut self, limit: usize) {
+        if self.videos.posters.len() <= limit {
+            return;
+        }
+        let active = self
+            .active_jid
+            .as_ref()
+            .and_then(|jid| self.messages.get(jid));
+        self.videos
+            .trim_posters(limit, active.map_or(&[], Vec::as_slice));
     }
 
     pub fn needs_video_poster(&self, message_id: &str) -> bool {
         !self.videos.posters.contains_key(message_id)
             && !self.videos.requests.contains_key(message_id)
+    }
+
+    pub fn video_poster_pending(&self, id: &str) -> bool {
+        matches!(
+            self.videos.requests.get(id),
+            Some(PosterRequest::Pending(_))
+        )
     }
 
     pub fn mark_video_poster_requested(&mut self, message_id: &str) -> u64 {
@@ -354,13 +385,15 @@ impl TimelineStore {
         }
         if let Some(image) = image {
             self.apply_video_poster(message_id, image, cx);
-        } else if request <= self.poster_retry_through {
-            self.videos.requests.remove(&message_id);
-            cx.notify();
         } else {
-            self.videos
-                .requests
-                .insert(message_id, PosterRequest::Deferred);
+            if request <= self.poster_retry_through {
+                self.videos.requests.remove(&message_id);
+            } else {
+                self.videos
+                    .requests
+                    .insert(message_id, PosterRequest::Deferred);
+            }
+            cx.notify();
         }
     }
 
@@ -406,7 +439,7 @@ impl TimelineStore {
         self.videos.payloads.clear();
         evict_byte_map(&mut self.downloaded_media, 2 * 1024 * 1024, 16);
         evict_byte_map(&mut self.downloaded_audio, 512 * 1024, 4);
-        self.videos.trim_posters(MAX_VIDEO_POSTERS / 2);
+        self.trim_video_posters(MAX_VIDEO_POSTERS / 2);
         if self.messages.len() > MAX_LOADED_CHATS {
             let keys: Vec<String> = self
                 .messages
@@ -1166,6 +1199,31 @@ mod tests {
                 );
                 assert!(tl.video_poster_for("0").is_some());
                 assert!(tl.video_poster_for("gone").is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn late_poster_completions_keep_the_most_recent_chat_videos(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            tl.open_chat(jid.into(), cx);
+            let count = MAX_VIDEO_POSTERS;
+            let rows = (0..=count + 1)
+                .map(|i| {
+                    let mut row = fixtures::message(&i.to_string(), jid, "");
+                    row.media = Some(fixtures::media(oxidezap_core::MediaType::Video));
+                    row
+                })
+                .collect();
+            tl.set_test_messages(jid, rows, cx);
+            for i in (1..=count).rev().chain([count + 1, 0]) {
+                tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("video"), cx);
+            }
+            assert_eq!(tl.memory_stats().video_posters, count);
+            for i in 2..=count + 1 {
+                assert!(tl.video_poster_for(&i.to_string()).is_some(), "lost {i}");
             }
         });
     }

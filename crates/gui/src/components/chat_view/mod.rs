@@ -2220,8 +2220,7 @@ impl Render for ChatView {
             }
         }
         let mut auto_downloads: Vec<(String, oxidezap_core::DownloadableMedia)> = Vec::new();
-        let mut poster_extractions: Vec<(String, Option<String>, Option<std::sync::Arc<Vec<u8>>>)> =
-            Vec::new();
+        let mut poster_candidates = Vec::new();
         let self_avatar_src = {
             let s = stores::session(cx);
             let store = s.read(cx);
@@ -2256,7 +2255,9 @@ impl Render for ChatView {
             });
             let mut sender_memo: HashMap<String, (String, Option<String>, Option<ImageSource>)> =
                 HashMap::new();
-            let auto_dl_start = messages.len().saturating_sub(18);
+            let auto_dl_start = messages
+                .len()
+                .saturating_sub(stores::timeline::AUTO_DOWNLOAD_WINDOW);
             for (msg_idx, msg) in messages.iter().enumerate() {
                 if msg
                     .album
@@ -2320,8 +2321,10 @@ impl Render for ChatView {
                     .media
                     .as_ref()
                     .is_some_and(|m| m.media_type == MediaType::Video);
+                let poster = is_video_msg.then(|| tl.video_poster_for(&msg.id)).flatten();
+                let has_poster = poster.is_some();
                 let media_image: Option<ImageSource> = if is_video_msg {
-                    tl.video_poster_for(&msg.id)
+                    poster
                         .or_else(|| {
                             downloaded_bytes
                                 .as_deref()
@@ -2399,16 +2402,19 @@ impl Render for ChatView {
                                 })
                                 .flatten()
                         }
+                        MediaType::Video if has_poster => {
+                            poster_candidates.push(None);
+                            None
+                        }
                         MediaType::Video if media_image.is_none() => {
                             let cached_v = tl.downloaded_video_for(&msg.id);
-                            if (media.cache_key.is_some() || cached_v.is_some())
+                            if tl.video_poster_pending(&msg.id) {
+                                poster_candidates.push(None);
+                            } else if (cached_v.is_some()
+                                || (media.cache_key.is_some() && media_cache.is_some()))
                                 && tl.needs_video_poster(&msg.id)
                             {
-                                poster_extractions.push((
-                                    msg.id.clone(),
-                                    media.cache_key.clone(),
-                                    cached_v,
-                                ));
+                                poster_candidates.push(Some((&msg.id, &media.cache_key, cached_v)));
                             }
                             media.preview_downloadable.clone()
                         }
@@ -2612,12 +2618,14 @@ impl Render for ChatView {
         for (mid, dl) in auto_downloads {
             crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
         }
-        for (mid, key, bytes) in poster_extractions
+        // Ready and pending posters still occupy slots on subsequent paints.
+        for (mid, key, bytes) in poster_candidates
             .into_iter()
             .rev()
             .take(stores::timeline::MAX_VIDEO_POSTERS)
+            .flatten()
         {
-            crate::hooks::ensure_video_poster(&jid, mid, key, bytes, cx);
+            crate::hooks::ensure_video_poster(&jid, mid.clone(), key.clone(), bytes, cx);
         }
 
         let theme = cx.theme();
@@ -6750,6 +6758,72 @@ mod composer_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    fn repaint_keeps_the_newest_posters_when_the_window_exceeds_capacity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        let count = stores::timeline::MAX_VIDEO_POSTERS;
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let rows = (0..=count)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    media.cache_key = Some(i.to_string());
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                for i in (1..=count).rev() {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("cached"), cx);
+                }
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).video_poster_for(&count.to_string()).is_some());
+            assert!(tl.read(cx).needs_video_poster("0"));
+            tl.update(cx, |tl, cx| {
+                tl.apply_message_revoked(fixtures::PEER, "1", cx);
+                let mut msg = fixtures::message("next", fixtures::PEER, "");
+                let mut media = fixtures::media(MediaType::Video);
+                media.cache_key = Some("next".into());
+                msg.media = Some(media);
+                tl.apply_message_received(fixtures::PEER.into(), msg, cx);
+                let token = tl.mark_video_poster_requested("next");
+                tl.finish_video_poster("next".into(), token, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     fn album_children_and_existing_previews_do_not_consume_poster_slots(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6963,6 +7037,21 @@ mod composer_tests {
                 old.try_recv(),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed)
             );
+            v.video_player.pause();
+            let mut paused = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert!(v.video_player.state().is_paused());
+            assert_eq!(
+                paused.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            v.rec_preview_playing = true;
+            let mut voice = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert_eq!(
+                voice.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
         });
     }
 
@@ -7109,21 +7198,6 @@ mod composer_tests {
                     .read(cx)
                     .messages_for(fixtures::PEER)
                     .is_empty()
-            );
-            v.video_player.pause();
-            let mut paused = v.audio_player.on_complete();
-            v.cycle_video_speed(cx);
-            assert!(v.video_player.state().is_paused());
-            assert_eq!(
-                paused.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-            );
-            v.rec_preview_playing = true;
-            let mut voice = v.audio_player.on_complete();
-            v.cycle_video_speed(cx);
-            assert_eq!(
-                voice.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
             );
         });
     }
