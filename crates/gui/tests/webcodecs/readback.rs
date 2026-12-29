@@ -138,6 +138,11 @@ impl Scenario {
         self.decoder.as_ref().unwrap()
     }
 
+    fn picture_at(&self, rank: i32) -> Option<Picture> {
+        assert!(!self.decoder().request_rank(rank));
+        self.decoder().newest()
+    }
+
     fn emit(&self, stamp: i32) {
         feed(self.decoder(), stamp, 0);
         self.browser.emit(stamp, 3, 2);
@@ -193,7 +198,7 @@ async fn active_a_pending_b_replaced_by_c_then_c_publishes() {
     assert_eq!(s.stamps(), [1, 3]);
     assert_eq!(s.images(), 2);
     assert_eq!(s.decoder().newest().unwrap().timestamp_micros, 3);
-    assert!(!s.decoder().take_refusal());
+    assert_eq!(s.decoder().refused_rank(), None);
     let stats = s.decoder().diagnostics().unwrap();
     assert_eq!(stats.decoded_outputs, 3);
     assert_eq!(stats.readbacks_started, 2);
@@ -464,7 +469,7 @@ async fn attachment_overflow_counts_outputs_without_starting_extra_readbacks() {
     }
     s.browser.wait_for_copies(8).await.unwrap();
     assert_eq!(s.browser.count(), 8);
-    assert!(s.decoder().take_refusal());
+    assert_eq!(s.decoder().refused_rank(), Some(9));
     for index in 0..8 {
         s.browser.settle(index, false).await.unwrap();
     }
@@ -506,62 +511,111 @@ async fn sink_can_read_decoder_getters_with_diagnostics_enabled() {
 }
 
 #[wasm_bindgen_test]
+async fn preroll_keeps_each_due_rank_even_when_copies_finish_in_reverse() {
+    let s = Scenario::new(false);
+    assert!(s.picture_at(0).is_none());
+    for rank in 0..3 {
+        s.emit(rank);
+    }
+    s.browser.wait_for_copies(3).await.unwrap();
+    for index in (0..3).rev() {
+        s.browser.settle(index, false).await.unwrap();
+    }
+    for rank in 0..3 {
+        assert_eq!(
+            s.picture_at(rank).unwrap().timestamp_micros,
+            i64::from(rank)
+        );
+    }
+}
+
+#[wasm_bindgen_test]
+async fn full_preroll_replays_only_when_the_missing_rank_is_due() {
+    let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(0));
+    for index in 0..8 {
+        s.emit(index + 1);
+        s.browser.wait_for_copies(index as u32 + 1).await.unwrap();
+        s.browser.settle(index as u32, false).await.unwrap();
+    }
+    s.emit(9);
+    assert!(s.browser.closed(8));
+    assert_eq!(s.browser.count(), 8);
+    for rank in 1..=8 {
+        assert_eq!(
+            s.picture_at(rank).unwrap().timestamp_micros,
+            i64::from(rank)
+        );
+    }
+    assert!(s.decoder().request_rank(9));
+    assert!(s.decoder().newest().is_none());
+}
+
+#[wasm_bindgen_test]
+async fn returning_to_the_visible_rank_invalidates_the_inflight_seek() {
+    let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(0));
+    s.emit(0);
+    s.browser.wait_for_copies(1).await.unwrap();
+    s.browser.settle(0, false).await.unwrap();
+    assert!(s.picture_at(0).is_some());
+    assert!(!s.decoder().request_rank(7));
+    s.emit(7);
+    s.browser.wait_for_copies(2).await.unwrap();
+    assert!(s.decoder().request_rank(0));
+    s.browser.settle(1, false).await.unwrap();
+    assert!(s.decoder().newest().is_none());
+    s.emit(1);
+    s.browser.wait_for_copies(3).await.unwrap();
+    s.browser.settle(2, false).await.unwrap();
+    assert_eq!(s.picture_at(1).unwrap().timestamp_micros, 1);
+}
+
+#[wasm_bindgen_test]
 async fn late_opening_copy_survives_a_newer_attachment_picture() {
     let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(0));
     s.emit(0);
     s.emit(1);
     s.browser.wait_for_copies(2).await.unwrap();
     s.browser.settle(1, false).await.unwrap();
-    assert!(s.decoder().attachment_picture(0).is_none());
+    assert!(s.picture_at(0).is_none());
     s.browser.settle(0, false).await.unwrap();
-    assert_eq!(
-        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
-        0
-    );
-    assert_eq!(
-        s.decoder().attachment_picture(1).unwrap().timestamp_micros,
-        1
-    );
+    assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
+    assert_eq!(s.picture_at(1).unwrap().timestamp_micros, 1);
 }
 
 #[wasm_bindgen_test]
 async fn a_startup_burst_keeps_the_first_picture_until_the_clock_advances() {
     let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(0));
     s.emit(0);
     s.emit(1);
     s.browser.wait_for_copies(2).await.unwrap();
     assert!(!s.decoder().needs_first_input());
     s.browser.settle(0, false).await.unwrap();
     s.browser.settle(1, false).await.unwrap();
-    assert_eq!(
-        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
-        0
-    );
-    assert_eq!(
-        s.decoder().attachment_picture(1).unwrap().timestamp_micros,
-        1
-    );
+    assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
+    assert_eq!(s.picture_at(1).unwrap().timestamp_micros, 1);
     s.decoder().reset();
-    assert!(s.decoder().attachment_picture(0).is_none());
+    assert!(s.picture_at(0).is_none());
     assert!(s.decoder().needs_first_input());
 }
 
 #[wasm_bindgen_test]
 async fn reset_rejects_an_opening_copy_from_the_previous_generation() {
     let s = Scenario::new(false);
+    assert!(!s.decoder().request_rank(0));
     s.emit(0);
     s.browser.wait_for_copies(1).await.unwrap();
     s.decoder().reset();
     s.browser.settle(0, false).await.unwrap();
-    assert!(s.decoder().attachment_picture(0).is_none());
+    assert!(s.picture_at(0).is_none());
     assert_eq!(s.images(), 0);
     s.emit(0);
     s.browser.wait_for_copies(2).await.unwrap();
     s.browser.settle(1, false).await.unwrap();
-    assert_eq!(
-        s.decoder().attachment_picture(0).unwrap().timestamp_micros,
-        0
-    );
+    assert_eq!(s.picture_at(0).unwrap().timestamp_micros, 0);
 }
 
 #[wasm_bindgen_test]
