@@ -658,6 +658,7 @@ fn delete_message_satellites(
     // (table, target column, satellite timestamp column if it has one)
     const SATELLITES: &[(&str, &str, Option<&str>)] = &[
         ("reactions", "msg_id", Some("ts_ms")),
+        ("reaction_withdrawals", "msg_id", Some("second_ms")),
         ("message_receipts", "msg_id", Some("ts_ms")),
         ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
         ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),

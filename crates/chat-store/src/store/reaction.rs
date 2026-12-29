@@ -42,31 +42,64 @@ impl<'a> ReactionTime<'a> {
 
     fn resolve(
         self,
+        conn: &mut SqliteConnection,
+        device: i32,
+        chat: &str,
+        id: &str,
+        sender: &str,
         previous: Option<i64>,
-        last_id: Option<&'a str>,
-    ) -> Option<(i64, Option<&'a str>)> {
-        match self {
-            Self::Exact(ms) => {
-                let same_second =
-                    previous.is_some_and(|at| at.div_euclid(1000) == ms.div_euclid(1000));
-                Some((ms, last_id.filter(|_| same_second)))
-            }
-            Self::WithdrawalSecond { start, event_id } => {
-                if last_id == Some(event_id)
-                    && previous.is_some_and(|ms| ms.div_euclid(1000) == start.div_euclid(1000))
-                {
-                    return None;
-                }
-                // Without a prior add the whole second is uncertain. With
-                // one, cover that add and accept a later precise timestamp.
-                let at = match previous {
-                    None => crate::types::clamp_ms(start.saturating_add(999)),
-                    Some(at) if at.div_euclid(1000) == start.div_euclid(1000) => at,
-                    _ => start,
-                };
-                Some((at, Some(event_id)))
+    ) -> QueryResult<Option<i64>> {
+        use diesel::sql_types::{BigInt, Integer, Text};
+        let (start, event_id) = match self {
+            Self::Exact(ms) => return Ok(Some(ms)),
+            Self::WithdrawalSecond { start, event_id } => (start, event_id),
+        };
+        let end = crate::types::clamp_ms(start.saturating_add(999));
+        if previous.is_some_and(|at| at > end) {
+            return Ok(None);
+        }
+
+        #[derive(QueryableByName)]
+        struct Reactor {
+            #[diesel(sql_type = Text)]
+            sender_jid: String,
+        }
+        let seen = diesel::sql_query(
+            "SELECT sender_jid FROM reaction_withdrawals
+            WHERE device_id=? AND chat_jid=? AND msg_id=? AND second_ms=? AND event_id=?",
+        )
+        .bind::<Integer, _>(device)
+        .bind::<Text, _>(chat)
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(start)
+        .bind::<Text, _>(event_id)
+        .load::<Reactor>(conn)?;
+        for held in seen {
+            if super::message_identity::authors_match(
+                conn,
+                device,
+                held.sender_jid.is_empty(),
+                &held.sender_jid,
+                sender.is_empty(),
+                sender,
+            )? {
+                return Ok(None);
             }
         }
+        // Record even a no-op before comparing emoji. Otherwise its replay
+        // can borrow the timestamp of a later add in this second.
+        diesel::sql_query(
+            "INSERT INTO reaction_withdrawals
+            (device_id,chat_jid,msg_id,second_ms,event_id,sender_jid) VALUES (?,?,?,?,?,?)",
+        )
+        .bind::<Integer, _>(device)
+        .bind::<Text, _>(chat)
+        .bind::<Text, _>(id)
+        .bind::<BigInt, _>(start)
+        .bind::<Text, _>(event_id)
+        .bind::<Text, _>(sender)
+        .execute(conn)?;
+        Ok(Some(previous.filter(|&at| at >= start).unwrap_or(end)))
     }
 }
 
@@ -305,11 +338,11 @@ pub(super) fn bind_pending(
         if old == resolved || resolved == UNSCOPED {
             continue;
         }
-        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author,withdrawal_id)
-            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,?,withdrawal_id FROM reactions
+        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author)
+            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,? FROM reactions
             WHERE device_id=? AND chat_jid=? AND msg_id=? AND target_author=? AND NOT unscoped_only
             ON CONFLICT(device_id,chat_jid,msg_id,sender_jid,target_author) DO UPDATE
-            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms,withdrawal_id=excluded.withdrawal_id
+            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms
             WHERE excluded.ts_ms>reactions.ts_ms OR (excluded.ts_ms=reactions.ts_ms AND excluded.emoji='')")
             .bind::<Text,_>(&resolved).bind::<Integer,_>(device)
             .bind::<Text,_>(chat).bind::<Text,_>(id).bind::<Text,_>(&old).execute(conn)?;
@@ -476,7 +509,7 @@ pub(super) fn apply_reaction(
     // What this sender already holds, so a redelivery says so rather than
     // buying a reload: an invalidation is a claim that something changed, and
     // the server repeats app-state mutations on every resync.
-    let held: Option<(String, i64, Option<String>)> = dsl::reactions
+    let held: Option<(String, i64)> = dsl::reactions
         .filter(
             dsl::device_id
                 .eq(device_id)
@@ -485,16 +518,20 @@ pub(super) fn apply_reaction(
                 .and(dsl::sender_jid.eq(sender))
                 .and(dsl::target_author.eq(&author)),
         )
-        .select((dsl::emoji, dsl::ts_ms, dsl::withdrawal_id))
+        .select((dsl::emoji, dsl::ts_ms))
         .first(conn)
         .optional()?;
     let resolved = time.resolve(
-        held.as_ref().map(|(_, ts, _)| *ts),
-        held.as_ref().and_then(|(_, _, id)| id.as_deref()),
-    );
-    let Some((ts_ms, withdrawal_id)) = resolved.filter(|(ts_ms, _)| {
+        conn,
+        device_id,
+        chat,
+        target_id,
+        sender,
+        held.as_ref().map(|(_, ts)| *ts),
+    )?;
+    let Some(ts_ms) = resolved.filter(|ts_ms| {
         unscoped_cutoff.is_none_or(|cutoff| *ts_ms > cutoff)
-            && !held.as_ref().is_some_and(|(held, held_ts, _)| {
+            && !held.as_ref().is_some_and(|(held, held_ts)| {
                 *held_ts == *ts_ms
                     && (held == emoji
                         || (sticker_fallback && held.starts_with("webp:"))
@@ -518,7 +555,6 @@ pub(super) fn apply_reaction(
             dsl::target_author.eq(&author),
             dsl::emoji.eq(emoji),
             dsl::ts_ms.eq(ts_ms),
-            dsl::withdrawal_id.eq(withdrawal_id),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?;
@@ -538,7 +574,6 @@ pub(super) fn apply_reaction(
     .set((
         dsl::emoji.eq(emoji),
         dsl::ts_ms.eq(ts_ms),
-        dsl::withdrawal_id.eq(withdrawal_id),
         dsl::unscoped_only.eq(false),
     ))
     .execute(conn)?;
