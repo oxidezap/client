@@ -231,8 +231,30 @@ pub fn window_frame(window: &mut Window, cx: &App, content: impl IntoElement) ->
         .into_any_element()
 }
 
-fn show_title_bar(linux: bool, decorations: Decorations, fullscreen: bool) -> bool {
-    !fullscreen && (!linux || matches!(decorations, Decorations::Client { .. }))
+#[cfg(target_os = "linux")]
+mod imp {
+    use gpui::Decorations;
+
+    pub(super) fn show_title_bar(decorations: Decorations, fullscreen: bool) -> bool {
+        !fullscreen && matches!(decorations, Decorations::Client { .. })
+    }
+
+    #[test]
+    fn linux_title_bar_requires_client_decorations_outside_fullscreen() {
+        let client = Decorations::Client {
+            tiling: gpui::Tiling::default(),
+        };
+        assert!(show_title_bar(client, false));
+        assert!(!show_title_bar(Decorations::Server, false));
+        assert!(!show_title_bar(client, true));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    pub(super) fn show_title_bar(_: gpui::Decorations, fullscreen: bool) -> bool {
+        !fullscreen
+    }
 }
 
 /// Custom title bar with app label, connection state, full drag/double-click
@@ -243,11 +265,7 @@ pub fn window_title_bar(
     cx: &App,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Option<AnyElement> {
-    if !show_title_bar(
-        cfg!(target_os = "linux"),
-        window.window_decorations(),
-        window.is_fullscreen(),
-    ) {
+    if !imp::show_title_bar(window.window_decorations(), window.is_fullscreen()) {
         return None;
     }
     let is_macos = cfg!(target_os = "macos");
@@ -615,20 +633,4 @@ fn rounded_rect_path(
     b.curve_to(p(x + r, y), p(x, y));
     b.close();
     b.build()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn linux_title_bar_requires_client_decorations_outside_fullscreen() {
-        let client = Decorations::Client {
-            tiling: gpui::Tiling::default(),
-        };
-        assert!(show_title_bar(true, client, false));
-        assert!(!show_title_bar(true, Decorations::Server, false));
-        assert!(!show_title_bar(true, client, true));
-        assert!(show_title_bar(false, Decorations::Server, false));
-    }
 }

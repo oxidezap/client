@@ -22,6 +22,7 @@ pub fn start_control_pump(mut events: Events, cx: &mut App) {
 
 /// Spawn the continuous pump for the active account event stream.
 pub fn start_account_pump(mut events: Events, cx: &mut App) {
+    stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
     let task = cx.spawn(async move |cx| {
         while let Some(msg) = events.recv().await {
             cx.update(|cx| handle_account_frame(msg, cx));
@@ -289,6 +290,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 cx.notify();
             });
             cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
             let should_retry = fault.recovery != Recovery::Nothing;
             stores::session(cx).update(cx, |store, cx| {
                 store.set_client(None);
@@ -722,6 +724,62 @@ fn handle_account_event(
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn a_replaced_connection_releases_pending_pages_and_rejects_the_old_reply(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let tl = stores::timeline(cx);
+            let jid = fixtures::PEER;
+            tl.update(cx, |t, cx| {
+                t.open_chat(jid.into(), cx);
+                let old = t.request_page(jid);
+                t.abandon_pages(cx);
+                assert!(!t.is_loading(jid));
+                assert!(!t.accept_page(jid, old));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn offline_history_retry_does_not_consume_the_cursor(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let tl = stores::timeline(cx);
+            let jid = fixtures::PEER;
+            let cursor = oxidezap_ipc::PageCursor::new("older");
+            tl.update(cx, |s, cx| {
+                s.apply_messages_page(
+                    jid.into(),
+                    vec![fixtures::message("one", jid, "one")],
+                    Some(cursor.clone()),
+                    cx,
+                )
+            });
+            daemon_sync::load_older_messages(jid.into(), cx);
+            assert!(!tl.read(cx).is_loading(jid));
+            let generation = tl.update(cx, |s, cx| {
+                assert_eq!(s.begin_load_older(jid, cx), Some(cursor.clone()));
+                s.request_page(jid)
+            });
+            handle_account_frame(
+                FromDaemon::PageLost {
+                    jid: Some(jid.into()),
+                    archived: false,
+                    generation,
+                },
+                cx,
+            );
+            assert_eq!(
+                tl.update(cx, |s, cx| s.begin_load_older(jid, cx)),
+                Some(cursor)
+            );
+        });
+    }
 
     #[gpui::test]
     fn stale_pages_and_failures_cannot_replace_a_reopened_chat(cx: &mut gpui::TestAppContext) {

@@ -9,6 +9,7 @@ mod composer;
 mod contact_info;
 pub mod group_info;
 mod header;
+mod history_scroll;
 mod media_viewer;
 mod picker_popover;
 pub(crate) mod rich_text;
@@ -231,6 +232,7 @@ pub struct ChatView {
     pinned_to_bottom: bool,
     last_max_scroll_y: f32,
     last_chat_jid: Option<String>,
+    history_start: Option<history_scroll::HistoryStart>,
     last_msg_count: usize,
     last_tail_len: usize,
 }
@@ -470,6 +472,7 @@ impl ChatView {
             pinned_to_bottom: true,
             last_max_scroll_y: 0.0,
             last_chat_jid: None,
+            history_start: None,
             last_msg_count: 0,
             last_tail_len: 0,
         }
@@ -1347,8 +1350,8 @@ impl ChatView {
         }
     }
 
-    pub fn dismiss_popovers(&mut self, cx: &mut Context<Self>) {
-        let had = self.pin_menu_anchor.is_some()
+    fn has_popover(&self) -> bool {
+        self.pin_menu_anchor.is_some()
             || self.channel_more_menu.is_some()
             || self.channel_status_menu.is_some()
             || self.chat_more_menu.is_some()
@@ -1360,7 +1363,11 @@ impl ChatView {
             || self.poll_votes_msg_id.is_some()
             || self.sticker_pack_msg_id.is_some()
             || self.attach_menu_open
-            || self.picker_open;
+            || self.picker_open
+    }
+
+    pub fn dismiss_popovers(&mut self, cx: &mut Context<Self>) {
+        let had = self.has_popover();
         self.pin_menu_anchor = None;
         self.channel_more_menu = None;
         self.channel_status_menu = None;
@@ -1386,7 +1393,11 @@ impl ChatView {
         };
         if self.search_open
             || self.contact_info_jid.is_some()
-            || !crate::hooks::attention::visible(jid, cx)
+            || self.has_popover()
+            || self.group_info_modal.is_some()
+            || self.channel_modal.is_some()
+            || self.media_viewer_msg_id.is_some()
+            || !crate::hooks::attention::timeline_visible(jid, cx)
         {
             return false;
         }
@@ -1401,13 +1412,22 @@ impl ChatView {
         if y != offset.y {
             self.scroll.set_offset(point(offset.x, y));
             self.pinned_to_bottom = y == -maximum;
-            crate::hooks::message_sync::maybe_load_older_on_scroll(
-                jid,
-                f32::from(-y),
-                f32::from(maximum),
-                cx,
-            );
             cx.notify();
+        }
+        if !down {
+            if y == Pixels::ZERO {
+                if stores::timeline(cx).read(cx).has_older(jid) {
+                    self.pinned_to_bottom = false;
+                }
+                crate::hooks::load_older_messages(jid.to_owned(), cx);
+            } else {
+                crate::hooks::message_sync::maybe_load_older_on_scroll(
+                    jid,
+                    f32::from(-y),
+                    f32::from(maximum),
+                    cx,
+                );
+            }
         }
         true
     }
@@ -1425,20 +1445,7 @@ impl ChatView {
             }
             return true;
         }
-        if self.info_msg_id.is_some()
-            || self.poll_votes_msg_id.is_some()
-            || self.sticker_pack_msg_id.is_some()
-            || self.pin_menu_anchor.is_some()
-            || self.channel_more_menu.is_some()
-            || self.channel_status_menu.is_some()
-            || self.chat_more_menu.is_some()
-            || self.community_switcher_menu.is_some()
-            || self.react_menu.is_some()
-            || self.msg_menu.is_some()
-            || self.bg_menu.is_some()
-            || self.attach_menu_open
-            || self.picker_open
-        {
+        if self.has_popover() {
             self.dismiss_popovers(cx);
             return true;
         }
@@ -1726,12 +1733,34 @@ impl Render for ChatView {
             && dist_from_bottom > f32::from(metrics.chat_row_height());
 
         let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str());
+        let first = messages.iter().find(|m| {
+            !m.album
+                .as_ref()
+                .is_some_and(|a| a.parent_album_id.is_some())
+        });
+        // The first bubble follows its day divider and, when present, the load button.
+        let first_index = 1 + usize::from(has_older);
+        let start_changed = self
+            .history_start
+            .as_ref()
+            .zip(first)
+            .is_some_and(|(start, row)| !start.matches(row) || start.child != first_index);
+        let mut previous_start = None;
+        if chat_changed || start_changed || first.is_none() || self.history_start.is_none() {
+            let old = self.history_start.take();
+            if !chat_changed && !self.pinned_to_bottom {
+                previous_start = old;
+            }
+            self.history_start =
+                first.map(|row| history_scroll::HistoryStart::new(row, first_index));
+        }
         let tail_len = messages.last().map_or(0, |m| m.content.len());
         let grew = messages.len() > self.last_msg_count;
         let tail_grew =
             !chat_changed && messages.len() == self.last_msg_count && tail_len > self.last_tail_len;
         if chat_changed {
             self.sync_composer(cx);
+            self.scroll = ScrollHandle::new();
             self.last_chat_jid = Some(jid.clone());
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
@@ -1777,7 +1806,7 @@ impl Render for ChatView {
         } else if grew || tail_grew {
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
-            if self.pinned_to_bottom || !show_scroll_bottom {
+            if self.pinned_to_bottom || (!show_scroll_bottom && previous_start.is_none()) {
                 self.scroll.scroll_to_bottom();
             }
         } else if self.pinned_to_bottom && max_y_before > self.last_max_scroll_y + 1.0 {
@@ -2210,6 +2239,16 @@ impl Render for ChatView {
                     last_date = Some(date);
                     last_sender = None;
                     items.push(render_date_divider(date, today, cx));
+                }
+                if previous_start.as_ref().is_some_and(|old| old.matches(msg))
+                    && let Some(old) = previous_start.take()
+                {
+                    history_scroll::preserve_position(
+                        &self.scroll,
+                        old.child,
+                        items.len() + usize::from(has_older),
+                        window,
+                    );
                 }
                 if let Some(notice) = &msg.system {
                     last_sender = None;
@@ -6636,6 +6675,36 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn page_keys_follow_the_visible_timeline_and_respect_dialogs(cx: &mut gpui::TestAppContext) {
+        let jid = "123@newsletter";
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            cx.global_mut::<crate::hooks::HooksRuntime>().focused = true;
+            stores::chats(cx).update(cx, |s, cx| {
+                s.set_test_chats(vec![fixtures::chat(jid, 0)], cx);
+                s.select_chat(Some(jid.into()), cx);
+            });
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Channels, cx));
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.last_chat_jid = Some(jid.into());
+            assert!(!crate::hooks::attention::visible(jid, cx));
+            assert!(v.page_history(false, cx));
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Chats, cx));
+            v.info_msg_id = Some("one".into());
+            assert!(!v.page_history(true, cx));
+            v.info_msg_id = None;
+            v.poll_votes_msg_id = Some("two".into());
+            assert!(!v.page_history(false, cx));
+            v.poll_votes_msg_id = None;
+            v.sticker_pack_msg_id = Some("three".into());
+            assert!(!v.page_history(false, cx));
+        });
+    }
 
     #[gpui::test]
     fn ringing_never_submits_a_focused_draft(cx: &mut gpui::TestAppContext) {
