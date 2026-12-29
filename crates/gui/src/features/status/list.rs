@@ -105,30 +105,31 @@ impl gpui::RenderOnce for StatusList {
             panel = panel.width(layout.sidebar_width()).border_right(true);
         }
 
-        panel.child(
-            div()
-                .id("status-list-focus")
-                .track_focus(&focus)
-                .flex()
-                .flex_col()
-                .size_full()
-                .min_h(Pixels::ZERO)
-                .child(render_title_bar(entity.clone(), metrics, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(Pixels::ZERO)
-                        .relative()
-                        .child(render_rows(props, entity, layout, eager, cx))
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(Scrollbar::vertical(&scroll)),
-                        ),
-                ),
-        )
-        .into_any_element()
+        panel
+            .child(
+                div()
+                    .id("status-list-focus")
+                    .track_focus(&focus)
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .min_h(Pixels::ZERO)
+                    .child(render_title_bar(entity.clone(), metrics, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(Pixels::ZERO)
+                            .relative()
+                            .child(render_rows(props, entity, layout, eager, cx))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .child(Scrollbar::vertical(&scroll)),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -800,11 +801,7 @@ pub fn render_status_privacy_picker_modal(
             continue;
         }
         let name = if chat.name.trim().is_empty() {
-            chat.jid
-                .split('@')
-                .next()
-                .unwrap_or(&chat.jid)
-                .to_string()
+            chat.jid.split('@').next().unwrap_or(&chat.jid).to_string()
         } else {
             chat.name.clone()
         };
@@ -814,7 +811,7 @@ pub fn render_status_privacy_picker_modal(
             avatar_key: app.sender_avatar_key_for(&chat.jid).map(str::to_owned),
         });
     }
-    contacts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    contacts.sort_by_cached_key(|contact| contact.name.to_lowercase());
 
     let name_by_jid: std::collections::HashMap<String, (String, Option<String>)> = contacts
         .iter()
@@ -844,7 +841,8 @@ pub fn render_status_privacy_picker_modal(
         (_, n) => format!("{n} contacts selected"),
     };
 
-    let modal_w = (metrics.modal_max_width() * 0.92).min(viewport.width - metrics.space_xxl() * 2.0);
+    let modal_w =
+        (metrics.modal_max_width() * 0.92).min(viewport.width - metrics.space_xxl() * 2.0);
     let modal_h = (viewport.height * 0.78).min(metrics.nav_item_height() * 14.0);
     let theme = cx.theme();
     let bg_elevated = theme.background;
@@ -869,13 +867,10 @@ pub fn render_status_privacy_picker_modal(
             .px(metrics.space_xl())
             .pb(metrics.space_sm())
             .children(selected.iter().map(|jid| {
-                let (label, avatar_key) = name_by_jid
-                    .get(jid)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let fallback = jid.split('@').next().unwrap_or(jid).to_string();
-                        (fallback, None)
-                    });
+                let (label, avatar_key) = name_by_jid.get(jid).cloned().unwrap_or_else(|| {
+                    let fallback = jid.split('@').next().unwrap_or(jid).to_string();
+                    (fallback, None)
+                });
                 let avatar_src = avatar_key
                     .as_deref()
                     .and_then(crate::session::get_avatar_image);
@@ -945,203 +940,218 @@ pub fn render_status_privacy_picker_modal(
                         .overflow_hidden()
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(metrics.space_lg())
-                        .py(metrics.space_md())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(metrics.space_md())
+                                .justify_between()
+                                .px(metrics.space_lg())
+                                .py(metrics.space_md())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(metrics.space_md())
+                                        .child(
+                                            parts::icon_button(
+                                                "sp-picker-close",
+                                                Icon::new(IconName::Close),
+                                                "Close",
+                                                metrics.icon_button(),
+                                            )
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .on_click(
+                                                move |_, _, cx| {
+                                                    close_entity.update(cx, |app, cx| {
+                                                        app.close_status_privacy_picker(cx);
+                                                    });
+                                                },
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(metrics.text_title())
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(fg)
+                                                .child(title),
+                                        ),
+                                )
                                 .child(
                                     parts::icon_button(
-                                        "sp-picker-close",
-                                        Icon::new(IconName::Close),
-                                        "Close",
+                                        "sp-picker-toggle-all",
+                                        Icon::new(ProductIcon::CheckCheck),
+                                        "Toggle all",
                                         metrics.icon_button(),
                                     )
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        close_entity.update(cx, |app, cx| {
-                                            app.close_status_privacy_picker(cx);
-                                        });
-                                    }),
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            toggle_all_entity.update(cx, |app, cx| {
+                                                app.toggle_all_status_privacy_jids(
+                                                    visible_jids.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ),
+                                ),
+                        )
+                        .children(search_input.map(|input| {
+                            div().px(metrics.space_xl()).pb(metrics.space_md()).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(metrics.space_sm())
+                                    .px(metrics.space_md())
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(primary)
+                                    .bg(bg_elevated)
+                                    .child(
+                                        Icon::new(IconName::Search)
+                                            .size(metrics.icon_small())
+                                            .text_color(subtle),
+                                    )
+                                    .child(
+                                        div().flex_1().child(Input::new(&input).appearance(false)),
+                                    ),
+                            )
+                        }))
+                        .children(chips)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h(Pixels::ZERO)
+                                .relative()
+                                .child(
+                                    div()
+                                        .id("sp-picker-list")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .px(metrics.space_md())
+                                        .child(
+                                            div()
+                                                .px(metrics.space_md())
+                                                .py(metrics.space_xs())
+                                                .text_size(metrics.text_small())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(subtle)
+                                                .child("Contacts"),
+                                        )
+                                        .children(filtered.into_iter().map(|contact| {
+                                            let is_checked = selected.contains(&contact.jid);
+                                            let row_entity = entity.clone();
+                                            let row_jid = contact.jid.clone();
+                                            let avatar_src = contact
+                                                .avatar_key
+                                                .as_deref()
+                                                .and_then(crate::session::get_avatar_image);
+                                            let phone_sub = contact
+                                                .jid
+                                                .split('@')
+                                                .next()
+                                                .unwrap_or(&contact.jid)
+                                                .to_string();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "sp-row-{}",
+                                                    contact.jid
+                                                )))
+                                                .flex()
+                                                .items_center()
+                                                .gap(metrics.space_md())
+                                                .px(metrics.space_md())
+                                                .py(metrics.space_sm())
+                                                .rounded(metrics.radius_md())
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(move |_, _, cx| {
+                                                    row_entity.update(cx, |app, cx| {
+                                                        app.toggle_status_privacy_jid(
+                                                            row_jid.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .child(SelectionCheckbox::new(
+                                                    SharedString::from(format!(
+                                                        "sp-cb-{}",
+                                                        contact.jid
+                                                    )),
+                                                    is_checked,
+                                                    metrics,
+                                                ))
+                                                .child(
+                                                    AvatarNode::new(
+                                                        format!("sp-av-{}", contact.jid),
+                                                        &contact.name,
+                                                        metrics.icon() * 2.0,
+                                                    )
+                                                    .image(avatar_src)
+                                                    .on(bg_elevated),
+                                                )
+                                                .child(
+                                                    parts::detail_stack()
+                                                        .child(
+                                                            parts::one_line()
+                                                                .text_size(metrics.text_body())
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(fg)
+                                                                .child(contact.name),
+                                                        )
+                                                        .child(
+                                                            parts::one_line()
+                                                                .text_size(metrics.text_small())
+                                                                .text_color(subtle)
+                                                                .child(phone_sub),
+                                                        ),
+                                                )
+                                        })),
                                 )
                                 .child(
                                     div()
-                                        .text_size(metrics.text_title())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(fg)
-                                        .child(title),
+                                        .absolute()
+                                        .inset_0()
+                                        .child(Scrollbar::vertical(&scroll)),
                                 ),
                         )
-                        .child(
-                            parts::icon_button(
-                                "sp-picker-toggle-all",
-                                Icon::new(ProductIcon::CheckCheck),
-                                "Toggle all",
-                                metrics.icon_button(),
-                            )
-                            .rounded_full()
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                toggle_all_entity.update(cx, |app, cx| {
-                                    app.toggle_all_status_privacy_jids(visible_jids.clone(), cx);
-                                });
-                            }),
-                        ),
-                )
-                .children(search_input.map(|input| {
-                    div()
-                        .px(metrics.space_xl())
-                        .pb(metrics.space_md())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(metrics.space_sm())
-                                .px(metrics.space_md())
-                                .rounded_full()
-                                .border_1()
-                                .border_color(primary)
-                                .bg(bg_elevated)
-                                .child(
-                                    Icon::new(IconName::Search)
-                                        .size(metrics.icon_small())
-                                        .text_color(subtle),
-                                )
-                                .child(div().flex_1().child(Input::new(&input).appearance(false))),
-                        )
-                }))
-                .children(chips)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(Pixels::ZERO)
-                        .relative()
-                        .child(
-                            div()
-                                .id("sp-picker-list")
-                                .size_full()
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .px(metrics.space_md())
+                                .justify_between()
+                                .px(metrics.space_xl())
+                                .py(metrics.space_md())
+                                .border_t_1()
+                                .border_color(border_subtle)
                                 .child(
                                     div()
-                                        .px(metrics.space_md())
-                                        .py(metrics.space_xs())
-                                        .text_size(metrics.text_small())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(subtle)
-                                        .child("Contacts"),
+                                        .text_size(metrics.text_body())
+                                        .text_color(fg)
+                                        .child(footer_label),
                                 )
-                                .children(filtered.into_iter().map(|contact| {
-                                    let is_checked = selected.contains(&contact.jid);
-                                    let row_entity = entity.clone();
-                                    let row_jid = contact.jid.clone();
-                                    let avatar_src = contact
-                                        .avatar_key
-                                        .as_deref()
-                                        .and_then(crate::session::get_avatar_image);
-                                    let phone_sub = contact
-                                        .jid
-                                        .split('@')
-                                        .next()
-                                        .unwrap_or(&contact.jid)
-                                        .to_string();
-                                    div()
-                                        .id(SharedString::from(format!("sp-row-{}", contact.jid)))
-                                        .flex()
-                                        .items_center()
-                                        .gap(metrics.space_md())
-                                        .px(metrics.space_md())
-                                        .py(metrics.space_sm())
-                                        .rounded(metrics.radius_md())
+                                .child(
+                                    Button::new("sp-picker-save")
+                                        .size(metrics.icon_button() * 1.2)
+                                        .rounded_full()
+                                        .bg(primary)
+                                        .text_color(primary_fg)
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(hover_bg))
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .size(metrics.icon())
+                                                .text_color(primary_fg),
+                                        )
                                         .on_click(move |_, _, cx| {
-                                            row_entity.update(cx, |app, cx| {
-                                                app.toggle_status_privacy_jid(row_jid.clone(), cx);
+                                            save_entity.update(cx, |app, cx| {
+                                                app.save_status_privacy_picker(cx);
                                             });
-                                        })
-                                        .child(SelectionCheckbox::new(
-                                            SharedString::from(format!("sp-cb-{}", contact.jid)),
-                                            is_checked,
-                                            metrics,
-                                        ))
-                                        .child(
-                                            AvatarNode::new(
-                                                format!("sp-av-{}", contact.jid),
-                                                &contact.name,
-                                                metrics.icon() * 2.0,
-                                            )
-                                            .image(avatar_src)
-                                            .on(bg_elevated),
-                                        )
-                                        .child(
-                                            parts::detail_stack()
-                                                .child(
-                                                    parts::one_line()
-                                                        .text_size(metrics.text_body())
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(fg)
-                                                        .child(contact.name),
-                                                )
-                                                .child(
-                                                    parts::one_line()
-                                                        .text_size(metrics.text_small())
-                                                        .text_color(subtle)
-                                                        .child(phone_sub),
-                                                ),
-                                        )
-                                })),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .child(Scrollbar::vertical(&scroll)),
+                                        }),
+                                ),
                         ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(metrics.space_xl())
-                        .py(metrics.space_md())
-                        .border_t_1()
-                        .border_color(border_subtle)
-                        .child(
-                            div()
-                                .text_size(metrics.text_body())
-                                .text_color(fg)
-                                .child(footer_label),
-                        )
-                        .child(
-                            Button::new("sp-picker-save")
-                                .size(metrics.icon_button() * 1.2)
-                                .rounded_full()
-                                .bg(primary)
-                                .text_color(primary_fg)
-                                .cursor_pointer()
-                                .child(
-                                    Icon::new(IconName::Check)
-                                        .size(metrics.icon())
-                                        .text_color(primary_fg),
-                                )
-                                .on_click(move |_, _, cx| {
-                                    save_entity.update(cx, |app, cx| {
-                                        app.save_status_privacy_picker(cx);
-                                    });
-                                }),
-                        ),
-                ),
                 ),
         )
 }

@@ -24,7 +24,9 @@ pub(super) fn sync_debug_log(msg: &str) {
     {
         use std::io::Write as _;
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let path = std::path::Path::new(&local).join("oxidezap").join("sync-debug.log");
+            let path = std::path::Path::new(&local)
+                .join("oxidezap")
+                .join("sync-debug.log");
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -65,9 +67,7 @@ pub(super) fn apply_history_sync(
     }
     let skipped = stream.skipped_conversations();
     if skipped > 0 {
-        warn!(
-            "chat-store: history sync skipped {skipped} undecodable conversation(s)"
-        );
+        warn!("chat-store: history sync skipped {skipped} undecodable conversation(s)");
     }
     match stream.remainder() {
         Ok(rest) => {

@@ -3017,7 +3017,11 @@ impl WhatsAppApp {
     }
 
     pub fn toggle_status_privacy_jid(&mut self, jid: String, cx: &mut Context<Self>) {
-        if let Some(pos) = self.status_privacy_draft_jids.iter().position(|j| j == &jid) {
+        if let Some(pos) = self
+            .status_privacy_draft_jids
+            .iter()
+            .position(|j| j == &jid)
+        {
             self.status_privacy_draft_jids.remove(pos);
         } else {
             self.status_privacy_draft_jids.push(jid);
@@ -3025,7 +3029,11 @@ impl WhatsAppApp {
         cx.notify();
     }
 
-    pub fn toggle_all_status_privacy_jids(&mut self, visible_jids: Vec<String>, cx: &mut Context<Self>) {
+    pub fn toggle_all_status_privacy_jids(
+        &mut self,
+        visible_jids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let all_selected = !visible_jids.is_empty()
             && visible_jids
                 .iter()

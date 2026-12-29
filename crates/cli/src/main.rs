@@ -1846,7 +1846,11 @@ fn execute_command(
                 if let DaemonResponse::StatusPrivacy(p) = resp {
                     print_result(output_mode, &p, |s| {
                         println!("Mode:         {}", s.mode);
-                        println!("Recipients:   {} ({})", s.user_jids.len(), s.user_jids.join(", "));
+                        println!(
+                            "Recipients:   {} ({})",
+                            s.user_jids.len(),
+                            s.user_jids.join(", ")
+                        );
                         for list in &s.custom_lists {
                             println!(
                                 "Custom list:  {} {} ({}) selected={} members={}",

@@ -6,8 +6,7 @@ use crate::dto::{
     AccountDto, ActiveCallDto, BotEntryDto, CallEventDto, ChannelDto, ChatDto, ChatListLabelDto,
     CommunitySubgroupDto, ConnectionStatusDto, ContactDto, DoctorDto, GroupDto,
     GroupJoinRequestDto, MessageDto, MessageReceiptDto, PollDto, PrivacySettingsDto, ProfileDto,
-    StatusPrivacyDto,
-    ReactionDto, StatusItemDto, StorageDto,
+    ReactionDto, StatusItemDto, StatusPrivacyDto, StorageDto,
 };
 use crate::envelope::PageCursor;
 

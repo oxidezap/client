@@ -4036,9 +4036,7 @@ impl WhatsAppClient {
     }
 
     /// Read the account's synced status privacy audience (`status_privacy` app state).
-    pub fn get_status_privacy(
-        &self,
-    ) -> Task<Result<oxidezap_wire::dto::StatusPrivacyDto, String>> {
+    pub fn get_status_privacy(&self) -> Task<Result<oxidezap_wire::dto::StatusPrivacyDto, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
             let Some(live) = session.lock().await.clone() else {
