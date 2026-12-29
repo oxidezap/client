@@ -2371,7 +2371,10 @@ impl Render for ChatView {
                         }
                         MediaType::Video if media_image.is_none() => {
                             let cached_v = tl.downloaded_video_for(&msg.id);
-                            if media.cache_key.is_some() || cached_v.is_some() {
+                            if (media.cache_key.is_some() || cached_v.is_some())
+                                && !(self.media_viewer_msg_id.as_ref() == Some(&msg.id)
+                                    && self.video_player.state().is_loading())
+                            {
                                 poster_extractions.push((
                                     msg.id.clone(),
                                     media.cache_key.clone(),
@@ -6709,6 +6712,34 @@ mod composer_tests {
             v.sync_video_tick(cx);
             v.sync_video_audio();
             assert_eq!(preview.try_recv(), Err(TryRecvError::Empty));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn gallery_gets_the_poster_before_playback_can_advance(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        let bytes = std::sync::Arc::new(crate::video::synthetic_video());
+        let decoder = crate::video::build_decoder(&mut cx.to_async(), bytes)
+            .await
+            .unwrap();
+        assert_eq!(decoder.current_frame().map(|f| f.index), Some(0));
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("clip".into());
+            v.video_player.load(decoder);
+            v.video_loaded(cx);
+            assert!(v.video_player.state().is_playing());
+            v.seek_video(0.75, cx);
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            );
         });
     }
 

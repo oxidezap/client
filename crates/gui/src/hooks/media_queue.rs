@@ -24,15 +24,8 @@ pub fn ensure_video_poster(
     cached_bytes: Option<Arc<Vec<u8>>>,
     cx: &mut App,
 ) {
-    let should_extract = stores::timeline(cx).update(cx, |tl, _| {
-        if tl.needs_video_poster(&message_id) {
-            tl.mark_video_poster_requested(&message_id);
-            true
-        } else {
-            false
-        }
-    });
-    if !should_extract {
+    let timeline = stores::timeline(cx);
+    if !timeline.read(cx).needs_video_poster(&message_id) {
         return;
     }
 
@@ -51,6 +44,7 @@ pub fn ensure_video_poster(
         return;
     }
 
+    let request = timeline.update(cx, |tl, _| tl.mark_video_poster_requested(&message_id));
     cx.spawn(async move |cx| {
         let bytes = if let Some(b) = cached_bytes {
             b
@@ -63,16 +57,15 @@ pub fn ensure_video_poster(
             return;
         };
 
-        let Ok(mut decoder) = crate::video::build_decoder(cx, bytes).await else {
+        let Ok(decoder) = crate::video::build_decoder(cx, bytes).await else {
             return;
         };
-        decoder.seek_to_frame(0);
         let Some(poster) = decoder.current_frame().and_then(|frame| frame.poster()) else {
             return;
         };
         cx.update(|cx| {
             stores::timeline(cx).update(cx, |tl, cx| {
-                tl.apply_video_poster(message_id, poster, cx);
+                tl.finish_video_poster(message_id, request, poster, cx);
             });
         });
     })
@@ -255,4 +248,66 @@ fn spawn_worker(cx: &mut App) {
         }
     });
     cx.global_mut::<HooksRuntime>().media_worker_task = Some(task);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn poster_without_a_source_can_be_requested_after_download(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            ensure_video_poster("clip".into(), None, None, cx);
+            assert!(stores::timeline(cx).read(cx).needs_video_poster("clip"));
+        });
+    }
+
+    #[gpui::test]
+    fn fresh_download_can_replace_an_unreadable_cached_video(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            ensure_video_poster("clip".into(), None, Some(Arc::new(vec![])), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let bytes = Arc::new(crate::video::synthetic_video());
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.apply_video_downloaded("clip".into(), bytes.clone(), cx)
+            });
+            ensure_video_poster("clip".into(), None, Some(bytes), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn late_poster_cannot_repopulate_a_cleared_timeline(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            ensure_video_poster(
+                "clip".into(),
+                None,
+                Some(Arc::new(crate::video::synthetic_video())),
+                cx,
+            );
+            stores::timeline(cx).update(cx, |tl, cx| tl.clear(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_none()
+            )
+        });
+    }
 }

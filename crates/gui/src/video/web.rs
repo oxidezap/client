@@ -270,6 +270,22 @@ impl StreamingVideoDecoder {
         }
     }
 
+    /// Hold the presentation rank at zero until the browser finishes the
+    /// pixel copy. A later seek would otherwise make that copy obsolete.
+    pub(super) async fn prepare_opening(&mut self) -> Result<()> {
+        self.seek_to_frame(0);
+        let opening = async {
+            while self.current_frame.is_none() {
+                crate::platform::sleep(Duration::from_millis(16)).await;
+                self.poll_first_frame().map_err(anyhow::Error::msg)?;
+            }
+            Ok(())
+        };
+        crate::platform::with_timeout(opening, Duration::from_secs(10))
+            .await
+            .ok_or_else(|| anyhow!("timed out decoding the opening video frame"))?
+    }
+
     pub fn poll_first_frame(&mut self) -> Result<(), String> {
         if self
             .decoder

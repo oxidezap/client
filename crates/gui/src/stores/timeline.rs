@@ -125,7 +125,7 @@ pub struct TimelineStore {
     downloaded_videos: IndexMap<String, Arc<Vec<u8>>>,
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
     video_posters: IndexMap<String, gpui::ImageSource>,
-    requested_video_posters: std::collections::HashSet<String>,
+    requested_video_posters: HashMap<String, u64>,
     download_epoch: u64,
     settled_media: IndexMap<String, DownloadOutcome>,
     requested_downloads: std::collections::HashSet<String>,
@@ -149,7 +149,7 @@ impl TimelineStore {
             downloaded_videos: IndexMap::new(),
             downloaded_audio: IndexMap::new(),
             video_posters: IndexMap::new(),
-            requested_video_posters: std::collections::HashSet::new(),
+            requested_video_posters: HashMap::new(),
             download_epoch: 0,
             settled_media: IndexMap::new(),
             requested_downloads: std::collections::HashSet::new(),
@@ -222,6 +222,8 @@ impl TimelineStore {
         bytes: Arc<Vec<u8>>,
         cx: &mut Context<Self>,
     ) {
+        // A new payload supersedes any failed or pending cache extraction.
+        self.requested_video_posters.remove(&message_id);
         self.downloaded_videos.shift_remove(&message_id);
         self.downloaded_videos.insert(message_id, bytes);
         while self.downloaded_videos.len() > MAX_DOWNLOADED_VIDEOS {
@@ -277,11 +279,26 @@ impl TimelineStore {
 
     pub fn needs_video_poster(&self, message_id: &str) -> bool {
         !self.video_posters.contains_key(message_id)
-            && !self.requested_video_posters.contains(message_id)
+            && !self.requested_video_posters.contains_key(message_id)
     }
 
-    pub fn mark_video_poster_requested(&mut self, message_id: &str) {
-        self.requested_video_posters.insert(message_id.to_string());
+    pub fn mark_video_poster_requested(&mut self, message_id: &str) -> u64 {
+        let request = self.next_request();
+        self.requested_video_posters
+            .insert(message_id.to_owned(), request);
+        request
+    }
+
+    pub fn finish_video_poster(
+        &mut self,
+        message_id: String,
+        request: u64,
+        image: gpui::ImageSource,
+        cx: &mut Context<Self>,
+    ) {
+        if self.requested_video_posters.get(&message_id) == Some(&request) {
+            self.apply_video_poster(message_id, image, cx);
+        }
     }
 
     pub fn apply_media_downloaded(
