@@ -167,7 +167,7 @@ impl VideoPlayer {
             {
                 return;
             }
-            let _ = output.play_samples(samples, rate);
+            let _ = output.play_video_samples(samples, rate, self.speed);
         } else if output.is_active() {
             output.stop();
         }

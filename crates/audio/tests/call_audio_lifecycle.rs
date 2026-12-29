@@ -117,6 +117,42 @@ extern "C" {
     fn now_nanos() -> f64;
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function recordRates() {
+    const original = AudioBufferSourceNode.prototype.start;
+    const rates = [];
+    AudioBufferSourceNode.prototype.start = function() { rates.push(this.playbackRate.value); };
+    return () => { AudioBufferSourceNode.prototype.start = original; return rates; };
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = recordRates)]
+    fn record_rates() -> js_sys::Function;
+}
+
+#[wasm_bindgen_test]
+fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    let restore = record_rates();
+    player.set_speed(2.0);
+    let result = player.play_video_samples(&[0.0; 4800], 48000, 1.5);
+    let sought = player.seek(0.25);
+    player.pause();
+    player.set_speed(0.5);
+    player.resume();
+    player.stop();
+    let rates = restore.call0(&JsValue::UNDEFINED).unwrap();
+    result.unwrap();
+    assert!(sought);
+    assert_eq!(
+        js_sys::Array::from(&rates)
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect::<Vec<_>>(),
+        [1.5, 1.5, 1.5]
+    );
+}
+
 struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, _: &log::Metadata<'_>) -> bool {

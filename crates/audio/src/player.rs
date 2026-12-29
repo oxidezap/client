@@ -331,27 +331,16 @@ mod cpal_output {
             self.start_resampled(samples, config, sample_format, time_scale)
         }
 
-        /// Play raw f32 PCM samples at the specified sample rate.
-        ///
-        /// Always at 1×. This is a video's audio track, and the chosen speed
-        /// belongs to voice notes: the frames play at normal speed either way, so
-        /// a 2× left over from a voice note made the sound race the picture and
-        /// finish early. Enforced here rather than remembered at each call site,
-        /// which is what it was.
-        ///
-        /// Borrowed, not owned: this is resampled into a buffer of its own
-        /// before anything plays, so taking the caller's `Vec` bought a copy
-        /// of the whole track and then dropped it. Three minutes of mono at
-        /// 44.1 kHz is 31 MB.
+        /// Play PCM at its original rate, independent of the voice note speed.
         pub fn play_samples(
             &mut self,
             samples: &[f32],
             src_sample_rate: u32,
         ) -> Result<(), PlayerError> {
-            self.play_at(samples, src_sample_rate, 1.0)
+            self.play_video_samples(samples, src_sample_rate, 1.0)
         }
 
-        fn play_at(
+        pub fn play_video_samples(
             &mut self,
             samples: &[f32],
             src_sample_rate: u32,
@@ -370,7 +359,8 @@ mod cpal_output {
             );
 
             let (config, sample_format) = output_config()?;
-            let prepared = prepare_samples(samples, src_sample_rate, speed, config, sample_format);
+            let prepared =
+                prepare_video_samples(samples, src_sample_rate, speed, config, sample_format);
             self.start_resampled(
                 prepared.samples,
                 prepared.config,
@@ -727,7 +717,21 @@ mod cpal_output {
         output
     }
 
-    /// Resample and retime once, for both voice notes and the video's 1× track.
+    fn prepare_video_samples(
+        samples: &[f32],
+        src_sample_rate: u32,
+        speed: f32,
+        config: StreamConfig,
+        sample_format: SampleFormat,
+    ) -> PreparedAudio {
+        // Apply the video rate in the existing resampling pass. Seek and
+        // elapsed time still use the original track's seconds.
+        let rate = (src_sample_rate as f64 * f64::from(super::video_speed(speed))).round() as u32;
+        let mut prepared = prepare_samples(samples, rate, 1.0, config, sample_format);
+        prepared.time_scale = rate as f32 / src_sample_rate.max(1) as f32;
+        prepared
+    }
+
     fn prepare_samples(
         samples: &[f32],
         src_sample_rate: u32,
@@ -818,10 +822,21 @@ mod cpal_output {
     #[cfg(test)]
     mod tests {
 
-        /// The clocks read the samples that are queued, so they have to be scaled
-        /// by what the re-timing achieved rather than by what was asked for. A
-        /// clip too short to stretch comes back unchanged, and a video's audio is
-        /// never stretched at all — both were being counted as if they had been.
+        #[test]
+        fn video_rate_changes_playout_duration_but_preserves_clip_time() {
+            let config = StreamConfig {
+                channels: 1,
+                sample_rate: 48000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            for (speed, expected) in [(0.5, 9600), (1.0, 4800), (1.5, 3200), (2.0, 2400)] {
+                let prepared =
+                    prepare_video_samples(&[0.0; 4800], 48000, speed, config, SampleFormat::F32);
+                assert_eq!(prepared.samples.len(), expected);
+                assert_eq!(prepared.samples.len() as f32 * prepared.time_scale, 4800.0);
+            }
+        }
+
         #[test]
         fn the_clock_follows_the_samples_that_were_queued() {
             let mut player = AudioPlayer::default();
@@ -966,6 +981,14 @@ mod cpal_output {
 
 #[cfg(not(target_family = "wasm"))]
 pub use cpal_output::{AudioPlayer, PreparedAudio};
+
+pub(crate) fn video_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
 
 #[derive(Debug)]
 pub enum PlayerError {

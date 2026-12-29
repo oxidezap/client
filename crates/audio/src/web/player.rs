@@ -64,25 +64,9 @@ struct Playing {
     /// we" without the node being asked, which it cannot be.
     started_at: f64,
     offset: f64,
-    /// What the node that is playing is *actually* running at.
-    ///
-    /// Not `Player::speed`, which is the voice-note speed the person chose
-    /// and outlives any one clip. A video's audio always starts at 1×, so
-    /// with a 2× voice-note setting still in force the elapsed arithmetic
-    /// below counted every second of video twice — pausing five seconds in
-    /// recorded ten.
+    /// The running node's rate, retained across video seeks and pauses.
     rate: f64,
-    /// Whether this clip is one the speed control applies to.
-    ///
-    /// A voice note is; a video's soundtrack is not, because the picture it
-    /// belongs to plays at one speed and nothing here can change that.
-    ///
-    /// It is a property of the clip rather than a number snapshotted at
-    /// start, and that distinction is load-bearing: a seek and a resume both
-    /// *restart* the node, and asking `rate` what to restart at would replay
-    /// a voice note at whatever it was going at when it stopped, ignoring a
-    /// speed the person changed while it was paused. Asking this instead
-    /// gives the voice note the current setting and the video its 1×.
+    /// Only voice notes follow the independent voice speed control.
     follows_speed: bool,
     /// The speed control's current setting, shared with a decode in flight.
     ///
@@ -209,9 +193,6 @@ impl AudioPlayer {
         // the control, but the setting it is not following is still the one a
         // voice note decoding right now has to start at.
         state.chosen = self.speed;
-        // A video's soundtrack keeps its 1× while this is playing, the same
-        // as it keeps it across a restart. The setting is still recorded, and
-        // still applies to the next voice note.
         if !state.follows_speed {
             return;
         }
@@ -226,17 +207,12 @@ impl AudioPlayer {
         self.speed
     }
 
-    /// What a clip should be started or restarted at.
-    ///
-    /// The speed control where it applies, and 1× where it does not. Every
-    /// `start` goes through this rather than through `self.speed`, which is
-    /// what stops a video's soundtrack from being restarted at a voice note's
-    /// rate by a seek or a resume.
     fn rate_now(&self) -> f32 {
-        if self.state.borrow().follows_speed {
+        let state = self.state.borrow();
+        if state.follows_speed {
             self.speed
         } else {
-            1.0
+            state.rate as f32
         }
     }
 
@@ -460,15 +436,10 @@ impl AudioPlayer {
                     };
                     // Read here rather than captured on the way in: this is
                     // after the decode, and the speed control may have moved
-                    // while it ran. `follows_speed` is what keeps a video's
-                    // soundtrack at 1× either way.
+                    // while it ran.
                     let speed = {
                         let state = state.borrow();
-                        if state.follows_speed {
-                            state.chosen
-                        } else {
-                            1.0
-                        }
+                        state.chosen
                     };
                     start(&context, &buffer, &state, speed, offset);
                     if stay_paused {
@@ -512,22 +483,20 @@ impl AudioPlayer {
         self.play(prepared.0)
     }
 
-    /// Play raw f32 PCM samples at the given rate.
-    ///
-    /// Always at 1×, for the same reason the native player is: this is a
-    /// video's audio track and the picture is not being re-timed.
-    ///
-    /// # Errors
-    ///
-    /// No audio context, no samples, or a buffer the browser refused to
-    /// allocate.
-    /// Borrowed, not owned: the samples are copied into a `WebAudio` buffer
-    /// and nothing here keeps them, so taking the caller's `Vec` was a copy
-    /// of the whole track that the page then dropped.
+    /// Play PCM at its original rate, independent of the voice note speed.
     pub fn play_samples(
         &mut self,
         samples: &[f32],
         src_sample_rate: u32,
+    ) -> Result<(), PlayerError> {
+        self.play_video_samples(samples, src_sample_rate, 1.0)
+    }
+
+    pub fn play_video_samples(
+        &mut self,
+        samples: &[f32],
+        src_sample_rate: u32,
+        speed: f32,
     ) -> Result<(), PlayerError> {
         if samples.is_empty() {
             return Err(PlayerError::EmptyAudio);
@@ -558,8 +527,13 @@ impl AudioPlayer {
             // and resume: see `follows_speed`.
             state.follows_speed = false;
         }
-        // 1×, not `self.speed`: see the doc comment.
-        start(&context, &buffer, &self.state, 1.0, 0.0);
+        start(
+            &context,
+            &buffer,
+            &self.state,
+            crate::player::video_speed(speed),
+            0.0,
+        );
         Ok(())
     }
 

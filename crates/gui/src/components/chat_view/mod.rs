@@ -1048,7 +1048,10 @@ impl ChatView {
             1.0
         };
         self.video_player.set_speed(next);
-        self.sync_video_audio();
+        if self.video_player.state().is_playing() && !self.video_muted {
+            self.audio_player.stop();
+            self.sync_video_audio();
+        }
         cx.notify();
     }
 
@@ -6931,6 +6934,29 @@ mod composer_tests {
             );
             assert!(v.video_player.state().is_paused());
             assert!(v.rec_preview_playing);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn changing_video_speed_retires_the_old_soundtrack(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            let mut old = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert_eq!(v.video_player.speed(), 1.5);
+            assert_eq!(
+                old.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
         });
     }
 
