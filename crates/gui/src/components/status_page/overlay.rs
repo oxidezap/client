@@ -43,7 +43,16 @@ impl StatusOverlay {
         let status = stores::status(cx);
 
         cx.observe(&chats, |_, _, cx| cx.notify()).detach();
-        cx.observe(&timeline, |_, _, cx| cx.notify()).detach();
+        cx.observe(&timeline, |this, _, cx| {
+            if stores::status(cx).read(cx).viewer().is_some()
+                && this.active_viewer_message(cx).is_none()
+            {
+                this.stop_viewer(cx);
+            } else {
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&status, |this, st, cx| {
             if st.read(cx).can_resume_privacy()
@@ -60,9 +69,11 @@ impl StatusOverlay {
                 this.active_video_msg_id = None;
                 this.video_player = None;
                 this.audio_player.stop();
-                if let Some((_author, msg)) = this.active_viewer_message(cx)
-                    && st.read(cx).viewer().is_some_and(|v| v.viewing_mine)
-                {
+                let Some((_, msg)) = this.active_viewer_message(cx) else {
+                    this.stop_viewer(cx);
+                    return;
+                };
+                if st.read(cx).viewer().is_some_and(|v| v.viewing_mine) {
                     crate::hooks::load_status_viewers(msg.id, cx);
                 }
                 this.restart_autoplay_if_needed(cx);
@@ -436,7 +447,8 @@ impl StatusOverlay {
                         return 1u8;
                     }
                     let Some((_author, active_msg)) = overlay.active_viewer_message(cx) else {
-                        return 1u8;
+                        overlay.stop_viewer(cx);
+                        return 0u8;
                     };
                     if let Some(ref mut vp) = overlay.video_player {
                         vp.update();
@@ -660,6 +672,19 @@ impl Render for StatusOverlay {
             };
             if let Some(msg) = active_msg {
                 self.sync_active_media(msg, v, cx);
+            } else {
+                // A paused slide can expire without a timeline notification.
+                let slide = v.slide_seq;
+                cx.defer_in(window, move |this, _, cx| {
+                    if stores::status(cx)
+                        .read(cx)
+                        .viewer()
+                        .is_some_and(|v| v.slide_seq == slide)
+                        && this.active_viewer_message(cx).is_none()
+                    {
+                        this.stop_viewer(cx);
+                    }
+                });
             }
         }
 
@@ -690,6 +715,48 @@ mod tests {
     use super::*;
     use crate::stores::{NavPage, StatusPrivacyOption};
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn a_removed_paused_slide_releases_the_privacy_picker(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let status = cx.update(|cx| stores::status(cx));
+        let timeline = cx.update(|cx| stores::timeline(cx));
+        let mut slide = fixtures::message("slide", fixtures::PEER, "hello");
+        slide.timestamp = oxidezap_core::time::now_utc();
+        timeline.update(cx, |t, cx| {
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide.clone()], cx)
+        });
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            s.open_viewer(fixtures::PEER.into(), 0, 5000, false, cx);
+            s.update_viewer(|v| v.paused = true, cx);
+        });
+        cx.update(|cx| stores::nav(cx).update(cx, |nav, cx| nav.open_page(NavPage::Status, cx)));
+        status.update(cx, |s, cx| {
+            s.resume_drafts(cx);
+            assert!(s.viewer().is_some());
+            assert!(s.privacy_picker_mode().is_none());
+        });
+        slide.mark_revoked();
+        timeline.update(cx, |t, cx| {
+            t.set_test_messages(STATUS_BROADCAST_JID, vec![slide], cx)
+        });
+        status.read_with(cx, |s, _| {
+            assert!(s.viewer().is_none());
+            assert_eq!(
+                s.privacy_picker_mode(),
+                Some(StatusPrivacyOption::OnlyShareWith)
+            );
+            assert_eq!(s.privacy_picker_draft(), [fixtures::PEER]);
+        });
+        overlay.read_with(cx, |v, _| assert!(v.autoplay_task.is_none()));
+    }
 
     #[gpui::test]
     fn closing_a_resumed_post_on_status_restores_privacy_immediately(
