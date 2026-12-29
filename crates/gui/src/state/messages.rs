@@ -196,6 +196,23 @@ impl MessageListCache {
                     .push(ix);
             }
         }
+        let text = messages
+            .iter()
+            .map(|message| {
+                if !message.revoked
+                    && let Some(children) = album_children.get(&message.id)
+                {
+                    let captions = children
+                        .iter()
+                        .map(|&ix| messages[ix].content.trim())
+                        .filter(|caption| !caption.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    return BubbleText::of(&captions);
+                }
+                BubbleText::of_message(message)
+            })
+            .collect();
         Self {
             build: BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             message_count: messages.len(),
@@ -204,7 +221,7 @@ impl MessageListCache {
             items: build_items(messages, typing.clone(), &parent_ids).into(),
             typing,
             ids: messages.iter().map(BubbleIds::of).collect(),
-            text: messages.iter().map(BubbleText::of_message).collect(),
+            text,
             messages: messages.iter().cloned().map(Arc::new).collect(),
             album_children: Arc::new(album_children),
         }
@@ -364,6 +381,30 @@ mod tests {
         assert_eq!(with_typing.items.len(), 7);
         assert!(matches!(with_typing.items[6], TimelineItem::Typing(_)));
     }
+    #[test]
+    fn grouped_album_preserves_visible_child_captions() {
+        let mut parent = fixtures::message("album", fixtures::PEER, "[Album]");
+        parent.album = Some(oxidezap_core::AlbumContent {
+            expected_image_count: 3,
+            expected_video_count: 0,
+            parent_album_id: None,
+        });
+        let child = |id, caption| {
+            let mut msg = fixtures::message(id, fixtures::PEER, caption);
+            msg.album = Some(oxidezap_core::AlbumContent {
+                expected_image_count: 0,
+                expected_video_count: 0,
+                parent_album_id: Some("album".into()),
+            });
+            msg
+        };
+        let mut removed = child("del", "hidden");
+        removed.revoked = true;
+        let rows = [parent, child("img1", "one"), removed, child("img2", "two")];
+        let cache = MessageListCache::new(&rows, false, None);
+        assert_eq!(cache.text[0].text(), "one\ntwo");
+    }
+
     #[test]
     fn an_album_child_jumps_to_its_parents_row() {
         let mut parent = fixtures::message("album", fixtures::PEER, "");

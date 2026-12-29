@@ -743,6 +743,7 @@ impl WhatsAppApp {
         self.cancel_hidden_media_autoplay();
         if self.destination == Destination::Status {
             self.cancel_status_post(cx);
+            self.close_status_privacy(cx);
             self.leave_shown_status();
         }
         if destination == Destination::Status {
@@ -760,7 +761,7 @@ impl WhatsAppApp {
         self.contact_info = None;
         self.group_info = None;
         self.new_community_open = false;
-        self.sidebar_action_panel = None;
+        self.close_sidebar_action_panel(cx);
         if destination == Destination::Status {
             self.ensure_timeline_page(STATUS_BROADCAST_JID, cx);
         }

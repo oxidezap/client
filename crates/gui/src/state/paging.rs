@@ -19,6 +19,7 @@ pub enum Paging {
     #[default]
     Unasked,
     Loading {
+        generation: u64,
         from: Option<PageCursor>,
     },
     More(PageCursor),
@@ -76,8 +77,10 @@ impl Paging {
 
     fn lost(&self) -> Self {
         match self {
-            Self::Loading { from: Some(cursor) } => Self::More(cursor.clone()),
-            Self::Loading { from: None } => Self::Unasked,
+            Self::Loading {
+                from: Some(cursor), ..
+            } => Self::More(cursor.clone()),
+            Self::Loading { from: None, .. } => Self::Unasked,
             settled => settled.clone(),
         }
     }
@@ -86,6 +89,7 @@ impl Paging {
 /// Where both paged lists stand, and nothing else.
 pub struct Pages {
     timelines: TimelinePages,
+    timeline_generation: u64,
     chats: Paging,
     archived_chats: Paging,
     restart_archived_after_load: bool,
@@ -97,6 +101,7 @@ impl Pages {
     pub fn new() -> Self {
         Self {
             timelines: TimelinePages::new(),
+            timeline_generation: 0,
             chats: Paging::default(),
             archived_chats: Paging::default(),
             restart_archived_after_load: false,
@@ -124,7 +129,11 @@ impl Pages {
         if jid == oxidezap_core::STATUS_BROADCAST_JID {
             self.status_confirmed_in_flight.clear();
         }
-        *paging = Paging::Loading { from: None };
+        self.timeline_generation = self.timeline_generation.wrapping_add(1);
+        *paging = Paging::Loading {
+            from: None,
+            generation: self.timeline_generation,
+        };
         true
     }
 
@@ -136,7 +145,9 @@ impl Pages {
         if jid == oxidezap_core::STATUS_BROADCAST_JID {
             self.status_confirmed_in_flight.clear();
         }
+        self.timeline_generation = self.timeline_generation.wrapping_add(1);
         *paging = Paging::Loading {
+            generation: self.timeline_generation,
             from: Some(cursor.clone()),
         };
         Some(cursor)
@@ -145,7 +156,10 @@ impl Pages {
     fn more_chats(&mut self, archived: bool) -> Option<Option<PageCursor>> {
         let list = self.chat_list(archived);
         let ask = list.to_ask()?;
-        *list = Paging::Loading { from: ask.clone() };
+        *list = Paging::Loading {
+            from: ask.clone(),
+            generation: 0,
+        };
         Some(ask)
     }
 
@@ -160,8 +174,12 @@ impl Pages {
         }
     }
 
+    pub(super) fn accepts_timeline(&self, jid: &str, request: u64) -> bool {
+        matches!(self.timelines.get(jid), Some(Paging::Loading { generation, .. }) if *generation == request)
+    }
+
     fn timeline_page_arrived(&mut self, jid: &str, next: Option<PageCursor>) -> bool {
-        let Some(Paging::Loading { from }) = self.timelines.get(jid) else {
+        let Some(Paging::Loading { from, .. }) = self.timelines.get(jid) else {
             return false;
         };
         let asked_from = from.clone();
@@ -181,7 +199,7 @@ impl Pages {
     }
 
     fn chat_page_arrived(&mut self, archived: bool, next: Option<PageCursor>) -> ChatPageArrival {
-        let Paging::Loading { from } = self.chat_list(archived) else {
+        let Paging::Loading { from, .. } = self.chat_list(archived) else {
             return ChatPageArrival::Ignored;
         };
         let asked_from = from.clone();
@@ -413,7 +431,11 @@ impl WhatsAppApp {
             return;
         };
         if self.pages.update(cx, |pages, _| pages.open_timeline(jid)) {
-            client.load_messages(jid.to_string(), None);
+            client.load_messages(
+                jid.to_string(),
+                None,
+                self.pages.read(cx).timeline_generation,
+            );
         }
     }
 
@@ -550,7 +572,11 @@ impl WhatsAppApp {
             None | Some(Paging::Unasked) => self.ensure_timeline_page(jid, cx),
             Some(Paging::More(_)) => {
                 if let Some(cursor) = self.pages.update(cx, |pages, _| pages.older(jid)) {
-                    client.load_messages(jid.to_string(), Some(cursor));
+                    client.load_messages(
+                        jid.to_string(),
+                        Some(cursor),
+                        self.pages.read(cx).timeline_generation,
+                    );
                 }
             }
             Some(Paging::Loading { .. } | Paging::Done { .. } | Paging::Stalled { .. }) => {}
@@ -1045,6 +1071,19 @@ mod tests {
         };
         assert_eq!(read.through_message_id.as_deref(), Some("boundary"));
         assert_eq!(read.expected_unread, Some(1));
+    }
+
+    #[test]
+    fn clearing_a_chat_rejects_its_old_page_even_after_a_new_request() {
+        let mut pages = super::Pages::new();
+        let jid = "chat";
+        assert!(pages.open_timeline(jid));
+        let first = pages.timeline_generation;
+        assert!(pages.accepts_timeline(jid, first));
+        pages.forget_chats(&[jid.to_owned()]);
+        assert!(pages.open_timeline(jid));
+        assert!(!pages.accepts_timeline(jid, first));
+        assert!(pages.accepts_timeline(jid, pages.timeline_generation));
     }
 
     #[test]

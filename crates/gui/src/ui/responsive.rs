@@ -246,11 +246,31 @@ impl ResponsiveLayout {
         Pixels::from((available * 0.94).min(cap))
     }
 
-    pub fn channel_media_bounds(&self) -> (f32, f32) {
+    pub fn status_card_size(&self) -> (Pixels, Pixels) {
+        let m = self.metrics;
+        let controls = (m.icon_button() + m.space_lg() + m.space_xl()) * 2.0;
+        let width = (Pixels::from(self.chat_area_width()) - controls).max(Pixels::ZERO);
+        let height = (self.viewport.height - m.space_lg() * 2.0).max(Pixels::ZERO);
+        let h = (self.viewport.height * 0.9)
+            .max(m.status_card_min_height())
+            .min(m.status_card_max_height())
+            .min(height);
+        let w = (h * 0.56)
+            .max(m.status_card_min_width())
+            .min(m.status_card_max_width())
+            .min(width);
+        (w, h)
+    }
+
+    pub fn channel_media_bounds(&self, has_composer: bool) -> (f32, f32) {
         let w = f32::from(self.channel_feed_max_width() - self.metrics.bubble_padding_x() * 2.0);
         let viewport = f32::from(self.viewport.height);
         let reserved = self.header_height()
-            + self.input_area_height()
+            + if has_composer {
+                self.input_area_height()
+            } else {
+                Pixels::ZERO
+            }
             + self.metrics.bubble_padding_y() * 2.0
             + self.metrics.line_height_body();
         let available = (viewport - f32::from(reserved)).max(0.0);
@@ -615,7 +635,7 @@ mod tests {
                 let metrics = Metrics::new(rem, Density::Comfortable);
                 let layout =
                     ResponsiveLayout::new(size(px(840.0), px(height)), MobilePanel::Chat, metrics);
-                let (w, h) = layout.channel_media_bounds();
+                let (w, h) = layout.channel_media_bounds(true);
                 assert!(w >= 0.0 && w <= f32::from(layout.channel_feed_max_width()));
                 assert!(h >= 0.0 && h <= height * 0.72);
                 assert!(
@@ -623,6 +643,33 @@ mod tests {
                         .max(0.0)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn read_only_media_uses_the_missing_composers_space() {
+        for rem in [10.0, 16.0, 24.0] {
+            let metrics = Metrics::new(rem, Density::Comfortable);
+            let layout =
+                ResponsiveLayout::new(size(px(840.0), px(10.0 * rem)), MobilePanel::Chat, metrics);
+            let (_, read_only) = layout.channel_media_bounds(false);
+            let (_, posting) = layout.channel_media_bounds(true);
+            assert!(read_only > posting && read_only > 0.0);
+        }
+    }
+
+    #[test]
+    fn status_cards_scale_and_fit_short_viewports() {
+        for rem in [10.0, 16.0, 24.0] {
+            let m = Metrics::new(rem, Density::Comfortable);
+            let large = ResponsiveLayout::new(size(px(3000.0), px(2300.0)), MobilePanel::Chat, m);
+            let (w, h) = large.status_card_size();
+            assert_eq!(h, m.status_card_max_height());
+            assert!(w >= m.status_card_min_width() && w <= m.status_card_max_width());
+            let small = ResponsiveLayout::new(size(px(340.0), px(200.0)), MobilePanel::Chat, m);
+            let (w, h) = small.status_card_size();
+            assert!(w > Pixels::ZERO && w <= px(340.0));
+            assert!(h > Pixels::ZERO && h <= px(200.0));
         }
     }
 

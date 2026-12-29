@@ -735,6 +735,7 @@ pub struct WhatsAppApp {
     chat_list_scroll: VirtualListScrollHandle,
     status_list_scroll: gpui::ScrollHandle,
     status_privacy_open: bool,
+    status_privacy_generation: u64,
     status_privacy: Option<oxidezap_ipc::StatusPrivacyDto>,
     status_privacy_picker: Option<&'static str>,
     status_privacy_draft_jids: Vec<String>,
@@ -1540,11 +1541,14 @@ impl WhatsAppApp {
                         }
                     }),
                     FromDaemon::Messages {
+                        generation,
                         jid,
                         messages,
                         next,
                     } => entity.update(cx, |app, cx| {
-                        app.apply_message_page(jid, messages, next, cx);
+                        if app.pages.read(cx).accepts_timeline(&jid, generation) {
+                            app.apply_message_page(jid, messages, next, cx);
+                        }
                     }),
                     FromDaemon::Chats {
                         chats,
@@ -1566,7 +1570,17 @@ impl WhatsAppApp {
                     FromDaemon::CallFrames => entity.update(cx, |app, cx| {
                         app.draw_waiting_call_frames(cx);
                     }),
-                    FromDaemon::PageLost { jid, archived } => entity.update(cx, |app, cx| {
+                    FromDaemon::PageLost {
+                        jid,
+                        archived,
+                        generation,
+                    } => entity.update(cx, |app, cx| {
+                        if jid
+                            .as_deref()
+                            .is_some_and(|j| !app.pages.read(cx).accepts_timeline(j, generation))
+                        {
+                            return;
+                        }
                         let chat_list_page = jid.is_none();
                         app.page_lost(jid, archived, cx);
                         if chat_list_page {
@@ -1633,6 +1647,7 @@ impl WhatsAppApp {
             chat_list_scroll: VirtualListScrollHandle::new(),
             status_list_scroll: gpui::ScrollHandle::new(),
             status_privacy_open: false,
+            status_privacy_generation: 0,
             status_privacy: None,
             status_privacy_picker: None,
             status_privacy_draft_jids: Vec::new(),
@@ -1998,10 +2013,14 @@ impl WhatsAppApp {
         self.new_community_busy = true;
         cx.notify();
         let generation = self.new_community_generation;
+        let epoch = self.account_epoch;
         let reply = client.create_community(name.clone(), description);
         cx.spawn(async move |entity: WeakEntity<Self>, cx| {
             let res = reply.await;
             let _ = entity.update(cx, |app, cx| {
+                if app.account_epoch != epoch {
+                    return;
+                }
                 if app.new_community_generation != generation {
                     // Dismissed (and maybe reopened) in flight: report
                     // the outcome, never touch the newer form.
@@ -2167,6 +2186,8 @@ impl WhatsAppApp {
     }
 
     pub fn choose_create_channel_photo(&mut self, cx: &mut Context<Self>) {
+        let generation = self.sidebar_form_generation;
+        let epoch = self.account_epoch;
         let chosen = crate::platform::picker::choose_category(
             cx,
             crate::platform::picker::AttachmentCategory::PhotosVideos,
@@ -2174,6 +2195,12 @@ impl WhatsAppApp {
         cx.spawn(async move |app, cx| {
             let chosen = chosen.await;
             let _ = app.update(cx, |this, cx| {
+                if this.account_epoch != epoch
+                    || this.sidebar_form_generation != generation
+                    || this.sidebar_action_panel != Some(SidebarActionPanel::CreateChannel)
+                {
+                    return;
+                }
                 if let Ok(chosen) = chosen
                     && let Some(file) = chosen
                         .files
@@ -2283,6 +2310,20 @@ impl WhatsAppApp {
             .collect()
     }
 
+    fn invalidate_chat_pages(&mut self, jid: &str, cx: &mut App) {
+        self.forget_chat_paging(&[jid.to_owned()], cx);
+        self.channel_pages.remove(jid);
+        self.loading_channel_messages.remove(jid);
+        self.owed_reads.remove(jid);
+        if self
+            .pending_jump
+            .as_ref()
+            .is_some_and(|(chat, _)| chat == jid)
+        {
+            self.pending_jump = None;
+        }
+    }
+
     pub fn close_sidebar_action_panel(&mut self, cx: &mut Context<Self>) {
         self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.sidebar_action_panel = None;
@@ -2292,8 +2333,16 @@ impl WhatsAppApp {
         self.create_channel_emoji_modal_open = false;
         self.new_chat_status = None;
         self.new_chat_busy = false;
-        self.discover_searching = false;
+        self.create_channel_avatar = None;
+        self.reset_discovery();
         cx.notify();
+    }
+
+    fn reset_discovery(&mut self) {
+        self.discover_generation = self.discover_generation.wrapping_add(1);
+        self.discover_search_debounce = None;
+        self.discover_results.clear();
+        self.discover_searching = false;
     }
 
     pub fn recommended_channels(&self) -> &[Chat] {
@@ -2386,14 +2435,12 @@ impl WhatsAppApp {
                     |this: &mut Self, input: Entity<InputState>, event: &InputEvent, cx| match event
                     {
                         InputEvent::Change => {
-                            let empty = input.read(cx).value().trim().is_empty();
-                            if empty {
-                                this.discover_search_debounce = None;
-                                this.discover_results.clear();
-                                this.discover_searching = false;
-                                cx.notify();
+                            this.reset_discovery();
+                            cx.notify();
+                            if input.read(cx).value().trim().is_empty() {
                                 return;
                             }
+                            this.discover_searching = true;
                             this.discover_search_debounce =
                                 Some(cx.spawn(async move |app: WeakEntity<Self>, cx| {
                                     cx.background_executor()
@@ -2416,9 +2463,7 @@ impl WhatsAppApp {
             }
         };
         input.update(cx, |state, cx| state.set_value("", window, cx));
-        self.discover_results.clear();
-        self.discover_searching = false;
-        self.discover_search_debounce = None;
+        self.close_sidebar_action_panel(cx);
         self.sidebar_action_panel = Some(SidebarActionPanel::FindChannels);
         if self.recommended_channels.is_empty() && !self.discover_channels_loading {
             self.load_recommended_channels(cx);
@@ -2435,14 +2480,14 @@ impl WhatsAppApp {
             .as_ref()
             .map(|input| input.read(cx).value().trim().to_string())
             .filter(|q| !q.is_empty());
-        let Some(client) = &self.client else {
+        self.reset_discovery();
+        cx.notify();
+        let (Some(client), Some(query)) = (&self.client, query) else {
             return;
         };
         self.discover_searching = true;
-        self.discover_generation = self.discover_generation.wrapping_add(1);
         let generation = self.discover_generation;
-        let reply = client.discover_channels(query, None, 25);
-        cx.notify();
+        let reply = client.discover_channels(Some(query), None, 25);
         cx.spawn(async move |app, cx| {
             let outcome = reply.await;
             let _ = app.update(cx, |this, cx| {
@@ -2947,6 +2992,8 @@ impl WhatsAppApp {
     }
 
     pub fn open_status_privacy(&mut self, cx: &mut Context<Self>) {
+        self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
+        let generation = self.status_privacy_generation;
         self.status_privacy_open = true;
         cx.notify();
         if let Some(client) = &self.client {
@@ -2954,6 +3001,9 @@ impl WhatsAppApp {
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 if let Ok(Ok(privacy)) = reply.await {
                     let _ = entity.update(cx, |app, cx| {
+                        if app.status_privacy_generation != generation {
+                            return;
+                        }
                         app.status_privacy = Some(privacy);
                         cx.notify();
                     });
@@ -2964,11 +3014,10 @@ impl WhatsAppApp {
     }
 
     pub fn close_status_privacy(&mut self, cx: &mut Context<Self>) {
+        self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
         self.status_privacy_open = false;
-        self.status_privacy_picker = None;
-        self.status_privacy_draft_jids.clear();
-        self.status_privacy_search.clear();
-        cx.notify();
+        self.status_privacy = None;
+        self.close_status_privacy_picker(cx);
     }
 
     pub fn open_status_privacy_picker(
@@ -3013,6 +3062,7 @@ impl WhatsAppApp {
         self.status_privacy_search.clear();
         self.status_privacy_search_input = None;
         self.status_privacy_search_sub = None;
+        self.status_privacy_picker_scroll = gpui::ScrollHandle::new();
         cx.notify();
     }
 
@@ -3080,26 +3130,33 @@ impl WhatsAppApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(client) = &self.client {
+            self.status_privacy_generation = self.status_privacy_generation.wrapping_add(1);
+            let generation = self.status_privacy_generation;
             let reply = client.set_status_privacy(mode.to_string(), user_jids);
             cx.spawn(async move |entity: gpui::WeakEntity<Self>, cx| {
                 let res = reply.await;
-                let _ = entity.update(cx, |app, cx| match res {
-                    Ok(Ok(())) => app.open_status_privacy(cx),
-                    Ok(Err(err)) => {
-                        app.notify_user(
-                            notices::what_went_wrong("Could not update status privacy", &err),
-                            notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
+                let _ = entity.update(cx, |app, cx| {
+                    if app.status_privacy_generation != generation {
+                        return;
                     }
-                    Err(_) => {
-                        app.notify_user(
-                            "Could not update status privacy: the daemon did not respond.",
-                            notices::Tone::Problem,
-                            cx,
-                        );
-                        cx.notify();
+                    match res {
+                        Ok(Ok(())) => app.open_status_privacy(cx),
+                        Ok(Err(err)) => {
+                            app.notify_user(
+                                notices::what_went_wrong("Could not update status privacy", &err),
+                                notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            app.notify_user(
+                                "Could not update status privacy: the daemon did not respond.",
+                                notices::Tone::Problem,
+                                cx,
+                            );
+                            cx.notify();
+                        }
                     }
                 });
             })
@@ -3741,6 +3798,48 @@ impl WhatsAppApp {
     /// matching ids alone would unstar another chat's gallery.
     fn forget_shared_chat(&mut self, jid: &str) {
         self.forget_shared_chat_except(jid, &HashSet::new());
+    }
+
+    /// A bounded history reload may omit the changed item entirely. Drop
+    /// affected pages, including in-flight replies, and reload visible tabs.
+    fn expire_shared_pages(&mut self, changed: &[String], cx: &mut Context<Self>) {
+        if self.shared_media.is_empty() || changed.is_empty() {
+            return;
+        }
+        let changed: HashSet<_> = changed.iter().map(String::as_str).collect();
+        let mut refresh = Vec::new();
+        self.shared_media.retain(|(jid, tab), page| {
+            if !changed.contains(jid.as_str())
+                && !page
+                    .items
+                    .iter()
+                    .any(|item| changed.contains(item.chat_jid.as_str()))
+            {
+                return true;
+            }
+            let visible = |target: &str| {
+                target == jid || page.items.iter().any(|item| item.chat_jid == target)
+            };
+            let in_hub = self.media_hub_open
+                && self.media_hub_tab == *tab
+                && self.media_hub_chat.as_deref().is_some_and(visible);
+            let in_info = *tab == MediaHubTab::Media
+                && (self
+                    .contact_info
+                    .as_ref()
+                    .is_some_and(|info| visible(&info.jid))
+                    || self
+                        .group_info
+                        .as_ref()
+                        .is_some_and(|info| visible(&info.jid)));
+            if in_hub || in_info {
+                refresh.push((jid.clone(), *tab));
+            }
+            false
+        });
+        for (jid, tab) in refresh {
+            self.fetch_shared_media(jid, tab, None, cx);
+        }
     }
 
     fn shared_chat_spellings(&self, jid: &str) -> HashSet<String> {
@@ -4406,6 +4505,7 @@ impl WhatsAppApp {
             desc_expanded: false,
             members_modal_open: false,
             members_search: None,
+            members_search_sub: None,
             info: None,
             loading: true,
         });
@@ -4448,6 +4548,14 @@ impl WhatsAppApp {
     pub fn open_group_members_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(state) = self.group_info.as_mut() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search members…"));
+            state.members_search_sub = Some(std::rc::Rc::new(cx.subscribe(
+                &input,
+                |_, _, event: &gpui_component::input::InputEvent, cx| {
+                    if matches!(event, gpui_component::input::InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            )));
             state.members_search = Some(input);
             state.members_modal_open = true;
             cx.notify();
@@ -4458,6 +4566,7 @@ impl WhatsAppApp {
         if let Some(state) = self.group_info.as_mut() {
             state.members_modal_open = false;
             state.members_search = None;
+            state.members_search_sub = None;
             cx.notify();
         }
     }
@@ -4922,6 +5031,7 @@ impl WhatsAppApp {
                             if let Some(chat) = app.find_chat_mut(&jid) {
                                 clear_chat_messages(chat, clear_cutoff.as_ref(), &arrived);
                             }
+                            app.invalidate_chat_pages(&jid, cx);
                             app.forget_shared_chat_except(&jid, &arrived);
                             let viewer_kept = app.viewer.read(cx).jid() == Some(jid.as_str())
                                 && app
@@ -4946,6 +5056,7 @@ impl WhatsAppApp {
                             );
                         }
                         ChatConfirmationKind::DeleteChat => {
+                            app.invalidate_chat_pages(&jid, cx);
                             app.forget_shared_chat(&jid);
                             if app.group_info.as_ref().is_some_and(|info| info.jid == jid) {
                                 app.group_info = None;
@@ -5673,7 +5784,10 @@ impl WhatsAppApp {
         self.sidebar_form_generation = self.sidebar_form_generation.wrapping_add(1);
         self.account_epoch = self.account_epoch.wrapping_add(1);
         self.recommended_generation = self.recommended_generation.wrapping_add(1);
-        self.discover_generation = self.discover_generation.wrapping_add(1);
+        self.reset_discovery();
+        self.discover_search_input = None;
+        self.discover_search_sub = None;
+        self.close_status_privacy(cx);
         self.sidebar_action_panel = None;
         self.create_channel_status = None;
         self.create_channel_busy = false;
@@ -5684,9 +5798,6 @@ impl WhatsAppApp {
         self.new_chat_busy = false;
         self.recommended_channels.clear();
         self.discover_channels_loading = false;
-        self.discover_results.clear();
-        self.discover_searching = false;
-        self.discover_search_debounce = None;
         self.preview_channel = None;
         self.pending_clears.clear();
         self.channel_pages.clear();
@@ -7353,6 +7464,7 @@ pub struct GroupInfoState {
     pub desc_expanded: bool,
     pub members_modal_open: bool,
     pub members_search: Option<Entity<InputState>>,
+    members_search_sub: Option<std::rc::Rc<gpui::Subscription>>,
     pub info: Option<oxidezap_core::ChatInfo>,
     pub loading: bool,
 }
@@ -7957,6 +8069,64 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn closing_sidebar_cancels_discovery_and_drops_private_drafts(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            app.discover_results
+                .push(fixtures::chat("example@newsletter", 0));
+            let generation = app.discover_generation;
+            app.close_sidebar_action_panel(cx);
+            assert_ne!(app.discover_generation, generation);
+            assert!(app.discover_results.is_empty());
+            app.status_privacy_open = true;
+            app.status_privacy = Some(oxidezap_ipc::StatusPrivacyDto {
+                mode: "allowlist".into(),
+                user_jids: vec![fixtures::PEER.into()],
+                custom_lists: vec![],
+            });
+            app.status_privacy_draft_jids.push(fixtures::PEER.into());
+            app.close_status_privacy(cx);
+            assert!(app.status_privacy.is_none());
+            assert!(app.status_privacy_draft_jids.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn history_refresh_expires_only_the_affected_shared_pages(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            for jid in [fixtures::PEER, fixtures::GROUP] {
+                app.shared_media
+                    .insert((jid.into(), MediaHubTab::Media), SharedMediaPage::default());
+            }
+            app.handle_event(
+                oxidezap_core::UiEvent::HistoryLoaded {
+                    chats: vec![fixtures::chat(fixtures::PEER, 0)],
+                    complete: false,
+                    next: None,
+                },
+                cx,
+            );
+            assert!(
+                app.shared_media_page(fixtures::PEER, MediaHubTab::Media)
+                    .is_none()
+            );
+            assert!(
+                app.shared_media_page(fixtures::GROUP, MediaHubTab::Media)
+                    .is_some()
+            );
+        });
+    }
 
     #[test]
     fn a_shared_retry_asks_for_the_page_that_failed() {

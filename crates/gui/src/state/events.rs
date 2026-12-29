@@ -69,6 +69,7 @@ impl WhatsAppApp {
                 );
                 self.chat_list_hydrated = true;
                 let reloaded: Vec<String> = chats.iter().map(|c| c.jid.clone()).collect();
+                self.expire_shared_pages(&reloaded, cx);
                 self.reopen_finished_pages(&reloaded, cx);
                 self.note_chat_list_end(complete, next, cx);
                 if complete {
@@ -93,6 +94,7 @@ impl WhatsAppApp {
                         }
                     });
                     drop(cache);
+                    self.expire_shared_pages(&dropped, cx);
                     self.forget_chat_paging(&dropped, cx);
                     departed.extend(
                         self.departed_chats

@@ -288,6 +288,7 @@ pub fn render_message_list(
                                 &chat_jid,
                                 is_group,
                                 is_own_number,
+                                has_composer,
                                 layout,
                                 metrics,
                                 cx,
@@ -474,6 +475,7 @@ fn render_row(
     chat_jid: &SharedString,
     is_group: bool,
     is_own_number: bool,
+    has_composer: bool,
     layout: ResponsiveLayout,
     metrics: Metrics,
     cx: &mut App,
@@ -658,6 +660,7 @@ fn render_row(
                 playing_message_id: app.playing_message_id().map(|s| s.to_string()),
                 is_group,
                 is_own_number,
+                has_composer,
                 quoted_sender_is_self: msg
                     .quoted
                     .as_ref()
