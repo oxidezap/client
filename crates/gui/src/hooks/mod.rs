@@ -42,7 +42,8 @@ pub use media_queue::{enqueue_priority as enqueue_media_priority, ensure_video_p
 pub struct HooksRuntime {
     pub(crate) focused: bool,
     pub(crate) window: Option<gpui::AnyWindowHandle>,
-    pub(crate) pending_link: Option<oxidezap_core::SendIntent>,
+    pub(crate) pending_links: VecDeque<oxidezap_core::SendIntent>,
+    pub(crate) phone_lookup: Option<Task<()>>,
     pub(crate) link_lookup: Option<Task<()>>,
     pub(crate) alerts: indexmap::IndexMap<(String, String, String), String>,
     pub(crate) alert_seq: u64,

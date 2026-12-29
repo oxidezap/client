@@ -282,6 +282,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             }
         }
         FromDaemon::Ended(fault) => {
+            cx.global_mut::<HooksRuntime>().link_lookup = None;
             stores::calls(cx).update(cx, |s, cx| {
                 s.adopt(Default::default());
                 cx.notify();
@@ -412,7 +413,11 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
                 s.set_retry_in(None, cx);
                 s.set_app_state(AppState::Connected, cx);
             });
-            super::attention::retry_link(cx);
+            if stores::nav(cx).read(cx).link_issue() == Some(stores::nav::LinkIssue::Retry) {
+                super::attention::resume_links(cx);
+            } else {
+                super::attention::retry_link(cx);
+            }
             daemon_sync::sync_account_avatar_if_needed(cx);
             daemon_sync::sync_unresolved_lids(cx);
             daemon_sync::sync_visible_chat_avatars(cx);

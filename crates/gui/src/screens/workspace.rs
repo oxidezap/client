@@ -91,6 +91,12 @@ impl WorkspaceScreen {
         let status_overlay_esc = status_overlay.downgrade();
 
         let escape_sub = cx.intercept_keystrokes(move |event, window, cx| {
+            if stores::calls(cx).read(cx).calls.is_busy()
+                && !stores::ui(cx).read(cx).is_app_locked()
+            {
+                cx.stop_propagation();
+                return;
+            }
             let key = event.keystroke.key.as_str();
             if matches!(key, "left" | "right" | "space") {
                 let handled = status_overlay_esc
@@ -167,6 +173,9 @@ impl WorkspaceScreen {
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
         cx.observe(&chats, |_, _, cx| cx.notify()).detach();
         cx.observe(&nav, |_, nav, cx| {
+            if nav.read(cx).active_page() != NavPage::Chats || nav.read(cx).is_media_modal_open() {
+                crate::hooks::daemon_sync::cancel_phone_lookup(cx);
+            }
             if nav.read(cx).active_page() == NavPage::Status {
                 crate::hooks::sync_status_data(cx);
                 crate::hooks::reload_status_messages(cx);
@@ -636,6 +645,41 @@ impl Render for WorkspaceScreen {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    .when_some(stores::nav(cx).read(cx).link_issue(), |el, issue| {
+                        use crate::stores::nav::LinkIssue;
+                        let message = if issue == LinkIssue::Unregistered {
+                            crate::tr!(PhoneNotRegistered)
+                        } else {
+                            crate::tr!(PhoneLookupFailed)
+                        };
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(metrics.space_sm())
+                                .px(metrics.space_md())
+                                .py(metrics.space_sm())
+                                .bg(theme.elevated)
+                                .child(Text::new(message))
+                                .when(issue == LinkIssue::Retry, |row| {
+                                    row.child(
+                                        Button::new("retry-link", crate::tr!(TryAgain))
+                                            .primary()
+                                            .on_click(|_, cx| {
+                                                crate::hooks::attention::resume_links(cx)
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    Button::new("close-link-error", crate::tr!(Close))
+                                        .secondary()
+                                        .on_click(|_, cx| {
+                                            crate::hooks::attention::dismiss_issue(cx)
+                                        }),
+                                ),
+                        )
+                    })
                     .when(is_offline, |el| {
                         let banner_text = match app_state {
                             AppState::OfflineLoggedOut { .. } => {

@@ -2,7 +2,7 @@ use gpui::{App, SystemNotification};
 use oxidezap_core::{ChatMessage, OpenChatChoice, SendIntent};
 
 use super::{HooksRuntime, daemon_sync};
-use crate::stores::{self, NavPage};
+use crate::stores::{self, NavPage, nav::LinkIssue};
 
 pub fn visible(jid: &str, cx: &App) -> bool {
     let nav = stores::nav(cx);
@@ -45,6 +45,11 @@ pub fn bring_forward(cx: &mut App) {
 
 fn open(jid: String, text: Option<String>, cx: &mut App) {
     bring_forward(cx);
+    stores::status(cx).update(cx, |st, cx| {
+        st.close_viewer(cx);
+        st.close_privacy_picker(cx);
+        st.close_composer(cx);
+    });
     stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
     stores::chats(cx).update(cx, |c, cx| {
         c.reset_sub_pages(cx);
@@ -65,62 +70,90 @@ fn open(jid: String, text: Option<String>, cx: &mut App) {
 }
 
 pub fn queue_link(intent: SendIntent, cx: &mut App) {
-    let rt = cx.global_mut::<HooksRuntime>();
-    rt.link_lookup = None;
-    rt.pending_link = Some(intent);
+    cx.global_mut::<HooksRuntime>()
+        .pending_links
+        .push_back(intent);
     retry_link(cx);
 }
 
+fn fail_link(issue: LinkIssue, cx: &mut App) {
+    if issue != LinkIssue::Retry {
+        cx.global_mut::<HooksRuntime>().pending_links.pop_front();
+    }
+    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(Some(issue), cx));
+}
+
+pub fn resume_links(cx: &mut App) {
+    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(None, cx));
+    retry_link(cx);
+}
+
+pub fn dismiss_issue(cx: &mut App) {
+    if stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry) {
+        cx.global_mut::<HooksRuntime>().pending_links.pop_front();
+    }
+    resume_links(cx);
+}
+
 pub fn retry_link(cx: &mut App) {
-    let Some(intent) = cx.global::<HooksRuntime>().pending_link.as_ref() else {
-        return;
-    };
-    let chats = stores::chats(cx);
-    if !chats.read(cx).hydrated() {
-        return;
-    }
-    if let OpenChatChoice::Existing(jid) = chats.read(cx).link_choice(&intent.phone, None) {
-        let rt = cx.global_mut::<HooksRuntime>();
-        rt.link_lookup = None;
-        let text = rt.pending_link.take().and_then(|i| i.text);
-        open(jid, text, cx);
+    if cx.global::<HooksRuntime>().link_lookup.is_some()
+        || !stores::chats(cx).read(cx).hydrated()
+        || stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry)
+    {
         return;
     }
-    if cx.global::<HooksRuntime>().link_lookup.is_some() {
-        return;
-    }
-    let Some(client) = stores::session(cx).read(cx).client_arc() else {
-        return;
-    };
-    if !matches!(
-        stores::session(cx).read(cx).app_state(),
-        oxidezap_core::AppState::Connected
-    ) {
-        return;
-    }
-    let phone = intent.phone.clone();
-    let reply = client.check_contact(phone.clone());
-    let task = cx.spawn(async move |cx| {
-        let result = reply.await;
-        cx.update(|cx| {
-            let rt = cx.global_mut::<HooksRuntime>();
-            rt.link_lookup = None;
-            let Some(intent) = rt.pending_link.take() else {
-                return;
-            };
-            let Ok(Ok(checked)) = result else { return };
-            if checked.phone != phone || intent.phone != phone {
-                return;
-            }
-            if let OpenChatChoice::Existing(jid) | OpenChatChoice::New(jid) = stores::chats(cx)
-                .read(cx)
-                .link_choice(&phone, Some(&checked))
-            {
-                open(jid, intent.text, cx);
-            }
+    while let Some(intent) = cx.global::<HooksRuntime>().pending_links.front() {
+        let phone = intent.phone.clone();
+        if let OpenChatChoice::Existing(jid) = stores::chats(cx).read(cx).link_choice(&phone, None)
+        {
+            let text = cx
+                .global_mut::<HooksRuntime>()
+                .pending_links
+                .pop_front()
+                .and_then(|i| i.text);
+            open(jid, text, cx);
+            continue;
+        }
+        let session = stores::session(cx);
+        let session = session.read(cx);
+        let Some(client) = session.client_arc() else {
+            return;
+        };
+        if !matches!(session.app_state(), oxidezap_core::AppState::Connected) {
+            return;
+        }
+        let reply = client.check_contact(phone.clone());
+        let task = cx.spawn(async move |cx| {
+            let result = reply.await;
+            cx.update(|cx| {
+                cx.global_mut::<HooksRuntime>().link_lookup = None;
+                match result {
+                    Ok(Ok(checked)) if checked.phone == phone => {
+                        match stores::chats(cx)
+                            .read(cx)
+                            .link_choice(&phone, Some(&checked))
+                        {
+                            OpenChatChoice::Existing(jid) | OpenChatChoice::New(jid) => {
+                                let text = cx
+                                    .global_mut::<HooksRuntime>()
+                                    .pending_links
+                                    .pop_front()
+                                    .and_then(|i| i.text);
+                                open(jid, text, cx);
+                            }
+                            OpenChatChoice::NotOnWhatsApp => fail_link(LinkIssue::Unregistered, cx),
+                            OpenChatChoice::NeedsLookup => fail_link(LinkIssue::Retry, cx),
+                        }
+                    }
+                    Ok(Err(failure)) if !failure.retryable => fail_link(LinkIssue::Failed, cx),
+                    _ => fail_link(LinkIssue::Retry, cx),
+                }
+                retry_link(cx);
+            });
         });
-    });
-    cx.global_mut::<HooksRuntime>().link_lookup = Some(task);
+        cx.global_mut::<HooksRuntime>().link_lookup = Some(task);
+        break;
+    }
 }
 
 fn alert_allowed(allowed: bool, unread: bool, visible: bool, muted: bool) -> bool {
@@ -198,6 +231,97 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn reconnect_replays_the_pending_link_once(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let phone = fixtures::PEER.split_once('@').unwrap().0;
+            queue_link(
+                SendIntent {
+                    phone: phone.into(),
+                    text: Some("retry".into()),
+                },
+                cx,
+            );
+            fail_link(LinkIssue::Retry, cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx)
+            });
+            retry_link(cx);
+            assert!(stores::chats(cx).read(cx).selected_jid().is_none());
+            super::super::daemon_pump::dispatch_ui_event(oxidezap_core::UiEvent::Connected, cx);
+            retry_link(cx);
+            assert_eq!(
+                stores::timeline(cx).read(cx).draft_for(fixtures::PEER),
+                "retry"
+            );
+            assert!(cx.global::<HooksRuntime>().pending_links.is_empty());
+            assert!(stores::nav(cx).read(cx).link_issue().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn retryable_lookup_keeps_text_and_permanent_error_is_visible(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let phone = fixtures::PEER.split_once('@').unwrap().0;
+            queue_link(
+                SendIntent {
+                    phone: phone.into(),
+                    text: Some("keep".into()),
+                },
+                cx,
+            );
+            fail_link(LinkIssue::Retry, cx);
+            assert_eq!(
+                cx.global::<HooksRuntime>()
+                    .pending_links
+                    .front()
+                    .unwrap()
+                    .text
+                    .as_deref(),
+                Some("keep")
+            );
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Retry)
+            );
+            fail_link(LinkIssue::Unregistered, cx);
+            assert!(cx.global::<HooksRuntime>().pending_links.is_empty());
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Unregistered)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn external_chat_survives_attach_and_dismisses_status_overlays(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            stores::status(cx).update(cx, |s, cx| {
+                s.open_text_composer(false, cx);
+                s.open_viewer(fixtures::PEER.into(), 0, 1000, false, cx);
+                s.open_privacy_picker(stores::StatusPrivacyOption::OnlyShareWith, cx);
+            });
+            open(fixtures::PEER.into(), Some("draft".into()), cx);
+            stores::chats(cx).update(cx, |c, cx| c.apply_history_loaded(vec![], true, None, cx));
+            assert!(
+                stores::chats(cx)
+                    .read(cx)
+                    .chat_by_jid(fixtures::PEER)
+                    .is_some()
+            );
+            let status = stores::status(cx);
+            assert!(status.read(cx).composer().is_none());
+            assert!(status.read(cx).viewer().is_none());
+            assert!(status.read(cx).privacy_picker_mode().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn hidden_conversations_do_not_suppress_unread_or_alerts(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -241,12 +365,13 @@ mod tests {
                 text: Some(text.into()),
             };
             queue_link(intent("one"), cx);
+            queue_link(intent("two"), cx);
             assert!(stores::chats(cx).read(cx).selected_jid().is_none());
             stores::chats(cx).update(cx, |c, cx| {
                 c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx)
             });
             retry_link(cx);
-            queue_link(intent("two"), cx);
+
             assert_eq!(
                 stores::chats(cx).read(cx).selected_jid(),
                 Some(fixtures::PEER)

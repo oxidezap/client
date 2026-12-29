@@ -307,14 +307,18 @@ pub fn render_contact_info_panel(
                     IconName::Phone,
                     crate::tr!(VoiceLabel),
                     cx,
-                    move |_, cx| crate::components::calls_page::start(&voice, false, cx),
+                    move |_, cx| {
+                        crate::hooks::daemon_sync::start_call(&voice, false, cx);
+                    },
                 ))
                 .child(action_circle(
                     "ci-act-video",
                     IconName::Video,
                     crate::tr!(Video),
                     cx,
-                    move |_, cx| crate::components::calls_page::start(&video, true, cx),
+                    move |_, cx| {
+                        crate::hooks::daemon_sync::start_call(&video, true, cx);
+                    },
                 ))
                 .child(action_circle(
                     "ci-act-search",

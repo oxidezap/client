@@ -44,6 +44,7 @@ pub enum ChatListSubPage {
     Search,
     NewChat,
     PhoneNumber,
+    DialNumber,
     NewGroupMembers,
     NewGroupDetails,
     NewGroupPermissions,
@@ -238,6 +239,7 @@ fn merge_channel_info(
 
 pub struct ChatsStore {
     chats: Vec<Arc<Chat>>,
+    local_chats: HashSet<String>,
     selected_jid: Option<String>,
     destination: WorkspaceDestination,
     filter: ChatListFilter,
@@ -309,6 +311,7 @@ impl ChatsStore {
     pub fn new() -> Self {
         Self {
             chats: Vec::new(),
+            local_chats: HashSet::new(),
             selected_jid: None,
             destination: WorkspaceDestination::Chats,
             filter: ChatListFilter::All,
@@ -473,6 +476,7 @@ impl ChatsStore {
 
     pub fn ensure_chat(&mut self, jid: &str, cx: &mut Context<Self>) {
         if self.chat_by_jid(jid).is_none() {
+            self.local_chats.insert(jid.into());
             self.chats.push(Arc::new(Chat::new(jid.into())));
             cx.notify();
         }
@@ -790,6 +794,20 @@ impl ChatsStore {
             .collect()
     }
 
+    pub fn call_contacts(
+        &self,
+        own_jid: Option<&str>,
+        own_lid: Option<&str>,
+        query: &str,
+        picking: bool,
+    ) -> Vec<Arc<Chat>> {
+        if picking || !query.trim().is_empty() {
+            self.contacts_for_new_chat(own_jid, own_lid, query)
+        } else {
+            self.favourite_chats()
+        }
+    }
+
     /// Return saved 1:1 non-self contacts sorted alphabetically for `NewChat` / `NewGroup`.
     pub fn contacts_for_new_chat(
         &self,
@@ -798,6 +816,14 @@ impl ChatsStore {
         query: &str,
     ) -> Vec<Arc<Chat>> {
         let q = query.trim().to_lowercase();
+        let digits: String = if q
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')' | '.'))
+        {
+            q.chars().filter(char::is_ascii_digit).collect()
+        } else {
+            String::new()
+        };
         let mut contacts: Vec<Arc<Chat>> = self
             .chats
             .iter()
@@ -812,10 +838,12 @@ impl ChatsStore {
                     return true;
                 }
                 let name = self.display_name_for(chat, own_jid, own_lid).to_lowercase();
-                let phone_match = self
-                    .resolved_phone_for(chat)
-                    .is_some_and(|p| p.to_lowercase().contains(&q));
-                name.contains(&q) || phone_match
+                name.contains(&q)
+                    || (!digits.is_empty()
+                        && self.resolved_phone_for(chat).is_some_and(|mut p| {
+                            p.retain(|c| c.is_ascii_digit());
+                            p.contains(&digits)
+                        }))
             })
             .cloned()
             .collect();
@@ -1645,6 +1673,7 @@ impl ChatsStore {
 
     pub fn apply_chat_removed(&mut self, jid: &str, cx: &mut Context<Self>) {
         self.invalidate_shared_media(jid);
+        self.local_chats.remove(jid);
         self.chats.retain(|c| c.jid != jid);
         if self.selected_jid.as_deref() == Some(jid) {
             self.selected_jid = None;
@@ -1936,7 +1965,13 @@ impl ChatsStore {
         cx: &mut Context<Self>,
     ) {
         if complete {
-            self.chats = incoming.into_iter().map(Arc::new).collect();
+            if self.local_chats.is_empty() {
+                self.chats = incoming.into_iter().map(Arc::new).collect();
+            } else {
+                self.chats
+                    .retain(|chat| self.local_chats.contains(&chat.jid));
+                self.merge_chats(incoming);
+            }
             self.next_page = None;
             self.auto_pages_loaded = 0;
             self.last_requested_cursor = None;
@@ -2044,6 +2079,7 @@ impl ChatsStore {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.chats.clear();
+        self.local_chats.clear();
         self.selected_jid = None;
         self.next_page = None;
         self.loading_more = false;
@@ -2086,6 +2122,7 @@ impl ChatsStore {
             .map(|(i, c)| (c.jid.clone(), i))
             .collect();
         for chat in incoming {
+            self.local_chats.remove(&chat.jid);
             if let Some(&idx) = by_jid.get(&chat.jid) {
                 self.chats[idx] = Arc::new(chat);
             } else {
@@ -2133,6 +2170,43 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn local_recipient_yields_to_real_history_and_explicit_removal(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |s, cx| {
+            let jid = fixtures::PEER;
+            s.ensure_chat(jid, cx);
+            s.apply_history_loaded(vec![], true, None, cx);
+            assert!(s.chat_by_jid(jid).is_some());
+            let mut row = fixtures::chat(jid, 0);
+            row.name = "Alice".into();
+            s.apply_chats_page(vec![row], None, cx);
+            assert_eq!(s.chat_by_jid(jid).unwrap().name, "Alice");
+            s.apply_history_loaded(vec![], true, None, cx);
+            assert!(s.chat_by_jid(jid).is_none());
+            s.ensure_chat(jid, cx);
+            s.apply_chat_removed(jid, cx);
+            s.apply_history_loaded(vec![], true, None, cx);
+            assert!(s.chat_by_jid(jid).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn call_picker_accepts_a_number_only_match(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |s, cx| {
+            let mut chat = fixtures::chat(fixtures::PEER, 0);
+            chat.name = "Example".into();
+            chat.is_saved_contact = true;
+            s.set_test_chats(vec![chat], cx);
+            assert_eq!(s.call_contacts(None, None, "0001", false).len(), 1);
+            assert!(s.call_contacts(None, None, "unrelated", true).is_empty());
+            assert!(s.call_contacts(None, None, "unrelated1", true).is_empty());
+            assert_eq!(s.call_contacts(None, None, "+55 9900000001", true).len(), 1);
+            assert!(s.call_contacts(None, None, "", false).is_empty());
+        });
+    }
 
     #[gpui::test]
     fn clearing_history_rejects_old_media_and_resets_the_preview(cx: &mut gpui::TestAppContext) {

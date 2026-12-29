@@ -64,7 +64,9 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         theme::init(cx);
         stores::init(cx);
         hooks::init(cx);
-        cx.global_mut::<hooks::HooksRuntime>().pending_link = launch_intent.clone();
+        cx.global_mut::<hooks::HooksRuntime>()
+            .pending_links
+            .extend(launch_intent.clone());
         install_menus(cx);
 
         let bounds = Bounds::centered(None, opening_size(cx), cx);

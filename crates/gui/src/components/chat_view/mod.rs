@@ -303,8 +303,16 @@ impl ChatView {
             cx.notify();
         })
         .detach();
-        cx.observe(&timeline, |v, _, cx| {
+        cx.observe(&timeline, |v, timeline, cx| {
             v.sync_composer(cx);
+            if let Some(id) = &v.media_viewer_msg_id
+                && !stores::chats(cx)
+                    .read(cx)
+                    .selected_jid()
+                    .is_some_and(|jid| timeline.read(cx).has_media(jid, id))
+            {
+                v.close_media_viewer(cx);
+            }
             cx.notify();
         })
         .detach();
@@ -512,7 +520,10 @@ impl ChatView {
         let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) else {
             return;
         };
-        if !self.owns_composer(&jid, cx) || text.trim().is_empty() || input.read(cx).value() != text
+        if stores::calls(cx).read(cx).calls.is_busy()
+            || !self.owns_composer(&jid, cx)
+            || text.trim().is_empty()
+            || input.read(cx).value() != text
         {
             return;
         }
@@ -6593,6 +6604,67 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn ringing_never_submits_a_focused_draft(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            stores::calls(cx).update(cx, |s, _| {
+                s.calls.set_incoming(oxidezap_core::IncomingCall {
+                    call_id: "incoming".into(),
+                    caller_name: "Caller".into(),
+                    caller_jid: fixtures::PEER.into(),
+                    is_video: false,
+                    is_offline: false,
+                    received_at: fixtures::at(0),
+                });
+            });
+        });
+        view.update(cx, |v, cx| {
+            v.composer_input
+                .update(cx, |i, cx| i.set_value("draft", cx));
+            v.submit_text("draft".into(), v.composer_input.clone(), cx);
+            assert_eq!(v.composer_input.read(cx).value(), "draft");
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .messages_for(fixtures::PEER)
+                    .is_empty()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn removal_dismisses_open_media(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            let mut photo = fixtures::message("photo", fixtures::PEER, "");
+            photo.media = Some(fixtures::media(MediaType::Image));
+            stores::timeline(cx).update(cx, |s, cx| {
+                s.set_test_messages(fixtures::PEER, vec![photo], cx)
+            });
+        });
+        view.update(cx, |v, cx| v.open_media_viewer("photo".into(), cx));
+        cx.update(|cx| {
+            assert!(stores::nav(cx).read(cx).viewer_open());
+            stores::timeline(cx)
+                .update(cx, |s, cx| s.set_test_messages(fixtures::PEER, vec![], cx));
+        });
+        view.read_with(cx, |v, cx| {
+            assert!(v.media_viewer_msg_id.is_none());
+            assert!(!stores::nav(cx).read(cx).viewer_open());
+        });
+    }
 
     #[gpui::test]
     fn chat_switch_isolates_drafts_and_discards_paused_audio(cx: &mut gpui::TestAppContext) {

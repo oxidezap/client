@@ -495,6 +495,7 @@ pub fn render_phone_number_subpage(
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let metrics = cx.product().metrics;
+    let dialing = stores::chats(cx).read(cx).sub_page() == ChatListSubPage::DialNumber;
     let raw_val = phone_input.read(cx).value().to_string();
     let formatted = format_phone_number(&raw_val, default_dial_code);
 
@@ -599,15 +600,26 @@ pub fn render_phone_number_subpage(
                             .child(display),
                     ),
             )
-            .child(
-                IconButton::new("pn-add-contact", IconName::UserPlus)
-                    .circular()
-                    .on_click(|_, cx| {
-                        stores::chats(cx).update(cx, |c, cx| {
-                            c.push_sub_page(ChatListSubPage::NewContact, cx);
-                        });
-                    }),
-            )
+            .when(dialing, |el| {
+                el.child(
+                    svg()
+                        .path(IconName::Phone.path())
+                        .size(metrics.icon_media())
+                        .text_color(theme.primary),
+                )
+            })
+            .when(!dialing, |el| {
+                el.child(
+                    IconButton::new("pn-add-contact", IconName::UserPlus)
+                        .circular()
+                        .on_click(|_, cx| {
+                            cx.stop_propagation();
+                            stores::chats(cx).update(cx, |c, cx| {
+                                c.push_sub_page(ChatListSubPage::NewContact, cx);
+                            });
+                        }),
+                )
+            })
     });
 
     div()
@@ -618,7 +630,11 @@ pub fn render_phone_number_subpage(
         .min_h(Pixels::ZERO)
         .child(sub_page_header(
             "pn-hdr",
-            crate::tr!(PhoneNumberTitle),
+            if dialing {
+                crate::tr!(CallANumber)
+            } else {
+                crate::tr!(PhoneNumberTitle)
+            },
             None,
             |_, cx| {
                 stores::chats(cx).update(cx, |c, cx| {
@@ -644,7 +660,7 @@ pub fn render_phone_number_subpage(
                             .centered(),
                     )
                 })
-                .when(raw_val.len() < 4, |el| {
+                .when(!dialing && raw_val.len() < 4, |el| {
                     el.child(
                         Text::new(crate::tr!(EnterPhoneToStartChat))
                             .scale(TextScale::Meta)

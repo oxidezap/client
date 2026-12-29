@@ -2,6 +2,9 @@
 catalog! {
     BackToChats => ("Back to chats", "Voltar às conversas", "Volver a los chats");
     SearchInConversation => ("Search in conversation", "Buscar na conversa", "Buscar en la conversación");
+    PhoneLookupFailed => ("Could not check this number.", "Não foi possível verificar este número.", "No se pudo verificar este número.");
+    PhoneNotRegistered => ("This number is not on WhatsApp.", "Este número não está no WhatsApp.", "Este número no está en WhatsApp.");
+    CallUnavailableNow => ("Cannot start a call right now.", "Não foi possível iniciar a chamada agora.", "No se puede iniciar una llamada ahora.");
     VoiceCall => ("Voice call", "Chamada de voz", "Llamada de voz");
     VideoCall => ("Video call", "Chamada de vídeo", "Videollamada");
     More => ("More", "Mais", "Más");

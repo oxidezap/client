@@ -78,18 +78,15 @@ impl Render for CallsPage {
         let favourites = {
             let c = stores::chats(cx);
             let store = c.read(cx);
-            if self.picking || !q.is_empty() {
-                store.contacts_for_new_chat(own_jid.as_deref(), own_lid.as_deref(), &q)
-            } else {
-                store.favourite_chats()
-            }
-            .into_iter()
-            .map(|chat| {
-                let name = store.display_name_for(&chat, own_jid.as_deref(), own_lid.as_deref());
-                (chat, name)
-            })
-            .filter(|(_, name)| q.is_empty() || name.to_lowercase().contains(&q))
-            .collect::<Vec<_>>()
+            store
+                .call_contacts(own_jid.as_deref(), own_lid.as_deref(), &q, self.picking)
+                .into_iter()
+                .map(|chat| {
+                    let name =
+                        store.display_name_for(&chat, own_jid.as_deref(), own_lid.as_deref());
+                    (chat, name)
+                })
+                .collect::<Vec<_>>()
         };
 
         let icon_sm = Pixels::from(f32::from(metrics.space_xl()).round());
@@ -475,7 +472,8 @@ pub fn render_calls_detail(page: Entity<CallsPage>, cx: &App) -> impl IntoElemen
                             |_, cx| {
                                 stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
                                 stores::chats(cx).update(cx, |c, cx| {
-                                    c.push_sub_page(ChatListSubPage::PhoneNumber, cx);
+                                    c.select_chat(None, cx);
+                                    c.push_sub_page(ChatListSubPage::DialNumber, cx);
                                 });
                             },
                         ))
@@ -503,7 +501,7 @@ pub fn call_buttons(jid: &str) -> impl IntoElement + use<> {
                 .circular()
                 .on_click(move |_, cx| {
                     cx.stop_propagation();
-                    start(&voice, false, cx);
+                    crate::hooks::daemon_sync::start_call(&voice, false, cx);
                 }),
         )
         .child(
@@ -511,38 +509,13 @@ pub fn call_buttons(jid: &str) -> impl IntoElement + use<> {
                 .circular()
                 .on_click(move |_, cx| {
                     cx.stop_propagation();
-                    start(&video, true, cx);
+                    crate::hooks::daemon_sync::start_call(&video, true, cx);
                 }),
         )
 }
 
-pub fn start(jid: &str, video: bool, cx: &mut App) {
-    let session = stores::session(cx);
-    let session = session.read(cx);
-    let Some(client) = session.client_arc() else {
-        return;
-    };
-    let Some(chat) = stores::chats(cx).read(cx).chat_by_jid(jid) else {
-        return;
-    };
-    if !matches!(session.app_state(), oxidezap_core::AppState::Connected)
-        || stores::calls(cx).read(cx).calls.is_busy()
-        || chat.is_group
-        || stores::chats::is_bot_jid(jid)
-        || !(jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid"))
-        || session.matches_account_jid(jid)
-        || crate::platform::calls_unavailable().is_some()
-        || crate::platform::calls_belong_to_another_tab().is_some()
-        || (video && crate::platform::video_decode_unavailable().is_some())
-    {
-        return;
-    }
-    let id = format!("ui-call-{}", wacore::time::now_millis());
-    client.start_call(jid, video, id);
-}
-
 impl Render for stores::calls::CallsStore {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use crate::widgets::Button;
         use oxidezap_core::Stage;
         let Some(stage) = self.calls.stage() else {
@@ -551,6 +524,9 @@ impl Render for stores::calls::CallsStore {
         let Some(client) = stores::session(cx).read(cx).client_arc() else {
             return div().absolute().into_any_element();
         };
+        if window.focused(cx).is_some() {
+            window.blur(cx);
+        }
         let id = stage.call_id().to_owned();
         let theme = cx.theme();
         let metrics = cx.product().metrics;

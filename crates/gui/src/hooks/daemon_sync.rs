@@ -95,6 +95,7 @@ pub fn connect_session(cx: &mut App) {
 pub fn retry_connection(cx: &mut App) {
     {
         let rt = cx.global_mut::<HooksRuntime>();
+        rt.phone_lookup = None;
         rt.link_lookup = None;
         rt.account_pump = None;
         rt.retry_task = None;
@@ -112,7 +113,8 @@ pub fn retry_connection(cx: &mut App) {
 pub fn switch_account(next_account: AccountId, cx: &mut App) {
     {
         let rt = cx.global_mut::<HooksRuntime>();
-        rt.pending_link = None;
+        rt.pending_links.clear();
+        rt.phone_lookup = None;
         rt.link_lookup = None;
         rt.message_prefetch_task = None;
         rt.media_worker_task = None;
@@ -1058,55 +1060,134 @@ pub fn leave_group(jid: String, cx: &mut App) {
     }
 }
 
-pub fn check_and_open_phone(phone: String, cx: &mut App) {
-    let digits: String = phone.chars().filter(|c| c.is_ascii_digit()).collect();
-    if digits.len() < 7 {
-        stores::chats(cx).update(cx, |c, cx| {
-            c.set_phone_check_status(Some(crate::tr!(InvalidPhoneNumber).to_string()), cx);
-        });
+pub fn start_call(jid: &str, video: bool, cx: &mut App) -> bool {
+    let session = stores::session(cx);
+    let session = session.read(cx);
+    let Some(client) = session.client_arc() else {
+        return false;
+    };
+    let Some(chat) = stores::chats(cx).read(cx).chat_by_jid(jid) else {
+        return false;
+    };
+    if !matches!(session.app_state(), oxidezap_core::AppState::Connected)
+        || stores::calls(cx).read(cx).calls.is_busy()
+        || chat.is_group
+        || stores::chats::is_bot_jid(jid)
+        || !(jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid"))
+        || session.matches_account_jid(jid)
+        || crate::platform::calls_unavailable().is_some()
+        || crate::platform::calls_belong_to_another_tab().is_some()
+        || (video && crate::platform::video_decode_unavailable().is_some())
+    {
+        return false;
+    }
+    let id = format!("ui-call-{}", wacore::time::now_millis());
+    client.start_call(jid, video, id);
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PhoneRequest {
+    account: AccountId,
+    page_seq: u64,
+    dial: bool,
+}
+
+impl PhoneRequest {
+    fn current(cx: &App) -> Option<Self> {
+        let chats = stores::chats(cx);
+        let chats = chats.read(cx);
+        let nav = stores::nav(cx);
+        if nav.read(cx).active_page() != stores::NavPage::Chats
+            || nav.read(cx).is_media_modal_open()
+            || stores::ui(cx).read(cx).is_app_locked()
+        {
+            return None;
+        }
+        let dial = match chats.sub_page() {
+            stores::ChatListSubPage::PhoneNumber => false,
+            stores::ChatListSubPage::DialNumber => true,
+            _ => return None,
+        };
+        Some(Self {
+            account: stores::session(cx).read(cx).active_account(),
+            page_seq: chats.sub_page_seq(),
+            dial,
+        })
+    }
+
+    fn finish(self, jid: String, cx: &mut App) {
+        if Some(self) != Self::current(cx) {
+            return;
+        }
+        stores::chats(cx).update(cx, |c, cx| c.ensure_chat(&jid, cx));
+        if self.dial && !start_call(&jid, false, cx) {
+            phone_status(crate::tr!(CallUnavailableNow), cx);
+            return;
+        }
+        stores::chats(cx).update(cx, |c, cx| c.reset_sub_pages(cx));
+        if self.dial {
+            stores::nav(cx).update(cx, |nav, cx| nav.open_page(stores::NavPage::Calls, cx));
+        } else {
+            select_chat(Some(jid), cx);
+        }
+    }
+}
+
+fn phone_status(text: &str, cx: &mut App) {
+    stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(Some(text.into()), cx));
+}
+
+pub fn cancel_phone_lookup(cx: &mut App) {
+    cx.global_mut::<HooksRuntime>().phone_lookup = None;
+    stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
+}
+
+pub fn check_and_open_phone(digits: String, cx: &mut App) {
+    let Some(request) = PhoneRequest::current(cx) else {
+        return;
+    };
+    cancel_phone_lookup(cx);
+    if !(7..=15).contains(&digits.len())
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || digits.starts_with('0')
+    {
+        phone_status(crate::tr!(InvalidPhoneNumber), cx);
         return;
     }
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        phone_status(crate::tr!(PhoneLookupFailed), cx);
         return;
     };
-    stores::chats(cx).update(cx, |c, cx| {
-        c.set_phone_check_status(Some(crate::tr!(Connecting).to_string()), cx);
-    });
-    let rx = client.check_contact(digits);
-    cx.spawn(async move |cx| {
+    phone_status(crate::tr!(Connecting), cx);
+    let rx = client.check_contact(digits.clone());
+    let task = cx.spawn(async move |cx| {
         let result = rx.await;
-        cx.update(|cx| match result {
-            Ok(Ok(checked)) if checked.registered => {
-                if let Some(jid) = checked.jid {
-                    stores::chats(cx).update(cx, |c, cx| {
-                        c.set_phone_check_status(None, cx);
-                        c.set_sub_page(stores::ChatListSubPage::Main, false, cx);
-                    });
-                    select_chat(Some(jid), cx);
-                } else {
-                    stores::chats(cx).update(cx, |c, cx| {
-                        c.set_phone_check_status(Some("Contact unavailable".to_string()), cx);
-                    });
-                }
+        cx.update(|cx| {
+            cx.global_mut::<HooksRuntime>().phone_lookup = None;
+            if PhoneRequest::current(cx) != Some(request) {
+                return;
             }
-            Ok(Ok(_)) => {
-                stores::chats(cx).update(cx, |c, cx| {
-                    c.set_phone_check_status(Some("Not registered on WhatsApp".to_string()), cx);
-                });
+            let Ok(Ok(checked)) = result else {
+                return phone_status(crate::tr!(PhoneLookupFailed), cx);
+            };
+            if checked.phone != digits {
+                return phone_status(crate::tr!(PhoneLookupFailed), cx);
             }
-            Ok(Err(failure)) => {
-                stores::chats(cx).update(cx, |c, cx| {
-                    c.set_phone_check_status(Some(failure.detail), cx);
-                });
+            if !checked.registered {
+                return phone_status(crate::tr!(PhoneNotRegistered), cx);
             }
-            Err(_) => {
-                stores::chats(cx).update(cx, |c, cx| {
-                    c.set_phone_check_status(Some("Request failed".to_string()), cx);
-                });
+            match stores::chats(cx)
+                .read(cx)
+                .link_choice(&digits, Some(&checked))
+            {
+                oxidezap_core::OpenChatChoice::Existing(jid)
+                | oxidezap_core::OpenChatChoice::New(jid) => request.finish(jid, cx),
+                _ => phone_status(crate::tr!(PhoneLookupFailed), cx),
             }
         });
-    })
-    .detach();
+    });
+    cx.global_mut::<HooksRuntime>().phone_lookup = Some(task);
 }
 
 pub fn load_starred_messages(cx: &mut App) {
@@ -1793,4 +1874,45 @@ pub fn preview_channel(channel: oxidezap_core::Chat, cx: &mut App) {
         Err(_) => log::warn!("[channels] preview_channel messages cancelled jid={log_jid}"),
     })
     .detach();
+}
+
+#[cfg(test)]
+mod phone_tests {
+    use super::*;
+    use oxidezap_core::fixtures;
+    use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn dial_pad_and_new_chat_have_distinct_scoped_actions(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            assert!(request.dial);
+            chats.update(cx, |s, cx| {
+                s.pop_sub_page(cx);
+                s.push_sub_page(DialNumber, cx);
+            });
+            assert_ne!(Some(request), PhoneRequest::current(cx));
+            request.finish(fixtures::PEER.into(), cx);
+            assert!(chats.read(cx).chat_by_jid(fixtures::PEER).is_none());
+            PhoneRequest::current(cx)
+                .unwrap()
+                .finish(fixtures::PEER.into(), cx);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(CallUnavailableNow))
+            );
+            assert!(chats.read(cx).selected_jid().is_none());
+            chats.update(cx, |s, cx| s.push_sub_page(PhoneNumber, cx));
+            let chat = PhoneRequest::current(cx).unwrap();
+            assert!(!chat.dial);
+            chat.finish(fixtures::PEER.into(), cx);
+            assert!(chats.read(cx).chat_by_jid(fixtures::PEER).is_some());
+            assert_eq!(chats.read(cx).selected_jid(), Some(fixtures::PEER));
+            assert!(PhoneRequest::current(cx).is_none());
+        });
+    }
 }

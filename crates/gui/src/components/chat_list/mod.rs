@@ -75,10 +75,19 @@ impl ChatListColumn {
 
         let phone_input =
             cx.new(|cx| TextInputState::new(crate::tr!(PhoneNumberTitle), cx).max_len(18));
-        cx.subscribe(&phone_input, |_, _, event: &InputEvent, cx| {
-            if let InputEvent::Submit(val) = event {
-                crate::hooks::check_and_open_phone(val.clone(), cx);
+        cx.subscribe(&phone_input, |_, _, event: &InputEvent, cx| match event {
+            InputEvent::Submit(val) => {
+                let session = stores::session(cx);
+                let dial = infer_dial_code_from_jid(
+                    session.read(cx).account().and_then(|a| a.jid.as_deref()),
+                    Language::current(),
+                );
+                let digits = crate::data::countries::format_phone_number(val, dial)
+                    .map(|(digits, _)| digits)
+                    .unwrap_or_default();
+                crate::hooks::check_and_open_phone(digits, cx);
             }
+            InputEvent::Change(_) => crate::hooks::daemon_sync::cancel_phone_lookup(cx),
         })
         .detach();
 
@@ -821,13 +830,15 @@ impl Render for ChatListColumn {
                 )
                 .into_any_element()
             }
-            ChatListSubPage::PhoneNumber => render_phone_number_subpage(
-                self.phone_input.clone(),
-                default_dial,
-                phone_status,
-                cx,
-            )
-            .into_any_element(),
+            ChatListSubPage::PhoneNumber | ChatListSubPage::DialNumber => {
+                render_phone_number_subpage(
+                    self.phone_input.clone(),
+                    default_dial,
+                    phone_status,
+                    cx,
+                )
+                .into_any_element()
+            }
             ChatListSubPage::NewGroupMembers => {
                 let c_entity = stores::chats(cx);
                 let store = c_entity.read(cx);
