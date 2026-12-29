@@ -290,6 +290,7 @@ pub(crate) struct MessageRow {
     received_as_shared_history: bool,
     group_membership: Option<String>,
     _rendition_parent_id: Option<String>,
+    unread_backfill: bool,
 }
 
 impl MessageRow {
@@ -351,6 +352,8 @@ fn fold_read_duplicate(
         held.status
     };
     survivor.revoked = revoked;
+    survivor.unread_backfill = (held.unread_backfill || held.received_as_shared_history)
+        && (incoming.unread_backfill || incoming.received_as_shared_history);
     survivor.received_as_shared_history =
         held.received_as_shared_history && incoming.received_as_shared_history;
     survivor.local_revoke_placeholder =
@@ -562,6 +565,7 @@ impl From<MessageRow> for StoredMessage {
             revoked: row.revoked,
             local_revoke_placeholder: row.local_revoke_placeholder,
             received_as_shared_history: row.received_as_shared_history,
+            unread_backfill: row.unread_backfill,
             seq: row.id,
         }
     }

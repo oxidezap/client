@@ -136,6 +136,8 @@ struct StoredMessage {
     local_revoke_placeholder: bool,
     #[diesel(sql_type = Bool)]
     received_as_shared_history: bool,
+    #[diesel(sql_type = Bool)]
+    unread_backfill: bool,
     #[diesel(sql_type = Nullable<Text>)]
     rendition_parent_id: Option<String>,
 }
@@ -174,6 +176,7 @@ pub(crate) fn merge_rows(
             dsl::revoked,
             dsl::local_revoke_placeholder,
             dsl::received_as_shared_history,
+            dsl::unread_backfill,
             dsl::rendition_parent_id,
         ))
         .load(conn)?;
@@ -269,6 +272,9 @@ pub(crate) fn merge_rows(
             dsl::local_revoke_placeholder.eq(rows.iter().any(|row| row.local_revoke_placeholder)),
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
+            dsl::unread_backfill.eq(rows
+                .iter()
+                .all(|row| row.unread_backfill || row.received_as_shared_history)),
         ))
         .execute(conn)?;
     Ok(MessageOwner {
@@ -419,7 +425,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
            AND c.read_boundary_ms = 0
            AND c.read_boundary_ids IS NULL
            AND m.from_me = FALSE
-           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
+           AND m.revoked = FALSE AND m.local_revoke_placeholder = FALSE AND m.unread_backfill = FALSE AND m.received_as_shared_history = FALSE AND m.rendition_parent_id IS NULL AND m.kind != 'history_notice' AND m.kind != 'group_membership' AND m.kind != 'scheduled_message'
            AND m.timestamp_ms > ?",
     )
     .bind::<Integer, _>(device_id)
@@ -438,7 +444,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
          )
          WHERE chats.device_id = ?
            AND chats.unread_count = 0
@@ -449,7 +455,7 @@ fn backfill_legacy_read_state(conn: &mut SqliteConnection, device_id: i32) -> Qu
              WHERE messages.device_id = chats.device_id
                AND messages.chat_jid = chats.jid
                AND messages.from_me = FALSE
-               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
+               AND messages.revoked = FALSE AND messages.local_revoke_placeholder = FALSE AND messages.unread_backfill = FALSE AND messages.received_as_shared_history = FALSE AND messages.rendition_parent_id IS NULL AND messages.kind != 'history_notice' AND messages.kind != 'group_membership' AND messages.kind != 'scheduled_message'
            )
 ",
     )

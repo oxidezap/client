@@ -2813,6 +2813,7 @@ fn a_message_cursor_survives_the_round_trip() {
         revoked: false,
         local_revoke_placeholder: false,
         received_as_shared_history: false,
+        unread_backfill: false,
         edited_at: None,
         starred: false,
         seq: 4242,
@@ -2862,6 +2863,7 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 revoked: false,
                 local_revoke_placeholder: false,
                 received_as_shared_history: false,
+                unread_backfill: false,
                 seq: 1,
             };
             let mut plain = stored.clone();
@@ -3297,6 +3299,85 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
         assert_eq!(message.is_read, expected_read);
         assert_eq!(notification_allowed, !expected_read);
     }
+}
+
+#[tokio::test]
+async fn inline_scheduled_content_is_published_only_with_the_matching_key() {
+    use wacore::scheduled::{ScheduledMessageMetadata, ScheduledRevealKey};
+    use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    // Same synthetic envelope as the store's scheduled delivery tests.
+    fn envelope() -> wa::Message {
+        use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
+        let mut constructed: wa::Message = Default::default();
+        constructed.conditional_reveal_message = MessageField::some({
+            let mut reveal: wa::message::ConditionalRevealMessage = Default::default();
+            reveal.conditional_reveal_message_type =
+                Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
+            reveal.reveal_key_id = Some("vector-key".into());
+            reveal.enc_iv = Some(vec![0x5a; 12]);
+            reveal.enc_payload = Some(vec![
+                0x8d, 0x33, 0x8c, 0x3b, 0xcb, 0x28, 0x6b, 0x3e, 0x8b, 0xa2, 0xda, 0x1a, 0x3e, 0x1a,
+                0x8e, 0xa7, 0xf4, 0x69, 0x99, 0x6d, 0xd3,
+            ]);
+            reveal
+        });
+        constructed
+    }
+
+    let (store, client) = test_session("inline-scheduled").await;
+    let (tx, mut rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    for key in ["different", "vector-key"] {
+        let mut info = live_info(TEST_PEER, TEST_PEER, None, key, 1_700_000_100);
+        info.source.is_from_me = true;
+        info.meta_info.get_or_insert_default().scheduled =
+            Some(Box::new(ScheduledMessageMetadata::new(
+                key,
+                1_700_000_200,
+                ScheduledRevealKey::from_bytes(std::array::from_fn(|i| i as u8)),
+            )));
+        let inbound = InboundMessage::builder()
+            .info(Arc::new(info))
+            .message(Arc::new(envelope()))
+            .build();
+        store
+            .commit_inbound_batch(std::slice::from_ref(&inbound))
+            .await
+            .unwrap();
+        let batch = MessageBatch::builder()
+            .messages(Arc::from([inbound]))
+            .origin(BatchOrigin::Live)
+            .hook_committed(true)
+            .build();
+        WhatsAppClient::handle_event(
+            Arc::new(Event::Messages(batch)),
+            client.clone(),
+            tx.clone(),
+            CallRegistry::default(),
+            Arc::new(book_with(&store)),
+            None,
+            None,
+            None,
+            0,
+        )
+        .await;
+        if key == "different" {
+            assert!(rx.try_recv().is_err());
+        }
+    }
+    let Ok(oxidezap_core::UiEvent::MessageReceived {
+        message,
+        notification_allowed,
+        ..
+    }) = rx.try_recv()
+    else {
+        panic!("missing opened scheduled message");
+    };
+    assert_eq!(message.content, "hey");
+    assert!(message.is_from_me);
+    assert!(!notification_allowed);
 }
 
 #[tokio::test]

@@ -2010,8 +2010,9 @@ impl WhatsAppClient {
                                 )
                             })
                         });
+                    let opened = oxidezap_chat_store::opened_inbound(inbound);
                     Self::handle_inbound_message_with_read(
-                        &inbound.message,
+                        opened.as_ref().unwrap_or(&inbound.message),
                         &inbound.info,
                         &client,
                         &ui_tx,

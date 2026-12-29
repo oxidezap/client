@@ -17,6 +17,17 @@ use crate::store::chat_rows::{ChatBump, bump_chat, recompute_chat_preview};
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
+/// The store and live session must classify the same content on arrival.
+/// The SDK only supplies an inline key for an own-device envelope.
+pub fn opened_inbound(inbound: &wacore::types::events::InboundMessage) -> Option<wa::Message> {
+    let metadata = inbound.scheduled_metadata()?;
+    opened_inner(
+        &inbound.message,
+        &metadata.reveal_key_id,
+        metadata.reveal_key.as_ref()?,
+    )
+}
+
 /// Open `message` when it is the scheduled envelope whose reveal key id is
 /// `reveal_key_id`. Used where the key already rides along with the message
 /// (own-device live metadata and own-device history), so those rows never
@@ -143,6 +154,7 @@ pub(super) fn apply_reveal(
             dsl::proto.eq(Some(stored.bytes)),
             dsl::proto_codec.eq(stored.codec),
             dsl::timestamp_ms.eq(ts_ms),
+            dsl::unread_backfill.eq(false),
             dsl::rendition_parent_id.eq(rendition_parent_id),
         ))
         .execute(conn)?;

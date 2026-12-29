@@ -30,6 +30,7 @@ mod renditions;
 pub(crate) mod retirement;
 mod revoke;
 mod scheduled;
+pub use scheduled::opened_inbound;
 pub(crate) mod shared_history;
 pub(crate) mod status_posts;
 mod writer;
@@ -635,12 +636,16 @@ impl ChatStore {
         let db = store.shared();
         db.run(|conn| {
             adopt_renumbered(conn).map_err(crate::error::db_err)?;
-            conn.run_pending_migrations(MIGRATIONS)
-                .map(|_| ())
+            let applied = conn
+                .run_pending_migrations(MIGRATIONS)
                 .map_err(StoreError::Migration)?;
+            let upgraded_seeds = applied
+                .iter()
+                .any(|version| version.to_string() == "20261223100000");
             repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
-            read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
+            read_state::repair_non_message_badges(conn, upgraded_seeds)
+                .map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
             crate::fts::ensure_fts(conn).map_err(db_err)?;
             Ok(())
@@ -1761,6 +1766,46 @@ mod migration_tests {
         }
     }
 
+    #[tokio::test]
+    async fn upgrade_across_seed_migrations_distinguishes_a_local_revoke_from_missing_history() {
+        let db = SqliteStore::open("file:upgrade_revoke_seed?mode=memory&cache=shared")
+            .await
+            .unwrap();
+        db.database()
+            .provision_device(db.device_id())
+            .await
+            .unwrap();
+        ChatStore::prepare(&db).await.unwrap();
+        db.shared().run(|conn| {
+            while conn.applied_migrations().map_err(StoreError::Migration)?
+                .iter().any(|v| v.to_string() == "20261223100000") {
+                revert_last_chat_migration(conn)?;
+            }
+            for sql in [
+                "DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'",
+                "INSERT INTO chats(device_id,jid,unread_count,last_message_ts) VALUES (1,'old@lid',1,101000),(1,'partial@lid',4,101000)",
+                "INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,timestamp_ms,kind,revoked) VALUES (1,'old@lid','R','old@lid',101000,'unknown',1),(1,'partial@lid','R','partial@lid',101000,'unknown',1)",
+            ] {
+                diesel::sql_query(sql).execute(conn).map_err(crate::error::db_err)?;
+            }
+            Ok(())
+        }).await.unwrap();
+        ChatStore::prepare(&db).await.unwrap();
+        let counts = db
+            .shared()
+            .run(|conn| {
+                use crate::schema::chats::dsl;
+                dsl::chats
+                    .order(dsl::jid)
+                    .select(dsl::unread_count)
+                    .load::<i32>(conn)
+                    .map_err(crate::error::db_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(counts, [0, 4]);
+    }
+
     /// A legacy positive badge without a chat timestamp must not keep the
     /// seed frontier 0 the first seed migration left it: 0 reads as "no
     /// seed", so recounts could clear a badge whose rows never
@@ -1787,7 +1832,10 @@ mod migration_tests {
         store
             .shared()
             .run(|conn| {
-                revert_last_chat_migration(conn)?;
+                while conn.applied_migrations().map_err(StoreError::Migration)?
+                    .iter().any(|v| v.to_string() == "20261223110000") {
+                    revert_last_chat_migration(conn)?;
+                }
                 for sql in [
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'legacy@s.whatsapp.net', 7, 0, 0)",
                     "INSERT INTO chats (device_id, jid, unread_count, last_message_ts, unread_seed_ms) VALUES (1, 'stamped@s.whatsapp.net', 7, 1234, 1234)",

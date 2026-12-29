@@ -308,7 +308,7 @@ pub(super) fn apply(
             &message,
             cs,
             &mut quotes,
-            true,
+            super::message_rows::RowSource::SharedHistory,
         )?;
     }
     crate::storage_proto::strip_pending_quotes(conn, device, &bundle.chat_jid, &quotes)?;

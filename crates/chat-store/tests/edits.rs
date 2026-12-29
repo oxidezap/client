@@ -1245,20 +1245,19 @@ async fn revoking_a_read_message_preserves_newer_unread_and_manual_badge() {
     );
 }
 
-#[tokio::test]
-async fn an_older_history_row_cannot_spend_the_phones_unread_tail() {
-    let (_db, store) = test_store().await;
+fn snapshot(count: Option<u32>, at: u64, rows: Vec<(&str, u64, wa::Message)>) -> Event {
     let mut conversation = wa::Conversation::default();
     conversation.id = PEER.into();
-    conversation.unread_count = Some(1);
-    for (id, timestamp) in [("OLD", 100), ("NEW", 101)] {
+    conversation.unread_count = count;
+    conversation.conversation_timestamp = Some(at);
+    for (id, timestamp, content) in rows {
         let mut key = wa::MessageKey::default();
         key.id = Some(id.into());
         key.from_me = Some(false);
         let mut row = wa::WebMessageInfo::default();
         row.key = MessageField::some(key);
         row.message_timestamp = Some(timestamp);
-        row.message = MessageField::some(wa::Message::text("body"));
+        row.message = MessageField::some(content);
         let mut message = wa::HistorySyncMsg::default();
         message.message = MessageField::some(row);
         conversation.messages.push(message);
@@ -1266,10 +1265,207 @@ async fn an_older_history_row_cannot_spend_the_phones_unread_tail() {
     let mut sync = wa::HistorySync::default();
     sync.sync_type = wa::history_sync::HistorySyncType::RECENT;
     sync.conversations.push(conversation);
-    feed(&store, [history_sync_event(sync)]).await;
-    let remove = |id| message_event(revoke(id), incoming_info(PEER, PEER, "R", 103));
-    feed(&store, [remove("OLD")]).await;
+    history_sync_event(sync)
+}
+
+#[tokio::test]
+async fn an_older_history_row_cannot_spend_the_phones_unread_tail() {
+    for older_zero in [false, true] {
+        let (_db, store) = test_store().await;
+        feed(
+            &store,
+            [snapshot(
+                Some(1),
+                101,
+                vec![
+                    ("OLD", 100, wa::Message::text("older")),
+                    ("NEW", 101, wa::Message::text("newer")),
+                ],
+            )],
+        )
+        .await;
+        if older_zero {
+            feed(&store, [snapshot(Some(0), 90, vec![])]).await;
+        }
+        let remove = |id| message_event(revoke(id), incoming_info(PEER, PEER, "R", 103));
+        feed(&store, [remove("OLD")]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+        feed(&store, [remove("NEW")]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn snapshot_revoke_is_already_reflected_in_the_phone_count() {
+    let (_db, store) = test_store().await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("A".into());
+    key.from_me = Some(false);
+    feed(
+        &store,
+        [snapshot(
+            Some(1),
+            102,
+            vec![
+                ("B", 100, wa::Message::text("unread")),
+                ("A", 101, wa::Message::text("deleted")),
+                ("R", 102, revoke_key(key)),
+            ],
+        )],
+    )
+    .await;
+    assert!(
+        store
+            .message(&jid(PEER), "A")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
     assert_eq!(store.unread_total().await.unwrap(), 1);
-    feed(&store, [remove("NEW")]).await;
-    assert_eq!(store.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn delayed_live_unread_is_not_displaced_by_newer_backfill() {
+    for remove in [
+        message_event(revoke("LIVE"), incoming_info(PEER, PEER, "R", 103)),
+        delete_for_me(jid(PEER), "LIVE", false, ts(103)),
+    ] {
+        let (_db, store) = test_store().await;
+        feed(
+            &store,
+            [
+                snapshot(
+                    None,
+                    101,
+                    vec![("HISTORY", 101, wa::Message::text("history"))],
+                ),
+                message_event(
+                    wa::Message::text("late"),
+                    incoming_info(PEER, PEER, "LIVE", 100),
+                ),
+            ],
+        )
+        .await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+        feed(&store, [remove]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn upgrade_does_not_shift_a_tombstone_badge_to_older_history() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [
+            snapshot(
+                None,
+                100,
+                vec![("HISTORY", 100, wa::Message::text("history"))],
+            ),
+            message_event(revoke("GONE"), incoming_info(PEER, PEER, "R", 101)),
+        ],
+    )
+    .await;
+    drop(store);
+    db.shared()
+        .run(|conn| {
+            diesel::sql_query("UPDATE messages SET unread_backfill = 0")
+                .execute(conn)
+                .map_err(db_err)?;
+            diesel::sql_query("UPDATE chats SET unread_count = 1")
+                .execute(conn)
+                .map_err(db_err)?;
+            diesel::sql_query("DELETE FROM chat_store_meta WHERE key = 'unread_non_messages'")
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let reopened = ChatStore::new(&db).await.unwrap();
+    assert_eq!(reopened.unread_total().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn removing_uncounted_history_never_spends_a_delayed_live_badge() {
+    let (_db, store) = test_store().await;
+    let (old, new) = ("OLDER", "NEWER");
+    feed(
+        &store,
+        [
+            snapshot(
+                None,
+                101,
+                vec![
+                    (old, 99, wa::Message::text("older")),
+                    (new, 101, wa::Message::text("newer")),
+                ],
+            ),
+            message_event(
+                wa::Message::text("late"),
+                incoming_info(PEER, PEER, "LIVE", 100),
+            ),
+        ],
+    )
+    .await;
+    let (head, _) = store.page_with_unread(&jid(PEER), None, 1).await.unwrap();
+    let (older, owed) = store
+        .page_with_unread(&jid(PEER), Some((&head[0]).into()), 1)
+        .await
+        .unwrap();
+    assert_eq!(older[0].id, "LIVE");
+    assert_eq!(owed, 1);
+    for id in [old, new] {
+        feed(&store, [delete_for_me(jid(PEER), id, false, ts(103))]).await;
+        assert_eq!(store.unread_total().await.unwrap(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_later_phone_count_can_claim_previously_uncounted_history() {
+    let (db, store) = test_store().await;
+    feed(
+        &store,
+        [snapshot(
+            None,
+            101,
+            vec![
+                ("A", 100, wa::Message::text("older")),
+                ("B", 101, wa::Message::text("newer")),
+            ],
+        )],
+    )
+    .await;
+    let chat = jid(PEER);
+    assert!(
+        store
+            .message(&chat, "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+    drop(store);
+    let reopened = ChatStore::new(&db).await.unwrap();
+    feed(&reopened, [snapshot(Some(1), 101, vec![])]).await;
+    assert_eq!(reopened.unread_total().await.unwrap(), 1);
+    assert!(
+        !reopened
+            .message(&chat, "B")
+            .await
+            .unwrap()
+            .unwrap()
+            .unread_backfill
+    );
+    feed(
+        &reopened,
+        [message_event(
+            revoke("A"),
+            incoming_info(PEER, PEER, "R", 102),
+        )],
+    )
+    .await;
+    assert_eq!(reopened.unread_total().await.unwrap(), 1);
 }

@@ -25,20 +25,7 @@ pub(super) fn apply_inbound(
 ) -> QueryResult<()> {
     let info = &inbound.info;
     let sender = info.source.sender.to_string();
-    // An own-device envelope arrives with its reveal key in the stanza
-    // metadata, so it opens here and never waits pending on this device.
-    // A peer's envelope carries no key and stores sealed (see classify).
-    let opened = inbound
-        .scheduled_metadata()
-        .and_then(|metadata| {
-            metadata
-                .reveal_key
-                .as_ref()
-                .map(|key| (metadata.reveal_key_id.as_str(), key))
-        })
-        .and_then(|(reveal_key_id, key)| {
-            super::scheduled::opened_inner(&inbound.message, reveal_key_id, key)
-        });
+    let opened = super::scheduled::opened_inbound(inbound);
     let message = opened.as_ref().unwrap_or(&inbound.message);
     let op = classify(message);
     let status_post = info.is_status_stanza && !info.source.chat.is_status_broadcast();

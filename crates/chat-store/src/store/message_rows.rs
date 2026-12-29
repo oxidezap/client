@@ -8,6 +8,13 @@ use crate::schema;
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RowSource {
+    Ordinary,
+    UncountedHistory,
+    SharedHistory,
+}
+
 pub(super) struct NewMessage<'a> {
     pub(super) chat_jid: &'a str,
     pub(super) msg_id: &'a str,
@@ -52,6 +59,16 @@ pub(super) fn insert_message(
     device_id: i32,
     new: NewMessage<'_>,
     changes: &mut ChangeSet,
+) -> QueryResult<StoredRow> {
+    insert_with_source(conn, device_id, new, changes, RowSource::Ordinary)
+}
+
+pub(super) fn insert_with_source(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    new: NewMessage<'_>,
+    changes: &mut ChangeSet,
+    source: RowSource,
 ) -> QueryResult<StoredRow> {
     use schema::messages::dsl;
     let sender = stored_sender(new.sender_jid, new.from_me);
@@ -228,6 +245,8 @@ pub(super) fn insert_message(
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
             dsl::status.eq(new.status),
             dsl::starred.eq(new.starred),
+            dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
+            dsl::unread_backfill.eq(source == RowSource::UncountedHistory && !new.from_me),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?

@@ -53,9 +53,9 @@ pub use materialize::{
     rendition_parent_key, supported_poll_creation_message,
 };
 pub use queries::MessageReadState;
-pub use store::ChatStore;
 pub use store::retirement::AccountRetirement;
 pub use store::shared_history::PendingHistoryBundle;
+pub use store::{ChatStore, opened_inbound};
 pub use types::{
     ArrivalCursor, AvatarDescriptor, ChannelMuteSnapshot, ChatArchiveFilter, ChatCursor, ChatEntry,
     ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry, GroupHierarchyWrite,

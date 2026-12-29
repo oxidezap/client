@@ -52,6 +52,7 @@ diesel::table! {
         received_as_shared_history -> Bool,
         group_membership -> Nullable<Text>,
         rendition_parent_id -> Nullable<Text>,
+        unread_backfill -> Bool,
     }
 }
 

@@ -12,7 +12,7 @@ use crate::storage_proto::{PendingQuote, strip_pending_quotes};
 use crate::store::chat_rows::{chat_row, recompute_chat_preview};
 use crate::store::contacts::{apply_removal_tombstone_to_history, upsert_contact_push_name};
 use crate::store::edit::apply_edit;
-use crate::store::message_rows::{NewMessage, StoredRow, insert_message};
+use crate::store::message_rows::{NewMessage, RowSource, StoredRow, insert_with_source};
 use crate::store::reaction::apply_reaction;
 use crate::store::read_state::UNREAD_MARKER;
 use crate::store::revoke::apply_revoke;
@@ -215,11 +215,33 @@ fn apply_history_conversation(
     // inline snapshot at insert time (the parent is not visible yet); the
     // post-pass strips them once everything is in.
     let mut pending_quotes: Vec<PendingQuote> = Vec::new();
+    let seeded = stored_unread.is_none() && unread_count > 0;
+    if seeded && stored_row.is_some() {
+        use schema::messages::dsl as m;
+        diesel::update(
+            m::messages
+                .filter(m::device_id.eq(device_id))
+                .filter(m::chat_jid.eq(chat))
+                .filter(m::unread_backfill.eq(true)),
+        )
+        .set(m::unread_backfill.eq(false))
+        .execute(conn)?;
+    }
+    let source = if !seeded && stored_seed_ms == 0 && conv.unread_count.is_none() {
+        RowSource::UncountedHistory
+    } else {
+        RowSource::Ordinary
+    };
     for hist_msg in &conv.messages {
         let Some(wmi) = hist_msg.message.as_option() else {
             continue;
         };
-        apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, false)?;
+        apply_history_message(conn, device_id, chat, wmi, cs, &mut pending_quotes, source)?;
+    }
+    // The phone counted the final state of this snapshot. A revoke or edit
+    // in the same chunk may have temporarily changed the local count.
+    if stored_unread.is_none() && history_unread_known && !conv.messages.is_empty() {
+        super::read_state::set_unread_count(conn, device_id, chat, unread_count, cs)?;
     }
     strip_pending_quotes(conn, device_id, chat, &pending_quotes)?;
     // Backfill the denormalized preview from the newest materialized row, so a
@@ -326,8 +348,9 @@ pub(super) fn apply_history_message(
     wmi: &wa::WebMessageInfo,
     cs: &mut ChangeSet,
     pending_quotes: &mut Vec<PendingQuote>,
-    shared: bool,
+    source: RowSource,
 ) -> QueryResult<()> {
+    let shared = source == RowSource::SharedHistory;
     let Some(key) = wmi.key.as_option() else {
         return Ok(());
     };
@@ -381,7 +404,7 @@ pub(super) fn apply_history_message(
                     codec: proto_codec,
                     kept_quote,
                 } = stored;
-                let stored_row = insert_message(
+                let stored_row = insert_with_source(
                     conn,
                     device_id,
                     NewMessage {
@@ -406,22 +429,8 @@ pub(super) fn apply_history_message(
                         overwrite: false,
                     },
                     cs,
+                    source,
                 )?;
-                if shared && stored_row == StoredRow::Inserted {
-                    use schema::messages::dsl;
-                    diesel::update(
-                        dsl::messages
-                            .filter(dsl::device_id.eq(device_id))
-                            .filter(dsl::chat_jid.eq(chat))
-                            .filter(dsl::msg_id.eq(msg_id))
-                            .filter(dsl::sender_jid.eq(
-                                crate::store::message_identity::stored_sender(sender, from_me),
-                            ))
-                            .filter(dsl::from_me.eq(from_me)),
-                    )
-                    .set(dsl::received_as_shared_history.eq(true))
-                    .execute(conn)?;
-                }
                 // A reply whose parent lands LATER in this conversation kept
                 // its inline snapshot above (the parent was not visible yet).
                 // Record it for the post-pass rather than re-reading every

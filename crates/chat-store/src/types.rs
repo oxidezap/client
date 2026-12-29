@@ -317,6 +317,8 @@ pub struct StoredMessage {
     pub local_revoke_placeholder: bool,
     /// Shared history is read backfill and never contributes unread attention.
     pub received_as_shared_history: bool,
+    /// Ordinary history for which no unread count was supplied.
+    pub unread_backfill: bool,
     /// Arrival order within this store, ascending. Opaque: compare it, don't
     /// interpret it. It exists because the server's `t` is whole seconds, so
     /// two messages exchanged in the same second carry the same `timestamp`

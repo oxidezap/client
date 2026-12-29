@@ -58,9 +58,15 @@ pub(super) fn range_bound(
 /// incoming content. The cursor and explicitly covered ids apply separately.
 #[diesel::dsl::auto_type(no_type_alias)]
 pub(crate) fn unread_candidate() -> _ {
+    legacy_unread_candidate()
+        .and(m::revoked.eq(false))
+        .and(m::unread_backfill.eq(false))
+}
+
+#[diesel::dsl::auto_type]
+fn legacy_unread_candidate() -> _ {
     m::from_me
         .eq(false)
-        .and(m::revoked.eq(false))
         .and(m::local_revoke_placeholder.eq(false))
         .and(m::received_as_shared_history.eq(false))
         .and(m::rendition_parent_id.is_null())
@@ -284,10 +290,10 @@ pub(super) fn remove_row_badge(
     else {
         return Ok(false);
     };
-    let Some(count) = chat_row(device, chat)
+    let Some((count, seed_ms)) = chat_row(device, chat)
         .filter(c::unread_count.gt(0))
-        .select(c::unread_count)
-        .first::<i32>(conn)
+        .select((c::unread_count, c::unread_seed_ms))
+        .first::<(i32, i64)>(conn)
         .optional()?
     else {
         return Ok(false);
@@ -296,7 +302,9 @@ pub(super) fn remove_row_badge(
     if state.covers(ts, &id) {
         return Ok(false);
     }
-    if state.watermark_ms == 0 && state.extra_ids.is_empty() {
+    // An older read cursor does not settle a newer phone seed. Conversely,
+    // a delayed live message contributes even behind uncounted backfill.
+    if seed_ms > state.watermark_ms && ts <= seed_ms {
         let newer = m::table
             .filter(m::device_id.eq(device))
             .filter(m::chat_jid.eq(chat))
@@ -468,7 +476,10 @@ pub(super) fn set_unread_count(
 
 /// Older clients counted incoming tombstones. Only lower a local count
 /// that exceeds the eligible rows. The phone may know about unsynced rows.
-pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryResult<()> {
+pub(super) fn repair_non_message_badges(
+    conn: &mut SqliteConnection,
+    upgraded_seeds: bool,
+) -> QueryResult<()> {
     use schema::chats as c;
     conn.transaction(|conn| {
         if diesel::sql_query(
@@ -479,9 +490,11 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
         {
             return Ok(());
         }
-        let affected = c::table
-            .filter(c::unread_count.gt(0))
-            .filter(c::unread_seed_ms.eq(0))
+        let mut affected = c::table.filter(c::unread_count.gt(0)).into_boxed();
+        if !upgraded_seeds {
+            affected = affected.filter(c::unread_seed_ms.eq(0));
+        }
+        let affected = affected
             .filter(diesel::dsl::exists(
                 m::table
                     .filter(m::device_id.eq(c::device_id))
@@ -497,7 +510,35 @@ pub(super) fn repair_non_message_badges(conn: &mut SqliteConnection) -> QueryRes
             .load::<(i32, String, i32)>(conn)?;
         for (device, chat, count) in affected {
             let state = read_state(conn, device, &chat)?;
-            let eligible = count_unread(conn, device, &chat, &state)?;
+            // Replay the former tail before filtering tombstones. Counting every
+            // survivor could hand their slots to formerly read history.
+            let covered: std::collections::HashSet<_> = state.extra_ids.into_iter().collect();
+            let mut seen = 0;
+            let mut eligible = 0;
+            let rows = m::table
+                .filter(m::device_id.eq(device))
+                .filter(m::chat_jid.eq(&chat))
+                .filter(legacy_unread_candidate())
+                .filter(m::timestamp_ms.gt(state.watermark_ms))
+                .order((m::timestamp_ms.desc(), m::id.desc()))
+                .select((m::msg_id, m::revoked))
+                .load_iter::<(String, bool), diesel::connection::DefaultLoadingMode>(conn)?;
+            for row in rows {
+                let (id, revoked) = row?;
+                if covered.contains(&id) {
+                    continue;
+                }
+                seen += 1;
+                eligible += i32::from(!revoked);
+                if seen == count {
+                    break;
+                }
+            }
+            if upgraded_seeds && seen < count {
+                // These older databases did not distinguish phone counts from
+                // local ones. Missing rows may still be pending on the phone.
+                continue;
+            }
             if count > eligible {
                 diesel::update(chat_row(device, &chat))
                     .set(c::unread_count.eq(eligible))

@@ -34,6 +34,7 @@ pub(super) fn stored_with_unread_tail(
                 && !row.revoked
                 && !row.local_revoke_placeholder
                 && !row.received_as_shared_history
+                && !row.unread_backfill
                 && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
                 && row.kind != oxidezap_chat_store::MessageKind::GroupMembership
                 && row.kind != oxidezap_chat_store::MessageKind::ScheduledMessage;
@@ -355,6 +356,7 @@ mod tests {
             revoked: false,
             local_revoke_placeholder: false,
             received_as_shared_history: false,
+            unread_backfill: false,
             seq: 1,
         }
     }
