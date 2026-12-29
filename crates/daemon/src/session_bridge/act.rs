@@ -4146,7 +4146,10 @@ fn answer_now(answer_to: &Outbox, frame: String) {
 /// cannot be provoked from a test — a disk with nothing left on it — is still
 /// the failure this classifies.
 fn finish_download(
-    fetched: Result<Result<Vec<u8>, String>, tokio::sync::oneshot::error::RecvError>,
+    fetched: Result<
+        Result<Vec<u8>, oxidezap_session::DownloadFailure>,
+        tokio::sync::oneshot::error::RecvError,
+    >,
     store: impl FnOnce(Vec<u8>) -> anyhow::Result<String>,
 ) -> Result<String, ProtocolError> {
     match fetched {
@@ -4161,14 +4164,18 @@ fn finish_download(
             detail: format!("the download could not be cached: {e:#}"),
             retryable: false,
         }),
-        // The network, or the server, or the media having expired on it. The
-        // first two are worth another go and the third is not, but nothing
-        // this side holds can tell them apart, and a download that is offered
-        // again costs one tap.
-        Ok(Err(detail)) => Err(ProtocolError::Failed {
-            detail,
-            retryable: true,
-        }),
+        Ok(Err(oxidezap_session::DownloadFailure::Permanent(detail))) => {
+            Err(ProtocolError::Failed {
+                detail,
+                retryable: false,
+            })
+        }
+        Ok(Err(oxidezap_session::DownloadFailure::Transient(detail))) => {
+            Err(ProtocolError::Failed {
+                detail,
+                retryable: true,
+            })
+        }
         // The session went away mid-download: its sender was dropped with it.
         Err(_) => Err(ProtocolError::NoSession {
             detail: "the session stopped before the download finished".to_string(),
@@ -5288,13 +5295,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn expired_media_is_not_a_reconnect_retry() {
+        let answer = finish_download(
+            Ok(Err(oxidezap_session::DownloadFailure::Permanent(
+                "expired".into(),
+            ))),
+            |_| panic!("no bytes"),
+        );
+        assert!(matches!(
+            answer,
+            Err(ProtocolError::Failed {
+                retryable: false,
+                ..
+            })
+        ));
+    }
+
     /// The network, on the other hand, is worth another go — and this is the
     /// distinction the front end had no way to make.
     #[test]
     fn a_download_that_failed_on_the_network_is_worth_asking_again() {
-        let answer = finish_download(Ok(Err("connection reset by peer".to_string())), |_| {
-            panic!("nothing was downloaded, so nothing is written")
-        });
+        let answer = finish_download(
+            Ok(Err(oxidezap_session::DownloadFailure::Transient(
+                "connection reset by peer".to_string(),
+            ))),
+            |_| panic!("nothing was downloaded, so nothing is written"),
+        );
         assert_eq!(
             answer,
             Err(ProtocolError::Failed {
@@ -5308,7 +5335,8 @@ mod tests {
     /// account is back, which is what `NoSession` says everywhere else.
     #[test]
     fn a_session_that_went_away_mid_download_is_no_session() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Result<Vec<u8>, oxidezap_session::DownloadFailure>>();
         drop(tx);
         let answer = finish_download(rx.blocking_recv(), |_| panic!("nothing to write"));
         assert!(

@@ -5713,3 +5713,17 @@ async fn stale_group_withdrawal_publishes_the_committed_reaction() {
     assert_eq!(target_author_alt.as_deref(), Some(TEST_PEER));
     assert_eq!(emoji, "current");
 }
+
+#[test]
+fn rejected_references_and_transient_routes_are_distinct() {
+    use whatsapp_rust::download::{ClientDownloadError, DownloadCause};
+    let rejected = ClientDownloadError::ReferenceRejected(Box::new(DownloadCause::NoHosts).into());
+    assert!(matches!(
+        super::DownloadFailure::from(rejected),
+        super::DownloadFailure::Permanent(_)
+    ));
+    assert!(matches!(
+        super::DownloadFailure::from(ClientDownloadError::NoHosts),
+        super::DownloadFailure::Transient(_)
+    ));
+}

@@ -70,6 +70,30 @@ use paging::{participant_keyed_chat, read_message_range};
 use ui_queue::Sender as UiEventSender;
 pub use ui_queue::{Receiver as UiEventReceiver, TryRecvError as UiEventTryRecvError};
 
+#[derive(Debug)]
+pub enum DownloadFailure {
+    Transient(String),
+    Permanent(String),
+}
+
+impl From<whatsapp_rust::download::ClientDownloadError> for DownloadFailure {
+    fn from(error: whatsapp_rust::download::ClientDownloadError) -> Self {
+        use whatsapp_rust::download::ClientDownloadError as Cause;
+        let detail = error.to_string();
+        match error {
+            Cause::HostsUnreachable(_)
+            | Cause::NoHosts
+            | Cause::NoHostsAfterRefresh(_)
+            | Cause::MediaSession { .. } => Self::Transient(detail),
+            Cause::ReferenceRejected(_)
+            | Cause::ResourcePolicy(_)
+            | Cause::Preparation(_)
+            | Cause::WriterIo(_)
+            | Cause::WriterCleanup { .. } => Self::Permanent(detail),
+        }
+    }
+}
+
 /// How far back a read receipt reaches: the last row a front end was shown,
 /// and the ids it is bounded by. Written in `paging`, beside the cursors.
 pub use channels::channel_view_to_chat;
@@ -3139,7 +3163,7 @@ impl WhatsAppClient {
     pub fn download_downloadable_media(
         &self,
         downloadable: DownloadableMedia,
-    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, String>> {
+    ) -> tokio::sync::oneshot::Receiver<Result<Vec<u8>, DownloadFailure>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let session = self.session.clone();
 
@@ -3176,11 +3200,13 @@ impl WhatsAppClient {
                     }
                     Err(e) => {
                         error!("Failed to download media: {}", e);
-                        let _ = tx.send(Err(e.to_string()));
+                        let _ = tx.send(Err(e.into()));
                     }
                 }
             } else {
-                let _ = tx.send(Err("Client not available".to_string()));
+                let _ = tx.send(Err(DownloadFailure::Transient(
+                    "Client not available".into(),
+                )));
             }
         });
 
