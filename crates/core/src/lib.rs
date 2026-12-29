@@ -58,10 +58,10 @@ pub use call_devices::*;
 pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
 pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
-    DownloadableMedia, EventContent, GroupHierarchy, LinkPreview, MediaContent, MediaType,
-    OutgoingMedia, PickerSticker, PinDuration, PinnedMessage, PollContent, ReleasedMedia, Resend,
-    ScheduledContent, SharedContact, SharedMediaItem, SharedMediaTab, StickerPackContent,
-    SubgroupKind,
+    DownloadableMedia, EventContent, ForwardedChannel, GroupHierarchy, LinkPreview, MediaContent,
+    MediaType, OutgoingMedia, PickerSticker, PinDuration, PinnedMessage, PollContent,
+    PollOptionVotes, ReleasedMedia, Resend, ScheduledContent, SharedContact, SharedMediaItem,
+    SharedMediaTab, StickerPackContent, SubgroupKind,
 };
 pub use chat::{META_AI_ALIASES, META_AI_CHAT, STATUS_BROADCAST_JID, conversation_address};
 pub use chat::{fallback_chat_name, fallback_sender_name};

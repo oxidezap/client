@@ -1,0 +1,892 @@
+//! Headless per-conversation message timeline, pagination cursors, and drafts store.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::Context;
+use indexmap::IndexMap;
+use oxidezap_core::{ChatMessage, MessageStatus, QuotedMessage, ReceiptType, SystemNotice};
+use oxidezap_ipc::PageCursor;
+
+const MAX_DOWNLOADED_MEDIA_BYTES: u64 = 6 * 1024 * 1024;
+const MAX_DOWNLOADED_MEDIA_ENTRIES: usize = 32;
+const MAX_DOWNLOADED_VIDEOS: usize = 1;
+const MAX_DOWNLOADED_AUDIO_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_DOWNLOADED_AUDIO_ENTRIES: usize = 8;
+const MAX_VIDEO_POSTERS: usize = 16;
+const MAX_LOADED_CHATS: usize = 10;
+const MAX_INACTIVE_CHAT_MESSAGES: usize = 50;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimelineMemoryStats {
+    pub chats: usize,
+    pub messages: usize,
+    pub dl_media_count: usize,
+    pub dl_media_bytes: u64,
+    pub dl_video_count: usize,
+    pub dl_video_bytes: u64,
+    pub dl_audio_count: usize,
+    pub dl_audio_bytes: u64,
+    pub video_posters: usize,
+}
+
+fn evict_byte_map(map: &mut IndexMap<String, Arc<Vec<u8>>>, max_bytes: u64, max_entries: usize) {
+    let mut total: u64 = map.values().map(|b| b.len() as u64).sum();
+    while total > max_bytes || map.len() > max_entries {
+        let Some((_, removed)) = map.shift_remove_index(0) else {
+            break;
+        };
+        total = total.saturating_sub(removed.len() as u64);
+    }
+}
+
+/// Snapshot entry pairing a loaded message with the chat JID it belongs to.
+#[derive(Debug, Clone)]
+pub struct MediaHubEntry {
+    pub chat_jid: String,
+    pub message: Arc<ChatMessage>,
+}
+
+/// Headless GPUI entity holding loaded messages per chat JID, cursors,
+/// loading indicators, and unsent composer drafts.
+pub struct TimelineStore {
+    active_jid: Option<String>,
+    messages: HashMap<String, Vec<Arc<ChatMessage>>>,
+    cursors: HashMap<String, Option<PageCursor>>,
+    loading_jid: Option<String>,
+    drafts: HashMap<String, String>,
+    reply_targets: HashMap<String, QuotedMessage>,
+    downloaded_media: IndexMap<String, Arc<Vec<u8>>>,
+    downloaded_videos: IndexMap<String, Arc<Vec<u8>>>,
+    downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
+    video_posters: IndexMap<String, gpui::ImageSource>,
+    requested_video_posters: std::collections::HashSet<String>,
+    requested_downloads: std::collections::HashSet<String>,
+    downloading_media: std::collections::HashSet<String>,
+    local_seq: u64,
+}
+
+impl TimelineStore {
+    pub fn new() -> Self {
+        Self {
+            active_jid: None,
+            messages: HashMap::new(),
+            cursors: HashMap::new(),
+            loading_jid: None,
+            drafts: HashMap::new(),
+            reply_targets: HashMap::new(),
+            downloaded_media: IndexMap::new(),
+            downloaded_videos: IndexMap::new(),
+            downloaded_audio: IndexMap::new(),
+            video_posters: IndexMap::new(),
+            requested_video_posters: std::collections::HashSet::new(),
+            requested_downloads: std::collections::HashSet::new(),
+            downloading_media: std::collections::HashSet::new(),
+            local_seq: 1,
+        }
+    }
+
+    pub fn active_jid(&self) -> Option<&str> {
+        self.active_jid.as_deref()
+    }
+
+    pub fn messages_for(&self, jid: &str) -> Vec<Arc<ChatMessage>> {
+        self.messages.get(jid).cloned().unwrap_or_default()
+    }
+
+    /// Return all loaded messages across every chat, sorted newest first.
+    pub fn all_messages_snapshot(&self) -> Vec<MediaHubEntry> {
+        let mut all = Vec::new();
+        for (chat_jid, list) in &self.messages {
+            for message in list {
+                all.push(MediaHubEntry {
+                    chat_jid: chat_jid.clone(),
+                    message: message.clone(),
+                });
+            }
+        }
+        all.sort_by_key(|a| std::cmp::Reverse(a.message.timestamp));
+        all
+    }
+
+    pub fn has_older(&self, jid: &str) -> bool {
+        self.cursors.get(jid).is_some_and(|cursor| cursor.is_some())
+    }
+
+    pub fn is_loading(&self, jid: &str) -> bool {
+        self.loading_jid.as_deref() == Some(jid)
+    }
+
+    pub fn draft_for(&self, jid: &str) -> String {
+        self.drafts.get(jid).cloned().unwrap_or_default()
+    }
+
+    pub fn reply_target_for(&self, jid: &str) -> Option<QuotedMessage> {
+        self.reply_targets.get(jid).cloned()
+    }
+
+    pub fn set_reply_target(&mut self, jid: &str, quoted: QuotedMessage, cx: &mut Context<Self>) {
+        self.reply_targets.insert(jid.to_string(), quoted);
+        cx.notify();
+    }
+
+    pub fn clear_reply_target(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if self.reply_targets.remove(jid).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn downloaded_media_for(&self, message_id: &str) -> Option<Arc<Vec<u8>>> {
+        self.downloaded_media.get(message_id).cloned()
+    }
+
+    pub fn downloaded_video_for(&self, message_id: &str) -> Option<Arc<Vec<u8>>> {
+        self.downloaded_videos.get(message_id).cloned()
+    }
+
+    pub fn apply_video_downloaded(
+        &mut self,
+        message_id: String,
+        bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.downloaded_videos.shift_remove(&message_id);
+        self.downloaded_videos.insert(message_id, bytes);
+        while self.downloaded_videos.len() > MAX_DOWNLOADED_VIDEOS {
+            self.downloaded_videos.shift_remove_index(0);
+        }
+        cx.notify();
+    }
+
+    pub fn evict_all_videos(&mut self, cx: &mut Context<Self>) {
+        if !self.downloaded_videos.is_empty() {
+            self.downloaded_videos.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn downloaded_audio_for(&self, message_id: &str) -> Option<Arc<Vec<u8>>> {
+        self.downloaded_audio.get(message_id).cloned()
+    }
+
+    pub fn apply_audio_downloaded(
+        &mut self,
+        message_id: String,
+        bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.downloaded_audio.shift_remove(&message_id);
+        self.downloaded_audio.insert(message_id, bytes);
+        evict_byte_map(
+            &mut self.downloaded_audio,
+            MAX_DOWNLOADED_AUDIO_BYTES,
+            MAX_DOWNLOADED_AUDIO_ENTRIES,
+        );
+        cx.notify();
+    }
+
+    pub fn video_poster_for(&self, message_id: &str) -> Option<gpui::ImageSource> {
+        self.video_posters.get(message_id).cloned()
+    }
+
+    pub fn apply_video_poster(
+        &mut self,
+        message_id: String,
+        image: gpui::ImageSource,
+        cx: &mut Context<Self>,
+    ) {
+        self.requested_video_posters.remove(&message_id);
+        self.video_posters.shift_remove(&message_id);
+        self.video_posters.insert(message_id, image);
+        while self.video_posters.len() > MAX_VIDEO_POSTERS {
+            self.video_posters.shift_remove_index(0);
+        }
+        cx.notify();
+    }
+
+    pub fn needs_video_poster(&self, message_id: &str) -> bool {
+        !self.video_posters.contains_key(message_id)
+            && !self.requested_video_posters.contains(message_id)
+    }
+
+    pub fn mark_video_poster_requested(&mut self, message_id: &str) {
+        self.requested_video_posters.insert(message_id.to_string());
+    }
+
+    pub fn apply_media_downloaded(
+        &mut self,
+        message_id: String,
+        bytes: Arc<Vec<u8>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.requested_downloads.remove(&message_id);
+        self.downloading_media.remove(&message_id);
+        self.downloaded_media.shift_remove(&message_id);
+        self.downloaded_media.insert(message_id, bytes);
+        evict_byte_map(
+            &mut self.downloaded_media,
+            MAX_DOWNLOADED_MEDIA_BYTES,
+            MAX_DOWNLOADED_MEDIA_ENTRIES,
+        );
+        cx.notify();
+    }
+
+    pub fn memory_stats(&self) -> TimelineMemoryStats {
+        TimelineMemoryStats {
+            chats: self.messages.len(),
+            messages: self.messages.values().map(Vec::len).sum(),
+            dl_media_count: self.downloaded_media.len(),
+            dl_media_bytes: self.downloaded_media.values().map(|b| b.len() as u64).sum(),
+            dl_video_count: self.downloaded_videos.len(),
+            dl_video_bytes: self
+                .downloaded_videos
+                .values()
+                .map(|b| b.len() as u64)
+                .sum(),
+            dl_audio_count: self.downloaded_audio.len(),
+            dl_audio_bytes: self.downloaded_audio.values().map(|b| b.len() as u64).sum(),
+            video_posters: self.video_posters.len(),
+        }
+    }
+
+    /// Aggressively trim resident media & inactive chat histories under memory pressure.
+    /// Returns `true` only when entries were actually removed.
+    pub fn trim_for_memory_pressure(&mut self, cx: &mut Context<Self>) -> bool {
+        let active = self.active_jid.clone();
+        let before = self.memory_stats();
+        self.downloaded_videos.clear();
+        evict_byte_map(&mut self.downloaded_media, 2 * 1024 * 1024, 16);
+        evict_byte_map(&mut self.downloaded_audio, 512 * 1024, 4);
+        while self.video_posters.len() > 8 {
+            self.video_posters.shift_remove_index(0);
+        }
+        if self.messages.len() > MAX_LOADED_CHATS {
+            let keys: Vec<String> = self
+                .messages
+                .keys()
+                .filter(|k| Some((*k).as_str()) != active.as_deref())
+                .cloned()
+                .collect();
+            for k in keys {
+                if self.messages.len() <= MAX_LOADED_CHATS {
+                    break;
+                }
+                self.messages.remove(&k);
+                self.cursors.remove(&k);
+            }
+        }
+        for (k, list) in &mut self.messages {
+            if Some(k.as_str()) != active.as_deref() && list.len() > MAX_INACTIVE_CHAT_MESSAGES {
+                let drop_n = list.len() - MAX_INACTIVE_CHAT_MESSAGES;
+                list.drain(..drop_n);
+            }
+        }
+        let after = self.memory_stats();
+        let changed = after.chats != before.chats
+            || after.messages != before.messages
+            || after.dl_media_count != before.dl_media_count
+            || after.dl_video_count != before.dl_video_count
+            || after.dl_audio_count != before.dl_audio_count
+            || after.video_posters != before.video_posters;
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn needs_media_download(&self, message_id: &str) -> bool {
+        !self.downloaded_media.contains_key(message_id)
+            && !self.requested_downloads.contains(message_id)
+    }
+
+    pub fn mark_media_download_requested(&mut self, message_id: &str) {
+        self.requested_downloads.insert(message_id.to_string());
+    }
+
+    pub fn is_downloading_media(&self, message_id: &str) -> bool {
+        self.downloading_media.contains(message_id)
+    }
+
+    pub fn set_media_downloading(
+        &mut self,
+        message_id: &str,
+        downloading: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if downloading {
+            self.downloading_media.insert(message_id.to_string())
+        } else {
+            self.downloading_media.remove(message_id)
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn clear_media_download_request(&mut self, message_id: &str, cx: &mut Context<Self>) {
+        self.requested_downloads.remove(message_id);
+        if self.downloading_media.remove(message_id) {
+            cx.notify();
+        }
+    }
+
+    pub fn has_loaded_chat(&self, jid: &str) -> bool {
+        self.messages.contains_key(jid)
+    }
+
+    pub fn has_unread_incoming(&self, jid: &str) -> bool {
+        self.messages
+            .get(jid)
+            .is_some_and(|list| list.iter().any(|m| !m.is_from_me && !m.is_read))
+    }
+
+    pub fn newest_message_id(&self, jid: &str) -> Option<String> {
+        let list = self.messages.get(jid)?;
+        list.iter()
+            .rev()
+            .find(|m| !m.is_from_me && !m.id.starts_with("local-"))
+            .or_else(|| list.iter().rev().find(|m| !m.id.starts_with("local-")))
+            .map(|m| m.id.clone())
+    }
+
+    pub fn mark_incoming_read(&mut self, chat_jid: &str, cx: &mut Context<Self>) -> bool {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return false;
+        };
+        let mut changed = false;
+        for slot in bucket.iter_mut() {
+            if !slot.is_from_me && !slot.is_read {
+                let mut updated = (**slot).clone();
+                updated.is_read = true;
+                *slot = Arc::new(updated);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn apply_poll_votes_updated(
+        &mut self,
+        chat_jid: &str,
+        poll_id: &str,
+        option_votes: Vec<oxidezap_core::PollOptionVotes>,
+        my_votes: Vec<u32>,
+        my_voted: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == poll_id) {
+            let mut updated = (**slot).clone();
+            if let Some(poll) = updated.poll.as_mut() {
+                poll.option_votes = option_votes;
+                poll.my_votes = my_votes;
+                poll.my_voted = my_voted;
+                *slot = Arc::new(updated);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_optimistic_poll_vote(
+        &mut self,
+        chat_jid: &str,
+        poll_id: &str,
+        selected: Vec<u32>,
+        self_voter: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == poll_id) {
+            let mut updated = (**slot).clone();
+            if let Some(poll) = updated.poll.as_mut() {
+                let len = poll.options.len();
+                if poll.option_votes.len() < len {
+                    poll.option_votes
+                        .resize_with(len, oxidezap_core::PollOptionVotes::default);
+                }
+                for opt in &mut poll.option_votes {
+                    opt.voters.retain(|v| v != self_voter && v != "me");
+                    opt.count = opt.voters.len() as u32;
+                }
+                for &idx in &selected {
+                    if let Some(opt) = poll.option_votes.get_mut(idx as usize) {
+                        opt.voters.push(self_voter.to_string());
+                        opt.count = opt.voters.len() as u32;
+                    }
+                }
+                poll.my_voted = !selected.is_empty();
+                poll.my_votes = selected;
+                *slot = Arc::new(updated);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_message_revoked(
+        &mut self,
+        chat_jid: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+            let mut updated = (**slot).clone();
+            updated.revoked = true;
+            updated.content.clear();
+            updated.media = None;
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn set_draft(&mut self, jid: &str, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() {
+            if self.drafts.remove(jid).is_some() {
+                cx.notify();
+            }
+        } else {
+            self.drafts.insert(jid.to_string(), text);
+        }
+    }
+
+    /// Open a conversation; returns `true` when the store needs its first page
+    /// fetched from the daemon.
+    pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) -> bool {
+        self.active_jid = Some(jid.clone());
+        let needs_initial_load = !self.messages.contains_key(&jid);
+        if needs_initial_load {
+            self.loading_jid = Some(jid);
+        }
+        cx.notify();
+        needs_initial_load
+    }
+
+    /// Prepare to load an older page for `jid`; returns the cursor to send.
+    pub fn begin_load_older(&mut self, jid: &str, cx: &mut Context<Self>) -> Option<PageCursor> {
+        if self.loading_jid.as_deref() == Some(jid) {
+            return None;
+        }
+        let cursor = self.cursors.get(jid)?.clone()?;
+        self.loading_jid = Some(jid.to_string());
+        cx.notify();
+        Some(cursor)
+    }
+
+    pub fn finish_page_lost(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if self.loading_jid.as_deref() == Some(jid) {
+            self.loading_jid = None;
+            cx.notify();
+        }
+    }
+
+    pub fn apply_messages_page(
+        &mut self,
+        jid: String,
+        incoming: Vec<ChatMessage>,
+        next: Option<PageCursor>,
+        cx: &mut Context<Self>,
+    ) {
+        let bucket = self.messages.entry(jid.clone()).or_default();
+        let mut by_id: HashMap<String, usize> = bucket
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
+
+        for message in incoming {
+            if let Some(&idx) = by_id.get(&message.id) {
+                bucket[idx] = Arc::new(message);
+            } else {
+                by_id.insert(message.id.clone(), bucket.len());
+                bucket.push(Arc::new(message));
+            }
+        }
+        bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        self.cursors.insert(jid.clone(), next);
+        if self.loading_jid.as_deref() == Some(jid.as_str()) {
+            self.loading_jid = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_message_received(
+        &mut self,
+        chat_jid: String,
+        message: ChatMessage,
+        cx: &mut Context<Self>,
+    ) {
+        let bucket = self.messages.entry(chat_jid).or_default();
+        if let Some(existing) = bucket.iter_mut().find(|m| m.id == message.id) {
+            *existing = Arc::new(message);
+        } else {
+            bucket.push(Arc::new(message));
+            bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        }
+        cx.notify();
+    }
+
+    /// Record an optimistic outgoing bubble and return its local ID.
+    pub fn push_optimistic_text(
+        &mut self,
+        chat_jid: &str,
+        text: &str,
+        quoted: Option<QuotedMessage>,
+        cx: &mut Context<Self>,
+    ) -> (String, chrono::DateTime<chrono::Utc>) {
+        let local_id = format!("local-{}", self.local_seq);
+        self.local_seq = self.local_seq.wrapping_add(1);
+        let now = oxidezap_core::time::now_utc();
+
+        let mut msg = ChatMessage::new_outgoing(local_id.clone(), text.to_string());
+        msg.timestamp = now;
+        msg.status = MessageStatus::Pending;
+        msg.quoted = quoted;
+
+        let bucket = self.messages.entry(chat_jid.to_string()).or_default();
+        bucket.push(Arc::new(msg));
+        self.drafts.remove(chat_jid);
+        self.reply_targets.remove(chat_jid);
+        cx.notify();
+        (local_id, now)
+    }
+
+    pub fn apply_reaction_received(
+        &mut self,
+        chat_jid: &str,
+        message_id: &str,
+        sender: &str,
+        emoji: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+            let mut updated = (**slot).clone();
+            for senders in updated.reactions.values_mut() {
+                senders.retain(|s| s != sender);
+            }
+            updated.reactions.retain(|_, senders| !senders.is_empty());
+            if !emoji.is_empty() {
+                updated
+                    .reactions
+                    .entry(emoji.to_string())
+                    .or_default()
+                    .push(sender.to_string());
+            }
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_message_starred(
+        &mut self,
+        chat_jid: &str,
+        message_id: &str,
+        starred: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+            let mut updated = (**slot).clone();
+            updated.starred = starred;
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_message_edited(
+        &mut self,
+        chat_jid: &str,
+        message_id: &str,
+        new_content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let bucket = if self.messages.contains_key(chat_jid) {
+            self.messages.get_mut(chat_jid)
+        } else {
+            let bare = crate::stores::chats::bare_jid(chat_jid);
+            self.messages
+                .iter_mut()
+                .find(|(k, _)| crate::stores::chats::bare_jid(k) == bare)
+                .map(|(_, v)| v)
+        };
+        let Some(bucket) = bucket else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id)
+            && slot.content != new_content
+        {
+            let mut updated = (**slot).clone();
+            updated.content = new_content.clone();
+            updated.edited = true;
+            if let Some(media) = updated.media.as_mut()
+                && media.caption.is_some()
+            {
+                media.caption = Some(new_content);
+            }
+            updated.is_text = updated.media.is_none();
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_system_notice(
+        &mut self,
+        chat_jid: &str,
+        notice_id: &str,
+        at: chrono::DateTime<chrono::Utc>,
+        notice: SystemNotice,
+        cx: &mut Context<Self>,
+    ) {
+        let bucket = self.messages.entry(chat_jid.to_string()).or_default();
+        if bucket.iter().any(|m| m.id == notice_id) {
+            return;
+        }
+        let mut msg =
+            ChatMessage::new_incoming(notice_id.to_string(), String::new(), String::new());
+        msg.timestamp = at;
+        msg.is_text = false;
+        msg.system = Some(notice);
+        bucket.push(Arc::new(msg));
+        bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+        cx.notify();
+    }
+
+    pub fn rename_message_id(
+        &mut self,
+        chat_jid: &str,
+        local_id: &str,
+        message_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == local_id) {
+            let mut updated = (**slot).clone();
+            updated.id = message_id.to_string();
+            if updated.status == MessageStatus::Pending {
+                updated.status = MessageStatus::Sent;
+            }
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn mark_send_failed(&mut self, chat_jid: &str, message_id: &str, cx: &mut Context<Self>) {
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+            let mut updated = (**slot).clone();
+            updated.status = MessageStatus::Failed;
+            *slot = Arc::new(updated);
+            cx.notify();
+        }
+    }
+
+    pub fn apply_receipt(
+        &mut self,
+        chat_jid: &str,
+        message_ids: &[String],
+        receipt_type: &ReceiptType,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match receipt_type {
+            ReceiptType::Read | ReceiptType::ReadSelf | ReceiptType::Played => MessageStatus::Read,
+            ReceiptType::Delivered => MessageStatus::Delivered,
+            _ => return,
+        };
+        let Some(bucket) = self.messages.get_mut(chat_jid) else {
+            return;
+        };
+        let mut changed = false;
+        for slot in bucket.iter_mut() {
+            if slot.is_from_me && message_ids.iter().any(|id| id == &slot.id) {
+                let advance = matches!(
+                    (slot.status, target),
+                    (MessageStatus::Pending, _)
+                        | (
+                            MessageStatus::Sent,
+                            MessageStatus::Delivered | MessageStatus::Read
+                        )
+                        | (MessageStatus::Delivered, MessageStatus::Read)
+                );
+                if advance {
+                    let mut updated = (**slot).clone();
+                    updated.status = target;
+                    if target == MessageStatus::Read {
+                        updated.is_read = true;
+                    }
+                    *slot = Arc::new(updated);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.active_jid = None;
+        self.messages.clear();
+        self.cursors.clear();
+        self.loading_jid = None;
+        self.drafts.clear();
+        self.reply_targets.clear();
+        self.downloaded_media.clear();
+        self.downloaded_videos.clear();
+        self.downloaded_audio.clear();
+        self.video_posters.clear();
+        self.requested_video_posters.clear();
+        self.requested_downloads.clear();
+        self.downloading_media.clear();
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_messages(
+        &mut self,
+        jid: &str,
+        messages: Vec<ChatMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        self.messages.insert(
+            jid.to_string(),
+            messages.into_iter().map(Arc::new).collect(),
+        );
+        self.loading_jid = None;
+        cx.notify();
+    }
+}
+
+impl Default for TimelineStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AppContext as _;
+    use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn timeline_store_handles_pagination_optimistic_send_and_receipts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TimelineStore::new());
+
+        let mut msg2 = fixtures::message("M2", fixtures::PEER, "second");
+        msg2.timestamp = fixtures::at(20);
+        let mut msg1 = fixtures::message("M1", fixtures::PEER, "first");
+        msg1.timestamp = fixtures::at(10);
+
+        store.update(cx, |s, cx| {
+            assert!(s.open_chat(fixtures::PEER.into(), cx));
+            s.apply_messages_page(
+                fixtures::PEER.into(),
+                vec![msg2],
+                Some(PageCursor::new("before-m2")),
+                cx,
+            );
+            s.apply_messages_page(fixtures::PEER.into(), vec![msg1], None, cx);
+        });
+
+        store.read_with(cx, |s, _| {
+            let list = s.messages_for(fixtures::PEER);
+            assert_eq!(list.len(), 2);
+            assert_eq!(list[0].id, "M1");
+            assert_eq!(list[1].id, "M2");
+            assert!(!s.has_older(fixtures::PEER));
+        });
+
+        let local_id = store.update(cx, |s, cx| {
+            let (id, _) = s.push_optimistic_text(fixtures::PEER, "hi!", None, cx);
+            id
+        });
+        store.update(cx, |s, cx| {
+            s.rename_message_id(fixtures::PEER, &local_id, "WA-99", cx);
+            s.apply_receipt(fixtures::PEER, &["WA-99".into()], &ReceiptType::Read, cx);
+        });
+        store.read_with(cx, |s, _| {
+            let list = s.messages_for(fixtures::PEER);
+            assert_eq!(list.last().unwrap().id, "WA-99");
+            assert_eq!(list.last().unwrap().status, MessageStatus::Read);
+        });
+    }
+
+    #[gpui::test]
+    fn poll_votes_optimistic_and_live_reconciliation(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        let mut msg = ChatMessage::new_incoming("P1".into(), fixtures::PEER.into(), "Q?".into());
+        msg.poll = Some(oxidezap_core::PollContent {
+            question: "Q?".into(),
+            options: vec!["Alpha".into(), "Beta".into()],
+            selectable_count: 1,
+            is_quiz: false,
+            my_votes: Vec::new(),
+            my_voted: false,
+            option_votes: Vec::new(),
+        });
+
+        store.update(cx, |s, cx| {
+            s.apply_messages_page(fixtures::PEER.into(), vec![msg], None, cx);
+            s.apply_optimistic_poll_vote(fixtures::PEER, "P1", vec![0], "me@s.whatsapp.net", cx);
+        });
+        store.read_with(cx, |s, _| {
+            let poll = s.messages_for(fixtures::PEER)[0]
+                .poll
+                .as_ref()
+                .unwrap()
+                .clone();
+            assert!(poll.my_voted);
+            assert_eq!(poll.my_votes, vec![0]);
+            assert_eq!(poll.option_votes[0].count, 1);
+            assert_eq!(poll.option_votes[1].count, 0);
+        });
+
+        store.update(cx, |s, cx| {
+            s.apply_poll_votes_updated(
+                fixtures::PEER,
+                "P1",
+                vec![
+                    oxidezap_core::PollOptionVotes {
+                        count: 2,
+                        voters: vec!["me@s.whatsapp.net".into(), "a@s.whatsapp.net".into()],
+                    },
+                    oxidezap_core::PollOptionVotes {
+                        count: 1,
+                        voters: vec!["b@s.whatsapp.net".into()],
+                    },
+                ],
+                vec![0],
+                true,
+                cx,
+            );
+        });
+        store.read_with(cx, |s, _| {
+            let poll = s.messages_for(fixtures::PEER)[0]
+                .poll
+                .as_ref()
+                .unwrap()
+                .clone();
+            assert_eq!(poll.option_votes[0].count, 2);
+            assert_eq!(poll.option_votes[1].count, 1);
+        });
+    }
+}

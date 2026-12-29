@@ -429,6 +429,17 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("a contact check arrived for a cancelled request"),
             },
+            DaemonMessage::PairCode {
+                id,
+                code,
+                timeout_secs,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::PairCode(tx)) => {
+                    let _ = tx.send(Ok((code, timeout_secs)));
+                }
+                Some(waiting) => self.fail(waiting, &Failure::permanent("unexpected pair code")),
+                None => debug!("a pair code arrived for a cancelled request"),
+            },
             DaemonMessage::Channel { id, channel } => match take_pending(self.pending, id) {
                 Some(Awaiting::Channel(tx)) => {
                     let _ = tx.send(Ok(*channel));
@@ -437,6 +448,29 @@ impl<'a> Frames<'a> {
                     self.fail(waiting, &Failure::permanent("unexpected channel answer"))
                 }
                 None => debug!("a channel answer arrived for a cancelled request"),
+            },
+            DaemonMessage::ChannelAdminInfo {
+                id,
+                channel_jid,
+                admin_count,
+                admin_profiles_enabled,
+                admins,
+                pending_invites,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::ChannelAdminInfo(tx)) => {
+                    let _ = tx.send(Ok(super::ChannelAdminInfoPayload {
+                        channel_jid,
+                        admin_count,
+                        admin_profiles_enabled,
+                        admins,
+                        pending_invites,
+                    }));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected channel admin info answer"),
+                ),
+                None => debug!("channel admin info arrived for a cancelled request"),
             },
             DaemonMessage::Channels(result) => match take_pending(self.pending, result.id) {
                 Some(Awaiting::Channels(tx)) => {
@@ -464,6 +498,16 @@ impl<'a> Frames<'a> {
                     self.fail(waiting, &Failure::permanent("unexpected chat info answer"))
                 }
                 None => debug!("chat info arrived for a cancelled request"),
+            },
+            DaemonMessage::PinnedMessages(result) => match take_pending(self.pending, result.id) {
+                Some(Awaiting::PinnedMessages(tx)) => {
+                    let _ = tx.send(Ok(result.pins));
+                }
+                Some(waiting) => self.fail(
+                    waiting,
+                    &Failure::permanent("unexpected pinned messages answer"),
+                ),
+                None => debug!("pinned messages arrived for a cancelled request"),
             },
             DaemonMessage::StarredMessages(result) => {
                 match take_pending(self.pending, result.id) {
@@ -517,6 +561,19 @@ impl<'a> Frames<'a> {
                     self.fail(waiting, &Failure::permanent("unexpected status privacy"))
                 }
                 None => debug!("status privacy arrived for a cancelled request"),
+            },
+            DaemonMessage::MessageReceipts {
+                id,
+                receipts,
+                reactions,
+            } => match take_pending(self.pending, id) {
+                Some(Awaiting::MessageReceipts(tx)) => {
+                    let _ = tx.send(Ok((receipts, reactions)));
+                }
+                Some(waiting) => {
+                    self.fail(waiting, &Failure::permanent("unexpected message receipts"))
+                }
+                None => debug!("message receipts arrived for a cancelled request"),
             },
             DaemonMessage::SyncedStickers { id, items } => match take_pending(self.pending, id) {
                 Some(Awaiting::SyncedStickers(tx)) => {
@@ -576,6 +633,14 @@ impl<'a> Frames<'a> {
                     self.applied = version;
                     self.follow_calls(&calls);
                     self.publish(FromDaemon::Calls(Box::new(calls)))?;
+                }
+                DaemonEvent::ChatUpdated(summary) => {
+                    self.applied = version;
+                    self.publish(FromDaemon::ChatUpdated(Box::new(summary)))?;
+                }
+                DaemonEvent::PinnedMessagesUpdated { chat_jid, pins } => {
+                    self.applied = version;
+                    self.publish(FromDaemon::PinnedMessages { chat_jid, pins })?;
                 }
                 _ => {
                     self.applied = version;
@@ -1909,20 +1974,55 @@ mod tests {
             let first = picture("current", VideoStream::Remote);
             let image = Arc::clone(&first.image);
             decoded(first);
-            let drawn = crate::state::exercise_call_frame_adoption(client, &mut events, ui, || {
-                if let Some(next) = replacement.as_ref() {
-                    assert!(
-                        frames
-                            .apply(DaemonMessage::Update {
-                                version: StateVersion::INITIAL.next().next(),
-                                event: Box::new(DaemonEvent::CallsChanged(next.clone())),
-                            })
-                            .is_continue()
-                    );
-                    decoded(picture("current", VideoStream::Remote));
+            let drawn = {
+                let mut current_calls = ui.clone();
+                let mut current_picture: Option<Arc<gpui::RenderImage>> = None;
+                let mut after_readiness = Some(|| {
+                    if let Some(next) = replacement.as_ref() {
+                        assert!(
+                            frames
+                                .apply(DaemonMessage::Update {
+                                    version: StateVersion::INITIAL.next().next(),
+                                    event: Box::new(DaemonEvent::CallsChanged(next.clone())),
+                                })
+                                .is_continue()
+                        );
+                        decoded(picture("current", VideoStream::Remote));
+                    }
+                    replacement.is_some()
+                });
+                let mut retired = false;
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        FromDaemon::ShowWindow => {}
+                        FromDaemon::CallFrames => {
+                            if let Some(frame) = client
+                                .call_frames()
+                                .take(VideoStream::Remote)
+                                .filter(|f| current_calls.wants_video(&f.call_id, f.stream))
+                            {
+                                current_picture = Some(frame.image);
+                            }
+                            assert!(current_picture.is_none());
+                            retired = after_readiness.take().expect("only one readiness wake")();
+                        }
+                        FromDaemon::Calls(calls) => {
+                            current_calls = *calls;
+                            if current_calls.active_id().is_none_or(|id| {
+                                !current_calls.wants_video(id, VideoStream::Remote)
+                            }) {
+                                current_picture = None;
+                            }
+                            if retired {
+                                assert!(current_picture.is_none());
+                            }
+                        }
+                        _ => panic!("unexpected event"),
+                    }
                 }
-                replacement.is_some()
-            });
+                assert!(after_readiness.is_none());
+                current_picture
+            };
             if replacement.is_none() {
                 assert!(
                     drawn.is_some_and(|drawn| Arc::ptr_eq(&drawn, &image)),

@@ -149,6 +149,10 @@ impl NameBook {
         self.chat_store.as_deref()
     }
 
+    pub(crate) fn chat_store_arc(&self) -> Option<Arc<ChatStore>> {
+        self.chat_store.clone()
+    }
+
     /// Drop everything learned. Called where the address book is being
     /// re-read anyway, so a contact renamed on the phone appears under its
     /// new name without a restart.

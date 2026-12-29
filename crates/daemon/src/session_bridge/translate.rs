@@ -447,6 +447,28 @@ impl Bridge {
                     starred,
                 })]
             }
+            UiEvent::MessageEdited {
+                chat_jid,
+                message_id,
+                new_content,
+                ..
+            } => {
+                let Some(mut summary) = self.hub.chat(&chat_jid) else {
+                    return Vec::new();
+                };
+                if summary.archived {
+                    return Vec::new();
+                }
+                let matches_tail = summary
+                    .last_message
+                    .as_ref()
+                    .is_some_and(|lm| lm.id.as_deref() == Some(message_id.as_str()));
+                if matches_tail && let Some(lm) = summary.last_message.as_mut() {
+                    lm.text = new_content;
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                Vec::new()
+            }
             UiEvent::FavoritesUpdated { jids } => {
                 vec![Change::live(DaemonEvent::FavoritesUpdated { jids })]
             }

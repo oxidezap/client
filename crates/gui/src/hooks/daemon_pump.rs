@@ -1,0 +1,755 @@
+//! Continuous daemon frame pumps dispatching events into pure state stores.
+
+use std::sync::Arc;
+
+use gpui::App;
+use oxidezap_core::{AppState, CachedQrCode, Fault, Issued, Recovery, UiEvent};
+use oxidezap_ipc::AccountIdentity;
+
+use super::{HooksRuntime, daemon_sync};
+use crate::session::{Events, FromDaemon};
+use crate::stores::{self, generate_qr_png};
+
+/// Spawn the continuous pump for the daemon control channel.
+pub fn start_control_pump(mut events: Events, cx: &mut App) {
+    let task = cx.spawn(async move |cx| {
+        while let Some(msg) = events.recv().await {
+            cx.update(|cx| handle_control_frame(msg, cx));
+        }
+    });
+    cx.global_mut::<HooksRuntime>().control_pump = Some(task);
+}
+
+/// Spawn the continuous pump for the active account event stream.
+pub fn start_account_pump(mut events: Events, cx: &mut App) {
+    let task = cx.spawn(async move |cx| {
+        while let Some(msg) = events.recv().await {
+            cx.update(|cx| handle_account_frame(msg, cx));
+        }
+    });
+    cx.global_mut::<HooksRuntime>().account_pump = Some(task);
+}
+
+fn handle_control_frame(msg: FromDaemon, cx: &mut App) {
+    match msg {
+        FromDaemon::AccountRetired { account, successor } => {
+            let switched =
+                stores::session(cx).update(cx, |store, _| store.retire_account(account, successor));
+            if switched {
+                daemon_sync::switch_account(successor, cx);
+            }
+        }
+        FromDaemon::Ended(_) => {
+            stores::session(cx).update(cx, |store, _| store.set_control(None));
+            cx.global_mut::<HooksRuntime>().control_pump = None;
+        }
+        _ => {}
+    }
+}
+
+fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
+    match msg {
+        FromDaemon::Session(event) => dispatch_ui_event(*event, cx),
+        FromDaemon::Account(account) => {
+            stores::session(cx).update(cx, |store, cx| store.set_account(account, cx));
+            daemon_sync::sync_account_avatar_if_needed(cx);
+            daemon_sync::sync_unresolved_lids(cx);
+            daemon_sync::sync_visible_chat_avatars(cx);
+        }
+        FromDaemon::Avatar { jid, key } => {
+            stores::session(cx).update(cx, |store, cx| {
+                if store.matches_account_jid(&jid) {
+                    store.set_account_avatar_key((!key.is_empty()).then_some(key.clone()), cx);
+                }
+            });
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_avatar_ready(&jid, &key, cx);
+            });
+        }
+        FromDaemon::AvatarFailed { jid, retryable } => {
+            if retryable {
+                stores::chats(cx).update(cx, |c, _| c.clear_avatar_request(&jid));
+            }
+        }
+        FromDaemon::AvatarLoaded => {
+            stores::session(cx).update(cx, |_, cx| cx.notify());
+            stores::chats(cx).update(cx, |_, cx| cx.notify());
+        }
+        FromDaemon::ChatUpdated(summary) => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_chat_summary_updated(&summary, cx));
+        }
+        FromDaemon::PinnedMessages { chat_jid, pins } => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_pinned_messages(&chat_jid, pins, cx));
+        }
+        FromDaemon::PhonesResolved { mappings } => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_phones_resolved(mappings, cx));
+            daemon_sync::sync_visible_chat_avatars(cx);
+        }
+        FromDaemon::Chats {
+            chats,
+            next,
+            archived,
+        } => {
+            if archived {
+                let has_chats = !chats.is_empty();
+                let has_next = next.is_some();
+                let archived_in_page = chats.iter().filter(|c| c.archived).count();
+                log::info!(
+                    "[archived] received page: items={} archived_flag={} has_next={has_next}",
+                    chats.len(),
+                    archived_in_page
+                );
+                for chat in chats.iter().filter(|c| c.archived) {
+                    log::info!(
+                        "[archived] row jid={} name={:?} standard={} has_msgs={} unread={} last_msg_time={:?}",
+                        chat.jid,
+                        chat.name,
+                        stores::chats::is_standard_chat(chat),
+                        stores::chats::has_messages(chat),
+                        chat.unread_count,
+                        chat.last_message_time
+                    );
+                }
+                stores::chats(cx).update(cx, |c, cx| c.apply_archived_chats_page(chats, next, cx));
+                let (visible_archived, archived_unread) = {
+                    let c = stores::chats(cx);
+                    let store = c.read(cx);
+                    (
+                        store.archived_chats().len(),
+                        store.archived_unread_chats_count(),
+                    )
+                };
+                log::info!(
+                    "[archived] store now has archived_visible={visible_archived} archived_unread_chats={archived_unread}"
+                );
+                daemon_sync::sync_unresolved_lids(cx);
+                daemon_sync::sync_visible_chat_avatars(cx);
+                if has_chats && has_next {
+                    daemon_sync::load_archived_chats(false, cx);
+                }
+                return;
+            }
+            let has_chats = !chats.is_empty();
+            let should_page = has_chats && next.is_some();
+            seed_status_from_chats(&chats, cx);
+            stores::chats(cx).update(cx, |c, cx| c.apply_chats_page(chats, next, cx));
+            let total = stores::chats(cx).read(cx).total_count();
+            stores::session(cx).update(cx, |store, cx| store.note_chat_count(total, has_chats, cx));
+            daemon_sync::sync_unresolved_lids(cx);
+            daemon_sync::sync_visible_chat_avatars(cx);
+            daemon_sync::sync_status_data(cx);
+            daemon_sync::reload_status_messages(cx);
+            if should_page {
+                daemon_sync::load_more_chats(cx);
+            } else {
+                daemon_sync::load_archived_chats(false, cx);
+                daemon_sync::load_synced_stickers(true, cx);
+                super::message_sync::start_background_prefetch(cx);
+            }
+        }
+        FromDaemon::Messages {
+            jid,
+            messages,
+            next,
+        } => {
+            let is_status = jid == oxidezap_core::STATUS_BROADCAST_JID;
+            let status_has_rows = !messages.is_empty();
+            let oldest_ts = messages.iter().map(|m| m.timestamp).min();
+            let senders: Vec<String> = messages
+                .iter()
+                .filter(|m| !m.is_from_me)
+                .map(|m| m.sender.clone())
+                .collect();
+            let next_status_cursor = if is_status { next.clone() } else { None };
+            let jid_for_read = jid.clone();
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_messages_page(jid, messages, next, cx);
+            });
+            if !is_status && stores::chats(cx).read(cx).selected_jid() == Some(&jid_for_read) {
+                daemon_sync::mark_active_chat_read(&jid_for_read, None, cx);
+            }
+            if is_status {
+                stores::status(cx).update(cx, |st, cx| st.mark_status_loaded(cx));
+                daemon_sync::sync_unresolved_lids(cx);
+                let loaded_count = stores::timeline(cx)
+                    .read(cx)
+                    .messages_for(oxidezap_core::STATUS_BROADCAST_JID)
+                    .len();
+                let within_24h = oldest_ts.is_some_and(|t| {
+                    (oxidezap_core::time::now_utc() - t) <= chrono::Duration::hours(24)
+                });
+                if status_has_rows
+                    && within_24h
+                    && loaded_count < 250
+                    && let Some(cursor) = next_status_cursor
+                    && let Some(client) = stores::session(cx).read(cx).client_arc()
+                {
+                    client.load_messages(oxidezap_core::STATUS_BROADCAST_JID.into(), Some(cursor));
+                }
+            }
+            daemon_sync::sync_sender_avatars(senders, cx);
+        }
+        FromDaemon::StatusViewLost(ids) => {
+            stores::status(cx).update(cx, |st, cx| st.revert_watched(&ids, cx));
+        }
+        FromDaemon::Members(roster) => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_group_roster(roster, cx));
+        }
+        FromDaemon::MembersLost { jid } => {
+            stores::chats(cx).update(cx, |c, _| c.clear_roster_request(&jid));
+        }
+        FromDaemon::PageLost { jid, archived } => match jid {
+            Some(jid) => {
+                stores::timeline(cx).update(cx, |t, cx| t.finish_page_lost(&jid, cx));
+            }
+            None if archived => {
+                log::warn!("[archived] page lost from daemon");
+                stores::chats(cx).update(cx, |c, cx| c.finish_archived_load_lost(cx));
+            }
+            None => {
+                stores::chats(cx).update(cx, |c, cx| c.finish_load_more_lost(cx));
+            }
+        },
+        FromDaemon::AccountRetired { account, successor } => {
+            let switched =
+                stores::session(cx).update(cx, |store, _| store.retire_account(account, successor));
+            if switched {
+                daemon_sync::switch_account(successor, cx);
+            }
+        }
+        FromDaemon::AccountUnavailable { available, .. } => {
+            let reconciled =
+                stores::session(cx).update(cx, |store, _| store.reconcile_accounts(&available));
+            if let Some(successor) = reconciled {
+                daemon_sync::switch_account(successor, cx);
+            } else {
+                cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+                stores::session(cx).update(cx, |store, cx| {
+                    store.set_client(None);
+                    store.set_app_state(
+                        AppState::Refused {
+                            reason: "account unavailable".into(),
+                        },
+                        cx,
+                    );
+                });
+            }
+        }
+        FromDaemon::Ended(fault) => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            let should_retry = fault.recovery != Recovery::Nothing;
+            stores::session(cx).update(cx, |store, cx| {
+                store.set_client(None);
+                store.set_app_state(AppState::Error(fault), cx);
+            });
+            if should_retry {
+                daemon_sync::schedule_retry(cx);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Dispatch a [`UiEvent`] into the appropriate pure store slice(s).
+pub fn dispatch_ui_event(event: UiEvent, cx: &mut App) {
+    let locked_out = matches!(
+        stores::session(cx).read(cx).app_state(),
+        AppState::LoggedOut { .. } | AppState::OfflineLoggedOut { .. }
+    );
+    if locked_out
+        && matches!(
+            event,
+            UiEvent::InitComplete
+                | UiEvent::Connected
+                | UiEvent::PairSuccess
+                | UiEvent::QrCode { .. }
+                | UiEvent::PairCode { .. }
+                | UiEvent::Disconnected(_)
+        )
+    {
+        return;
+    }
+
+    match event {
+        UiEvent::InitComplete
+        | UiEvent::QrCode { .. }
+        | UiEvent::PairCode { .. }
+        | UiEvent::PairSuccess
+        | UiEvent::Connected
+        | UiEvent::LoggedOut(_)
+        | UiEvent::Disconnected(_) => handle_lifecycle_event(event, cx),
+
+        UiEvent::HistoryLoaded { .. }
+        | UiEvent::MessageReceived { .. }
+        | UiEvent::MessageIdAssigned { .. }
+        | UiEvent::SendFailed { .. }
+        | UiEvent::ReceiptReceived { .. }
+        | UiEvent::ReactionReceived { .. }
+        | UiEvent::ChatPinnedMessages { .. }
+        | UiEvent::MessageStarred { .. }
+        | UiEvent::MessageEdited { .. }
+        | UiEvent::SystemNotice { .. }
+        | UiEvent::ChatPresence { .. }
+        | UiEvent::PresenceUpdated { .. }
+        | UiEvent::PollVotesUpdated { .. }
+        | UiEvent::FavoritesUpdated { .. }
+        | UiEvent::LabelsUpdated { .. }
+        | UiEvent::ChatLabelsChanged { .. } => handle_messaging_event(event, cx),
+
+        UiEvent::AccountUpdated { name, jid, lid } => handle_account_event(name, jid, lid, cx),
+        _ => {}
+    }
+}
+
+fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
+    match event {
+        UiEvent::InitComplete => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            stores::session(cx).update(cx, |s, cx| s.set_app_state(AppState::Connecting, cx));
+        }
+        UiEvent::QrCode { code, timeout_secs } => {
+            let cached = generate_qr_png(&code).map(|png| CachedQrCode {
+                data: code,
+                png_bytes: Arc::new(png),
+            });
+            stores::session(cx).update(cx, |s, cx| {
+                let existing_pair = match s.app_state() {
+                    AppState::WaitingForPairing { pair_code, .. } => pair_code.clone(),
+                    _ => None,
+                };
+                s.set_app_state(
+                    AppState::WaitingForPairing {
+                        qr_code: cached.map(|val| {
+                            Issued::new(val, timeout_secs, oxidezap_core::time::now_utc())
+                        }),
+                        pair_code: existing_pair,
+                    },
+                    cx,
+                );
+            });
+            daemon_sync::ensure_pairing_tick(cx);
+        }
+        UiEvent::PairCode { code, timeout_secs } => {
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_pair_code_requesting(false, cx);
+                s.set_pair_code_error(None, cx);
+                let existing_qr = match s.app_state() {
+                    AppState::WaitingForPairing { qr_code, .. } => qr_code.clone(),
+                    _ => None,
+                };
+                s.set_app_state(
+                    AppState::WaitingForPairing {
+                        qr_code: existing_qr,
+                        pair_code: Some(Issued::new(
+                            code,
+                            timeout_secs,
+                            oxidezap_core::time::now_utc(),
+                        )),
+                    },
+                    cx,
+                );
+            });
+            daemon_sync::ensure_pairing_tick(cx);
+        }
+        UiEvent::PairSuccess => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            stores::session(cx).update(cx, |s, cx| s.set_app_state(AppState::Syncing, cx));
+        }
+        UiEvent::Connected => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            cx.global_mut::<HooksRuntime>().retry_task = None;
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_retry_in(None, cx);
+                s.set_app_state(AppState::Connected, cx);
+            });
+            daemon_sync::sync_account_avatar_if_needed(cx);
+            daemon_sync::sync_unresolved_lids(cx);
+            daemon_sync::sync_visible_chat_avatars(cx);
+            daemon_sync::sync_status_data(cx);
+            if let Some(sel) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) {
+                daemon_sync::mark_active_chat_read(&sel, None, cx);
+            }
+        }
+        UiEvent::LoggedOut(message) => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            cx.global_mut::<HooksRuntime>().retry_task = None;
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_retry_in(None, cx);
+                s.set_app_state(AppState::LoggedOut { message }, cx);
+            });
+        }
+        UiEvent::Disconnected(reason) => {
+            cx.global_mut::<HooksRuntime>().pairing_tick_task = None;
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_app_state(AppState::Error(Fault::unreachable(reason)), cx);
+            });
+        }
+        _ => {}
+    }
+}
+
+fn seed_status_from_chats(chats: &[oxidezap_core::Chat], cx: &mut App) {
+    if let Some(status_chat) = chats
+        .iter()
+        .find(|c| c.jid == oxidezap_core::STATUS_BROADCAST_JID && !c.messages.is_empty())
+    {
+        let senders: Vec<String> = status_chat
+            .messages
+            .iter()
+            .filter(|m| !m.is_from_me)
+            .map(|m| m.sender.clone())
+            .collect();
+        stores::timeline(cx).update(cx, |t, cx| {
+            t.apply_messages_page(
+                oxidezap_core::STATUS_BROADCAST_JID.into(),
+                status_chat.messages.clone(),
+                None,
+                cx,
+            );
+        });
+        stores::status(cx).update(cx, |st, cx| st.mark_status_loaded(cx));
+        daemon_sync::sync_sender_avatars(senders, cx);
+    }
+}
+
+fn handle_messaging_event(event: UiEvent, cx: &mut App) {
+    match event {
+        UiEvent::HistoryLoaded {
+            chats,
+            complete,
+            next,
+        } => {
+            let has_chats = !chats.is_empty();
+            let should_page = !complete && has_chats && next.is_some();
+            seed_status_from_chats(&chats, cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_history_loaded(chats, complete, next, cx);
+            });
+            let total = stores::chats(cx).read(cx).total_count();
+            stores::session(cx).update(cx, |s, cx| s.note_chat_count(total, has_chats, cx));
+            daemon_sync::sync_unresolved_lids(cx);
+            daemon_sync::sync_visible_chat_avatars(cx);
+            daemon_sync::sync_status_data(cx);
+            daemon_sync::reload_status_messages(cx);
+            if should_page {
+                daemon_sync::load_more_chats(cx);
+            } else {
+                daemon_sync::load_archived_chats(false, cx);
+                daemon_sync::load_synced_stickers(true, cx);
+                super::message_sync::start_background_prefetch(cx);
+            }
+        }
+        UiEvent::MessageReceived {
+            chat_jid,
+            message,
+            chat_name,
+            ..
+        } => {
+            if chat_jid == oxidezap_core::STATUS_BROADCAST_JID {
+                let sender = message.sender.clone();
+                let is_from_me = message.is_from_me;
+                stores::timeline(cx).update(cx, |t, cx| {
+                    t.apply_message_received(chat_jid.clone(), *message, cx);
+                });
+                stores::status(cx).update(cx, |st, cx| st.mark_status_loaded(cx));
+                if !is_from_me {
+                    daemon_sync::sync_sender_avatars(vec![sender], cx);
+                }
+                daemon_sync::sync_unresolved_lids(cx);
+                return;
+            }
+            let is_selected = stores::chats(cx).read(cx).selected_jid() == Some(&chat_jid);
+            let incoming_id = (!message.is_from_me).then(|| message.id.clone());
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_message_received(
+                    &chat_jid,
+                    &message,
+                    chat_name.as_deref(),
+                    is_selected,
+                    cx,
+                );
+            });
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_message_received(chat_jid.clone(), *message, cx);
+            });
+            if is_selected && let Some(mid) = incoming_id {
+                daemon_sync::mark_active_chat_read(&chat_jid, Some(mid), cx);
+            }
+        }
+        UiEvent::MessageIdAssigned {
+            chat_jid,
+            local_id,
+            message_id,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.rename_message_id(&chat_jid, &local_id, &message_id, cx);
+            });
+        }
+        UiEvent::SendFailed {
+            chat_jid,
+            message_id,
+            ..
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.mark_send_failed(&chat_jid, &message_id, cx);
+            });
+        }
+        UiEvent::ReceiptReceived {
+            chat_jid,
+            message_ids,
+            receipt_type,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_receipt(&chat_jid, &message_ids, &receipt_type, cx);
+            });
+        }
+        UiEvent::ReactionReceived {
+            chat_jid,
+            message_id,
+            sender,
+            emoji,
+            ..
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_reaction_received(&chat_jid, &message_id, &sender, &emoji, cx);
+            });
+        }
+        UiEvent::ChatPinnedMessages { chat_jid, pins } => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_pinned_messages(&chat_jid, pins, cx));
+        }
+        UiEvent::MessageStarred {
+            chat_jid,
+            message_id,
+            starred,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_message_starred(&chat_jid, &message_id, starred, cx);
+            });
+        }
+        UiEvent::MessageEdited {
+            chat_jid,
+            message_id,
+            new_content,
+            ..
+        } => {
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_message_edited(&chat_jid, &message_id, &new_content, cx);
+            });
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_message_edited(&chat_jid, &message_id, new_content, cx);
+            });
+        }
+        UiEvent::SystemNotice {
+            chat_jid,
+            notice_id,
+            at,
+            notice,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_system_notice(&chat_jid, &notice_id, at, notice, cx);
+            });
+        }
+        UiEvent::ChatPresence {
+            chat_jid,
+            composing,
+            ..
+        } => {
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_presence(chat_jid, composing, cx);
+            });
+        }
+        UiEvent::PresenceUpdated { jid, availability } => {
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_availability(jid, availability, cx);
+            });
+        }
+        UiEvent::PollVotesUpdated {
+            chat_jid,
+            poll_id,
+            option_votes,
+            my_votes,
+            my_voted,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_poll_votes_updated(
+                    &chat_jid,
+                    &poll_id,
+                    option_votes,
+                    my_votes,
+                    my_voted,
+                    cx,
+                );
+            });
+        }
+        UiEvent::FavoritesUpdated { jids } => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_favorites_updated(jids, cx));
+        }
+        UiEvent::LabelsUpdated { labels } => {
+            stores::chats(cx).update(cx, |c, cx| c.apply_labels_updated(labels, cx));
+        }
+        UiEvent::ChatLabelsChanged {
+            chat_jid,
+            label_ids,
+        } => {
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_chat_labels_changed(&chat_jid, label_ids, cx);
+            });
+        }
+        UiEvent::AvatarReady { jid, key } => {
+            stores::session(cx).update(cx, |store, cx| {
+                if store.matches_account_jid(&jid) {
+                    store.set_account_avatar_key((!key.is_empty()).then_some(key.clone()), cx);
+                }
+            });
+            stores::chats(cx).update(cx, |c, cx| {
+                c.apply_avatar_ready(&jid, &key, cx);
+            });
+        }
+        _ => {}
+    }
+}
+
+fn handle_account_event(
+    name: Option<String>,
+    jid: Option<String>,
+    lid: Option<String>,
+    cx: &mut App,
+) {
+    stores::session(cx).update(cx, |s, cx| {
+        s.set_account(Some(AccountIdentity { name, jid, lid }), cx);
+    });
+    daemon_sync::sync_account_avatar_if_needed(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn dispatch_ui_event_routes_lifecycle_and_messaging_events(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+        });
+
+        cx.update(|cx| {
+            dispatch_ui_event(UiEvent::InitComplete, cx);
+            assert_eq!(
+                *stores::session(cx).read(cx).app_state(),
+                AppState::Connecting
+            );
+
+            dispatch_ui_event(
+                UiEvent::QrCode {
+                    code: "2@qr-hook".into(),
+                    timeout_secs: 60,
+                },
+                cx,
+            );
+            dispatch_ui_event(
+                UiEvent::PairCode {
+                    code: "ABCD1234".into(),
+                    timeout_secs: 120,
+                },
+                cx,
+            );
+            assert!(matches!(
+                stores::session(cx).read(cx).app_state(),
+                AppState::WaitingForPairing {
+                    qr_code: Some(_),
+                    pair_code: Some(_),
+                }
+            ));
+
+            dispatch_ui_event(UiEvent::PairSuccess, cx);
+            dispatch_ui_event(UiEvent::Connected, cx);
+            assert_eq!(
+                *stores::session(cx).read(cx).app_state(),
+                AppState::Connected
+            );
+
+            let mut chat = fixtures::chat(fixtures::PEER, 1);
+            chat.name = "Alice".into();
+            chat.last_message = Some("hello".into());
+            dispatch_ui_event(
+                UiEvent::HistoryLoaded {
+                    chats: vec![chat],
+                    complete: true,
+                    next: None,
+                },
+                cx,
+            );
+            assert_eq!(stores::chats(cx).read(cx).total_count(), 1);
+            assert_eq!(stores::session(cx).read(cx).chat_count(), 1);
+
+            dispatch_ui_event(
+                UiEvent::MessageReceived {
+                    chat_jid: fixtures::PEER.into(),
+                    message: Box::new(fixtures::message("M1", fixtures::PEER, "hello")),
+                    sender_name: None,
+                    chat_name: Some("Alice".into()),
+                    notification_allowed: false,
+                    notification_title: None,
+                    notification_archived: None,
+                    chat_muted_until_ms: None,
+                },
+                cx,
+            );
+            assert_eq!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .messages_for(fixtures::PEER)
+                    .len(),
+                1
+            );
+
+            dispatch_ui_event(UiEvent::LoggedOut("bye".into()), cx);
+            assert!(matches!(
+                stores::session(cx).read(cx).app_state(),
+                AppState::LoggedOut { .. }
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn history_loaded_seeds_status_broadcast_into_timeline_and_feed(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+        });
+
+        cx.update(|cx| {
+            let mut status_chat =
+                oxidezap_core::Chat::new(oxidezap_core::STATUS_BROADCAST_JID.into());
+            status_chat.is_status = true;
+            let mut msg = fixtures::message("ST1", oxidezap_core::STATUS_BROADCAST_JID, "hello");
+            msg.sender = fixtures::PEER.into();
+            msg.timestamp = oxidezap_core::time::now_utc();
+            status_chat.messages.push(msg);
+
+            dispatch_ui_event(
+                UiEvent::HistoryLoaded {
+                    chats: vec![status_chat],
+                    complete: true,
+                    next: None,
+                },
+                cx,
+            );
+
+            let msgs = stores::timeline(cx)
+                .read(cx)
+                .messages_for(oxidezap_core::STATUS_BROADCAST_JID);
+            assert_eq!(msgs.len(), 1);
+            assert!(stores::status(cx).read(cx).status_loaded());
+            let feed = stores::status(cx).read(cx).build_feed(
+                &msgs,
+                stores::chats(cx).read(cx),
+                None,
+                None,
+                oxidezap_core::time::now_utc(),
+            );
+            assert_eq!(feed.authors().len(), 1);
+        });
+    }
+}

@@ -101,6 +101,34 @@ pub struct ChatMessage {
     /// Link preview metadata carried by an `ExtendedTextMessage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_preview: Option<LinkPreview>,
+    /// Channel metadata when this message was forwarded from a `@newsletter`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_channel: Option<ForwardedChannel>,
+    /// Solid background colour (ARGB) carried on WhatsApp text status updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_background_argb: Option<u32>,
+    /// Font style enum value carried on WhatsApp text status updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_font: Option<i32>,
+}
+
+/// Source channel metadata carried on messages forwarded from a `@newsletter`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardedChannel {
+    pub newsletter_jid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newsletter_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_message_id: Option<u64>,
+}
+
+/// Aggregated vote tally and known voter JIDs for one poll option.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollOptionVotes {
+    #[serde(default)]
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voters: Vec<String>,
 }
 
 /// Link preview metadata carried by an `ExtendedTextMessage`.
@@ -210,6 +238,9 @@ pub struct PollContent {
     /// encrypted ballot could not be decrypted locally).
     #[serde(default, skip_serializing_if = "is_false")]
     pub my_voted: bool,
+    /// Per-option vote counts and voter JIDs hydrated from stored ballots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_votes: Vec<PollOptionVotes>,
 }
 
 impl ChatMessage {
@@ -261,6 +292,9 @@ impl ChatMessage {
             album: None,
             sticker_pack: None,
             link_preview: None,
+            forwarded_channel: None,
+            status_background_argb: None,
+            status_font: None,
         }
     }
 
@@ -305,6 +339,9 @@ impl ChatMessage {
             album: None,
             sticker_pack: None,
             link_preview: None,
+            forwarded_channel: None,
+            status_background_argb: None,
+            status_font: None,
         }
     }
 
@@ -343,6 +380,7 @@ impl ChatMessage {
     pub fn mark_revoked(&mut self) {
         self.revoked = true;
         self.is_forwarded = false;
+        self.forwarded_channel = None;
         self.content = "[Message deleted]".into();
         self.media = None;
         self.quoted = None;
@@ -510,6 +548,7 @@ mod tests {
             is_quiz: false,
             my_votes: Vec::new(),
             my_voted: false,
+            option_votes: Vec::new(),
         });
         assert_eq!(message.preview_text(), "\u{1f4ca} Onde jantamos?");
     }
@@ -541,5 +580,39 @@ mod tests {
         let mut text = ChatMessage::new_outgoing("m".into(), "hi".into());
         text.status = MessageStatus::Failed;
         assert!(matches!(text.resend(), Some(Resend::Text("hi"))));
+    }
+
+    #[test]
+    fn forwarded_channel_and_poll_option_votes_round_trip() {
+        let mut msg =
+            ChatMessage::new_incoming("p1".into(), "a@s.whatsapp.net".into(), "vote?".into());
+        msg.forwarded_channel = Some(ForwardedChannel {
+            newsletter_jid: "12345@newsletter".into(),
+            newsletter_name: Some("Test Channel".into()),
+            server_message_id: Some(42),
+        });
+        msg.poll = Some(PollContent {
+            question: "Which?".into(),
+            options: vec!["A".into(), "B".into()],
+            selectable_count: 1,
+            is_quiz: false,
+            my_votes: vec![0],
+            my_voted: true,
+            option_votes: vec![
+                PollOptionVotes {
+                    count: 1,
+                    voters: vec!["a@s.whatsapp.net".into()],
+                },
+                PollOptionVotes::default(),
+            ],
+        });
+        let json = serde_json::to_string(&msg).expect("serialize");
+        let back: ChatMessage = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.forwarded_channel, msg.forwarded_channel);
+        assert_eq!(back.poll, msg.poll);
+
+        let plain = ChatMessage::new_outgoing("t1".into(), "hi".into());
+        let plain_json = serde_json::to_string(&plain).expect("serialize plain");
+        assert!(!plain_json.contains("forwarded_channel"));
     }
 }

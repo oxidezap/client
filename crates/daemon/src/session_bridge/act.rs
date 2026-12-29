@@ -57,7 +57,7 @@ impl Bridge {
                 Action::Wire {
                     request: WireRequest::RequestPairCode { .. },
                     ..
-                }
+                } | Action::RequestPairCode { .. }
             );
         if ended_pairing || (action.needs_network() && !self.hub.connection().is_connected()) {
             if let Action::Call(CallAction::Start { placeholder_id, .. }) = &action {
@@ -150,6 +150,36 @@ impl Bridge {
                             is_registered: checked.is_registered,
                             jid: checked.jid,
                         }),
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
+            Action::RequestPairCode {
+                id,
+                phone,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.request_pair_code(phone);
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(pair)) => {
+                            let now_ms = oxidezap_core::time::now_utc().timestamp_millis();
+                            let timeout_secs =
+                                pair.expires_at_ms.saturating_sub(now_ms).max(0) as u64 / 1000;
+                            Ok(DaemonMessage::PairCode {
+                                id,
+                                code: pair.code,
+                                timeout_secs: timeout_secs.max(1),
+                            })
+                        }
                         other => mutation_answer(id, other),
                     };
                     answer_now(&answer_to, answered(id, result));
@@ -268,17 +298,83 @@ impl Bridge {
                 id,
                 text,
                 recipients,
+                background_argb,
+                font,
                 answer_to,
             } => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.send_status(text, recipients);
+                let task = client.send_status(text, recipients, background_argb, font);
                 oxidezap_session::spawn(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
+            Action::ReshareStatus {
+                id,
+                origin_jid,
+                status_id,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.reshare_status(origin_jid, status_id);
+                oxidezap_session::spawn(async move {
+                    let result = mutation_answer(id, task.await);
+                    answer_now(&answer_to, answered(id, result));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
+            Action::GetMessageReceipts {
+                id,
+                chat_jid,
+                message_id,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.message_receipts(chat_jid, message_id);
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(view)) => Ok(DaemonMessage::MessageReceipts {
+                            id,
+                            receipts: view
+                                .receipts
+                                .into_iter()
+                                .map(|r| oxidezap_wire::dto::MessageReceiptDto {
+                                    user_jid: r.user_jid,
+                                    name: r.name,
+                                    status: r.status,
+                                    timestamp_ms: r.timestamp_ms,
+                                })
+                                .collect(),
+                            reactions: view
+                                .reactions
+                                .into_iter()
+                                .map(|r| oxidezap_wire::dto::ReactionDto {
+                                    sender_jid: r.sender_jid,
+                                    sender_name: r.sender_name,
+                                    is_contact: r.is_contact,
+                                    emoji: r.emoji,
+                                    timestamp_ms: r.timestamp_ms,
+                                })
+                                .collect(),
+                        }),
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
                     drop(permit);
                 });
                 None
@@ -653,8 +749,12 @@ impl Bridge {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task =
-                    client.discover_channels(request.query, request.view, Some(request.limit));
+                let task = client.discover_channels(
+                    request.query,
+                    request.view,
+                    request.country_code,
+                    Some(request.limit),
+                );
                 oxidezap_session::spawn(async move {
                     let answer = match task.await {
                         Ok(Ok(views)) => {
@@ -736,6 +836,117 @@ impl Bridge {
                             Ok(DaemonMessage::Channel {
                                 id,
                                 channel: Box::new(chat),
+                            })
+                        }
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, answer));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
+            Action::UpdateChannel {
+                id,
+                jid,
+                name,
+                description,
+                reaction_codes,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.update_channel(jid, name, description, reaction_codes);
+                let reads = Arc::clone(&self.reads);
+                let hub = Arc::clone(&self.hub);
+                let asked_as = hub.account_generation();
+                oxidezap_session::spawn(async move {
+                    let answer = match task.await {
+                        Ok(Ok(view)) => {
+                            let existing = hub.chat(&view.jid);
+                            let change = {
+                                let mut reads =
+                                    reads.lock().unwrap_or_else(|held| held.into_inner());
+                                channel_metadata_change(existing, &view, &mut reads)
+                            };
+                            hub.apply_for(asked_as, change);
+                            let chat = oxidezap_session::channel_view_to_chat(view);
+                            Ok(DaemonMessage::Channel {
+                                id,
+                                channel: Box::new(chat),
+                            })
+                        }
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, answer));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
+            Action::InviteChannelAdmin {
+                channel_jid,
+                user_jid,
+                caption,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.invite_channel_admin(channel_jid, user_jid, caption);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(_)) => CommandOutcome::Accepted,
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::RevokeChannelAdminInvite {
+                channel_jid,
+                user_jid,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.revoke_channel_admin_invite(channel_jid, user_jid);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(())) => CommandOutcome::Accepted,
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::GetChannelAdminInfo {
+                id,
+                channel_jid,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.get_channel_admin_info(channel_jid.clone());
+                oxidezap_session::spawn(async move {
+                    let answer = match task.await {
+                        Ok(Ok((admin_count, admin_profiles_enabled, admins, pending_invites))) => {
+                            Ok(DaemonMessage::ChannelAdminInfo {
+                                id,
+                                channel_jid,
+                                admin_count,
+                                admin_profiles_enabled,
+                                admins,
+                                pending_invites,
                             })
                         }
                         other => mutation_answer(id, other),
@@ -2101,7 +2312,7 @@ impl Bridge {
                             client.send_channel_status(target, text)
                         }
                         Some(group) => client.send_group_status(group, text),
-                        None => client.send_status(text, Vec::new()),
+                        None => client.send_status(text, Vec::new(), None, None),
                     }
                 };
                 run_wire(
@@ -2754,7 +2965,7 @@ impl Bridge {
                 });
             }
             WireRequest::DiscoverChannels { query, view, limit } => {
-                let task = client.discover_channels(query, view, limit);
+                let task = client.discover_channels(query, view, None, limit);
                 run_wire(answer_to.clone(), id, reply, permit, task, |channels| {
                     DaemonResponse::Channels {
                         channels: channels.into_iter().map(channel_view_to_dto).collect(),
@@ -3192,8 +3403,11 @@ impl Bridge {
             | Action::RevokeMessage { .. }
             | Action::ForwardMessages { .. }
             | Action::PublishStatus { .. }
+            | Action::ReshareStatus { .. }
+            | Action::GetMessageReceipts { .. }
             | Action::PublishStatusMedia { .. }
             | Action::CheckContact { .. }
+            | Action::RequestPairCode { .. }
             | Action::StatusMutes { .. }
             | Action::GetStatusPrivacy { .. }
             | Action::SetStatusPrivacy { .. }
@@ -3203,6 +3417,10 @@ impl Bridge {
             | Action::GetChannelByInvite { .. }
             | Action::CreateChannel { .. }
             | Action::DeleteChannel { .. }
+            | Action::UpdateChannel { .. }
+            | Action::InviteChannelAdmin { .. }
+            | Action::RevokeChannelAdminInvite { .. }
+            | Action::GetChannelAdminInfo { .. }
             | Action::JoinChannel { .. }
             | Action::LeaveChannel { .. }
             | Action::SetChannelMute { .. }
@@ -3280,6 +3498,7 @@ impl Bridge {
                 waveform,
                 local_id,
                 quoted,
+                view_once,
             }) => {
                 // The permit first, and the payload only once it is held.
                 // See `too_busy`: taking the bytes first made a refusal
@@ -3310,6 +3529,7 @@ impl Bridge {
                         waveform,
                         local_id.unwrap_or_else(next_local_id),
                         quoted,
+                        view_once,
                     )],
                 );
                 CommandOutcome::Accepted
@@ -4331,15 +4551,30 @@ fn merge_channel_metadata(summary: &mut ChatSummary, view: &oxidezap_session::Ch
         summary.name = view.name.clone();
         changed = true;
     }
+    let prev = summary.channel_info.as_ref();
     let new_info = oxidezap_core::ChannelInfo {
-        description: view.description.clone(),
-        subscriber_count: view.subscriber_count,
+        description: view
+            .description
+            .clone()
+            .or_else(|| prev.and_then(|p| p.description.clone())),
+        subscriber_count: prev
+            .map_or(0, |p| p.subscriber_count)
+            .max(view.subscriber_count),
         role: view.role,
-        verified: view.verified,
-        invite_code: view.invite_code.clone(),
-        picture_url: view.picture_url.clone(),
+        verified: view.verified || prev.is_some_and(|p| p.verified),
+        invite_code: view
+            .invite_code
+            .clone()
+            .or_else(|| prev.and_then(|p| p.invite_code.clone())),
+        picture_url: view
+            .picture_url
+            .clone()
+            .or_else(|| prev.and_then(|p| p.picture_url.clone())),
         following: view.following,
-        category: view.category.clone(),
+        category: view
+            .category
+            .clone()
+            .or_else(|| prev.and_then(|p| p.category.clone())),
     };
     if summary.channel_info.as_ref() != Some(&new_info) {
         summary.channel_info = Some(new_info);
@@ -4688,6 +4923,7 @@ mod tests {
             waveform: vec![1, 2, 3],
             local_id: Some("local-2".to_string()),
             quoted: None,
+            view_once: false,
         })
     }
 

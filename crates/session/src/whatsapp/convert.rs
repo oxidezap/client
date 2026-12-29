@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use oxidezap_core::{ChatMessage, MessageStatus, PollContent, UiEvent};
 use whatsapp_rust::client::Client;
+use whatsapp_rust::protobuf::Enumeration as _;
 use whatsapp_rust::wacore_binary::jid::JidExt;
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -156,7 +157,53 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         album,
         sticker_pack,
         link_preview,
+        forwarded_channel: stored.message.as_deref().and_then(forwarded_channel_of),
+        status_background_argb: stored
+            .message
+            .as_deref()
+            .and_then(status_background_argb_of),
+        status_font: stored.message.as_deref().and_then(status_font_of),
     }
+}
+
+/// Extract solid ARGB background colour from an `ExtendedTextMessage` status update.
+pub(super) fn status_background_argb_of(proto: &wa::Message) -> Option<u32> {
+    oxidezap_chat_store::normalized_message(proto)
+        .extended_text_message
+        .as_option()
+        .and_then(|ext| ext.background_argb)
+}
+
+/// Extract font style integer from an `ExtendedTextMessage` status update.
+pub(super) fn status_font_of(proto: &wa::Message) -> Option<i32> {
+    oxidezap_chat_store::normalized_message(proto)
+        .extended_text_message
+        .as_option()
+        .and_then(|ext| ext.font)
+        .map(|f| f.to_i32())
+}
+
+/// Extract source channel metadata from a message forwarded from a `@newsletter`.
+pub(super) fn forwarded_channel_of(proto: &wa::Message) -> Option<oxidezap_core::ForwardedChannel> {
+    use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+    let ctx = oxidezap_chat_store::normalized_message(proto).context_info()?;
+    let info = ctx.forwarded_newsletter_message_info.as_option()?;
+    let newsletter_jid = info.newsletter_jid.as_deref()?.trim();
+    if newsletter_jid.is_empty() {
+        return None;
+    }
+    let newsletter_name = info
+        .newsletter_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let server_message_id = info.server_message_id.and_then(|id| u64::try_from(id).ok());
+    Some(oxidezap_core::ForwardedChannel {
+        newsletter_jid: newsletter_jid.to_string(),
+        newsletter_name,
+        server_message_id,
+    })
 }
 
 /// Whether the wire message carries a forwarded flag or positive forwarding score.
@@ -326,6 +373,7 @@ pub(super) fn poll_of(message: &wa::Message) -> Option<PollContent> {
         is_quiz: creation.poll_type == Some(wa::message::PollType::QUIZ),
         my_votes: Vec::new(),
         my_voted: false,
+        option_votes: Vec::new(),
     })
 }
 
@@ -453,7 +501,7 @@ pub(super) async fn hydrate_my_poll_votes(
         let vote_refs: Vec<(
             &whatsapp_rust::wacore_binary::jid::Jid,
             whatsapp_rust::features::PollVoteCiphertext<'_>,
-        )> = my_vote_rows
+        )> = votes
             .iter()
             .map(|v| {
                 (
@@ -470,16 +518,127 @@ pub(super) async fn hydrate_my_poll_votes(
             .aggregate_votes(&poll.options, &vote_refs, &secret, &msg.id, &creator)
             .await
         {
-            let selected: Vec<u32> = results
-                .into_iter()
-                .enumerate()
-                .filter_map(|(ix, r)| (!r.voters.is_empty()).then_some(ix as u32))
-                .collect();
-            if !selected.is_empty() {
-                poll.my_votes = selected;
+            let mut my_selected = Vec::new();
+            let mut option_votes = Vec::with_capacity(results.len());
+            for (ix, r) in results.into_iter().enumerate() {
+                if r.voters.iter().any(|v| {
+                    v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
+                        .is_ok_and(|j| is_self_voter(&j))
+                }) {
+                    my_selected.push(ix as u32);
+                }
+                option_votes.push(oxidezap_core::PollOptionVotes {
+                    count: r.voters.len() as u32,
+                    voters: r.voters,
+                });
+            }
+            poll.option_votes = option_votes;
+            if !my_selected.is_empty() {
+                poll.my_votes = my_selected;
+                poll.my_voted = true;
             }
         }
     }
+}
+
+/// Decrypt all stored ballots for a single poll and build a live [`UiEvent::PollVotesUpdated`].
+pub(super) async fn aggregate_poll_update_event(
+    client: &Client,
+    chat_store: &oxidezap_chat_store::ChatStore,
+    chat_jid: &whatsapp_rust::wacore_binary::jid::Jid,
+    poll_id: &str,
+) -> Option<UiEvent> {
+    let stored = chat_store.message(chat_jid, poll_id).await.ok()??;
+    let proto = stored.message.as_deref()?;
+    let base = oxidezap_chat_store::normalized_message(proto);
+    let poll = poll_of(base)?;
+    let votes = chat_store.poll_votes(chat_jid, poll_id).await.ok()?;
+
+    let own_pn = client.pn();
+    let own_lid = client.lid();
+    let own_pn_str = own_pn.as_ref().map(|j| j.to_non_ad_string());
+    let own_lid_str = own_lid.as_ref().map(|j| j.to_non_ad_string());
+    let own_pn_user = own_pn.as_ref().map(|j| j.user.as_str());
+    let own_lid_user = own_lid.as_ref().map(|j| j.user.as_str());
+
+    let is_self_voter = |voter: &whatsapp_rust::wacore_binary::jid::Jid| -> bool {
+        let non_ad = voter.to_non_ad_string();
+        if non_ad == "me" {
+            return true;
+        }
+        if own_pn_str.as_deref() == Some(non_ad.as_str())
+            || own_lid_str.as_deref() == Some(non_ad.as_str())
+        {
+            return true;
+        }
+        let user = voter.user.as_str();
+        own_pn_user == Some(user) || own_lid_user == Some(user)
+    };
+
+    let creator = if stored.from_me && !chat_jid.is_group() {
+        if chat_jid.is_lid() {
+            own_lid.clone().or_else(|| own_pn.clone())
+        } else {
+            own_pn.clone()
+        }
+    } else {
+        Some(stored.sender_jid.clone())
+    }?;
+
+    let secret = match base
+        .message_context_info
+        .as_option()
+        .and_then(|info| info.message_secret.clone())
+    {
+        Some(s) => s,
+        None => chat_store
+            .poll_secret(chat_jid, &creator, poll_id)
+            .await
+            .ok()??,
+    };
+    let secret = wacore::types::message_secret::MessageSecret::try_from(secret).ok()?;
+    let vote_refs: Vec<(
+        &whatsapp_rust::wacore_binary::jid::Jid,
+        whatsapp_rust::features::PollVoteCiphertext<'_>,
+    )> = votes
+        .iter()
+        .map(|v| {
+            (
+                &v.voter_jid,
+                whatsapp_rust::features::PollVoteCiphertext {
+                    enc_payload: &v.enc_payload,
+                    enc_iv: &v.enc_iv,
+                },
+            )
+        })
+        .collect();
+    let results = client
+        .polls()
+        .aggregate_votes(&poll.options, &vote_refs, &secret, poll_id, &creator)
+        .await
+        .ok()?;
+    let mut my_votes = Vec::new();
+    let mut option_votes = Vec::with_capacity(results.len());
+    for (ix, r) in results.into_iter().enumerate() {
+        if r.voters.iter().any(|v| {
+            v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
+                .is_ok_and(|j| is_self_voter(&j))
+        }) {
+            my_votes.push(ix as u32);
+        }
+        option_votes.push(oxidezap_core::PollOptionVotes {
+            count: r.voters.len() as u32,
+            voters: r.voters,
+        });
+    }
+    let my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid)) || !my_votes.is_empty();
+    Some(UiEvent::PollVotesUpdated {
+        chat_jid: chat_jid.to_non_ad_string(),
+        poll_id: poll_id.to_string(),
+        option_votes,
+        my_votes,
+        my_voted,
+    })
 }
 
 /// The poll creation a message carries, in any version the store files as

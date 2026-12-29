@@ -511,8 +511,19 @@ async fn fetch_directory_view(
     api_view: &str,
     label: &str,
     fetch_limit: u32,
+    country_code: Option<&str>,
     followed: &HashSet<String>,
 ) -> Result<Vec<ChannelView>, String> {
+    let countries: Vec<String> = match country_code.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(code) => vec![code.to_uppercase()],
+        None => vec![
+            "US".into(),
+            "GB".into(),
+            "NG".into(),
+            "IN".into(),
+            "BR".into(),
+        ],
+    };
     let dir_req = MexRequest::new_raw(
         QUERY_NEWSLETTERS_DIRECTORY,
         &[],
@@ -521,7 +532,7 @@ async fn fetch_directory_view(
                 "view": api_view,
                 "limit": fetch_limit,
                 "filters": {
-                    "country_codes": ["US", "GB", "NG", "IN", "BR"],
+                    "country_codes": countries,
                 }
             }
         }),
@@ -548,6 +559,7 @@ pub(super) async fn discover_channels(
     client: &Client,
     query: Option<String>,
     view: Option<String>,
+    country_code: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<ChannelView>, String> {
     let followed: HashSet<String> = client
@@ -586,8 +598,15 @@ pub(super) async fn discover_channels(
         // widest page is fetched because `limit` caps matches returned,
         // not candidates examined; the list request carries no cursor to
         // page further, so a match below that page stays unfound.
-        match fetch_directory_view(client, &v.to_uppercase(), v, DIRECTORY_PAGE_MAX, &followed)
-            .await
+        match fetch_directory_view(
+            client,
+            &v.to_uppercase(),
+            v,
+            DIRECTORY_PAGE_MAX,
+            country_code.as_deref(),
+            &followed,
+        )
+        .await
         {
             Ok(views) => {
                 any_succeeded = true;
@@ -715,7 +734,16 @@ pub(super) async fn discover_channels(
         };
 
         for (api_view, label) in views {
-            match fetch_directory_view(client, &api_view, &label, fetch_limit, &followed).await {
+            match fetch_directory_view(
+                client,
+                &api_view,
+                &label,
+                fetch_limit,
+                country_code.as_deref(),
+                &followed,
+            )
+            .await
+            {
                 Ok(channels) => {
                     any_succeeded = true;
                     for channel in channels {

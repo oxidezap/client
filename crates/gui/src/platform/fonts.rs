@@ -71,12 +71,11 @@ pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
     imp::with_downloaded_fonts(start);
 }
 
-/// Primary UI family bundled on both desktop and web.
-pub const FONT_UI: &str = "Open Sans";
+/// Primary UI family bundled on both desktop and web (Vercel Geist).
+pub const FONT_UI: &str = "Geist";
 
-/// Monospace family bundled on both desktop and web for timestamps,
-/// counters, keycaps, code, and diagnostics.
-pub const FONT_MONO: &str = "Lilex";
+/// Monospace family bundled on both desktop and web (Vercel Geist Mono).
+pub const FONT_MONO: &str = "Geist Mono";
 
 /// The name the web backend resolves `.SystemUIFont` to, and so the family
 /// the page has to be able to answer with.
@@ -90,6 +89,14 @@ const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 /// first frame on both desktop and `wasm32-unknown-unknown`. Script fonts are
 /// assets loaded by `on_demand`, never bytes embedded in the production WASM.
 const BUNDLED: &[(&str, &[u8])] = &[
+    (
+        "Geist",
+        include_bytes!("../../assets/fonts/geist/Geist-Regular.ttf"),
+    ),
+    (
+        "GeistMono",
+        include_bytes!("../../assets/fonts/geist/GeistMono-Regular.ttf"),
+    ),
     (
         "OpenSans",
         include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
@@ -685,12 +692,16 @@ mod tests {
             text_system
                 .add_fonts(vec![Cow::Borrowed(*bytes)])
                 .unwrap_or_else(|e| panic!("{name} did not load: {e}"));
-            let family = if name.starts_with("OpenSans") {
+            let family = if name.starts_with("GeistMono") {
+                FONT_MONO
+            } else if name.starts_with("Geist") {
                 FONT_UI
+            } else if name.starts_with("OpenSans") {
+                "Open Sans"
             } else if name.starts_with("Akatab") {
                 "Akatab"
             } else if name.starts_with("Lilex") {
-                FONT_MONO
+                "Lilex"
             } else {
                 "IBM Plex Sans"
             };

@@ -20,12 +20,14 @@ mod apply;
 pub mod config;
 pub mod metrics;
 pub mod palette;
+pub mod tokens;
 
 use gpui::{App, Global, Hsla, Pixels, Size, WindowAppearance, rgb};
 
 pub use config::ThemeSettings;
 pub use metrics::Metrics;
 pub use palette::{Palette, Preset, Rgb, ThemeMode};
+pub use tokens::ActiveTheme;
 
 /// The product tokens that gpui-component's `Theme` has no field for, plus the
 /// resolved scale and the provenance Settings needs to explain itself.
@@ -210,6 +212,69 @@ impl ProductTheme {
     pub fn speaker(&self, identity: &str) -> Hsla {
         self.hsla(self.palette.speaker(identity))
     }
+
+    /// Number of solid WhatsApp text-status background colours.
+    pub fn status_bg_count(&self) -> usize {
+        palette::STATUS_TEXT_BACKGROUNDS.len()
+    }
+
+    /// Solid text-status background colour by index (wrapped modulo count).
+    pub fn status_bg(&self, index: usize) -> Hsla {
+        let len = palette::STATUS_TEXT_BACKGROUNDS.len();
+        self.hsla(palette::STATUS_TEXT_BACKGROUNDS[index % len])
+    }
+
+    /// Packed `0xFFRRGGBB` ARGB value matching a composer palette index.
+    pub fn status_bg_argb(&self, index: usize) -> u32 {
+        let len = palette::STATUS_TEXT_BACKGROUNDS.len();
+        0xff00_0000 | palette::STATUS_TEXT_BACKGROUNDS[index % len].0
+    }
+
+    /// Convert a WhatsApp message's `background_argb` directly into `Hsla`.
+    pub fn status_bg_from_argb(&self, argb: u32) -> Hsla {
+        self.hsla(Rgb::new(argb & 0x00ff_ffff))
+    }
+
+    /// Deterministic text-status background colour for a message id.
+    pub fn status_bg_for_id(&self, id: &str) -> Hsla {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in id.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let len = palette::STATUS_TEXT_BACKGROUNDS.len();
+        self.hsla(palette::STATUS_TEXT_BACKGROUNDS[(hash as usize) % len])
+    }
+
+    /// Foreground ink for text drawn on a solid text-status canvas.
+    pub fn status_fg(&self) -> Hsla {
+        self.hsla(palette::STATUS_TEXT_FG)
+    }
+
+    /// Full-window theater scrim behind the Status Viewer overlay.
+    pub fn status_viewer_scrim(&self) -> Hsla {
+        self.hsla(self.palette.scrim)
+    }
+
+    /// Close-friends accent colour (WhatsApp purple heart).
+    pub fn status_close_friends_accent(&self) -> Hsla {
+        self.hsla(palette::STATUS_CLOSE_FRIENDS_ACCENT)
+    }
+
+    /// Always-dark theater card background for media statuses.
+    pub fn status_viewer_card_bg(&self) -> Hsla {
+        self.hsla(palette::STATUS_VIEWER_CARD_BG)
+    }
+
+    /// Dark translucent header / caption / footer bar background inside the Status Viewer.
+    pub fn status_viewer_bar_bg(&self) -> Hsla {
+        self.hsla(palette::STATUS_VIEWER_BAR_BG)
+    }
+
+    /// Dark pill fill for the Status Viewer reply input and floating arrows.
+    pub fn status_viewer_input_bg(&self) -> Hsla {
+        self.hsla(palette::STATUS_VIEWER_INPUT_BG)
+    }
 }
 
 /// Reading the product tokens off any context that can reach globals.
@@ -324,15 +389,9 @@ fn install_resolved(
         settings.language.activate();
     }
     crate::platform::locale::apply(settings.language.code());
-    // GPUI Kit ships its own translated control strings under regional tags.
-    gpui_component::set_locale(match settings.language {
-        crate::i18n::Language::English => "en",
-        crate::i18n::Language::Portuguese => "pt-BR",
-        crate::i18n::Language::Spanish => "es",
-    });
     let metrics = Metrics::new(settings.font_size * fit, settings.density);
     let is_dark = settings.mode.resolves_dark(system_is_dark);
-    apply::apply(&settings, is_dark, metrics.rem_size(), cx);
+    apply::apply(&settings, is_dark, metrics, cx);
     cx.set_global(ProductTheme::from_settings(
         settings,
         fit,
@@ -340,6 +399,26 @@ fn install_resolved(
         loaded_at,
         system_is_dark,
     ));
+}
+
+/// Update the brightness mode (`Light` / `Dark` / `System`) live.
+pub fn set_mode(mode: ThemeMode, cx: &mut App) {
+    let mut settings = cx.global::<ProductTheme>().settings();
+    if settings.mode == mode {
+        return;
+    }
+    settings.mode = mode;
+    install(settings, cx);
+}
+
+/// Update the active UI language (`English` / `Portuguese` / `Spanish`) live.
+pub fn set_language(language: crate::i18n::Language, cx: &mut App) {
+    let mut settings = cx.global::<ProductTheme>().settings();
+    if settings.language == language {
+        return;
+    }
+    settings.language = language;
+    install(settings, cx);
 }
 
 /// Whether there is a `theme.json` worth polling at all.

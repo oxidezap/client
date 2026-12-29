@@ -1014,6 +1014,8 @@ async fn status_post_keeps_its_explicit_audience_until_the_session_confirms() {
             request: ClientRequest::PublishStatus {
                 text: "A status update".into(),
                 recipients: recipients.clone(),
+                background_argb: None,
+                font: None,
             },
         },
         &hub,
@@ -2968,6 +2970,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
             query: Some("rust".into()),
             view: None,
             limit: 10,
+            country_code: None,
         })),
         ClientRequest::GetChannelByInvite {
             invite_code: "AbCdEf".into(),

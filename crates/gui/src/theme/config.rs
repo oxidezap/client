@@ -432,7 +432,7 @@ pub fn revision() -> Option<prefs::Revision> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::theme::palette::{EMERALD_DARK, EMERALD_LIGHT};
+    use crate::theme::palette::{EMERALD_DARK, EMERALD_LIGHT, GEIST_DARK};
 
     fn resolve(raw: &str) -> ThemeSettings {
         parse(raw)
@@ -481,7 +481,7 @@ mod tests {
         // spellings are present the new one wins, and writing
         // back never resurrects the old field.
         let settings = resolve(r##"{ "extends": "dracula", "font_size": 18 }"##);
-        assert_eq!(settings.preset, Preset::Emerald);
+        assert_eq!(settings.preset, Preset::Geist);
         assert_eq!(settings.font_size, 18.0);
         assert_eq!(settings.problems.len(), 1);
         let settings = resolve(r##"{ "extends": "dracula", "preset": "fluent-cobalt" }"##);
@@ -494,9 +494,9 @@ mod tests {
     #[test]
     fn nothing_configured_is_the_product_default() {
         let settings = ThemeSettings::default();
-        assert_eq!(settings.preset, Preset::Emerald);
+        assert_eq!(settings.preset, Preset::Geist);
         assert_eq!(settings.mode, ThemeMode::System);
-        assert_eq!(settings.palette, EMERALD_DARK);
+        assert_eq!(settings.palette, GEIST_DARK);
         assert!(settings.overrides.is_empty());
         assert!(settings.problems.is_empty(), "absence is not a problem");
     }
@@ -606,7 +606,7 @@ mod tests {
             resolve(r##"{ "colors": { "primary": "not a colour", "danger": "#ff0000" } }"##);
         assert_eq!(settings.palette.danger, Rgb(0xff0000));
         assert_eq!(
-            settings.palette.primary, EMERALD_DARK.primary,
+            settings.palette.primary, GEIST_DARK.primary,
             "the unparseable key falls back rather than blanking the role"
         );
         assert_eq!(settings.problems.len(), 1);
@@ -615,21 +615,21 @@ mod tests {
     #[test]
     fn unknown_role_is_reported_not_fatal() {
         let settings = resolve(r##"{ "colors": { "bakcground": "#000000" } }"##);
-        assert_eq!(settings.palette, EMERALD_DARK);
+        assert_eq!(settings.palette, GEIST_DARK);
         assert!(settings.problems[0].contains("bakcground"));
     }
 
     #[test]
     fn malformed_json_still_yields_a_usable_theme() {
         let settings = resolve("{ this is not json");
-        assert_eq!(settings.palette, EMERALD_DARK);
+        assert_eq!(settings.palette, GEIST_DARK);
         assert_eq!(settings.problems.len(), 1);
     }
 
     #[test]
     fn unknown_preset_and_mode_fall_back_and_are_reported() {
         let settings = resolve(r##"{ "preset": "dracula", "mode": "sepia" }"##);
-        assert_eq!(settings.preset, Preset::Emerald);
+        assert_eq!(settings.preset, Preset::Geist);
         assert_eq!(settings.mode, ThemeMode::System);
         assert_eq!(settings.problems.len(), 2);
         assert!(settings.problems[0].contains("dracula"));

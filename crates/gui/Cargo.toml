@@ -35,11 +35,8 @@ chrono = { workspace = true, features = ["std", "clock"] }
 emojis = "0.9.1"
 unicode-segmentation = "1.13.3"
 
-# GPUI Kit and the client select the same gpui-fast backend.
+# GPUI backend.
 gpui = { package = "gpui-fast", version = "0.1.13" }
-gpui-base = { git = "https://github.com/longbridge/gpui-kit.git", features = ["gpui-fast"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-kit.git", features = ["gpui-fast"] }
-gpui-kit-assets = { git = "https://github.com/longbridge/gpui-kit.git", features = ["gpui-fast"] }
 
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 # Ordered maps for deterministic cache eviction
@@ -47,8 +44,6 @@ indexmap = "2.14.2"
 log = { workspace = true }
 
 oxidezap-audio = { workspace = true }
-# Settings validates advertised modes using the capture capability's exact codec limits.
-oxidezap-video = { workspace = true }
 oxidezap-core = { workspace = true }
 # The daemon's protocol, not the session itself: this front end has not owned
 # a WhatsApp connection since the daemon took it over.
@@ -103,7 +98,7 @@ openh264 = "0.9.9" # H.264 software decoder
 # nothing else: process creation flags are std, and the value itself belongs
 # to the OS rather than to a literal in the call.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_System_Threading", "Win32_System_ProcessStatus"] }
 
 # Native notification authorization and the process-level active state. GPUI
 # already uses this objc2 family internally; declared because this crate calls

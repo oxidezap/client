@@ -351,6 +351,15 @@ pub enum UiEvent {
         message_id: String,
         starred: bool,
     },
+    /// An existing message's text/caption was updated (standard edits and
+    /// Meta AI streaming response chunks).
+    MessageEdited {
+        chat_jid: String,
+        message_id: String,
+        new_content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_at_ms: Option<i64>,
+    },
     /// The ordered list of favorite chat JIDs changed.
     FavoritesUpdated {
         jids: Vec<String>,
@@ -363,6 +372,14 @@ pub enum UiEvent {
     ChatLabelsChanged {
         chat_jid: String,
         label_ids: Vec<String>,
+    },
+    /// Decrypted vote tallies for a poll updated after a ballot arrived or was cast.
+    PollVotesUpdated {
+        chat_jid: String,
+        poll_id: String,
+        option_votes: Vec<crate::PollOptionVotes>,
+        my_votes: Vec<u32>,
+        my_voted: bool,
     },
 }
 

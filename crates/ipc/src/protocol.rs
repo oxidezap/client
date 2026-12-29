@@ -482,6 +482,12 @@ pub enum DaemonMessage {
         id: RequestId,
         privacy: oxidezap_wire::dto::StatusPrivacyDto,
     },
+    /// Response to [`ClientRequest::GetMessageReceipts`].
+    MessageReceipts {
+        id: RequestId,
+        receipts: Vec<oxidezap_wire::dto::MessageReceiptDto>,
+        reactions: Vec<oxidezap_wire::dto::ReactionDto>,
+    },
     /// Device work answered only to the front end that requested it.
     CallDevices {
         id: RequestId,
@@ -561,9 +567,18 @@ pub enum DaemonMessage {
     GroupMembers { id: RequestId, roster: GroupRoster },
     /// Channel directory or search listing, answering [`ClientRequest::DiscoverChannels`].
     Channels(Box<ChannelListResult>),
-    /// Single channel details, answering [`ClientRequest::GetChannelByInvite`] or
-    /// [`ClientRequest::CreateChannel`].
+    /// Single channel details, answering [`ClientRequest::GetChannelByInvite`],
+    /// [`ClientRequest::CreateChannel`], or [`ClientRequest::UpdateChannel`].
     Channel { id: RequestId, channel: Box<Chat> },
+    /// Admin & pending invite metadata for a channel, answering [`ClientRequest::GetChannelAdminInfo`].
+    ChannelAdminInfo {
+        id: RequestId,
+        channel_jid: String,
+        admin_count: Option<u32>,
+        admin_profiles_enabled: Option<bool>,
+        admins: Vec<String>,
+        pending_invites: Vec<String>,
+    },
     /// One page of channel posts, answering [`ClientRequest::LoadChannelMessages`].
     ChannelMessages(Box<ChannelMessagesResult>),
     /// Active pinned messages in a chat, answering [`ClientRequest::LoadPinnedMessages`].
@@ -662,6 +677,13 @@ pub enum DaemonMessage {
         phone: String,
         is_registered: bool,
         jid: Option<String>,
+    },
+    /// Answer to [`ClientRequest::RequestPairCode`] carrying the generated
+    /// linking code and its remaining lifetime in seconds.
+    PairCode {
+        id: RequestId,
+        code: String,
+        timeout_secs: u64,
     },
     /// A message the daemon accepted could not be delivered.
     ///
@@ -863,6 +885,9 @@ pub struct SendAudio {
     /// and worse, stayed armed and attached itself to whatever was typed next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quoted: Option<QuotedMessage>,
+    /// Whether this voice note should be sent as view-once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
 }
 
 /// Send a file the user chose. See [`ClientRequest::SendMedia`].
@@ -1078,6 +1103,8 @@ pub struct DiscoverChannels {
     pub query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country_code: Option<String>,
     pub limit: u32,
 }
 
@@ -1313,6 +1340,20 @@ pub enum ClientRequest {
     PublishStatus {
         text: String,
         recipients: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_argb: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font: Option<i32>,
+    },
+    /// Reshare an active status update to your own status with `RESHARED_FROM_POST`.
+    ReshareStatus {
+        origin_jid: String,
+        status_id: String,
+    },
+    /// Fetch per-user delivery/read receipts (status viewers) and reactions for a message.
+    GetMessageReceipts {
+        chat_jid: String,
+        message_id: String,
     },
     /// Publish a photo or video as a status. The bytes are staged through
     /// the media cache like [`SendMedia`]'s, and the answer is the daemon's
@@ -1505,6 +1546,11 @@ pub enum ClientRequest {
     CheckContact {
         phone: String,
     },
+    /// Ask WhatsApp for an 8-character phone linking code for `phone`
+    /// (country dial code + local digits, e.g. `"12025550123"`).
+    RequestPairCode {
+        phone: String,
+    },
     /// Somebody used a widget a plugin published.
     ///
     /// Named rather than addressed: the daemon routes it to the plugin by id,
@@ -1640,6 +1686,28 @@ pub enum ClientRequest {
     SetChannelMute {
         jid: String,
         muted: bool,
+    },
+    /// Update channel name, description, or reaction mode.
+    UpdateChannel {
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+    },
+    /// Invite a contact to become a channel admin.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
+    /// Fetch channel admin count, admins, and pending invites.
+    GetChannelAdminInfo {
+        channel_jid: String,
     },
     /// Load recent or older posts in a channel.
     LoadChannelMessages(Box<LoadChannelMessages>),
@@ -2699,6 +2767,7 @@ mod tests {
                     waveform: vec![7, 8],
                     local_id: Some("local-1".into()),
                     quoted: Some(quoted),
+                    view_once: false,
                 })),
                 r#"{"request":"send_audio","jid":"559900000001@s.whatsapp.net","upload":"staged-local-1","duration_secs":3,"waveform":[7,8],"local_id":"local-1","quoted":{"message_id":"3EB0A","sender":"559900000001@s.whatsapp.net","sender_name":"quem quer que seja","preview":"a linha citada","kind":null}}"#.to_string(),
             ),
@@ -3074,6 +3143,7 @@ mod tests {
             ClientRequest::DiscoverChannels(Box::new(DiscoverChannels {
                 query: Some("rust".into()),
                 view: Some("RECOMMENDED".into()),
+                country_code: None,
                 limit: 20,
             })),
             ClientRequest::GetChannelByInvite {

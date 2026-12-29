@@ -59,6 +59,20 @@ pub enum Action {
         id: RequestId,
         text: String,
         recipients: Vec<String>,
+        background_argb: Option<u32>,
+        font: Option<i32>,
+        answer_to: Outbox,
+    },
+    ReshareStatus {
+        id: RequestId,
+        origin_jid: String,
+        status_id: String,
+        answer_to: Outbox,
+    },
+    GetMessageReceipts {
+        id: RequestId,
+        chat_jid: String,
+        message_id: String,
         answer_to: Outbox,
     },
     PublishStatusMedia {
@@ -163,6 +177,12 @@ pub enum Action {
         phone: String,
         answer_to: Outbox,
     },
+    /// Ask WhatsApp for an 8-character phone linking code during pairing.
+    RequestPairCode {
+        id: RequestId,
+        phone: String,
+        answer_to: Outbox,
+    },
     /// Asynchronous request from the new wire protocol.
     Wire {
         id: u64,
@@ -203,6 +223,32 @@ pub enum Action {
     SetChannelMute {
         jid: String,
         muted: bool,
+    },
+    /// Update a channel's name, description, or reaction mode.
+    UpdateChannel {
+        id: RequestId,
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+        answer_to: Outbox,
+    },
+    /// Invite a contact to become a channel admin.
+    InviteChannelAdmin {
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    },
+    /// Revoke a pending channel admin invite.
+    RevokeChannelAdminInvite {
+        channel_jid: String,
+        user_jid: String,
+    },
+    /// Fetch channel admin count, admins, and pending invites.
+    GetChannelAdminInfo {
+        id: RequestId,
+        channel_jid: String,
+        answer_to: Outbox,
     },
     /// Load recent or older posts in a WhatsApp channel.
     LoadChannelMessages {
@@ -429,6 +475,8 @@ impl Action {
                     | Self::LoadStarredMessages { .. }
                     | Self::LoadSharedMedia { .. }
                     | Self::LoadChatInfo { .. }
+                    // Pair-code requests run during pairing before `Connected`.
+                    | Self::RequestPairCode { .. }
                     // The LID/PN pair is read from the local cache and
                     // store, never asked of WhatsApp, so a number the
                     // device already knows stays answerable offline.

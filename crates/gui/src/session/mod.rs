@@ -30,7 +30,10 @@ mod embedded;
 mod frames;
 mod media;
 pub use media::MediaCache;
-pub(crate) use media::{clear_image_sources, get_avatar_image};
+pub(crate) use media::{
+    avatar_cache_epoch, avatar_cache_stats, avatar_decode_queue_stats, get_avatar_image,
+    read_persistent_media_async, trim_avatar_cache, write_persistent_media_async,
+};
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
@@ -137,6 +140,9 @@ pub struct Attachment {
 /// one transport uses.
 pub use oxidezap_core::Fault;
 
+/// Download timeout in seconds for audio, video, and document transfers.
+pub(crate) const DOWNLOAD_TIMEOUT_SECS: u64 = 60;
+
 /// How many starred messages one page asks for.
 pub const STARRED_MESSAGE_LIMIT: u32 = 200;
 
@@ -169,6 +175,13 @@ pub enum FromDaemon {
     AvatarLoaded,
     /// An avatar resolution, download, or materialization failed.
     AvatarFailed { jid: String, retryable: bool },
+    /// Live summary update for a chat (disappearing timer, pin, mute, labels, etc.).
+    ChatUpdated(Box<oxidezap_ipc::ChatSummary>),
+    /// Active pinned messages for a chat (initial fetch or live update).
+    PinnedMessages {
+        chat_jid: String,
+        pins: Vec<oxidezap_core::PinnedMessage>,
+    },
     /// Resolved `@lid` -> phone number pairs from the daemon's LID/PN cache.
     PhonesResolved { mappings: Vec<(String, String)> },
     /// Every plugin the daemon has loaded, and what each wants drawn.
@@ -340,17 +353,41 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
 /// drew is already able to render.
 type SyncedStickers = Vec<oxidezap_core::PickerSticker>;
 
+/// Admin & pending invite metadata returned by [`SessionHandle::get_channel_admin_info`].
+#[derive(Debug, Clone, Default)]
+pub struct ChannelAdminInfoPayload {
+    pub channel_jid: String,
+    pub admin_count: Option<u32>,
+    pub admin_profiles_enabled: Option<bool>,
+    pub admins: Vec<String>,
+    pub pending_invites: Vec<String>,
+}
+
 enum Awaiting {
     SyncedStickers(oneshot::Sender<Result<SyncedStickers, Failure>>),
     StatusMutes(oneshot::Sender<Result<Vec<String>, Failure>>),
     StatusPrivacy(oneshot::Sender<Result<oxidezap_ipc::StatusPrivacyDto, Failure>>),
+    MessageReceipts(
+        oneshot::Sender<
+            Result<
+                (
+                    Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>,
+                    Vec<oxidezap_ipc::wire::dto::ReactionDto>,
+                ),
+                Failure,
+            >,
+        >,
+    ),
     /// Whether a click-to-chat number is on WhatsApp, for the window to
     /// choose between an empty conversation and a notice.
     ContactCheck(oneshot::Sender<Result<CheckedNumber, Failure>>),
+    PairCode(oneshot::Sender<Result<(String, u64), Failure>>),
     Channel(oneshot::Sender<Result<Chat, Failure>>),
     Channels(oneshot::Sender<Result<Vec<Chat>, Failure>>),
     ChannelMessages(oneshot::Sender<Result<Vec<ChatMessage>, Failure>>),
+    ChannelAdminInfo(oneshot::Sender<Result<ChannelAdminInfoPayload, Failure>>),
     ChatInfo(oneshot::Sender<Result<oxidezap_core::ChatInfo, Failure>>),
+    PinnedMessages(oneshot::Sender<Result<Vec<oxidezap_core::PinnedMessage>, Failure>>),
     Starred(oneshot::Sender<Result<oxidezap_ipc::StarredMessagesResult, Failure>>),
     SharedMedia(oneshot::Sender<Result<oxidezap_ipc::SharedMediaResult, Failure>>),
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
@@ -441,11 +478,15 @@ impl Awaiting {
             Self::SyncedStickers(tx) => tx.is_closed(),
             Self::StatusMutes(tx) => tx.is_closed(),
             Self::StatusPrivacy(tx) => tx.is_closed(),
+            Self::MessageReceipts(tx) => tx.is_closed(),
             Self::ContactCheck(tx) => tx.is_closed(),
+            Self::PairCode(tx) => tx.is_closed(),
             Self::Channel(tx) => tx.is_closed(),
             Self::Channels(tx) => tx.is_closed(),
             Self::ChannelMessages(tx) => tx.is_closed(),
+            Self::ChannelAdminInfo(tx) => tx.is_closed(),
             Self::ChatInfo(tx) => tx.is_closed(),
+            Self::PinnedMessages(tx) => tx.is_closed(),
             Self::Starred(tx) => tx.is_closed(),
             Self::SharedMedia(tx) => tx.is_closed(),
             Self::Download(tx) => tx.is_closed(),
@@ -499,6 +540,9 @@ impl Awaiting {
             Self::ContactCheck(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
+            Self::PairCode(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
             Self::Channel(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
@@ -508,7 +552,13 @@ impl Awaiting {
             Self::ChannelMessages(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
+            Self::ChannelAdminInfo(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
             Self::ChatInfo(tx) => {
+                let _ = tx.send(Err(failure.clone()));
+            }
+            Self::PinnedMessages(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::Starred(tx) => {
@@ -595,6 +645,9 @@ impl Awaiting {
                 if let Some(events) = events {
                     let _ = events.send(FromDaemon::StatusViewLost(message_ids));
                 }
+            }
+            Self::MessageReceipts(tx) => {
+                let _ = tx.send(Err(failure.clone()));
             }
         }
     }
@@ -1255,6 +1308,20 @@ impl SessionHandle {
         rx
     }
 
+    /// Ask WhatsApp for an 8-character phone linking code for `phone` (digits
+    /// including country dial code, e.g. `"12025550123"`).
+    pub fn request_pair_code(
+        &self,
+        phone: String,
+    ) -> oneshot::Receiver<Result<(String, u64), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::RequestPairCode { phone },
+            Awaiting::PairCode(tx),
+        );
+        rx
+    }
+
     /// Create a WhatsApp channel (newsletter), optionally uploading a picture.
     pub fn create_channel(
         &self,
@@ -1281,6 +1348,7 @@ impl SessionHandle {
         &self,
         query: Option<String>,
         view: Option<String>,
+        country_code: Option<String>,
         limit: u32,
     ) -> oneshot::Receiver<Result<Vec<Chat>, Failure>> {
         let (tx, rx) = oneshot::channel();
@@ -1288,6 +1356,7 @@ impl SessionHandle {
             ClientRequest::DiscoverChannels(Box::new(oxidezap_ipc::DiscoverChannels {
                 query,
                 view,
+                country_code,
                 limit,
             })),
             Awaiting::Channels(tx),
@@ -1323,6 +1392,83 @@ impl SessionHandle {
         rx
     }
 
+    /// Delete a WhatsApp channel owned by this account.
+    pub fn delete_channel(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(ClientRequest::DeleteChannel { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Update a channel's name, description, or reaction mode (`ALL` | `BASIC` | `NONE`).
+    pub fn update_channel(
+        &self,
+        jid: String,
+        name: Option<String>,
+        description: Option<String>,
+        reaction_codes: Option<String>,
+    ) -> oneshot::Receiver<Result<Chat, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::UpdateChannel {
+                jid,
+                name,
+                description,
+                reaction_codes,
+            },
+            Awaiting::Channel(tx),
+        );
+        rx
+    }
+
+    /// Invite a contact to become an admin of a channel.
+    pub fn invite_channel_admin(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+        caption: Option<String>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::InviteChannelAdmin {
+                channel_jid,
+                user_jid,
+                caption,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Revoke a pending channel admin invite.
+    pub fn revoke_channel_admin_invite(
+        &self,
+        channel_jid: String,
+        user_jid: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::RevokeChannelAdminInvite {
+                channel_jid,
+                user_jid,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Fetch admin count, admins, and pending invites for a channel.
+    pub fn get_channel_admin_info(
+        &self,
+        channel_jid: String,
+    ) -> oneshot::Receiver<Result<ChannelAdminInfoPayload, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::GetChannelAdminInfo { channel_jid },
+            Awaiting::ChannelAdminInfo(tx),
+        );
+        rx
+    }
+
     /// Mute or unmute a chat via WhatsApp App State (`None` = forever, `Some(0)` = unmute).
     pub fn mute_chat(
         &self,
@@ -1344,6 +1490,37 @@ impl SessionHandle {
         rx
     }
 
+    /// Pin or unpin a message inside a chat (`PinInChatMessage`).
+    pub fn pin_message(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        pin: bool,
+        duration_seconds: Option<u32>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let req = if pin {
+            let duration = match duration_seconds {
+                Some(86_400) => oxidezap_core::PinDuration::Hours24,
+                Some(2_592_000) => oxidezap_core::PinDuration::Days30,
+                Some(0) | None => oxidezap_core::PinDuration::Always,
+                _ => oxidezap_core::PinDuration::Days7,
+            };
+            ClientRequest::PinMessage(Box::new(oxidezap_ipc::PinMessageRequest {
+                chat_jid,
+                message_id,
+                duration,
+            }))
+        } else {
+            ClientRequest::UnpinMessage(Box::new(oxidezap_ipc::UnpinMessageRequest {
+                chat_jid,
+                message_id,
+            }))
+        };
+        self.ask(req, Awaiting::Mutation(tx));
+        rx
+    }
+
     /// Archive or unarchive a chat via WhatsApp App State.
     pub fn archive_chat(
         &self,
@@ -1362,6 +1539,19 @@ impl SessionHandle {
     pub fn mark_chat_unread(&self, jid: String) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(ClientRequest::MarkUnread { jid }, Awaiting::Mutation(tx));
+        rx
+    }
+
+    /// Load active pinned messages for a chat.
+    pub fn load_pinned_messages(
+        &self,
+        chat_jid: String,
+    ) -> oneshot::Receiver<Result<Vec<oxidezap_core::PinnedMessage>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadPinnedMessages { chat_jid },
+            Awaiting::PinnedMessages(tx),
+        );
         rx
     }
 
@@ -1390,6 +1580,23 @@ impl SessionHandle {
         self.ask(
             ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
                 chat_jid: Some(chat_jid),
+                before,
+                limit: STARRED_MESSAGE_LIMIT,
+            })),
+            Awaiting::Starred(tx),
+        );
+        rx
+    }
+
+    /// Load starred messages across all conversations, newest first.
+    pub fn load_all_starred_messages(
+        &self,
+        before: Option<PageCursor>,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::StarredMessagesResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadStarredMessages(Box::new(oxidezap_ipc::LoadStarredRequest {
+                chat_jid: None,
                 before,
                 limit: STARRED_MESSAGE_LIMIT,
             })),
@@ -1632,11 +1839,58 @@ impl SessionHandle {
         &self,
         text: String,
         recipients: Vec<String>,
+        background_argb: Option<u32>,
+        font: Option<i32>,
     ) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
-            ClientRequest::PublishStatus { text, recipients },
+            ClientRequest::PublishStatus {
+                text,
+                recipients,
+                background_argb,
+                font,
+            },
             Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    pub fn reshare_status(
+        &self,
+        origin_jid: String,
+        status_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ReshareStatus {
+                origin_jid,
+                status_id,
+            },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    pub fn get_message_receipts(
+        &self,
+        chat_jid: String,
+        message_id: String,
+    ) -> oneshot::Receiver<
+        Result<
+            (
+                Vec<oxidezap_ipc::wire::dto::MessageReceiptDto>,
+                Vec<oxidezap_ipc::wire::dto::ReactionDto>,
+            ),
+            Failure,
+        >,
+    > {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::GetMessageReceipts {
+                chat_jid,
+                message_id,
+            },
+            Awaiting::MessageReceipts(tx),
         );
         rx
     }
@@ -1739,6 +1993,7 @@ impl SessionHandle {
         rx
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_audio_message(
         &self,
         jid: &str,
@@ -1747,6 +2002,7 @@ impl SessionHandle {
         waveform: Vec<u8>,
         local_id: String,
         quoted: Option<QuotedMessage>,
+        view_once: bool,
     ) {
         self.send_staged(jid, local_id, audio, "the recording", |upload, local_id| {
             ClientRequest::SendAudio(Box::new(SendAudio {
@@ -1756,6 +2012,7 @@ impl SessionHandle {
                 waveform,
                 local_id: Some(local_id),
                 quoted,
+                view_once,
             }))
         });
     }

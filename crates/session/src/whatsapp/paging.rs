@@ -462,6 +462,22 @@ impl WhatsAppClient {
             for (message, watched) in messages.iter_mut().zip(status_views) {
                 if !message.is_from_me && message.system.is_none() {
                     message.is_read = watched;
+                } else if message.is_from_me
+                    && let Ok(receipts) = store.receipts(chat, &message.id).await
+                {
+                    let count = receipts
+                        .into_iter()
+                        .filter(|r| {
+                            matches!(
+                                r.status,
+                                oxidezap_chat_store::MessageStatus::Read
+                                    | oxidezap_chat_store::MessageStatus::Played
+                            )
+                        })
+                        .map(|r| r.user_jid.into_non_ad())
+                        .collect::<std::collections::HashSet<_>>()
+                        .len() as u64;
+                    message.views_count = Some(message.views_count.unwrap_or(0).max(count));
                 }
             }
         }
