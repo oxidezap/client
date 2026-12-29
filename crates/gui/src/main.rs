@@ -141,7 +141,11 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
             cx.new(|cx| {
                 cx.global_mut::<hooks::HooksRuntime>().focused = window.is_window_active();
                 cx.observe_window_activation(window, |_, window, cx| {
-                    cx.global_mut::<hooks::HooksRuntime>().focused = window.is_window_active();
+                    let focused = window.is_window_active();
+                    cx.global_mut::<hooks::HooksRuntime>().focused = focused;
+                    if focused {
+                        stores::timeline(cx).update(cx, |tl, cx| tl.retry_video_posters(cx));
+                    }
                     hooks::attention::read_visible(cx);
                 })
                 .detach();

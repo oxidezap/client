@@ -784,7 +784,10 @@ impl ChatView {
         if let Some(id) = previous
             && self.media_viewer_msg_id.as_ref() != Some(&id)
         {
-            stores::timeline(cx).update(cx, |tl, cx| tl.evict_video(&id, cx));
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.evict_video(&id, cx);
+                tl.retry_video_posters(cx);
+            });
         }
         stores::nav(cx).update(cx, |n, cx| {
             n.set_viewer_open(self.media_viewer_msg_id.is_some(), cx)
@@ -836,6 +839,7 @@ impl ChatView {
         });
 
         let prep = self.video_player.set_downloading();
+        let account = stores::session(cx).read(cx).active_account();
         let client = stores::session(cx).read(cx).client_arc();
 
         cx.spawn(async move |this, cx| {
@@ -867,29 +871,45 @@ impl ChatView {
                 }
             };
 
-            let ok = this
+            let request = this
                 .update(cx, |v, cx| {
-                    if v.video_load_seq == seq && v.video_player.owns_preparation(&prep) {
-                        if cache_on_success {
-                            stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx)
-                            });
-                        }
-                        v.video_player.set_decoding();
-                        cx.notify();
-                        true
-                    } else {
-                        false
+                    if v.video_load_seq != seq
+                        || !v.video_player.owns_preparation(&prep)
+                        || stores::session(cx).read(cx).active_account() != account
+                    {
+                        return None;
                     }
+                    let request = stores::timeline(cx).update(cx, |tl, cx| {
+                        if cache_on_success {
+                            tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx);
+                        }
+                        tl.mark_video_poster_requested(&msg_id)
+                    });
+                    v.video_player.set_decoding();
+                    cx.notify();
+                    Some(request)
                 })
-                .unwrap_or(false);
-            if !ok {
-                return;
-            }
+                .ok()
+                .flatten();
+            let Some(request) = request else { return };
 
             let decoded = crate::video::build_decoder(cx, bytes).await;
+            // The timeline owns the poster even after the viewer closes.
+            let poster = decoded
+                .as_ref()
+                .ok()
+                .and_then(|d| d.current_frame())
+                .and_then(|f| f.poster());
+            cx.update(|cx| {
+                stores::timeline(cx).update(cx, |tl, cx| {
+                    tl.finish_video_poster(msg_id, request, poster, cx);
+                });
+            });
             let _ = this.update(cx, |v, cx| {
-                if v.video_load_seq != seq || !v.video_player.owns_preparation(&prep) {
+                if v.video_load_seq != seq
+                    || !v.video_player.owns_preparation(&prep)
+                    || stores::session(cx).read(cx).active_account() != account
+                {
                     return;
                 }
                 match decoded {
@@ -912,6 +932,7 @@ impl ChatView {
 
     fn cache_video_poster(&self, cx: &mut Context<Self>) {
         if let Some(id) = &self.media_viewer_msg_id
+            && stores::timeline(cx).read(cx).video_poster_for(id).is_none()
             && let Some(poster) = self.video_player.poster()
         {
             stores::timeline(cx).update(cx, |tl, cx| {
@@ -2227,6 +2248,19 @@ impl Render for ChatView {
             let mut sender_memo: HashMap<String, (String, Option<String>, Option<ImageSource>)> =
                 HashMap::new();
             let auto_dl_start = messages.len().saturating_sub(18);
+            // Keep automatic extraction within the cache, leaving one slot for the viewer.
+            let poster_start = messages
+                .iter()
+                .enumerate()
+                .skip(auto_dl_start)
+                .rev()
+                .filter(|(_, m)| {
+                    m.media
+                        .as_ref()
+                        .is_some_and(|media| media.media_type == MediaType::Video)
+                })
+                .nth(stores::timeline::MAX_VIDEO_POSTERS - 1)
+                .map_or(auto_dl_start, |(index, _)| index + 1);
             for (msg_idx, msg) in messages.iter().enumerate() {
                 if msg
                     .album
@@ -2371,9 +2405,9 @@ impl Render for ChatView {
                         }
                         MediaType::Video if media_image.is_none() => {
                             let cached_v = tl.downloaded_video_for(&msg.id);
-                            if (media.cache_key.is_some() || cached_v.is_some())
-                                && !(self.media_viewer_msg_id.as_ref() == Some(&msg.id)
-                                    && self.video_player.state().is_loading())
+                            if msg_idx >= poster_start
+                                && (media.cache_key.is_some() || cached_v.is_some())
+                                && tl.needs_video_poster(&msg.id)
                             {
                                 poster_extractions.push((
                                     msg.id.clone(),
@@ -6712,6 +6746,49 @@ mod composer_tests {
             v.sync_video_tick(cx);
             v.sync_video_audio();
             assert_eq!(preview.try_recv(), Err(TryRecvError::Empty));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn closing_during_decode_keeps_only_the_poster(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        let bytes = std::sync::Arc::new(crate::video::synthetic_video());
+        let weak = std::sync::Arc::downgrade(&bytes);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            let mut video = fixtures::message("clip", fixtures::PEER, "");
+            video.media = Some(fixtures::media(MediaType::Video));
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.set_test_messages(fixtures::PEER, vec![video], cx);
+                t.apply_video_downloaded("clip".into(), bytes, cx);
+            });
+            let observed = closed.clone();
+            cx.observe(&view, move |view, cx| {
+                if view.read(cx).video_player.state() == crate::video::VideoPlayerState::Decoding {
+                    observed.set(true);
+                    view.update(cx, |v, cx| v.close_media_viewer(cx));
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |v, cx| v.open_media_viewer("clip".into(), cx));
+        cx.run_until_parked();
+        assert!(closed.get());
+        cx.update(|cx| {
+            assert!(view.read(cx).media_viewer_msg_id.is_none());
+            assert!(weak.upgrade().is_none());
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            );
         });
     }
 

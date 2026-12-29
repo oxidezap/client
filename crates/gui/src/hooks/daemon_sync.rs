@@ -122,6 +122,7 @@ pub fn switch_account(next_account: AccountId, cx: &mut App) {
         rt.message_prefetch_task = None;
         rt.media_worker_task = None;
         rt.media_queue.clear();
+        rt.posters = Default::default();
         rt.alerts.clear();
         crate::platform::clear_notifications();
         rt.account_pump = None;

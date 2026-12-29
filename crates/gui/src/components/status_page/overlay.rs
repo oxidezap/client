@@ -286,7 +286,9 @@ impl StatusOverlay {
 
     pub(super) fn stop_viewer(&mut self, cx: &mut Context<Self>) {
         self.autoplay_task = None;
-        self.video_player = None;
+        if self.video_player.take().is_some() {
+            stores::timeline(cx).update(cx, |tl, cx| tl.retry_video_posters(cx));
+        }
         self.audio_player.stop();
         self.active_video_msg_id = None;
         stores::status(cx).update(cx, |st, cx| st.close_viewer(cx));

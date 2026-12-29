@@ -29,9 +29,15 @@ const MAX_DOWNLOADED_MEDIA_ENTRIES: usize = 32;
 const MAX_DOWNLOADED_VIDEOS: usize = 1;
 const MAX_DOWNLOADED_AUDIO_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DOWNLOADED_AUDIO_ENTRIES: usize = 8;
-const MAX_VIDEO_POSTERS: usize = 16;
+pub(crate) const MAX_VIDEO_POSTERS: usize = 16;
 const MAX_LOADED_CHATS: usize = 10;
 const MAX_INACTIVE_CHAT_MESSAGES: usize = 50;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosterRequest {
+    Pending(u64),
+    Deferred,
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TimelineMemoryStats {
@@ -125,7 +131,8 @@ pub struct TimelineStore {
     downloaded_videos: IndexMap<String, Arc<Vec<u8>>>,
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
     video_posters: IndexMap<String, gpui::ImageSource>,
-    requested_video_posters: HashMap<String, u64>,
+    requested_video_posters: HashMap<String, PosterRequest>,
+    poster_retry_through: u64,
     download_epoch: u64,
     settled_media: IndexMap<String, DownloadOutcome>,
     requested_downloads: std::collections::HashSet<String>,
@@ -150,6 +157,7 @@ impl TimelineStore {
             downloaded_audio: IndexMap::new(),
             video_posters: IndexMap::new(),
             requested_video_posters: HashMap::new(),
+            poster_retry_through: 0,
             download_epoch: 0,
             settled_media: IndexMap::new(),
             requested_downloads: std::collections::HashSet::new(),
@@ -285,19 +293,49 @@ impl TimelineStore {
     pub fn mark_video_poster_requested(&mut self, message_id: &str) -> u64 {
         let request = self.next_request();
         self.requested_video_posters
-            .insert(message_id.to_owned(), request);
+            .insert(message_id.to_owned(), PosterRequest::Pending(request));
         request
+    }
+
+    pub fn poster_is_current(&self, id: &str, request: u64) -> bool {
+        self.requested_video_posters.get(id) == Some(&PosterRequest::Pending(request))
+    }
+
+    pub fn cancel_video_poster(&mut self, id: &str, request: u64) {
+        if self.poster_is_current(id, request) {
+            self.requested_video_posters.remove(id);
+        }
+    }
+
+    pub fn retry_video_posters(&mut self, cx: &mut Context<Self>) {
+        // A suspended tab may report the timeout after focus has returned.
+        self.poster_retry_through = self.request_seq;
+        let before = self.requested_video_posters.len();
+        self.requested_video_posters
+            .retain(|_, state| *state != PosterRequest::Deferred);
+        if before != self.requested_video_posters.len() {
+            cx.notify();
+        }
     }
 
     pub fn finish_video_poster(
         &mut self,
         message_id: String,
         request: u64,
-        image: gpui::ImageSource,
+        image: Option<gpui::ImageSource>,
         cx: &mut Context<Self>,
     ) {
-        if self.requested_video_posters.get(&message_id) == Some(&request) {
+        if !self.poster_is_current(&message_id, request) {
+            return;
+        }
+        if let Some(image) = image {
             self.apply_video_poster(message_id, image, cx);
+        } else if request <= self.poster_retry_through {
+            self.requested_video_posters.remove(&message_id);
+            cx.notify();
+        } else {
+            self.requested_video_posters
+                .insert(message_id, PosterRequest::Deferred);
         }
     }
 
@@ -444,6 +482,7 @@ impl TimelineStore {
     }
 
     pub fn retry_deferred_downloads(&mut self, cx: &mut Context<Self>) {
+        self.retry_video_posters(cx);
         self.download_epoch = self.download_epoch.wrapping_add(1);
         let before = self.settled_media.len();
         self.settled_media
@@ -607,6 +646,7 @@ impl TimelineStore {
     pub fn open_chat(&mut self, jid: String, cx: &mut Context<Self>) -> bool {
         if self.active_jid.as_deref() != Some(&jid) {
             self.settled_media.clear();
+            self.retry_video_posters(cx);
         }
         self.active_jid = Some(jid.clone());
         let needs_initial_load = !self.has_loaded_chat(&jid);
