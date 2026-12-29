@@ -3240,9 +3240,7 @@ impl WhatsAppApp {
         self.shared_media.get(&(jid.to_string(), tab)).or_else(|| {
             self.shared_media
                 .iter()
-                .find(|((_, page_tab), page)| {
-                    *page_tab == tab && page.items.iter().any(|item| item.chat_jid == jid)
-                })
+                .find(|((_, page_tab), page)| *page_tab == tab && page.has_alias(jid))
                 .map(|(_, page)| page)
         })
     }
@@ -3255,9 +3253,7 @@ impl WhatsAppApp {
         }
         self.shared_media
             .iter()
-            .find(|((_, page_tab), page)| {
-                *page_tab == tab && page.items.iter().any(|item| item.chat_jid == jid)
-            })
+            .find(|((_, page_tab), page)| *page_tab == tab && page.has_alias(jid))
             .map(|((chat, _), _)| chat.clone())
     }
 
@@ -3302,19 +3298,21 @@ impl WhatsAppApp {
         cursor: Option<SharedMediaCursor>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = &self.client else {
-            return;
-        };
-        let mut reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor.clone());
         self.shared_media_generation = self.shared_media_generation.wrapping_add(1);
         let generation = self.shared_media_generation;
         let page = self.shared_media.entry((jid.clone(), tab)).or_default();
+        page.generation = generation;
+        let Some(client) = &self.client else {
+            page.disconnected(cursor);
+            cx.notify();
+            return;
+        };
+        let mut reply = client.load_shared_media(jid.clone(), tab.shared_tab(), cursor.clone());
         let through = page
             .items
             .last()
             .filter(|_| cursor.is_none())
             .map(|item| (item.timestamp_ms, item.seq));
-        page.generation = generation;
         page.loading = true;
         page.error = None;
         cx.notify();
@@ -3336,16 +3334,17 @@ impl WhatsAppApp {
                 };
                 previous = Some((next.0, next.1));
                 accumulated.append(&mut batch.items);
-                let Ok(Some(request)) = entity.update(cx, |app, _| {
-                    let page = app.shared_media.get(&(jid.clone(), tab))?;
+                let Ok(Some(request)) = entity.update(cx, |app, cx| {
+                    let page = app.shared_media.get_mut(&(jid.clone(), tab))?;
                     if !shared_reply_lands(page, generation) {
                         return None;
                     }
-                    Some(app.client.as_ref()?.load_shared_media(
-                        jid.clone(),
-                        tab.shared_tab(),
-                        Some(next),
-                    ))
+                    let Some(client) = &app.client else {
+                        page.disconnected(None);
+                        cx.notify();
+                        return None;
+                    };
+                    Some(client.load_shared_media(jid.clone(), tab.shared_tab(), Some(next)))
                 }) else {
                     return;
                 };
@@ -3365,15 +3364,12 @@ impl WhatsAppApp {
                 if !lands {
                     return;
                 }
-                let (mut result, failure) = match res {
-                    Ok(Ok(result)) => (Some(result), None),
-                    Ok(Err(err)) => (None, Some((err.detail, cursor))),
-                    Err(_) => (
-                        None,
-                        Some(("The daemon did not respond.".to_string(), cursor)),
-                    ),
+                let mut result = match res {
+                    Ok(Ok(result)) => Ok(result),
+                    Ok(Err(err)) => Err((err.detail, cursor)),
+                    Err(_) => Err(("The daemon did not respond.".to_string(), cursor)),
                 };
-                if let Some(result) = &mut result {
+                if let Ok(result) = &mut result {
                     // A deletion confirmed while this page was
                     // in flight wins over the page's copy.
                     result
@@ -3406,43 +3402,12 @@ impl WhatsAppApp {
                             .collect()
                     })
                     .unwrap_or_default();
-                let Some(page) = app.shared_media.get_mut(&(jid.clone(), tab)) else {
-                    return;
-                };
-                page.loading = false;
-                if let Some(result) = result {
-                    page.has_more = result.has_more;
-                    page.failed_cursor = None;
-                    let mut seen: HashSet<_> = HashSet::new();
-                    if through.is_some() {
-                        let ids: HashSet<_> = result
-                            .items
-                            .iter()
-                            .map(|item| item.message_id.as_str())
-                            .collect();
-                        for old in &page.items {
-                            if !ids.contains(old.message_id.as_str()) {
-                                app.media_hub_selected
-                                    .remove(&(old.chat_jid.clone(), old.message_id.clone()));
-                                app.media_hub_selected
-                                    .remove(&(jid.clone(), old.message_id.clone()));
-                            }
-                        }
-                        page.items.clear();
-                    }
-                    seen.extend(page.items.iter().map(|item| item.message_id.clone()));
-                    page.items.extend(
-                        result
-                            .items
-                            .into_iter()
-                            .filter(|item| seen.insert(item.message_id.clone())),
-                    );
-                } else if let Some((error, failed_cursor)) = failure {
-                    page.error = Some(error);
-                    page.failed_cursor = failed_cursor;
-                }
+                let again = app.finish_shared_page(&jid, tab, through.is_some(), result);
                 for (alias, canonical) in &aliases {
                     app.rekey_media_identity(alias, canonical);
+                }
+                if again {
+                    app.fetch_shared_media(jid, tab, None, cx);
                 }
                 cx.notify();
             });
@@ -3450,13 +3415,75 @@ impl WhatsAppApp {
         .detach();
     }
 
+    fn finish_shared_page(
+        &mut self,
+        jid: &str,
+        tab: MediaHubTab,
+        replace: bool,
+        result: Result<oxidezap_ipc::SharedMediaResult, (String, Option<SharedMediaCursor>)>,
+    ) -> bool {
+        let Some(page) = self.shared_media.get_mut(&(jid.to_owned(), tab)) else {
+            return false;
+        };
+        page.loading = false;
+        let again = std::mem::take(&mut page.refresh_pending);
+        let result = match result {
+            Ok(result) => result,
+            Err((error, failed_cursor)) => {
+                page.error = Some(error);
+                page.failed_cursor = failed_cursor;
+                return false;
+            }
+        };
+        page.error = None;
+        page.has_more = result.has_more;
+        page.failed_cursor = None;
+        if let Some(item) = result.items.iter().find(|item| item.chat_jid != jid) {
+            page.alias = Some(item.chat_jid.clone());
+        }
+        if replace {
+            if self.media_hub_open
+                && self.media_hub_tab == tab
+                && self
+                    .media_hub_chat
+                    .as_deref()
+                    .is_some_and(|scope| scope == jid || page.has_alias(scope))
+            {
+                let ids: HashSet<_> = result
+                    .items
+                    .iter()
+                    .map(|item| item.message_id.as_str())
+                    .collect();
+                for old in &page.items {
+                    if !ids.contains(old.message_id.as_str()) {
+                        self.media_hub_selected
+                            .remove(&(old.chat_jid.clone(), old.message_id.clone()));
+                        self.media_hub_selected
+                            .remove(&(jid.to_owned(), old.message_id.clone()));
+                    }
+                }
+            }
+            page.items.clear();
+        }
+        let mut seen: HashSet<_> = page
+            .items
+            .iter()
+            .map(|item| item.message_id.clone())
+            .collect();
+        page.items.extend(
+            result
+                .items
+                .into_iter()
+                .filter(|item| seen.insert(item.message_id.clone())),
+        );
+        again
+    }
+
     /// A shared item as a message, when any fetched page holds it.
     pub fn shared_message(&self, jid: &str, message_id: &str) -> Option<ChatMessage> {
         self.shared_media
             .iter()
-            .filter(|((chat, _), page)| {
-                chat == jid || page.items.iter().any(|item| item.chat_jid == jid)
-            })
+            .filter(|((chat, _), page)| chat == jid || page.has_alias(jid))
             .flat_map(|(_, page)| page.items.iter())
             .find(|item| item.message_id == message_id)
             .map(shared_item_message)
@@ -3886,15 +3913,17 @@ impl WhatsAppApp {
         self.shared_media.retain(|(jid, tab), page| {
             if !changed.contains(jid.as_str())
                 && !page
+                    .alias
+                    .as_deref()
+                    .is_some_and(|alias| changed.contains(alias))
+                && !page
                     .items
                     .iter()
                     .any(|item| changed.contains(item.chat_jid.as_str()))
             {
                 return true;
             }
-            let visible = |target: &str| {
-                target == jid || page.items.iter().any(|item| item.chat_jid == target)
-            };
+            let visible = |target: &str| target == jid || page.has_alias(target);
             let hub = self
                 .media_hub_chat
                 .as_deref()
@@ -3906,15 +3935,24 @@ impl WhatsAppApp {
                 .into_iter()
                 .chain(self.group_info.as_ref().map(|info| info.jid.as_str()))
                 .filter(|_| *tab == MediaHubTab::Media);
-            if let Some(scope) = hub.into_iter().chain(info).find(|target| visible(target)) {
-                refresh.push((scope.to_owned(), *tab, std::mem::take(page)));
+            if !hub.into_iter().chain(info).any(visible) {
+                return false;
             }
-            false
+            if page.alias.is_none() {
+                page.alias = page
+                    .items
+                    .iter()
+                    .find(|item| item.chat_jid != *jid)
+                    .map(|item| item.chat_jid.clone());
+            }
+            if page.loading {
+                page.refresh_pending = true;
+            } else {
+                refresh.push((jid.clone(), *tab));
+            }
+            true
         });
-        for (jid, tab, mut page) in refresh {
-            page.generation = 0;
-            page.loading = false;
-            self.shared_media.insert((jid.clone(), tab), page);
+        for (jid, tab) in refresh {
             self.fetch_shared_media(jid, tab, None, cx);
         }
     }
@@ -3922,8 +3960,9 @@ impl WhatsAppApp {
     fn shared_chat_spellings(&self, jid: &str) -> HashSet<String> {
         let mut spellings = HashSet::from([jid.to_owned()]);
         for ((chat, _), page) in &self.shared_media {
-            if chat == jid || page.items.iter().any(|item| item.chat_jid == jid) {
+            if chat == jid || page.has_alias(jid) {
                 spellings.insert(chat.clone());
+                spellings.extend(page.alias.iter().cloned());
                 spellings.extend(page.items.iter().map(|item| item.chat_jid.clone()));
             }
         }
@@ -7553,12 +7592,28 @@ pub struct SharedMediaPage {
     pub has_more: bool,
     pub loading: bool,
     pub error: Option<String>,
+    /// Keep the canonical spelling even when a refresh returns an empty page.
+    alias: Option<String>,
+    refresh_pending: bool,
     /// The request currently allowed to land on this page.
     generation: u64,
     /// The cursor of the request that failed, when it was an older
     /// page: retry asks for that page again. `None` with an error
     /// means page one itself failed.
     failed_cursor: Option<SharedMediaCursor>,
+}
+
+impl SharedMediaPage {
+    fn has_alias(&self, jid: &str) -> bool {
+        self.alias.as_deref() == Some(jid) || self.items.iter().any(|item| item.chat_jid == jid)
+    }
+
+    fn disconnected(&mut self, cursor: Option<SharedMediaCursor>) {
+        self.loading = false;
+        self.refresh_pending = false;
+        self.failed_cursor = cursor;
+        self.error = Some("The daemon did not respond.".into());
+    }
 }
 
 fn shared_refresh_cursor(
@@ -8454,6 +8509,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn gallery_updates_do_not_restart_a_page_in_flight(cx: &mut TestAppContext) {
+        let app = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx);
+            cx.new(WhatsAppApp::new)
+        });
+        app.update(cx, |app, cx| {
+            app.media_hub_open = true;
+            app.media_hub_chat = Some(fixtures::PEER.into());
+            app.shared_media.insert(
+                (fixtures::PEER.into(), MediaHubTab::Media),
+                SharedMediaPage {
+                    loading: true,
+                    generation: 77,
+                    ..Default::default()
+                },
+            );
+            for _ in 0..3 {
+                app.expire_shared_pages(&[fixtures::PEER.into()], cx);
+            }
+            let page = app
+                .shared_media_page(fixtures::PEER, MediaHubTab::Media)
+                .unwrap();
+            assert!(shared_reply_lands(page, 77));
+            assert!(page.refresh_pending);
+            let empty = || {
+                Ok(oxidezap_ipc::SharedMediaResult {
+                    id: 1,
+                    chat_jid: fixtures::PEER.into(),
+                    tab: oxidezap_core::SharedMediaTab::Media,
+                    items: vec![],
+                    has_more: false,
+                })
+            };
+            assert!(page.loading);
+            assert!(app.finish_shared_page(fixtures::PEER, MediaHubTab::Media, true, empty()));
+            assert!(!app.finish_shared_page(fixtures::PEER, MediaHubTab::Media, true, empty()));
+        });
+    }
+
+    #[gpui::test]
     fn refresh_keeps_the_visible_alias_and_selection(cx: &mut TestAppContext) {
         let app = cx.update(|cx| {
             gpui_component::init(cx);
@@ -8506,13 +8602,60 @@ mod tests {
                 .insert(("123@lid".into(), "m1".into()));
             app.expire_shared_pages(&["123@lid".into()], _cx);
             let page = app
-                .shared_media
-                .get(&("123@lid".into(), MediaHubTab::Media))
+                .shared_media_page("123@lid", MediaHubTab::Media)
                 .unwrap();
             assert_eq!(page.items.len(), 1);
             assert_eq!(app.media_hub_selected.len(), 1);
             assert!(!shared_reply_lands(page, 42));
             assert!(app.shared_message("123@lid", "m1").is_some());
+            let phone = "5511999@s.whatsapp.net";
+            assert_eq!(
+                app.resolve_media_key(phone, "m1"),
+                MediaKey::new("123@lid", "m1")
+            );
+            assert_eq!(
+                app.shared_page_key(phone, MediaHubTab::Media),
+                app.shared_page_key("123@lid", MediaHubTab::Media)
+            );
+            assert!(page.error.is_some());
+            assert_eq!(shared_retry_cursor(Some(page)), Some(None));
+            let item = page.items[0].clone();
+            let empty = |tab| {
+                Ok(oxidezap_ipc::SharedMediaResult {
+                    id: 1,
+                    chat_jid: phone.into(),
+                    tab,
+                    items: vec![],
+                    has_more: false,
+                })
+            };
+            app.shared_media.insert(
+                (phone.into(), MediaHubTab::Links),
+                SharedMediaPage {
+                    items: vec![item],
+                    ..Default::default()
+                },
+            );
+            app.finish_shared_page(
+                phone,
+                MediaHubTab::Links,
+                true,
+                empty(oxidezap_core::SharedMediaTab::Links),
+            );
+            assert_eq!(app.media_hub_selected.len(), 1);
+            app.finish_shared_page(
+                phone,
+                MediaHubTab::Media,
+                true,
+                empty(oxidezap_core::SharedMediaTab::Media),
+            );
+            assert!(app.media_hub_selected.is_empty());
+            assert!(
+                app.shared_media_page("123@lid", MediaHubTab::Media)
+                    .unwrap()
+                    .items
+                    .is_empty()
+            );
         });
     }
 
