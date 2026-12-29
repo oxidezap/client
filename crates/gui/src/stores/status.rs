@@ -210,6 +210,7 @@ pub struct StatusStore {
     viewer_open_seq: u64,
     viewer_slide_seq: u64,
     media_pick_seq: u64,
+    drafts_suspended: bool,
     composer: Option<StatusComposerState>,
     privacy_picker_mode: Option<StatusPrivacyOption>,
     privacy_picker_draft: Vec<String>,
@@ -236,6 +237,7 @@ impl StatusStore {
             viewer_open_seq: 0,
             viewer_slide_seq: 0,
             media_pick_seq: 0,
+            drafts_suspended: false,
             composer: None,
             privacy_picker_mode: None,
             privacy_picker_draft: Vec::new(),
@@ -337,7 +339,11 @@ impl StatusStore {
     }
 
     pub fn privacy_picker_mode(&self) -> Option<StatusPrivacyOption> {
-        self.privacy_picker_mode
+        if self.drafts_suspended {
+            None
+        } else {
+            self.privacy_picker_mode
+        }
     }
 
     pub fn privacy_picker_draft(&self) -> &[String] {
@@ -368,7 +374,11 @@ impl StatusStore {
     }
 
     pub fn composer(&self) -> Option<&StatusComposerState> {
-        self.composer.as_ref()
+        if self.drafts_suspended {
+            None
+        } else {
+            self.composer.as_ref()
+        }
     }
 
     pub fn is_liked(&self, msg_id: &str) -> bool {
@@ -513,6 +523,7 @@ impl StatusStore {
             StatusPrivacyOption::MyContacts => Vec::new(),
         };
         self.begin_media_pick();
+        self.drafts_suspended = false;
         self.privacy_picker_mode = Some(option);
         self.privacy_picker_draft = seed;
         cx.notify();
@@ -661,6 +672,21 @@ impl StatusStore {
         }
     }
 
+    pub fn suspend_drafts(&mut self, cx: &mut Context<Self>) {
+        self.begin_media_pick();
+        if self.composer.is_some() || self.privacy_picker_mode.is_some() {
+            self.drafts_suspended = true;
+            cx.notify();
+        }
+    }
+
+    pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.drafts_suspended {
+            self.drafts_suspended = false;
+            cx.notify();
+        }
+    }
+
     pub fn begin_media_pick(&mut self) -> u64 {
         self.media_pick_seq = self.media_pick_seq.wrapping_add(1);
         self.media_pick_seq
@@ -676,6 +702,7 @@ impl StatusStore {
 
     pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) {
         self.begin_media_pick();
+        self.drafts_suspended = false;
         self.composer = Some(StatusComposerState::Text {
             for_channel,
             selected_channel_jid: None,
@@ -696,6 +723,7 @@ impl StatusStore {
         if items.is_empty() {
             return;
         }
+        self.drafts_suspended = false;
         if let Some(StatusComposerState::Media {
             for_channel: current_mode,
             items: existing,
@@ -850,6 +878,51 @@ mod tests {
         let mut audio = fixtures::message("A1", STATUS_BROADCAST_JID, "voice");
         audio.media = Some(make_media(MediaType::Audio, "audio/ogg", None));
         assert!(StatusStore::is_audible_media(&audio));
+    }
+
+    #[gpui::test]
+    fn suspended_post_keeps_edited_media_and_audience(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let photo = PickedStatusMedia {
+                file_name: "photo.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                kind: OutgoingMedia::Image,
+                bytes: Arc::new(vec![1, 2, 3]),
+                filter: StatusMediaFilter::None,
+                rotation_quarters: 1,
+                text_overlay: "caption".into(),
+                hd: true,
+            };
+            s.open_media_composer(true, vec![photo], cx);
+            s.update_composer(
+                |state| {
+                    if let StatusComposerState::Media {
+                        selected_channel_jid,
+                        ..
+                    } = state
+                    {
+                        *selected_channel_jid = Some("123@newsletter".into());
+                    }
+                },
+                cx,
+            );
+            s.suspend_drafts(cx);
+            assert!(s.composer().is_none());
+            s.resume_drafts(cx);
+            let Some(StatusComposerState::Media {
+                selected_channel_jid,
+                items,
+                ..
+            }) = s.composer()
+            else {
+                panic!("lost draft")
+            };
+            assert_eq!(selected_channel_jid.as_deref(), Some("123@newsletter"));
+            assert_eq!(items[0].rotation_quarters, 1);
+            assert_eq!(items[0].text_overlay, "caption");
+            assert_eq!(*items[0].bytes, [1, 2, 3]);
+        });
     }
 
     #[gpui::test]

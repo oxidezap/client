@@ -413,7 +413,7 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
                 s.set_retry_in(None, cx);
                 s.set_app_state(AppState::Connected, cx);
             });
-            if stores::nav(cx).read(cx).link_issue() == Some(stores::nav::LinkIssue::Retry) {
+            if !cx.global::<HooksRuntime>().failed_links.is_empty() {
                 super::attention::resume_links(cx);
             } else {
                 super::attention::retry_link(cx);

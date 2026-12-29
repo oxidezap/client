@@ -1088,6 +1088,7 @@ impl ChatsStore {
         summary: &oxidezap_ipc::ChatSummary,
         cx: &mut Context<Self>,
     ) {
+        self.local_chats.remove(&summary.jid);
         let Some(slot) = self.chats.iter_mut().find(|c| c.jid == summary.jid) else {
             return;
         };
@@ -2013,6 +2014,7 @@ impl ChatsStore {
         is_selected: bool,
         cx: &mut Context<Self>,
     ) {
+        self.local_chats.remove(chat_jid);
         if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
             let mut updated = (**slot).clone();
             if updated
@@ -2080,6 +2082,9 @@ impl ChatsStore {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.chats.clear();
         self.local_chats.clear();
+        self.sub_page_seq = self.sub_page_seq.wrapping_add(1);
+        self.sub_page_stack.clear();
+        self.phone_check_status = None;
         self.selected_jid = None;
         self.next_page = None;
         self.loading_more = false;
@@ -2170,6 +2175,18 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn a_live_message_retires_the_temporary_chat(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |s, cx| {
+            let jid = fixtures::PEER;
+            s.ensure_chat(jid, cx);
+            s.apply_message_received(jid, &fixtures::message("x", jid, "live"), None, false, cx);
+            s.apply_history_loaded(Vec::new(), true, None, cx);
+            assert!(s.chat_by_jid(jid).is_none());
+        });
+    }
 
     #[gpui::test]
     fn local_recipient_yields_to_real_history_and_explicit_removal(cx: &mut gpui::TestAppContext) {
@@ -2429,13 +2446,8 @@ mod tests {
     #[gpui::test]
     fn chat_summary_updated_updates_disappearing_timer_live(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| ChatsStore::new());
-        let mut peer = fixtures::chat(fixtures::PEER, 0);
-        peer.name = "Alice".into();
-        peer.last_message = Some("hi".into());
-        peer.ephemeral_expiration = None;
-
         store.update(cx, |s, cx| {
-            s.apply_history_loaded(vec![peer], true, None, cx);
+            s.ensure_chat(fixtures::PEER, cx);
             s.apply_chat_summary_updated(
                 &oxidezap_ipc::ChatSummary {
                     jid: fixtures::PEER.into(),
@@ -2461,6 +2473,10 @@ mod tests {
                 s.chat_by_jid(fixtures::PEER).unwrap().ephemeral_expiration,
                 Some(86_400)
             );
+        });
+        store.update(cx, |s, cx| {
+            s.apply_history_loaded(vec![], true, None, cx);
+            assert!(s.chat_by_jid(fixtures::PEER).is_none());
         });
     }
 

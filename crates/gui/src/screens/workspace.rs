@@ -177,6 +177,7 @@ impl WorkspaceScreen {
                 crate::hooks::daemon_sync::cancel_phone_lookup(cx);
             }
             if nav.read(cx).active_page() == NavPage::Status {
+                stores::status(cx).update(cx, |s, cx| s.resume_drafts(cx));
                 crate::hooks::sync_status_data(cx);
                 crate::hooks::reload_status_messages(cx);
             }

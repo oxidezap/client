@@ -114,6 +114,7 @@ pub fn switch_account(next_account: AccountId, cx: &mut App) {
     {
         let rt = cx.global_mut::<HooksRuntime>();
         rt.pending_links.clear();
+        rt.failed_links.clear();
         rt.phone_lookup = None;
         rt.link_lookup = None;
         rt.message_prefetch_task = None;

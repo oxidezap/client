@@ -47,8 +47,7 @@ fn open(jid: String, text: Option<String>, cx: &mut App) {
     bring_forward(cx);
     stores::status(cx).update(cx, |st, cx| {
         st.close_viewer(cx);
-        st.close_privacy_picker(cx);
-        st.close_composer(cx);
+        st.suspend_drafts(cx);
     });
     stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Chats, cx));
     stores::chats(cx).update(cx, |c, cx| {
@@ -77,29 +76,32 @@ pub fn queue_link(intent: SendIntent, cx: &mut App) {
 }
 
 fn fail_link(issue: LinkIssue, cx: &mut App) {
-    if issue != LinkIssue::Retry {
-        cx.global_mut::<HooksRuntime>().pending_links.pop_front();
+    let rt = cx.global_mut::<HooksRuntime>();
+    if let Some(link) = rt.pending_links.pop_front()
+        && issue == LinkIssue::Retry
+    {
+        rt.failed_links.push_back(link);
     }
     stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(Some(issue), cx));
 }
 
 pub fn resume_links(cx: &mut App) {
+    let rt = cx.global_mut::<HooksRuntime>();
+    rt.pending_links.append(&mut rt.failed_links);
     stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(None, cx));
     retry_link(cx);
 }
 
 pub fn dismiss_issue(cx: &mut App) {
     if stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry) {
-        cx.global_mut::<HooksRuntime>().pending_links.pop_front();
+        cx.global_mut::<HooksRuntime>().failed_links.pop_front();
     }
-    resume_links(cx);
+    let issue = (!cx.global::<HooksRuntime>().failed_links.is_empty()).then_some(LinkIssue::Retry);
+    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(issue, cx));
 }
 
 pub fn retry_link(cx: &mut App) {
-    if cx.global::<HooksRuntime>().link_lookup.is_some()
-        || !stores::chats(cx).read(cx).hydrated()
-        || stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry)
-    {
+    if cx.global::<HooksRuntime>().link_lookup.is_some() || !stores::chats(cx).read(cx).hydrated() {
         return;
     }
     while let Some(intent) = cx.global::<HooksRuntime>().pending_links.front() {
@@ -231,6 +233,43 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn a_failed_lookup_does_not_block_a_known_recipient(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            stores::chats(cx).update(cx, |s, cx| {
+                s.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx)
+            });
+            queue_link(
+                SendIntent {
+                    phone: "10000000001".into(),
+                    text: Some("first".into()),
+                },
+                cx,
+            );
+            fail_link(LinkIssue::Retry, cx);
+            let phone = fixtures::PEER.split_once('@').unwrap().0;
+            queue_link(
+                SendIntent {
+                    phone: phone.into(),
+                    text: Some("second".into()),
+                },
+                cx,
+            );
+            assert_eq!(
+                stores::timeline(cx).read(cx).draft_for(fixtures::PEER),
+                "second"
+            );
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Retry)
+            );
+            dismiss_issue(cx);
+            assert!(cx.global::<HooksRuntime>().pending_links.is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn reconnect_replays_the_pending_link_once(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -276,7 +315,7 @@ mod tests {
             fail_link(LinkIssue::Retry, cx);
             assert_eq!(
                 cx.global::<HooksRuntime>()
-                    .pending_links
+                    .failed_links
                     .front()
                     .unwrap()
                     .text
@@ -287,6 +326,7 @@ mod tests {
                 stores::nav(cx).read(cx).link_issue(),
                 Some(LinkIssue::Retry)
             );
+            resume_links(cx);
             fail_link(LinkIssue::Unregistered, cx);
             assert!(cx.global::<HooksRuntime>().pending_links.is_empty());
             assert_eq!(
@@ -305,6 +345,7 @@ mod tests {
                 s.open_text_composer(false, cx);
                 s.open_viewer(fixtures::PEER.into(), 0, 1000, false, cx);
                 s.open_privacy_picker(stores::StatusPrivacyOption::OnlyShareWith, cx);
+                s.toggle_privacy_draft_jid(fixtures::PEER, cx);
             });
             open(fixtures::PEER.into(), Some("draft".into()), cx);
             stores::chats(cx).update(cx, |c, cx| c.apply_history_loaded(vec![], true, None, cx));
@@ -318,6 +359,14 @@ mod tests {
             assert!(status.read(cx).composer().is_none());
             assert!(status.read(cx).viewer().is_none());
             assert!(status.read(cx).privacy_picker_mode().is_none());
+            assert_eq!(status.read(cx).privacy_picker_draft(), [fixtures::PEER]);
+            status.update(cx, |s, cx| s.resume_drafts(cx));
+            assert!(status.read(cx).composer().is_some());
+            assert_eq!(
+                status.read(cx).privacy_picker_mode(),
+                Some(stores::StatusPrivacyOption::OnlyShareWith)
+            );
+            assert_eq!(status.read(cx).privacy_picker_draft(), [fixtures::PEER]);
         });
     }
 
