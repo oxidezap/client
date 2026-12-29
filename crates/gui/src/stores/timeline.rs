@@ -104,7 +104,10 @@ impl RowKey {
     }
 }
 
-fn merge_row(slot: &mut Arc<ChatMessage>, message: ChatMessage) {
+fn merge_row(slot: &mut Arc<ChatMessage>, message: ChatMessage, videos: &mut VideoCache) {
+    if slot.media.is_some() && (message.revoked || message.media.is_none()) {
+        videos.forget(&slot.id);
+    }
     if !slot.revoked || message.revoked {
         Arc::make_mut(slot).merge(message);
     }
@@ -113,6 +116,31 @@ fn merge_row(slot: &mut Arc<ChatMessage>, message: ChatMessage) {
 struct PendingRemoval {
     generation: u64,
     arrivals: HashSet<RowKey>,
+}
+
+#[derive(Default)]
+struct VideoCache {
+    payloads: IndexMap<String, Arc<Vec<u8>>>,
+    posters: IndexMap<String, gpui::ImageSource>,
+    requests: HashMap<String, PosterRequest>,
+}
+
+impl VideoCache {
+    fn forget(&mut self, id: &str) {
+        self.requests.remove(id);
+        self.posters.shift_remove(id);
+        self.payloads.shift_remove(id);
+    }
+
+    fn trim_posters(&mut self, limit: usize) {
+        while self.posters.len() > limit {
+            let Some((id, _)) = self.posters.shift_remove_index(0) else {
+                break;
+            };
+            // Rebuilding an evicted poster on every repaint would evict another live one.
+            self.requests.entry(id).or_insert(PosterRequest::Deferred);
+        }
+    }
 }
 
 /// Headless GPUI entity holding loaded messages per chat JID, cursors,
@@ -128,10 +156,8 @@ pub struct TimelineStore {
     drafts: HashMap<String, String>,
     reply_targets: HashMap<String, QuotedMessage>,
     downloaded_media: IndexMap<String, Arc<Vec<u8>>>,
-    downloaded_videos: IndexMap<String, Arc<Vec<u8>>>,
+    videos: VideoCache,
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
-    video_posters: IndexMap<String, gpui::ImageSource>,
-    requested_video_posters: HashMap<String, PosterRequest>,
     poster_retry_through: u64,
     download_epoch: u64,
     settled_media: IndexMap<String, DownloadOutcome>,
@@ -153,10 +179,8 @@ impl TimelineStore {
             drafts: HashMap::new(),
             reply_targets: HashMap::new(),
             downloaded_media: IndexMap::new(),
-            downloaded_videos: IndexMap::new(),
+            videos: VideoCache::default(),
             downloaded_audio: IndexMap::new(),
-            video_posters: IndexMap::new(),
-            requested_video_posters: HashMap::new(),
             poster_retry_through: 0,
             download_epoch: 0,
             settled_media: IndexMap::new(),
@@ -221,7 +245,7 @@ impl TimelineStore {
     }
 
     pub fn downloaded_video_for(&self, message_id: &str) -> Option<Arc<Vec<u8>>> {
-        self.downloaded_videos.get(message_id).cloned()
+        self.videos.payloads.get(message_id).cloned()
     }
 
     pub fn apply_video_downloaded(
@@ -231,17 +255,17 @@ impl TimelineStore {
         cx: &mut Context<Self>,
     ) {
         // A new payload supersedes any failed or pending cache extraction.
-        self.requested_video_posters.remove(&message_id);
-        self.downloaded_videos.shift_remove(&message_id);
-        self.downloaded_videos.insert(message_id, bytes);
-        while self.downloaded_videos.len() > MAX_DOWNLOADED_VIDEOS {
-            self.downloaded_videos.shift_remove_index(0);
+        self.videos.requests.remove(&message_id);
+        self.videos.payloads.shift_remove(&message_id);
+        self.videos.payloads.insert(message_id, bytes);
+        while self.videos.payloads.len() > MAX_DOWNLOADED_VIDEOS {
+            self.videos.payloads.shift_remove_index(0);
         }
         cx.notify();
     }
 
     pub fn evict_video(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.downloaded_videos.shift_remove(id).is_some() {
+        if self.videos.payloads.shift_remove(id).is_some() {
             cx.notify();
         }
     }
@@ -267,7 +291,7 @@ impl TimelineStore {
     }
 
     pub fn video_poster_for(&self, message_id: &str) -> Option<gpui::ImageSource> {
-        self.video_posters.get(message_id).cloned()
+        self.videos.posters.get(message_id).cloned()
     }
 
     pub fn apply_video_poster(
@@ -276,44 +300,44 @@ impl TimelineStore {
         image: gpui::ImageSource,
         cx: &mut Context<Self>,
     ) {
-        self.requested_video_posters.remove(&message_id);
-        self.video_posters.shift_remove(&message_id);
-        self.video_posters.insert(message_id, image);
-        while self.video_posters.len() > MAX_VIDEO_POSTERS {
-            self.video_posters.shift_remove_index(0);
-        }
+        self.videos.requests.remove(&message_id);
+        self.videos.posters.shift_remove(&message_id);
+        self.videos.posters.insert(message_id, image);
+        self.videos.trim_posters(MAX_VIDEO_POSTERS);
         cx.notify();
     }
 
     pub fn needs_video_poster(&self, message_id: &str) -> bool {
-        !self.video_posters.contains_key(message_id)
-            && !self.requested_video_posters.contains_key(message_id)
+        !self.videos.posters.contains_key(message_id)
+            && !self.videos.requests.contains_key(message_id)
     }
 
     pub fn mark_video_poster_requested(&mut self, message_id: &str) -> u64 {
         let request = self.next_request();
-        self.requested_video_posters
+        self.videos
+            .requests
             .insert(message_id.to_owned(), PosterRequest::Pending(request));
         request
     }
 
     pub fn poster_is_current(&self, id: &str, request: u64) -> bool {
-        self.requested_video_posters.get(id) == Some(&PosterRequest::Pending(request))
+        self.videos.requests.get(id) == Some(&PosterRequest::Pending(request))
     }
 
     pub fn cancel_video_poster(&mut self, id: &str, request: u64) {
         if self.poster_is_current(id, request) {
-            self.requested_video_posters.remove(id);
+            self.videos.requests.remove(id);
         }
     }
 
     pub fn retry_video_posters(&mut self, cx: &mut Context<Self>) {
         // A suspended tab may report the timeout after focus has returned.
         self.poster_retry_through = self.request_seq;
-        let before = self.requested_video_posters.len();
-        self.requested_video_posters
+        let before = self.videos.requests.len();
+        self.videos
+            .requests
             .retain(|_, state| *state != PosterRequest::Deferred);
-        if before != self.requested_video_posters.len() {
+        if before != self.videos.requests.len() {
             cx.notify();
         }
     }
@@ -331,10 +355,11 @@ impl TimelineStore {
         if let Some(image) = image {
             self.apply_video_poster(message_id, image, cx);
         } else if request <= self.poster_retry_through {
-            self.requested_video_posters.remove(&message_id);
+            self.videos.requests.remove(&message_id);
             cx.notify();
         } else {
-            self.requested_video_posters
+            self.videos
+                .requests
                 .insert(message_id, PosterRequest::Deferred);
         }
     }
@@ -365,15 +390,11 @@ impl TimelineStore {
             messages: self.messages.values().map(Vec::len).sum(),
             dl_media_count: self.downloaded_media.len(),
             dl_media_bytes: self.downloaded_media.values().map(|b| b.len() as u64).sum(),
-            dl_video_count: self.downloaded_videos.len(),
-            dl_video_bytes: self
-                .downloaded_videos
-                .values()
-                .map(|b| b.len() as u64)
-                .sum(),
+            dl_video_count: self.videos.payloads.len(),
+            dl_video_bytes: self.videos.payloads.values().map(|b| b.len() as u64).sum(),
             dl_audio_count: self.downloaded_audio.len(),
             dl_audio_bytes: self.downloaded_audio.values().map(|b| b.len() as u64).sum(),
-            video_posters: self.video_posters.len(),
+            video_posters: self.videos.posters.len(),
         }
     }
 
@@ -382,12 +403,10 @@ impl TimelineStore {
     pub fn trim_for_memory_pressure(&mut self, cx: &mut Context<Self>) -> bool {
         let active = self.active_jid.clone();
         let before = self.memory_stats();
-        self.downloaded_videos.clear();
+        self.videos.payloads.clear();
         evict_byte_map(&mut self.downloaded_media, 2 * 1024 * 1024, 16);
         evict_byte_map(&mut self.downloaded_audio, 512 * 1024, 4);
-        while self.video_posters.len() > 8 {
-            self.video_posters.shift_remove_index(0);
-        }
+        self.videos.trim_posters(MAX_VIDEO_POSTERS / 2);
         if self.messages.len() > MAX_LOADED_CHATS {
             let keys: Vec<String> = self
                 .messages
@@ -621,6 +640,7 @@ impl TimelineStore {
             return;
         };
         if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+            self.videos.forget(message_id);
             let mut updated = (**slot).clone();
             updated.revoked = true;
             updated.content.clear();
@@ -726,9 +746,13 @@ impl TimelineStore {
         self.reply_targets.remove(jid);
         if let Some(rows) = self.messages.get_mut(jid) {
             rows.retain(|m| {
-                (matches!(removal, HistoryRemoval::Clear) && m.starred)
+                let keep = (matches!(removal, HistoryRemoval::Clear) && m.starred)
                     || (!pending.arrivals.is_empty()
-                        && pending.arrivals.contains(&RowKey::new(jid, m)))
+                        && pending.arrivals.contains(&RowKey::new(jid, m)));
+                if !keep && m.media.is_some() {
+                    self.videos.forget(&m.id);
+                }
+                keep
             });
             if rows.is_empty() {
                 self.messages.remove(jid);
@@ -770,7 +794,7 @@ impl TimelineStore {
         for message in incoming {
             let key = RowKey::new(&jid, &message);
             if let Some(&idx) = by_id.get(&key) {
-                merge_row(&mut bucket[idx], message);
+                merge_row(&mut bucket[idx], message, &mut self.videos);
             } else {
                 by_id.insert(key, bucket.len());
                 bucket.push(Arc::new(message));
@@ -796,7 +820,7 @@ impl TimelineStore {
         if let Some(existing) = bucket.iter_mut().find(|m| {
             m.id == message.id && RowKey::author(scoped, m) == RowKey::author(scoped, &message)
         }) {
-            merge_row(existing, message);
+            merge_row(existing, message, &mut self.videos);
         } else {
             if let Some(pending) = pending {
                 pending.arrivals.insert(RowKey {
@@ -1038,10 +1062,10 @@ impl TimelineStore {
         self.drafts.clear();
         self.reply_targets.clear();
         self.downloaded_media.clear();
-        self.downloaded_videos.clear();
+        self.videos.payloads.clear();
         self.downloaded_audio.clear();
-        self.video_posters.clear();
-        self.requested_video_posters.clear();
+        self.videos.posters.clear();
+        self.videos.requests.clear();
         self.settled_media.clear();
         self.requested_downloads.clear();
         self.downloading_media.clear();
@@ -1075,6 +1099,91 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn delayed_revocations_invalidate_video_work_but_keep_surviving_rows(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            let video = |id| {
+                let mut row = fixtures::message(id, jid, "");
+                row.media = Some(fixtures::media(oxidezap_core::MediaType::Video));
+                row
+            };
+            let mut kept = video("star");
+            kept.starred = true;
+            tl.set_test_messages(jid, vec![kept, video("revoked"), video("page")], cx);
+            let star = tl.mark_video_poster_requested("star");
+            let live = tl.mark_video_poster_requested("revoked");
+            let page = tl.mark_video_poster_requested("page");
+            let mut incoming = video("revoked");
+            incoming.mark_revoked();
+            tl.apply_message_received(jid.into(), incoming, cx);
+            let mut gone = video("page");
+            gone.mark_revoked();
+            tl.apply_messages_page(jid.into(), vec![gone], None, cx);
+            assert!(!tl.poster_is_current("revoked", live));
+            assert!(!tl.poster_is_current("page", page));
+            let request = tl.begin_removal(jid).unwrap();
+            tl.apply_message_received(jid.into(), video("new"), cx);
+            let new = tl.mark_video_poster_requested("new");
+            tl.finish_removal(jid, request, Some(HistoryRemoval::Clear), cx);
+            assert!(tl.poster_is_current("star", star));
+            assert!(tl.poster_is_current("new", new));
+        });
+    }
+
+    #[gpui::test]
+    fn removed_video_cannot_displace_a_live_poster(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            for i in 0..MAX_VIDEO_POSTERS {
+                tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("live"), cx);
+            }
+            let jid = fixtures::PEER;
+            for removal in [
+                None,
+                Some(HistoryRemoval::Clear),
+                Some(HistoryRemoval::Delete),
+            ] {
+                let mut video = fixtures::message("gone", jid, "");
+                video.media = Some(fixtures::media(oxidezap_core::MediaType::Video));
+                tl.set_test_messages(jid, vec![video], cx);
+                let token = tl.mark_video_poster_requested("gone");
+                if let Some(removal) = removal {
+                    let generation = tl.begin_removal(jid).unwrap();
+                    assert!(tl.finish_removal(jid, generation, Some(removal), cx));
+                } else {
+                    tl.apply_message_revoked(jid, "gone", cx);
+                }
+                tl.finish_video_poster(
+                    "gone".into(),
+                    token,
+                    Some(gpui::ImageSource::from("late")),
+                    cx,
+                );
+                assert!(tl.video_poster_for("0").is_some());
+                assert!(tl.video_poster_for("gone").is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn evicted_posters_do_not_restart_extraction_on_every_render(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            tl.open_chat(fixtures::PEER.into(), cx);
+            for i in 0..=MAX_VIDEO_POSTERS {
+                tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("live"), cx);
+            }
+            assert!(tl.video_poster_for("0").is_none());
+            assert!(!tl.needs_video_poster("0"));
+            tl.open_chat(fixtures::GROUP.into(), cx);
+            assert!(tl.needs_video_poster("0"));
+        });
+    }
 
     #[gpui::test]
     fn closing_media_only_evicts_its_own_video(cx: &mut gpui::TestAppContext) {

@@ -91,9 +91,7 @@ impl StatusOverlay {
             {
                 this.last_open_seq = seq;
                 this.viewer_reply_input.update(cx, |i, cx| i.clear(cx));
-                this.active_video_msg_id = None;
-                this.video_player = None;
-                this.audio_player.stop();
+                this.release_video(cx);
                 let Some((_, msg)) = this.active_viewer_message(cx) else {
                     this.stop_viewer(cx);
                     return;
@@ -104,9 +102,7 @@ impl StatusOverlay {
                 this.restart_autoplay_if_needed(cx);
             } else if open_seq.is_none() && this.autoplay_task.is_some() {
                 this.autoplay_task = None;
-                this.video_player = None;
-                this.audio_player.stop();
-                this.active_video_msg_id = None;
+                this.release_video(cx);
             }
             cx.notify();
         })
@@ -284,13 +280,17 @@ impl StatusOverlay {
         }
     }
 
-    pub(super) fn stop_viewer(&mut self, cx: &mut Context<Self>) {
-        self.autoplay_task = None;
+    fn release_video(&mut self, cx: &mut Context<Self>) {
+        self.active_video_msg_id = None;
         if self.video_player.take().is_some() {
+            self.audio_player.stop();
             stores::timeline(cx).update(cx, |tl, cx| tl.retry_video_posters(cx));
         }
-        self.audio_player.stop();
-        self.active_video_msg_id = None;
+    }
+
+    pub(super) fn stop_viewer(&mut self, cx: &mut Context<Self>) {
+        self.autoplay_task = None;
+        self.release_video(cx);
         stores::status(cx).update(cx, |st, cx| st.close_viewer(cx));
         cx.notify();
     }
@@ -342,9 +342,7 @@ impl StatusOverlay {
         let msg_id = message.id.clone();
         let viewing_mine = current.viewing_mine;
         self.viewer_reply_input.update(cx, |i, cx| i.clear(cx));
-        self.active_video_msg_id = None;
-        self.video_player = None;
-        self.audio_player.stop();
+        self.release_video(cx);
         stores::status(cx).update(cx, |st, cx| {
             st.step_or_open_viewer(
                 author.jid.clone(),
@@ -490,6 +488,7 @@ impl StatusOverlay {
         cx: &mut Context<Self>,
     ) {
         let Some(media) = msg.media.as_ref() else {
+            self.release_video(cx);
             return;
         };
         if stores::timeline(cx).read(cx).needs_viewer_download(&msg.id)
@@ -499,14 +498,13 @@ impl StatusOverlay {
         }
 
         if media.media_type != MediaType::Video {
-            self.active_video_msg_id = None;
-            self.video_player = None;
-            self.audio_player.stop();
+            self.release_video(cx);
             return;
         }
 
         let is_new = self.active_video_msg_id.as_deref() != Some(msg.id.as_str());
         if is_new {
+            self.release_video(cx);
             let downloaded = stores::timeline(cx)
                 .read(cx)
                 .downloaded_media_for(&msg.id)
@@ -515,6 +513,7 @@ impl StatusOverlay {
                 });
             if downloaded.is_none() {
                 crate::hooks::ensure_video_poster(
+                    oxidezap_core::STATUS_BROADCAST_JID,
                     msg.id.clone(),
                     media.cache_key.clone(),
                     None,
@@ -703,6 +702,25 @@ mod tests {
             assert!(v.is_active_media_ready(clip, cx));
             v.sync_active_media(clip, viewer, cx);
             assert!(v.video_player.as_ref().unwrap().state().is_playing());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn stepping_from_video_to_text_retries_deferred_posters(cx: &mut gpui::TestAppContext) {
+        with_status_video(cx, |v, clip, _, cx| {
+            let mut next = fixtures::message("next", fixtures::PEER, "text");
+            next.timestamp = clip.timestamp + chrono::Duration::seconds(1);
+            let timeline = stores::timeline(cx);
+            timeline.update(cx, |tl, cx| {
+                tl.set_test_messages(STATUS_BROADCAST_JID, vec![clip.clone(), next], cx);
+                let token = tl.mark_video_poster_requested("waiting");
+                tl.finish_video_poster("waiting".into(), token, None, cx);
+            });
+            assert!(!timeline.read(cx).needs_video_poster("waiting"));
+            v.step_viewer(true, cx);
+            assert_eq!(v.active_viewer_message(cx).unwrap().1.id, "next");
+            assert!(timeline.read(cx).needs_video_poster("waiting"));
         });
     }
 

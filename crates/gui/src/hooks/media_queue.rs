@@ -3,6 +3,7 @@
 //! Processes at most one media download at a time with a brief yield between
 //! items so opening a media-heavy conversation keeps frame rendering smooth.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,10 +20,12 @@ const MAX_POSTER_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct PosterQueue {
     jobs: std::collections::VecDeque<PosterJob>,
+    active: Option<Rc<PosterJob>>,
     worker: Option<gpui::Task<()>>,
 }
 
 struct PosterJob {
+    jid: String,
     message_id: String,
     request: u64,
     cache_key: Option<String>,
@@ -64,6 +67,7 @@ impl PosterJob {
 /// Serialize thumbnail reads and decodes. Foreground playback bypasses this
 /// worker and queued jobs never pin the gallery's full video buffers.
 pub fn ensure_video_poster(
+    jid: &str,
     message_id: String,
     cache_key: Option<String>,
     cached_bytes: Option<Arc<Vec<u8>>>,
@@ -79,6 +83,7 @@ pub fn ensure_video_poster(
     let request = timeline.update(cx, |tl, _| tl.mark_video_poster_requested(&message_id));
     let queue = &mut cx.global_mut::<HooksRuntime>().posters;
     queue.jobs.push_back(PosterJob {
+        jid: jid.to_owned(),
         message_id,
         request,
         cache_key,
@@ -87,7 +92,6 @@ pub fn ensure_video_poster(
             .map(Arc::downgrade)
             .unwrap_or_default(),
     });
-    let running = queue.worker.is_some();
     if queue.jobs.len() > stores::timeline::MAX_VIDEO_POSTERS
         && let Some(displaced) = queue.jobs.pop_front()
     {
@@ -95,18 +99,44 @@ pub fn ensure_video_poster(
             tl.cancel_video_poster(&displaced.message_id, displaced.request)
         });
     }
-    if running {
+    start_poster_worker(cx);
+}
+
+pub(super) fn retain_visible_posters(selected: Option<&str>, cx: &mut App) {
+    let timeline = stores::timeline(cx);
+    timeline.update(cx, |tl, cx| {
+        let queue = &mut cx.global_mut::<HooksRuntime>().posters;
+        let mut keep = |job: &PosterJob| {
+            if job.jid == oxidezap_core::STATUS_BROADCAST_JID || Some(job.jid.as_str()) == selected
+            {
+                return true;
+            }
+            tl.cancel_video_poster(&job.message_id, job.request);
+            false
+        };
+        queue.jobs.retain(&mut keep);
+        if queue.active.as_deref().is_some_and(|job| !keep(job)) {
+            queue.worker = None;
+            queue.active = None;
+        }
+    });
+    start_poster_worker(cx);
+}
+
+fn start_poster_worker(cx: &mut App) {
+    let queue = &cx.global::<HooksRuntime>().posters;
+    if queue.worker.is_some() || queue.jobs.is_empty() {
         return;
     }
     let worker = cx.spawn(async move |cx| {
         loop {
             let job = cx.update(|cx| {
                 let queue = &mut cx.global_mut::<HooksRuntime>().posters;
-                let next = queue.jobs.pop_front();
-                if next.is_none() {
+                queue.active = queue.jobs.pop_front().map(Rc::new);
+                if queue.active.is_none() {
                     queue.worker = None;
                 }
-                next
+                queue.active.clone()
             });
             let Some(job) = job else { break };
             if !cx.update(|cx| job.current(cx)) {
@@ -115,7 +145,7 @@ pub fn ensure_video_poster(
             let poster = job.extract(cx).await;
             cx.update(|cx| {
                 stores::timeline(cx).update(cx, |tl, cx| {
-                    tl.finish_video_poster(job.message_id, job.request, poster, cx);
+                    tl.finish_video_poster(job.message_id.clone(), job.request, poster, cx);
                 });
             });
         }
@@ -326,6 +356,64 @@ mod tests {
     }
 
     #[gpui::test]
+    fn selecting_another_chat_discards_the_previous_poster_batch(cx: &mut gpui::TestAppContext) {
+        let bytes = Arc::new(crate::video::synthetic_video());
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            super::super::select_chat(Some("old".into()), cx);
+        });
+        cx.update(|cx| {
+            for index in 0..15 {
+                ensure_video_poster("old", index.to_string(), None, Some(bytes.clone()), cx);
+            }
+            super::super::select_chat(Some("new".into()), cx);
+        });
+        cx.update(|cx| {
+            ensure_video_poster("new", "new".into(), None, Some(bytes.clone()), cx);
+            let tl = stores::timeline(cx);
+            assert!((0..15).all(|i| tl.read(cx).needs_video_poster(&i.to_string())));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).video_poster_for("new").is_some());
+            assert_eq!(tl.read(cx).memory_stats().video_posters, 1);
+        });
+    }
+
+    #[gpui::test]
+    fn switching_cancels_a_busy_chat_worker_and_preserves_status(cx: &mut gpui::TestAppContext) {
+        let bytes = Arc::new(crate::video::synthetic_video());
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            super::super::select_chat(Some("old".into()), cx);
+        });
+        cx.update(|cx| {
+            ensure_video_poster("old", "busy".into(), None, Some(bytes.clone()), cx);
+            ensure_video_poster(
+                oxidezap_core::STATUS_BROADCAST_JID,
+                "status".into(),
+                None,
+                Some(bytes.clone()),
+                cx,
+            );
+            let paused = cx.spawn(async |_| std::future::pending().await);
+            let queue = &mut cx.global_mut::<HooksRuntime>().posters;
+            queue.worker = Some(paused);
+            queue.active = queue.jobs.pop_front().map(Rc::new);
+            super::super::select_chat(Some("new".into()), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).needs_video_poster("busy"));
+            assert!(tl.read(cx).video_poster_for("status").is_some());
+        });
+    }
+
+    #[gpui::test]
     fn thumbnail_batch_uses_one_background_decoder(cx: &mut gpui::TestAppContext) {
         PEAK.set(0);
         let bytes = Arc::new(crate::video::synthetic_video());
@@ -333,7 +421,7 @@ mod tests {
             stores::init(cx);
             super::super::init(cx);
             for i in 0..8 {
-                ensure_video_poster(i.to_string(), None, Some(bytes.clone()), cx);
+                ensure_video_poster("old", i.to_string(), None, Some(bytes.clone()), cx);
             }
         });
         cx.run_until_parked();
@@ -356,7 +444,7 @@ mod tests {
             stores::init(cx);
             super::super::init(cx);
             for i in 0..count * 2 {
-                ensure_video_poster(i.to_string(), None, Some(bytes.clone()), cx);
+                ensure_video_poster("old", i.to_string(), None, Some(bytes.clone()), cx);
             }
             assert_eq!(Arc::strong_count(&bytes), 1);
             assert_eq!(cx.global::<HooksRuntime>().posters.jobs.len(), count);
@@ -384,7 +472,7 @@ mod tests {
         cx.update(|cx| {
             stores::init(cx);
             super::super::init(cx);
-            ensure_video_poster("clip".into(), None, Some(unreadable.clone()), cx);
+            ensure_video_poster("old", "clip".into(), None, Some(unreadable.clone()), cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -439,7 +527,7 @@ mod tests {
         cx.update(|cx| {
             stores::init(cx);
             super::super::init(cx);
-            ensure_video_poster("clip".into(), None, None, cx);
+            ensure_video_poster("old", "clip".into(), None, None, cx);
             assert!(stores::timeline(cx).read(cx).needs_video_poster("clip"));
         });
     }
@@ -450,7 +538,7 @@ mod tests {
         cx.update(|cx| {
             stores::init(cx);
             super::super::init(cx);
-            ensure_video_poster("clip".into(), None, Some(unreadable.clone()), cx);
+            ensure_video_poster("old", "clip".into(), None, Some(unreadable.clone()), cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -458,7 +546,7 @@ mod tests {
             stores::timeline(cx).update(cx, |tl, cx| {
                 tl.apply_video_downloaded("clip".into(), bytes.clone(), cx)
             });
-            ensure_video_poster("clip".into(), None, Some(bytes), cx);
+            ensure_video_poster("old", "clip".into(), None, Some(bytes), cx);
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -477,7 +565,7 @@ mod tests {
         cx.update(|cx| {
             stores::init(cx);
             super::super::init(cx);
-            ensure_video_poster("clip".into(), None, Some(bytes.clone()), cx);
+            ensure_video_poster("old", "clip".into(), None, Some(bytes.clone()), cx);
             stores::timeline(cx).update(cx, |tl, cx| tl.clear(cx));
         });
         cx.run_until_parked();

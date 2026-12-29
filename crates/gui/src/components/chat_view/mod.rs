@@ -2248,19 +2248,6 @@ impl Render for ChatView {
             let mut sender_memo: HashMap<String, (String, Option<String>, Option<ImageSource>)> =
                 HashMap::new();
             let auto_dl_start = messages.len().saturating_sub(18);
-            // Keep automatic extraction within the cache, leaving one slot for the viewer.
-            let poster_start = messages
-                .iter()
-                .enumerate()
-                .skip(auto_dl_start)
-                .rev()
-                .filter(|(_, m)| {
-                    m.media
-                        .as_ref()
-                        .is_some_and(|media| media.media_type == MediaType::Video)
-                })
-                .nth(stores::timeline::MAX_VIDEO_POSTERS - 1)
-                .map_or(auto_dl_start, |(index, _)| index + 1);
             for (msg_idx, msg) in messages.iter().enumerate() {
                 if msg
                     .album
@@ -2405,8 +2392,7 @@ impl Render for ChatView {
                         }
                         MediaType::Video if media_image.is_none() => {
                             let cached_v = tl.downloaded_video_for(&msg.id);
-                            if msg_idx >= poster_start
-                                && (media.cache_key.is_some() || cached_v.is_some())
+                            if (media.cache_key.is_some() || cached_v.is_some())
                                 && tl.needs_video_poster(&msg.id)
                             {
                                 poster_extractions.push((
@@ -2617,8 +2603,12 @@ impl Render for ChatView {
         for (mid, dl) in auto_downloads {
             crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
         }
-        for (mid, key, bytes) in poster_extractions {
-            crate::hooks::ensure_video_poster(mid, key, bytes, cx);
+        for (mid, key, bytes) in poster_extractions
+            .into_iter()
+            .rev()
+            .take(stores::timeline::MAX_VIDEO_POSTERS)
+        {
+            crate::hooks::ensure_video_poster(&jid, mid, key, bytes, cx);
         }
 
         let theme = cx.theme();
