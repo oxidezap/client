@@ -158,7 +158,15 @@ impl WorkspaceScreen {
             if key != "escape" {
                 return;
             }
-            if stores::nav(cx).read(cx).is_phone_more_open() {
+            // Only swallow Escape for a sheet that is actually mounted:
+            // stale open state after a resize to desktop must not eat it.
+            if stores::nav(cx).read(cx).is_phone_more_open()
+                && LayoutMode::for_viewport(
+                    window.fully_visible_bounds().size.width,
+                    cx.product().metrics,
+                )
+                .is_phone()
+            {
                 stores::nav(cx).update(cx, |n, cx| n.close_phone_more(cx));
                 return;
             }
@@ -372,7 +380,10 @@ impl Render for WorkspaceScreen {
             AppState::Offline | AppState::OfflineLoggedOut { .. }
         );
 
-        let viewport_w_px = window.viewport_size().width;
+        // Layout against the visible rectangle, not the layout viewport:
+        // safe-area insets (landscape notch) shrink the content box the
+        // root padding leaves, and the mode must match that box.
+        let viewport_w_px = window.fully_visible_bounds().size.width;
         let layout = LayoutMode::for_viewport(viewport_w_px, metrics);
         let is_phone = layout.is_phone();
         let is_narrow = layout.shows_one_pane();
@@ -386,11 +397,21 @@ impl Render for WorkspaceScreen {
                 NavPage::Chats => {
                     has_open_chat || stores::chats(cx).read(cx).sub_page() != ChatListSubPage::Main
                 }
-                NavPage::Channels => stores::chats(cx)
-                    .read(cx)
-                    .selected_jid()
-                    .is_some_and(|j| j.ends_with("@newsletter")),
-                NavPage::Communities | NavPage::Archived => has_open_chat,
+                NavPage::Channels => {
+                    self.channels_page.read(cx).is_drilldown()
+                        || stores::chats(cx)
+                            .read(cx)
+                            .selected_jid()
+                            .is_some_and(|j| j.ends_with("@newsletter"))
+                }
+                NavPage::Communities => {
+                    has_open_chat || self.communities_page.read(cx).is_drilldown()
+                }
+                NavPage::Status => {
+                    stores::status(cx).read(cx).sub_page()
+                        != crate::stores::status::StatusSubPage::Main
+                }
+                NavPage::Archived => has_open_chat,
                 _ => false,
             };
 
@@ -666,7 +687,8 @@ impl Render for WorkspaceScreen {
         });
 
         let viewport_w = f32::from(window.viewport_size().width);
-        let phone_more_open = stores::nav(cx).read(cx).is_phone_more_open();
+        let phone_more_open =
+            is_phone && !phone_drilldown && stores::nav(cx).read(cx).is_phone_more_open();
         let navigation = NavRail::new(
             active_page,
             media_open,

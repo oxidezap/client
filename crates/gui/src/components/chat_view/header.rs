@@ -71,7 +71,8 @@ pub fn render_chat_header(
 
     // On a phone the header keeps back, identity and overflow; in-chat
     // search is the action that gives way.
-    let is_phone = LayoutMode::for_viewport(window.viewport_size().width, metrics).is_phone();
+    let is_phone =
+        LayoutMode::for_viewport(window.fully_visible_bounds().size.width, metrics).is_phone();
     let is_channel = chat.jid.ends_with("@newsletter");
     let is_subgroup = matches!(
         chat.group_hierarchy,

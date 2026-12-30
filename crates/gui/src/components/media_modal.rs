@@ -2068,7 +2068,6 @@ impl MediaModal {
                                     viewport.height,
                                     metrics,
                                 ))
-                                .max_h_full()
                                 .rounded(theme.radius_lg)
                                 .bg(theme.elevated)
                                 .border_1()

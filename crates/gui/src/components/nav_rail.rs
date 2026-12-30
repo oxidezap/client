@@ -14,7 +14,7 @@ use gpui::{
     Styled as _, Window, anchored, deferred, div, point, prelude::FluentBuilder as _,
 };
 
-use crate::stores::{self, LayoutMode, NavPage};
+use crate::stores::{self, NavPage};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{Avatar, Divider, IconButton, IconName, NavBadge};
 
@@ -331,10 +331,13 @@ impl NavRail {
             let pad_bottom = (viewport.height - visible.bottom()).max(Pixels::ZERO);
             let pad_left = visible.left().max(Pixels::ZERO);
             let pad_right = (viewport.width - visible.right()).max(Pixels::ZERO);
-            let max_h = LayoutMode::clamp_extent(
-                visible.size.height - metrics.phone_nav_bar_height(),
-                visible.size.height,
-                metrics,
+            // Above the bar, its bottom gap, and a top margin: exactly the
+            // space the sheet may occupy without running off the top.
+            let max_h = Pixels::from(
+                (f32::from(visible.size.height)
+                    - f32::from(metrics.phone_nav_bar_height())
+                    - f32::from(metrics.space_md()) * 2.0)
+                    .max(0.0),
             );
             deferred(
                 anchored()

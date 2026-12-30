@@ -99,7 +99,7 @@ impl Render for ArchivedPage {
         );
         let theme = cx.theme();
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
         let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
         let now = oxidezap_core::time::now_utc();

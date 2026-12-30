@@ -1002,9 +1002,11 @@ fn render_visible_row(
                         .child(state_el),
                 ),
         )
-        .child(secondary_press(move |position, window, cx| {
-            on_context(position, window, cx);
-        }))
+        .when(!props.multi_select, |el| {
+            el.child(secondary_press(move |position, window, cx| {
+                on_context(position, window, cx);
+            }))
+        })
         .into_any_element()
 }
 

@@ -2058,26 +2058,32 @@ impl Render for ChatView {
         };
 
         let viewport = window.viewport_size();
-        let layout = stores::LayoutMode::for_viewport(viewport.width, metrics);
+        // Pane math against the visible rectangle (safe-area insets shrink
+        // the content box); overlays below still anchor to the viewport.
+        let visible_w = window.fully_visible_bounds().size.width;
+        let layout = stores::LayoutMode::for_viewport(visible_w, metrics);
         let is_narrow = layout.shows_one_pane();
         let sidebar_width = stores::ui(cx)
             .read(cx)
-            .effective_sidebar_width(viewport.width, metrics);
+            .effective_sidebar_width(visible_w, metrics);
         // On a phone there is no rail to subtract: the conversation is the
         // whole viewport, and bubbles size against that.
         let detail_w = match layout {
-            stores::LayoutMode::Phone => f32::from(viewport.width),
-            stores::LayoutMode::SinglePane => (f32::from(viewport.width)
+            stores::LayoutMode::Phone => f32::from(visible_w),
+            stores::LayoutMode::SinglePane => (f32::from(visible_w)
                 - f32::from(metrics.nav_rail_width()))
             .max(f32::from(metrics.sidebar_width_min())),
-            stores::LayoutMode::Split => (f32::from(viewport.width)
+            stores::LayoutMode::Split => (f32::from(visible_w)
                 - f32::from(metrics.nav_rail_width())
                 - f32::from(sidebar_width))
             .max(f32::from(metrics.sidebar_width_min())),
         };
+        // The floor never exceeds the pane: at large font on a narrow
+        // phone gallery_col_chat alone would overflow the conversation.
+        let bubble_floor = f32::from(metrics.gallery_col_chat()).min(detail_w);
         let bubble_max_w = Pixels::from((detail_w * 0.78).clamp(
-            f32::from(metrics.gallery_col_chat()),
-            f32::from(metrics.bubble_max_width_compact()),
+            bubble_floor,
+            f32::from(metrics.bubble_max_width_compact()).max(bubble_floor),
         ));
 
         let max_y_before = f32::from(self.scroll.max_offset().y).max(0.0);

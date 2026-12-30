@@ -364,7 +364,7 @@ impl Render for ChatListColumn {
 
         let surface_bg = cx.theme().surface;
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
         let (sidebar_width, app_lock_enabled) = {
             let ui = stores::ui(cx);

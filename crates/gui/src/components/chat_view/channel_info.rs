@@ -1610,6 +1610,12 @@ fn render_modal(
             let on_copy = cb.on_copy_link.clone();
             div()
                 .id("ch-modal-qr")
+                .max_h(stores::LayoutMode::clamp_extent(
+                    viewport.height,
+                    viewport.height,
+                    metrics,
+                ))
+                .overflow_y_scroll()
                 .p(metrics.space_xl())
                 .rounded(theme.radius_lg)
                 .bg(theme.elevated)
@@ -1737,11 +1743,6 @@ fn render_modal(
                 .w(stores::LayoutMode::clamp_extent(
                     metrics.modal_min_width() * 0.72,
                     viewport.width,
-                    metrics,
-                ))
-                .max_h(stores::LayoutMode::clamp_extent(
-                    viewport.height,
-                    viewport.height,
                     metrics,
                 ))
                 .max_h(Pixels::from(f32::from(viewport.height) * 0.78))

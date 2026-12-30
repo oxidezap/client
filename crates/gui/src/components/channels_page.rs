@@ -53,6 +53,10 @@ pub struct ChannelsPage {
 }
 
 impl ChannelsPage {
+    pub fn is_drilldown(&self) -> bool {
+        self.sub_page != ChannelsSubPage::Main
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| TextInputState::new(crate::tr!(Search), cx));
         cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
@@ -714,18 +718,10 @@ impl Render for ChannelsPage {
             .then(|| self.render_create_modal(window, cx));
 
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
-        let sidebar_width = if is_narrow {
-            Pixels::from(
-                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                    .max(f32::from(metrics.sidebar_width_min())),
-            )
-        } else {
-            stores::ui(cx)
-                .read(cx)
-                .effective_sidebar_width(viewport_w, metrics)
-        };
+        // column_width knows a phone has no rail to subtract.
+        let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
         let now = oxidezap_core::time::now_utc();
 
         let row_menu_overlay = self.row_menu.clone().and_then(|(menu_jid, anchor)| {

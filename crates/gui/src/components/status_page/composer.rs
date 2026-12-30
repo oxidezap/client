@@ -1046,7 +1046,6 @@ fn render_channel_picker_modal(
                 .w(metrics.status_picker_max_w())
                 .max_w_full()
                 .max_h(metrics.status_picker_max_h())
-                .max_h_full()
                 .overflow_y_scroll()
                 .rounded(theme.radius_lg)
                 .bg(theme.elevated)
