@@ -155,6 +155,38 @@ fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
     );
 }
 
+#[wasm_bindgen_test]
+async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
+    use oxidezap_audio::{AudioPlayer, PlayerError, VoiceDecoder};
+    let mut player = AudioPlayer::new();
+    let decoder = player.voice_decoder().unwrap();
+    let broken = VoiceDecoder::prepare(std::sync::Arc::new(vec![1, 2, 3])).unwrap();
+    assert!(matches!(
+        decoder.finish(broken).await,
+        Err(PlayerError::DecodeError(_))
+    ));
+    assert!(!player.is_active());
+
+    // Two seconds of mono PCM silence at 8 kHz.
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&32036u32.to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&8000u32.to_le_bytes());
+    wav.extend_from_slice(&16000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&32000u32.to_le_bytes());
+    wav.resize(32044, 0);
+    let prepared = VoiceDecoder::prepare(std::sync::Arc::new(wav)).unwrap();
+    let clip = decoder.finish(prepared).await.unwrap();
+    assert_eq!(clip.duration().as_millis(), 2000);
+    assert!(!player.is_active());
+}
+
 struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, _: &log::Metadata<'_>) -> bool {

@@ -289,7 +289,14 @@ pub(super) fn render_status_viewer(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
-                                        .on_click(cx.listener(|_, _, _, cx| {
+                                        .on_click(cx.listener(|overlay, _, _, cx| {
+                                            if stores::status(cx)
+                                                .read(cx)
+                                                .viewer()
+                                                .is_some_and(|v| v.muted)
+                                            {
+                                                overlay.unlock_audio();
+                                            }
                                             stores::status(cx).update(cx, |st, cx| {
                                                 st.update_viewer(|v| v.muted = !v.muted, cx);
                                             });

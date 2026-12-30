@@ -149,6 +149,55 @@ mod cpal_output {
         completion_tx: Option<oneshot::Sender<()>>,
     }
 
+    /// A voice status can advance silently before the user enables sound.
+    pub struct VoiceClip(Arc<[f32]>);
+    pub struct VoiceDecoder;
+
+    impl VoiceDecoder {
+        pub fn prepare(bytes: Arc<Vec<u8>>) -> Result<VoiceClip, PlayerError> {
+            let samples = decode_ogg(&bytes)?;
+            if samples.is_empty() {
+                return Err(PlayerError::EmptyAudio);
+            }
+            Ok(VoiceClip(samples.into()))
+        }
+
+        pub async fn finish(&self, clip: VoiceClip) -> Result<VoiceClip, PlayerError> {
+            Ok(clip)
+        }
+    }
+
+    impl VoiceClip {
+        pub fn duration(&self) -> std::time::Duration {
+            std::time::Duration::from_secs_f64(self.0.len() as f64 / 48000.0)
+        }
+
+        fn offset(&self, elapsed: std::time::Duration) -> usize {
+            (elapsed.as_secs_f64() * 48000.0).round() as usize
+        }
+
+        pub fn play_from(
+            &self,
+            player: &mut AudioPlayer,
+            elapsed: std::time::Duration,
+        ) -> Result<(), PlayerError> {
+            player.play_video_track(self.0.clone(), self.offset(elapsed), 48000, 1.0)
+        }
+    }
+
+    impl AudioPlayer {
+        pub fn voice_decoder(&mut self) -> Result<VoiceDecoder, PlayerError> {
+            Ok(VoiceDecoder)
+        }
+    }
+
+    #[test]
+    fn muted_voice_offsets_follow_decoded_time() {
+        let voice = VoiceClip(vec![0.0; 96000].into());
+        assert_eq!(voice.duration().as_millis(), 2000);
+        assert_eq!(voice.offset(std::time::Duration::from_millis(1500)), 72000);
+    }
+
     impl Default for AudioPlayer {
         fn default() -> Self {
             Self::new()
@@ -1114,7 +1163,7 @@ mod cpal_output {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub use cpal_output::{AudioPlayer, PreparedAudio};
+pub use cpal_output::{AudioPlayer, PreparedAudio, VoiceClip, VoiceDecoder};
 
 pub(crate) fn video_speed(speed: f32) -> f32 {
     if speed.is_finite() {

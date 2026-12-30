@@ -101,9 +101,11 @@ pub use waveform::{WAVEFORM_SAMPLES, generate_waveform};
 #[cfg(not(target_family = "wasm"))]
 pub use call_device::open_call_audio;
 #[cfg(not(target_family = "wasm"))]
-pub use player::{AudioPlayer, PreparedAudio};
+pub use player::{AudioPlayer, PreparedAudio, VoiceClip, VoiceDecoder};
 #[cfg(not(target_family = "wasm"))]
 pub use recorder::AudioRecorder;
 
 #[cfg(target_family = "wasm")]
-pub use web::{AudioPlayer, AudioRecorder, PreparedAudio, open_call_audio};
+pub use web::{
+    AudioPlayer, AudioRecorder, PreparedAudio, VoiceClip, VoiceDecoder, open_call_audio,
+};

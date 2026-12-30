@@ -33,6 +33,83 @@ use crate::player::PlayerError;
 /// representation behind the same public prepare/install API.
 pub struct PreparedAudio(Vec<u8>);
 
+pub struct VoiceClip(AudioBuffer);
+pub struct VoiceDecoder(AudioContext);
+
+impl AudioPlayer {
+    pub fn voice_decoder(&mut self) -> Result<VoiceDecoder, PlayerError> {
+        self.context().map(VoiceDecoder)
+    }
+}
+
+impl VoiceDecoder {
+    pub fn prepare(bytes: std::sync::Arc<Vec<u8>>) -> Result<std::sync::Arc<Vec<u8>>, PlayerError> {
+        if bytes.is_empty() {
+            return Err(PlayerError::EmptyAudio);
+        }
+        Ok(bytes)
+    }
+
+    // Only the foreground owns the browser context. Never start playback
+    // from the decode completion, since the viewer may have moved on.
+    pub async fn finish(&self, bytes: std::sync::Arc<Vec<u8>>) -> Result<VoiceClip, PlayerError> {
+        let data = js_sys::Uint8Array::from(bytes.as_slice());
+        let promise = self
+            .0
+            .decode_audio_data(&data.buffer())
+            .map_err(|e| PlayerError::DeviceError(format!("{e:?}")))?;
+        let buffer = JsFuture::from(promise)
+            .await
+            .map_err(|e| {
+                if js_sys::Reflect::get(&e, &"name".into())
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .as_deref()
+                    == Some("EncodingError")
+                {
+                    PlayerError::DecodeError(format!("{e:?}"))
+                } else {
+                    PlayerError::DeviceError(format!("{e:?}"))
+                }
+            })?
+            .dyn_into::<AudioBuffer>()
+            .map_err(|_| PlayerError::DeviceError("Expected an audio buffer".into()))?;
+        if !buffer.duration().is_finite() || buffer.duration() <= 0.0 {
+            return Err(PlayerError::EmptyAudio);
+        }
+        Ok(VoiceClip(buffer))
+    }
+}
+
+impl VoiceClip {
+    pub fn duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.0.duration())
+    }
+
+    pub fn play_from(
+        &self,
+        player: &mut AudioPlayer,
+        elapsed: std::time::Duration,
+    ) -> Result<(), PlayerError> {
+        let context = player.context()?;
+        player.stop();
+        let _ = context.resume();
+        {
+            let mut state = player.state.borrow_mut();
+            state.duration = self.0.duration();
+            state.buffer = Some(self.0.clone());
+            state.follows_speed = false;
+        }
+        start(&context, &self.0, &player.state, 1.0, elapsed.as_secs_f64());
+        if !player.is_playing() {
+            return Err(PlayerError::StreamError(
+                "Could not start voice playback".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Where the clip's state lives.
 ///
 /// Shared with the callbacks the browser will run — the decode's completion
