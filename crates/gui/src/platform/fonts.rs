@@ -85,59 +85,11 @@ pub const FONT_MONO: &str = "Geist Mono";
 #[cfg(test)]
 const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 
-/// Base UI, prose-fallback, and monospace families registered before the
-/// first frame on both desktop and `wasm32-unknown-unknown`. Script fonts are
-/// assets loaded by `on_demand`, never bytes embedded in the production WASM.
-const BUNDLED: &[(&str, &[u8])] = &[
-    (
-        "Geist",
-        include_bytes!("../../assets/fonts/geist/Geist-Regular.ttf"),
-    ),
-    (
-        "GeistMono",
-        include_bytes!("../../assets/fonts/geist/GeistMono-Regular.ttf"),
-    ),
-    (
-        "OpenSans",
-        include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
-    ),
-    (
-        "OpenSans-Italic",
-        include_bytes!("../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
-    ),
-    (
-        "IBMPlexSans-Regular",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
-    ),
-    (
-        "IBMPlexSans-Italic",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBold",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBoldItalic",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
-    ),
-    (
-        "Lilex-Regular",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf"),
-    ),
-    (
-        "Lilex-Bold",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Bold.ttf"),
-    ),
-    (
-        "Lilex-Italic",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Italic.ttf"),
-    ),
-    (
-        "Lilex-BoldItalic",
-        include_bytes!("../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
-    ),
-];
+#[cfg(any(test, not(target_os = "linux")))]
+mod faces;
+
+#[cfg(any(test, target_family = "wasm"))]
+use faces::BUNDLED;
 
 /// The face the page fetches, once it has arrived.
 ///
@@ -169,19 +121,83 @@ mod imp {
         ))
     }
 
-    /// Supply the bundled UI, prose-fallback, monospace, and color emoji
-    /// faces on desktop identically to web so typography never depends on OS
-    /// font installation.
+    #[cfg(target_os = "linux")]
+    mod text {
+        pub const BUNDLED: &[(&str, &[u8])] = &[(
+            "OxideZap text faces",
+            include_bytes!(concat!(env!("OUT_DIR"), "/text.ttc")),
+        )];
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    use super::faces as text;
+
     pub(super) fn fonts(cx: &mut gpui::App) {
-        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = super::BUNDLED
+        use std::borrow::Cow;
+        let fonts = text::BUNDLED
             .iter()
-            .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
-            .chain(std::iter::once(std::borrow::Cow::Borrowed(
-                include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf").as_slice(),
-            )))
+            .map(|(_, bytes)| Cow::Borrowed(*bytes))
+            .chain(emoji_bytes().map(Cow::Borrowed))
             .collect();
         if let Err(error) = cx.text_system().add_fonts(fonts) {
             log::warn!("bundled fonts could not be loaded: {error:#}");
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[test]
+    fn collection_rasterizes_each_face_like_the_individual_fonts() {
+        use gpui::PlatformTextSystem as _;
+        use std::borrow::Cow;
+        let load = |faces: &[(&str, &'static [u8])]| {
+            let system =
+                gpui_wgpu::CosmicTextSystem::new_without_system_fonts(super::WEB_SYSTEM_FONT);
+            system
+                .add_fonts(
+                    faces
+                        .iter()
+                        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+                        .collect(),
+                )
+                .unwrap();
+            system
+        };
+        let originals = load(super::BUNDLED);
+        let collection = load(text::BUNDLED);
+        for family in [
+            super::FONT_UI,
+            super::FONT_MONO,
+            "Open Sans",
+            "IBM Plex Sans",
+            "Lilex",
+        ] {
+            for style in [gpui::FontStyle::Normal, gpui::FontStyle::Italic] {
+                for weight in [
+                    gpui::FontWeight::NORMAL,
+                    gpui::FontWeight::SEMIBOLD,
+                    gpui::FontWeight::BOLD,
+                ] {
+                    let mut font = gpui::font(family);
+                    font.weight = weight;
+                    font.style = style;
+                    let raster = |system: &gpui_wgpu::CosmicTextSystem| {
+                        let font_id = system.font_id(&font).unwrap();
+                        let params = gpui::RenderGlyphParams {
+                            font_id,
+                            glyph_id: system.glyph_for_char(font_id, 'ã').unwrap(),
+                            font_size: gpui::px(16.),
+                            subpixel_variant: gpui::point(0, 0),
+                            scale_factor: 1.,
+                            is_emoji: false,
+                            subpixel_rendering: false,
+                            dilation: 0,
+                        };
+                        let bounds = system.glyph_raster_bounds(&params).unwrap();
+                        (bounds, system.rasterize_glyph(&params, bounds).unwrap())
+                    };
+                    assert_eq!(raster(&originals), raster(&collection), "{font:?}");
+                }
+            }
         }
     }
 

@@ -49,12 +49,24 @@ pub fn print_paged_result<T: Serialize>(
 
 /// Print a successful action, which carries no payload beyond what it did.
 pub fn print_action(mode: OutputMode, action: &str, human: impl FnOnce()) {
+    #[derive(Serialize)]
+    struct Action<'a> {
+        action: &'a str,
+    }
     match mode {
         OutputMode::Human => human(),
-        OutputMode::Json | OutputMode::Events => {
-            let data = serde_json::json!({ "action": action });
-            print_json_ok(&data);
-        }
+        OutputMode::Json | OutputMode::Events => print_json_ok(&Action { action }),
+    }
+}
+
+pub fn print_message_id(mode: OutputMode, id: &str, human: std::fmt::Arguments<'_>) {
+    #[derive(Serialize)]
+    struct MessageId<'a> {
+        id: &'a str,
+    }
+    match mode {
+        OutputMode::Human => println!("{human}"),
+        OutputMode::Json | OutputMode::Events => print_json_ok(&MessageId { id }),
     }
 }
 

@@ -16,6 +16,9 @@ repository.workspace = true
 name = "oxidezap"
 path = "src/main.rs"
 
+[build-dependencies]
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+
 [dependencies]
 # The video's own audio track: `mp4` demuxes the container and `symphonia`
 # decodes the AAC out of it. Both were desktop-only while the only caller was

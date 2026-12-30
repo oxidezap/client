@@ -12,6 +12,13 @@ The manifest marks `serde` as required for cargo-machete: `serde_derive`
 expands references to it in the retained loader, although source scanning
 does not see a direct import.
 
+Only the bundled regexes lose indentation. The build compares the parsed
+regex before and after removing ASCII whitespace with the runtime whitespace
+setting. It keeps the source if the candidate fails to parse or changes the
+expression. It also checks that fixed-line and mobile patterns retain the
+same string equality, since the validator uses that shortcut. Formatting
+templates, caller-provided metadata and the XML file are unchanged.
+
 The default database uses immutable build-generated metadata. `build.rs` now
 validates every descriptor, formatting, leading-digit, international-prefix and
 national-prefix regex with `regex::RegexBuilder::ignore_whitespace(true)`.

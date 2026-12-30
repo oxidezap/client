@@ -52,6 +52,13 @@ fn reaction_dto(r: oxidezap_session::ReactionView) -> oxidezap_wire::dto::Reacti
     }
 }
 
+// Only detached command replies share this task. The bridge still awaits
+// session handles that own permits or participate in shutdown.
+fn spawn_reply(future: impl Future<Output = ()> + oxidezap_platform::MaybeSend + 'static) {
+    let reply: wacore::runtime::BoxFuture<'static, ()> = Box::pin(future);
+    oxidezap_platform::spawn(reply);
+}
+
 impl Bridge {
     /// Act on one client command, and answer the connection that asked.
     ///
@@ -126,7 +133,7 @@ impl Bridge {
                         && !hub.is_logged_out()
                         && !lifecycle.is_stopping()
                 });
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -153,7 +160,7 @@ impl Bridge {
                 // waiting for it stopped that window's events and later
                 // requests.
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(checked)) => Ok(DaemonMessage::ContactCheck {
                             id,
@@ -179,7 +186,7 @@ impl Bridge {
                 };
                 let task = client.request_pair_code(phone);
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(pair)) => {
                             let now_ms = oxidezap_core::time::now_utc().timestamp_millis();
@@ -209,7 +216,7 @@ impl Bridge {
                 // held in `handle_request` until this reply, so waiting for
                 // the snapshot stopped its events and later requests.
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(jids)) => Ok(DaemonMessage::StatusMutes { id, jids }),
                         other => mutation_answer(id, other),
@@ -226,7 +233,7 @@ impl Bridge {
                 };
                 let task = client.get_status_privacy();
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(privacy)) => Ok(DaemonMessage::StatusPrivacy { id, privacy }),
                         other => mutation_answer(id, other),
@@ -251,7 +258,7 @@ impl Bridge {
                 };
                 let task = client.saved_sticker_packs();
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(packs)) => Ok(DaemonMessage::SavedStickerPacks { id, packs }),
                         other => mutation_answer(id, other),
@@ -274,7 +281,7 @@ impl Bridge {
                 let epoch = media.epoch();
                 let task = client.saved_sticker_pack(hash);
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(bytes)) => {
                             let cached = oxidezap_session::unblock(move || {
@@ -334,7 +341,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.sticker_library(favorites);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(items)) => Ok(DaemonMessage::SyncedStickers { id, items }),
                         other => mutation_answer(id, other),
@@ -355,7 +362,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.send_composer_media(*media);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -375,7 +382,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.forward_messages(source, message_ids, target);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = forward_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -396,7 +403,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.send_status(text, recipients, background_argb, font);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -415,7 +422,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.reshare_status(origin_jid, status_id);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -435,7 +442,7 @@ impl Bridge {
                 };
                 let task = client.message_receipts(chat_jid, message_id);
                 let _ = reply.send(CommandOutcome::Accepted);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(view)) => Ok(DaemonMessage::MessageReceipts {
                             id,
@@ -486,7 +493,7 @@ impl Bridge {
                     caption,
                     recipients,
                 );
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -518,7 +525,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.edit_message(request.jid, request.message_id, request.new_text);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -551,7 +558,7 @@ impl Bridge {
                 };
                 let task =
                     client.revoke_message(request.jid, request.message_id, request.for_everyone);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));
                     let _ = reply.send(CommandOutcome::Accepted);
@@ -565,7 +572,7 @@ impl Bridge {
                 // one *is* the write, there is no retry, and the answer is the
                 // only thing that can tell a window its ring is coming back.
                 let written = client.mark_status_watched(message_ids);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match written.await {
                         Ok(true) => CommandOutcome::Accepted,
                         Ok(false) => CommandOutcome::Refused(
@@ -610,7 +617,7 @@ impl Bridge {
                 // previous one's boundaries. See [`StateHub::forget_account`].
                 let asked_as = self.hub.account_generation();
                 let hub = Arc::clone(&self.hub);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match page.await {
                         Ok(Ok(mut page)) => {
                             // The bytes travel the way they do everywhere
@@ -695,7 +702,7 @@ impl Bridge {
                 // As above: a page of the departed account's chats must not
                 // be put back into a hub that has just been emptied of it.
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match page.await {
                         Ok(Ok(mut page)) => {
                             // The same rule. A chat past the attach window is
@@ -786,7 +793,7 @@ impl Bridge {
                 } else {
                     client.cached_group_roster(jid)
                 };
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match roster.await {
                         Ok(Ok(roster)) => Ok(DaemonMessage::GroupMembers { id, roster }),
                         // Not the client's frame: the address it named is a
@@ -834,7 +841,7 @@ impl Bridge {
                     request.country_code,
                     Some(request.limit),
                 );
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(views)) => {
                             let channels = views
@@ -870,7 +877,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.get_channel_by_invite(invite_code);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(view)) => Ok(DaemonMessage::Channel {
                             id,
@@ -901,7 +908,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(view)) => {
                             let existing = hub.chat(&view.jid);
@@ -941,7 +948,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(view)) => {
                             let existing = hub.chat(&view.jid);
@@ -975,7 +982,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.invite_channel_admin(channel_jid, user_jid, caption);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(_)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -995,7 +1002,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.revoke_channel_admin_invite(channel_jid, user_jid);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -1016,7 +1023,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.get_channel_admin_info(channel_jid.clone());
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok((admin_count, admin_profiles_enabled, admins, pending_invites))) => {
                             Ok(DaemonMessage::ChannelAdminInfo {
@@ -1045,7 +1052,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
                             if hub.apply_for(
@@ -1075,7 +1082,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(view)) => {
                             let existing = hub.chat(&view.jid);
@@ -1104,7 +1111,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
                             if hub.apply_for(
@@ -1133,7 +1140,7 @@ impl Bridge {
                 let task = client.set_channel_mute(jid.clone(), muted);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
                             if let Some(mut summary) = hub.chat(&jid) {
@@ -1168,7 +1175,7 @@ impl Bridge {
                 let meta_task = client.get_channel(meta_jid.clone());
                 let meta_hub = Arc::clone(&self.hub);
                 let asked_as = meta_hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     if let Ok(Ok(view)) = meta_task.await
                         && let Some(mut summary) = meta_hub.chat(&meta_jid)
                         && merge_channel_metadata(&mut summary, &view)
@@ -1184,7 +1191,7 @@ impl Bridge {
                 );
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
                 let epoch = account_media.epoch();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(mut messages)) => {
                             externalize_messages(&account_media, epoch, &mut messages);
@@ -1294,7 +1301,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.get_pinned_messages(chat_jid.clone());
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(pins)) => Ok(DaemonMessage::PinnedMessages(Box::new(
                             oxidezap_ipc::PinnedMessagesResult { id, chat_jid, pins },
@@ -1330,7 +1337,7 @@ impl Bridge {
                 );
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
                 let epoch = account_media.epoch();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(page)) => {
                             let next = page.next.map(PageCursor::new);
@@ -1398,7 +1405,7 @@ impl Bridge {
                 };
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
                 let epoch = account_media.epoch();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok((mut items, has_more))) => {
                             externalize_shared_media(&account_media, epoch, &mut items);
@@ -1436,7 +1443,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.get_chat_info(chat_jid);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let answer = match task.await {
                         Ok(Ok(info)) => Ok(DaemonMessage::ChatInfo {
                             id,
@@ -1465,7 +1472,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
                             if hub.apply_for(
@@ -1494,7 +1501,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.create_community(name, description);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(_jid)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -1533,7 +1540,7 @@ impl Bridge {
                 let reads = Arc::clone(&self.reads);
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(())) => {
                             if hub.finish_delete_chat(&chat_jid, flight, asked_as) {
@@ -1581,7 +1588,7 @@ impl Bridge {
                             }
                         },
                     );
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(_)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -1612,7 +1619,7 @@ impl Bridge {
                     }
                 };
                 let task = client.respond_event(chat_jid, event_id, kind.into(), None);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(_)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -1644,7 +1651,7 @@ impl Bridge {
                     return None;
                 };
                 let task = client.create_chat_list(name, color);
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let outcome = match task.await {
                         Ok(Ok(_)) => CommandOutcome::Accepted,
                         Ok(Err(error)) => CommandOutcome::Refused(error),
@@ -1704,7 +1711,7 @@ impl Bridge {
                     None => client.load_messages(chat_jid.clone(), before, limit as i64),
                 };
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match page.await {
                         Ok(Ok(page)) => {
                             let messages: Vec<MessageDto> = page
@@ -1733,7 +1740,7 @@ impl Bridge {
             } => {
                 let task = client.get_message(chat_jid.clone(), message_id);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(Some(msg))) => Ok(DaemonResponse::Message(Box::new(
                             chat_message_to_dto(&chat_jid, msg),
@@ -1754,7 +1761,7 @@ impl Bridge {
             } => {
                 let task = client.get_message_context(chat_jid.clone(), message_id, limit);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(msgs)) => {
                             let messages: Vec<MessageDto> = msgs
@@ -1782,7 +1789,7 @@ impl Bridge {
             } => {
                 let task = client.search_messages(query, chat_jid.clone(), has_media, limit as i64);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(msgs)) => {
                             let messages: Vec<MessageDto> = msgs
@@ -1809,7 +1816,7 @@ impl Bridge {
             WireRequest::ListContacts { query, limit } => {
                 let task = client.list_contact_views(query, limit as i64);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(contacts)) => {
                             let contacts: Vec<ContactDto> =
@@ -1832,7 +1839,7 @@ impl Bridge {
             } => {
                 let task = client.load_chats(offset, limit as i64, archived);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(page)) => {
                             let chats: Vec<ChatDto> = page
@@ -1866,7 +1873,7 @@ impl Bridge {
             WireRequest::GetChat { jid } => {
                 let task = client.get_chat(jid);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(Some(chat))) => Ok(DaemonResponse::Chat(chat_to_dto(chat))),
                         Ok(Ok(None)) => Err(ApiError::not_found("no such chat")),
@@ -1905,7 +1912,7 @@ impl Bridge {
                         Some(announce),
                     );
                     let answer_to = answer_to.clone();
-                    oxidezap_session::spawn(async move {
+                    spawn_reply(async move {
                         let announced = oxidezap_session::with_timeout(
                             announced,
                             std::time::Duration::from_secs(10),
@@ -2126,7 +2133,7 @@ impl Bridge {
             WireRequest::ListCalls { limit } => {
                 let calls = self.calls.list(limit);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     send_wire_result(&answer_to, id, Ok(DaemonResponse::Calls { calls }));
                     let _ = reply.send(CommandOutcome::Accepted);
                     drop(permit);
@@ -2174,7 +2181,7 @@ impl Bridge {
                     waiting_call_id: call_state.waiting().map(|w| w.call_id().to_string()),
                 };
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     send_wire_result(&answer_to, id, Ok(DaemonResponse::CallStatus(dto)));
                     let _ = reply.send(CommandOutcome::Accepted);
                     drop(permit);
@@ -2760,7 +2767,7 @@ impl Bridge {
                 let hub = Arc::clone(&self.hub);
                 let asked_as = hub.account_generation();
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(())) => {
                             if hub.finish_delete_chat(&chat_jid, flight, asked_as) {
@@ -3462,7 +3469,7 @@ impl Bridge {
             } => {
                 let task = client.download_media_by_id(chat_jid, message_id.clone());
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(bytes)) => {
                             let path =
@@ -3535,7 +3542,7 @@ impl Bridge {
                 // the code rather than having to subscribe for it.
                 let task = client.request_pair_code(phone);
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(pair)) => Ok(DaemonResponse::PairCode {
                             code: pair.code,
@@ -3556,7 +3563,7 @@ impl Bridge {
                 // write would let this account's backfilled bytes be served as
                 // another's and would survive this account's wipe.
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok(report)) => {
                             let mut downloaded = 0u64;
@@ -3603,7 +3610,7 @@ impl Bridge {
             }
             _ => {
                 let answer_to = answer_to.clone();
-                oxidezap_session::spawn(async move {
+                spawn_reply(async move {
                     send_wire_result(
                         &answer_to,
                         id,
@@ -4195,14 +4202,14 @@ impl Bridge {
         };
         if let Some(owner) = owner {
             let bytes = client.download_downloadable_media(media);
-            oxidezap_session::spawn(async move {
+            spawn_reply(async move {
                 let result = finish_download(bytes.await, |bytes| {
                     account_media.put_owned_since(epoch, &local_key, bytes)
                 });
                 owner.finish(result);
             });
         }
-        oxidezap_session::spawn(async move {
+        spawn_reply(async move {
             let result = received
                 .await
                 .unwrap_or_else(|_| {
@@ -4342,7 +4349,7 @@ impl Bridge {
 /// handle has resolved. `JoinHandle` errors are the session's runtime going
 /// away, which is a shutdown, not something to report.
 fn hold<const N: usize>(permit: OwnedSemaphorePermit, work: [oxidezap_session::Task<()>; N]) {
-    oxidezap_session::spawn(async move {
+    spawn_reply(async move {
         for handle in work {
             let _ = handle.await;
         }
@@ -4388,7 +4395,7 @@ fn answer_now(answer_to: &Outbox, frame: String) {
     use tokio::sync::mpsc::error::TrySendError;
     if let Err(TrySendError::Full(frame)) = answer_to.try_send(frame) {
         let outbox = answer_to.clone();
-        oxidezap_session::spawn(async move {
+        spawn_reply(async move {
             let _ = outbox.send(frame).await;
         });
     }
@@ -4518,16 +4525,7 @@ fn run_wire<T>(
     + 'static,
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
 ) {
-    oxidezap_session::spawn(async move {
-        let result = match task.await {
-            Ok(Ok(value)) => Ok(ok(value)),
-            Ok(Err(e)) => Err(ApiError::internal(e)),
-            Err(e) => Err(ApiError::not_connected(e.to_string())),
-        };
-        send_wire_result(&answer_to, id, result);
-        let _ = reply.send(CommandOutcome::Accepted);
-        drop(permit);
-    });
+    run_wire_checked(answer_to, id, reply, permit, task, |value| Ok(ok(value)));
 }
 
 /// [`run_wire`], for answers the value itself can refuse: a session call
@@ -4542,7 +4540,7 @@ fn run_wire_checked<T>(
     + 'static,
     ok: impl FnOnce(T) -> Result<DaemonResponse, ApiError> + Send + 'static,
 ) {
-    oxidezap_session::spawn(async move {
+    spawn_reply(async move {
         let result = match task.await {
             Ok(Ok(value)) => ok(value),
             Ok(Err(e)) => Err(ApiError::internal(e)),
@@ -4677,16 +4675,8 @@ fn run_wire_opt<T>(
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
     missing: &'static str,
 ) {
-    oxidezap_session::spawn(async move {
-        let result = match task.await {
-            Ok(Ok(Some(value))) => Ok(ok(value)),
-            Ok(Ok(None)) => Err(ApiError::not_found(missing)),
-            Ok(Err(e)) => Err(ApiError::internal(e)),
-            Err(e) => Err(ApiError::not_connected(e.to_string())),
-        };
-        send_wire_result(&answer_to, id, result);
-        let _ = reply.send(CommandOutcome::Accepted);
-        drop(permit);
+    run_wire_checked(answer_to, id, reply, permit, task, move |value| {
+        value.map(ok).ok_or_else(|| ApiError::not_found(missing))
     });
 }
 
@@ -4921,7 +4911,7 @@ fn run_command_ack(
     + Send
     + 'static,
 ) {
-    oxidezap_session::spawn(async move {
+    spawn_reply(async move {
         let outcome = match task.await {
             Ok(Ok(())) => CommandOutcome::Accepted,
             Ok(Err(error)) => CommandOutcome::Refused(error),
