@@ -216,14 +216,18 @@ do not trust. See `endpoint_url` in `crates/ipc/src/endpoint/web.rs`.
 
 ## Appearance
 
-Open **Profile → Appearance** to follow the system or choose Light or Dark.
+Open **Settings** from the gear above your profile picture or from the Chats
+menu. You can change the language, appearance, density, font size and theme.
+**Profile → Appearance** also lets you follow the system or choose Light or Dark.
 System follows the desktop or browser's light and dark preference. OxideZap
 uses its own palette, so the colors can differ from a GTK theme.
 
 On Linux, edit `$XDG_CONFIG_HOME/oxidezap/theme.json` (usually
 `~/.config/oxidezap/theme.json`). On Windows, use
 `%LOCALAPPDATA%\oxidezap\theme.json`. The desktop app reloads edits while
-it runs. This example uses the neutral Geist palette in both modes.
+it runs. Existing `extends` values for Tokyo Night, Storm and Light retain
+their original brightness unless you set `mode`. Custom `colors` and `brand`
+values override the selected preset. This example uses Geist in both modes.
 
 ```json
 {

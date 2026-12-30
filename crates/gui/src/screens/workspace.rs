@@ -489,6 +489,9 @@ impl Render for WorkspaceScreen {
                         .into_any_element()
                 }
             }
+            NavPage::Settings => {
+                crate::components::settings::render_settings(cx).into_any_element()
+            }
             NavPage::Profile => render_profile(profile_photo.clone(), cx).into_any_element(),
         };
 

@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex};
 use oxidezap_core::{AccountId, AvatarDemand};
 use wacore::time::Instant;
 
-use crate::session::media::{clear_image_sources, get_avatar_image, put_avatar_image};
+#[cfg(test)]
+use crate::session::media::get_avatar_image;
+use crate::session::media::{clear_image_sources, has_avatar_image, put_avatar_image};
 
 #[allow(unused_imports)]
 pub use imp::{
@@ -86,6 +88,7 @@ fn decode_priority(priority: DemandPriority) -> DecodePriority {
     ))
 }
 
+#[derive(Clone)]
 struct PendingRead {
     token: u64,
     priority: DecodePriority,
@@ -167,11 +170,11 @@ impl AvatarManager {
     /// Clear in-flight, revalidated, and cooldown tracking on connection restart while
     /// preserving decoded images in memory.
     pub fn reset_connection(&self) {
-        self.deferred_misses
+        self.persistent_in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.persistent_in_flight
+        self.deferred_misses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -263,6 +266,71 @@ impl AvatarManager {
         }
     }
 
+    fn reserve_read(&self, jid: &str, key: &str, priority: DemandPriority) -> Option<PendingRead> {
+        let mut reads = self
+            .persistent_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = (jid.to_owned(), key.to_owned());
+        if let Some(read) = reads.get(&id) {
+            if priority == DemandPriority::High {
+                read.priority.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+        // A worker can publish after the viewport's fast lookup. Check the
+        // result under the same lock that retires its read reservation.
+        if has_avatar_image(key) {
+            return None;
+        }
+
+        // A previous read already established that this exact blob is
+        // absent. Retry network admission without reading it again on
+        // every repaint while the network queue remains full.
+        let deferred = self
+            .deferred_misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(jid)
+            .map(String::as_str)
+            == Some(key);
+        if deferred {
+            drop(reads);
+            let reserved = {
+                let mut network = self
+                    .network_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                network.len() < MAX_PENDING_DEMANDS && network.insert(jid.to_owned())
+            };
+            if reserved
+                && !self.enqueue_demand(
+                    AvatarDemand {
+                        jid: jid.to_owned(),
+                        known_picture_id: None,
+                        cache_key: None,
+                        need_bytes: true,
+                        cache_miss: true,
+                    },
+                    priority,
+                )
+            {
+                self.network_in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(jid);
+            }
+            return None;
+        }
+
+        if reads.len() >= MAX_PERSISTENT_READS {
+            return None;
+        }
+        let read = PendingRead::new(NEXT_OP_TOKEN.fetch_add(1, Ordering::Relaxed), priority);
+        reads.insert(id, read.clone());
+        Some(read)
+    }
+
     fn demand_one(&self, chat: &ChatDemand, priority: DemandPriority) {
         let jid = &chat.jid;
 
@@ -281,7 +349,7 @@ impl AvatarManager {
         }
 
         if let Some(key) = &chat.cache_key {
-            if get_avatar_image(key).is_some() {
+            if has_avatar_image(key) {
                 if self
                     .network_in_flight
                     .lock()
@@ -310,64 +378,9 @@ impl AvatarManager {
                 return;
             }
 
-            // A previous read already established that this exact blob is
-            // absent. Retry network admission without reading it again on
-            // every repaint while the network queue remains full.
-            let deferred = self
-                .deferred_misses
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(jid)
-                == Some(key);
-            if deferred {
-                let reserved = {
-                    let mut network = self
-                        .network_in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    network.len() < MAX_PENDING_DEMANDS && network.insert(jid.clone())
-                };
-                if reserved
-                    && !self.enqueue_demand(
-                        AvatarDemand {
-                            jid: jid.clone(),
-                            known_picture_id: None,
-                            cache_key: None,
-                            need_bytes: true,
-                            cache_miss: true,
-                        },
-                        priority,
-                    )
-                {
-                    self.network_in_flight
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(jid);
-                }
-                return;
-            }
-
-            // Miss in RAM: check persistent store if not already in flight
-            let op_token = NEXT_OP_TOKEN.fetch_add(1, Ordering::Relaxed);
-            let mut p_flight = self
-                .persistent_in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(read) = p_flight.get(&(jid.clone(), key.clone())) {
-                if priority == DemandPriority::High {
-                    read.priority.store(true, Ordering::Relaxed);
-                }
-                return;
-            }
-            if p_flight.len() >= MAX_PERSISTENT_READS {
-                return;
-            }
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                p_flight.entry((jid.clone(), key.clone()))
-            {
-                let reservation = PendingRead::new(op_token, priority);
-                let decode_priority = reservation.priority.clone();
-                entry.insert(reservation);
+            if let Some(reservation) = self.reserve_read(jid, key, priority) {
+                let op_token = reservation.token;
+                let decode_priority = reservation.priority;
                 let key_clone = key.clone();
                 let jid_clone = jid.clone();
                 let pic_id = chat.picture_id.clone();
@@ -531,8 +544,6 @@ impl AvatarManager {
                             return;
                         }
                         p.remove(&read_key);
-                    }
-                    {
                         let mut deferred =
                             deferred_misses.lock().unwrap_or_else(|e| e.into_inner());
                         if deferred.len() >= MAX_TRACKED_AVATARS
@@ -678,6 +689,10 @@ impl AvatarManager {
 
     /// Called when the daemon signals an avatar is ready (or cleared).
     pub fn on_avatar_ready(&self, jid: &str, key: &str) {
+        self.persistent_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(pending_jid, _), _| pending_jid != jid);
         self.deferred_misses
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -686,10 +701,6 @@ impl AvatarManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(jid);
-        self.persistent_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(pending_jid, _), _| pending_jid != jid);
         self.failed_cooldowns
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -894,6 +905,15 @@ mod tests {
             let demand = next(&first).await;
             assert!(!demand.need_bytes, "disk hit needs only freshness metadata");
             assert_eq!(demand.known_picture_id, chat.picture_id);
+
+            // A repaint can observe a miss, then reach admission after the
+            // worker has published the image and released its reservation.
+            assert!(
+                first
+                    .reserve_read(&chat.jid, key, DemandPriority::High)
+                    .is_none(),
+                "a stale RAM miss must not start a second disk read"
+            );
 
             // Offline failures in visible local recovery must release and
             // advance admission so valid overscan hits can still load.

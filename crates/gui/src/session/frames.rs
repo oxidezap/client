@@ -1120,7 +1120,7 @@ fn materialize_avatar(key: &str, cache: &dyn MediaCache) -> Result<(), Materiali
     if key.is_empty() {
         return Ok(());
     }
-    if crate::session::media::get_avatar_image(key).is_some() {
+    if crate::session::media::has_avatar_image(key) {
         return Ok(());
     }
     match cache.read(key) {

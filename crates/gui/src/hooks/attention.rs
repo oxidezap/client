@@ -489,6 +489,7 @@ mod tests {
             for page in [
                 NavPage::Calls,
                 NavPage::Status,
+                NavPage::Settings,
                 NavPage::Profile,
                 NavPage::Channels,
             ] {

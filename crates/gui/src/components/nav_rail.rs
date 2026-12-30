@@ -2,11 +2,11 @@
 //! - Top group (5): Chats (99+), Calls (99+), Status (dot), Channels (dot), Communities (icon only)
 //! - Divider
 //! - Middle group (1): Archived (99+)
-//! - Bottom group (2): Media (icon only, opens modal), Profile (photo buffer / user placeholder)
+//! - Bottom group with Media, Settings and Profile
 
 use gpui::{
     App, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use crate::stores::{self, NavPage};
@@ -61,6 +61,7 @@ impl RenderOnce for NavRail {
 
         div()
             .id("workspace-nav-rail")
+            .overflow_y_scroll()
             .w(metrics.nav_rail_width())
             .h_full()
             .flex_shrink_0()
@@ -75,6 +76,7 @@ impl RenderOnce for NavRail {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(metrics.space_sm())
                     // 1. Chats — icon + definite counter (99+)
@@ -146,26 +148,32 @@ impl RenderOnce for NavRail {
             )
             // Section 2: Middle group (1 element — Archived + definite counter 99+)
             .child(
-                div().flex().flex_col().items_center().child(
-                    IconButton::new("nav-archived", IconName::NavArchived)
-                        .circular()
-                        .large_icon()
-                        .active(self.active_page == NavPage::Archived)
-                        .nav_badge(NavBadge::Definite(self.archived_unread))
-                        .on_click(|_, cx| {
-                            log::info!("[archived] nav-archived clicked");
-                            stores::nav(cx).update(cx, |n, cx| n.open_page(NavPage::Archived, cx));
-                            crate::hooks::load_archived_chats(true, cx);
-                        }),
-                ),
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .items_center()
+                    .child(
+                        IconButton::new("nav-archived", IconName::NavArchived)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Archived)
+                            .nav_badge(NavBadge::Definite(self.archived_unread))
+                            .on_click(|_, cx| {
+                                log::info!("[archived] nav-archived clicked");
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Archived, cx));
+                                crate::hooks::load_archived_chats(true, cx);
+                            }),
+                    ),
             )
             // Flexible spacer pushing Section 3 to the bottom
             .child(div().flex_1())
-            // Section 3: Bottom group (2 elements — Media modal + Profile photo/placeholder)
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(metrics.space_sm())
                     // 1. Media — icon only (opens modal)
@@ -179,7 +187,17 @@ impl RenderOnce for NavRail {
                                 stores::nav(cx).update(cx, |n, cx| n.toggle_media_modal(cx));
                             }),
                     )
-                    // 2. Profile — photo buffer or default user icon placeholder
+                    .child(
+                        IconButton::new("nav-settings", IconName::NavSettings)
+                            .circular()
+                            .large_icon()
+                            .active(self.active_page == NavPage::Settings)
+                            .on_click(|window, cx| {
+                                window.blur(cx);
+                                stores::nav(cx)
+                                    .update(cx, |n, cx| n.open_page(NavPage::Settings, cx));
+                            }),
+                    )
                     .child(
                         Avatar::user_placeholder()
                             .id("nav-profile")

@@ -50,16 +50,33 @@ pub fn write(document: &str) -> Result<(), String> {
 pub enum Preference {
     Mode(crate::theme::ThemeMode),
     Language(crate::i18n::Language),
+    Preset(crate::theme::Preset),
+    Density(crate::theme::metrics::Density),
+    FontSize(f32),
 }
 
 fn with_preference(document: Option<&str>, edit: Preference) -> Result<String, String> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(document.unwrap_or("{}")).map_err(|e| e.to_string())?;
     let (key, value) = match edit {
-        Preference::Mode(mode) => ("mode", mode.id()),
-        Preference::Language(language) => ("language", language.code()),
+        Preference::Mode(mode) => ("mode", mode.id().into()),
+        Preference::Language(language) => ("language", language.code().into()),
+        Preference::Density(density) => ("density", density.id().into()),
+        Preference::FontSize(size) => ("font_size", size.into()),
+        Preference::Preset(preset) => {
+            if fields.get("preset").is_none_or(serde_json::Value::is_null)
+                && fields.get("mode").is_none_or(serde_json::Value::is_null)
+                && let Some(mode) = crate::theme::config::legacy_mode(
+                    fields.get("extends").and_then(|v| v.as_str()),
+                )
+            {
+                fields.insert("mode".into(), mode.id().into());
+            }
+            fields.remove("extends");
+            ("preset", preset.id().into())
+        }
     };
-    fields.insert(key.into(), value.into());
+    fields.insert(key.into(), value);
     let mut json = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string())?;
     json.push('\n');
     Ok(json)
@@ -70,6 +87,50 @@ fn save_preference(edit: Preference) -> Result<(), String> {
 }
 
 pub use imp::persist_preference;
+
+#[test]
+fn settings_changes_preserve_custom_roles_and_legacy_brightness() {
+    use crate::theme::{Preset, ThemeMode, config::parse_for_appearance, metrics::Density};
+    let mut raw =
+        r##"{"extends":"tokyo-night","colors":{"sidebar":"#161717"},"language":"pt"}"##.to_string();
+    for edit in [
+        Preference::Preset(Preset::Emerald),
+        Preference::FontSize(17.),
+        Preference::Density(Density::Compact),
+    ] {
+        raw = with_preference(Some(&raw), edit).unwrap();
+    }
+    let settings = parse_for_appearance(&raw, false);
+    assert!(settings.problems.is_empty());
+    assert_eq!(settings.mode, ThemeMode::Dark);
+    assert_eq!(settings.preset, Preset::Emerald);
+    assert_eq!(settings.font_size, 17.);
+    assert_eq!(settings.density, Density::Compact);
+    assert_eq!(settings.palette.sidebar.0, 0x161717);
+    assert_eq!(settings.language.code(), "pt");
+}
+
+#[test]
+fn preset_edits_preserve_resolved_brightness_with_nullable_fields() {
+    use crate::theme::{Preset, config::parse_for_appearance};
+    for document in [
+        r#"{"extends":"tokyo-night","mode":null}"#,
+        r#"{"extends":"tokyo-night-storm","preset":null}"#,
+        r#"{"extends":"tokyo-night-light","preset":null,"mode":null}"#,
+        r#"{"extends":"tokyo-night","preset":null,"mode":"light"}"#,
+        r#"{"extends":"tokyo-night","preset":"geist","mode":null}"#,
+        r#"{"extends":"tokyo-night","mode":"system"}"#,
+    ] {
+        let saved = with_preference(Some(document), Preference::Preset(Preset::Emerald)).unwrap();
+        for dark in [false, true] {
+            let previous = parse_for_appearance(document, dark);
+            let reloaded = parse_for_appearance(&saved, dark);
+            assert!(reloaded.problems.is_empty());
+            assert_eq!(reloaded.preset, Preset::Emerald);
+            assert_eq!(reloaded.mode, previous.mode, "{document}");
+        }
+    }
+}
 
 #[test]
 fn a_mode_edit_does_not_replace_an_external_language_edit() {

@@ -32,7 +32,7 @@ mod media;
 pub use media::MediaCache;
 pub(crate) use media::{
     avatar_cache_epoch, avatar_cache_stats, avatar_decode_queue_stats, get_avatar_image,
-    read_persistent_media_async, trim_avatar_cache, write_persistent_media_async,
+    has_avatar_image, read_persistent_media_async, trim_avatar_cache, write_persistent_media_async,
 };
 #[cfg(not(target_family = "wasm"))]
 mod native;

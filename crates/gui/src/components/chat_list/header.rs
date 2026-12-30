@@ -196,6 +196,7 @@ pub fn render_header(
         let on_al = cb.on_app_lock.clone();
         let on_lock = cb.on_lock_now.clone();
         let on_lo = cb.on_logout.clone();
+        let close_for_settings = cb.on_close_menus.clone();
         let on_close = cb.on_close_menus.clone();
 
         let ax = (f32::from(anchor.x) - est_menu_w + f32::from(metrics.space_xl()))
@@ -254,6 +255,20 @@ pub fn render_header(
                             move |w, cx| on_lock(w, cx),
                         ))
                     })
+                    .child(popover_row(
+                        "hm-settings",
+                        Some(IconName::NavSettings),
+                        crate::tr!(Settings),
+                        false,
+                        cx,
+                        move |window, cx| {
+                            close_for_settings(window, cx);
+                            window.blur(cx);
+                            crate::stores::nav(cx).update(cx, |nav, cx| {
+                                nav.open_page(crate::stores::NavPage::Settings, cx)
+                            });
+                        },
+                    ))
                     .child(popover_row(
                         "hm-app-lock",
                         Some(IconName::Shield),

@@ -260,7 +260,7 @@ pub struct ChatsStore {
     resolved_phones: HashMap<String, String>,
     rosters: HashMap<String, GroupRoster>,
     requested_rosters: HashSet<String>,
-    sender_avatars: HashMap<String, String>,
+    live_avatars: HashMap<String, Option<String>>,
     requested_lids: HashSet<String>,
     requested_avatars: HashSet<String>,
     recent_searches: Vec<String>,
@@ -332,7 +332,7 @@ impl ChatsStore {
             resolved_phones: HashMap::new(),
             rosters: HashMap::new(),
             requested_rosters: HashSet::new(),
-            sender_avatars: HashMap::new(),
+            live_avatars: HashMap::new(),
             requested_lids: HashSet::new(),
             requested_avatars: HashSet::new(),
             recent_searches: Vec::new(),
@@ -477,7 +477,9 @@ impl ChatsStore {
     pub fn ensure_chat(&mut self, jid: &str, cx: &mut Context<Self>) {
         if self.chat_by_jid(jid).is_none() {
             self.local_chats.insert(jid.into());
-            self.chats.push(Arc::new(Chat::new(jid.into())));
+            let mut chat = Chat::new(jid.into());
+            self.hydrate_avatar(&mut chat, None);
+            self.chats.push(Arc::new(chat));
             cx.notify();
         }
     }
@@ -1054,7 +1056,7 @@ impl ChatsStore {
             .filter(|c| c.jid != oxidezap_core::STATUS_BROADCAST_JID)
             .filter(|c| !self.requested_avatars.contains(&c.jid))
             .filter(|c| match c.avatar_cache_key.as_deref() {
-                Some(key) => crate::session::get_avatar_image(key).is_none(),
+                Some(key) => !crate::session::has_avatar_image(key),
                 None => true,
             })
             .take(limit)
@@ -1075,7 +1077,7 @@ impl ChatsStore {
             .filter(|c| is_standard_chat(c) && !c.is_group && c.is_saved_contact)
             .filter(|c| !self.requested_avatars.contains(&c.jid))
             .filter(|c| match c.avatar_cache_key.as_deref() {
-                Some(key) => crate::session::get_avatar_image(key).is_none(),
+                Some(key) => !crate::session::has_avatar_image(key),
                 None => true,
             })
             .map(|c| AvatarDemand {
@@ -1086,6 +1088,11 @@ impl ChatsStore {
                 cache_miss: c.avatar_cache_key.is_none(),
             })
             .collect()
+    }
+
+    pub fn begin_avatar_session(&mut self) {
+        self.live_avatars.clear();
+        self.requested_avatars.clear();
     }
 
     pub fn clear_avatar_request(&mut self, jid: &str) {
@@ -1696,7 +1703,8 @@ impl ChatsStore {
         cx.notify();
     }
 
-    pub fn apply_channel_updated(&mut self, updated: Chat, cx: &mut Context<Self>) {
+    pub fn apply_channel_updated(&mut self, mut updated: Chat, cx: &mut Context<Self>) {
+        self.hydrate_avatar(&mut updated, None);
         if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == updated.jid) {
             let mut merged = (**slot).clone();
             if !updated.name.trim().is_empty() {
@@ -1738,7 +1746,8 @@ impl ChatsStore {
         }
     }
 
-    pub fn upsert_preview_channel(&mut self, chat: Chat, cx: &mut Context<Self>) {
+    pub fn upsert_preview_channel(&mut self, mut chat: Chat, cx: &mut Context<Self>) {
+        self.hydrate_avatar(&mut chat, None);
         if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == chat.jid) {
             let mut merged = (**slot).clone();
             if !chat.name.trim().is_empty() {
@@ -1795,32 +1804,47 @@ impl ChatsStore {
 
     pub fn apply_avatar_ready(&mut self, jid: &str, key: &str, cx: &mut Context<Self>) {
         let target = bare_jid(jid);
-        let mut changed = false;
-        if !key.is_empty() {
-            if self.sender_avatars.get(&target).map(String::as_str) != Some(key) {
-                self.sender_avatars.insert(target.clone(), key.to_string());
-                changed = true;
+        let selected = (!key.is_empty()).then(|| key.to_owned());
+        if self.live_avatars.get(&target) == Some(&selected) {
+            return;
+        }
+        for slot in &mut self.chats {
+            if slot.jid == target || (slot.jid.contains(':') && bare_jid(&slot.jid) == target) {
+                let chat = Arc::make_mut(slot);
+                if chat.avatar_cache_key != selected {
+                    chat.avatar_picture_id = None;
+                }
+                chat.ready_avatar(key.to_owned());
             }
-        } else if self.sender_avatars.remove(&target).is_some() {
-            changed = true;
         }
-        if let Some(slot) = self.chats.iter_mut().find(|c| bare_jid(&c.jid) == target) {
-            let mut updated = (**slot).clone();
-            updated.avatar_cache_key = (!key.is_empty()).then(|| key.to_string());
-            updated.avatar_loaded = !key.is_empty();
-            *slot = Arc::new(updated);
-            changed = true;
-        }
-        if changed {
-            cx.notify();
+        // An explicit removal must also outrank a pending history page.
+        self.live_avatars.insert(target, selected);
+        cx.notify();
+    }
+
+    fn hydrate_avatar(&self, chat: &mut Chat, previous: Option<&Chat>) {
+        let bare = chat.jid.contains(':').then(|| bare_jid(&chat.jid));
+        if let Some(selected) = self.live_avatars.get(bare.as_deref().unwrap_or(&chat.jid)) {
+            if chat.avatar_cache_key != *selected {
+                chat.avatar_picture_id = None;
+            }
+            chat.ready_avatar(selected.clone().unwrap_or_default());
+        } else if !chat.avatar_loaded
+            && chat.avatar_cache_key.is_none()
+            && let Some(previous) = previous
+        {
+            chat.avatar_cache_key.clone_from(&previous.avatar_cache_key);
+            chat.avatar_picture_id
+                .clone_from(&previous.avatar_picture_id);
+            chat.avatar_loaded = previous.avatar_loaded;
         }
     }
 
     /// Look up the cached avatar key for any sender JID (group member or 1:1 chat).
     pub fn avatar_key_for_sender(&self, sender_jid: &str) -> Option<String> {
         let target = bare_jid(sender_jid);
-        if let Some(key) = self.sender_avatars.get(&target) {
-            return Some(key.clone());
+        if let Some(key) = self.live_avatars.get(&target) {
+            return key.clone();
         }
         self.chats
             .iter()
@@ -1841,7 +1865,7 @@ impl ChatsStore {
             {
                 continue;
             }
-            if self.requested_avatars.contains(&bare) || self.sender_avatars.contains_key(&bare) {
+            if self.requested_avatars.contains(&bare) || self.live_avatars.contains_key(&bare) {
                 continue;
             }
             out.push(AvatarDemand {
@@ -1978,13 +2002,28 @@ impl ChatsStore {
         cx: &mut Context<Self>,
     ) {
         if complete {
-            if self.local_chats.is_empty() {
-                self.chats = incoming.into_iter().map(Arc::new).collect();
-            } else {
-                self.chats
-                    .retain(|chat| self.local_chats.contains(&chat.jid));
-                self.merge_chats(incoming);
+            let previous: HashMap<_, _> = self
+                .chats
+                .iter()
+                .filter(|chat| chat.avatar_cache_key.is_some())
+                .map(|chat| (chat.jid.as_str(), chat.as_ref()))
+                .collect();
+            let mut refreshed = Vec::with_capacity(incoming.len());
+            for mut chat in incoming {
+                let prior = previous.get(chat.jid.as_str()).copied();
+                self.hydrate_avatar(&mut chat, prior);
+                self.local_chats.remove(&chat.jid);
+                refreshed.push(Arc::new(chat));
             }
+            if !self.local_chats.is_empty() {
+                refreshed.extend(
+                    self.chats
+                        .iter()
+                        .filter(|c| self.local_chats.contains(&c.jid))
+                        .cloned(),
+                );
+            }
+            self.chats = refreshed;
             self.next_page = None;
             self.auto_pages_loaded = 0;
             self.last_requested_cursor = None;
@@ -2048,6 +2087,7 @@ impl ChatsStore {
             *slot = Arc::new(updated);
         } else {
             let mut chat = Chat::new(chat_jid.to_string());
+            self.hydrate_avatar(&mut chat, None);
             if let Some(name) = chat_name
                 && !looks_like_lid_or_placeholder(name, chat_jid)
             {
@@ -2119,9 +2159,8 @@ impl ChatsStore {
         self.resolved_phones.clear();
         self.rosters.clear();
         self.requested_rosters.clear();
-        self.sender_avatars.clear();
+        self.begin_avatar_session();
         self.requested_lids.clear();
-        self.requested_avatars.clear();
         self.recent_searches.clear();
         self.selected_jids.clear();
         self.multi_select = false;
@@ -2138,8 +2177,10 @@ impl ChatsStore {
             .enumerate()
             .map(|(i, c)| (c.jid.clone(), i))
             .collect();
-        for chat in incoming {
+        for mut chat in incoming {
             self.local_chats.remove(&chat.jid);
+            let prior = by_jid.get(&chat.jid).map(|&idx| self.chats[idx].as_ref());
+            self.hydrate_avatar(&mut chat, prior);
             if let Some(&idx) = by_jid.get(&chat.jid) {
                 self.chats[idx] = Arc::new(chat);
             } else {
@@ -2187,6 +2228,61 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn avatar_updates_survive_late_history_and_paging(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |s, cx| {
+            for jid in [fixtures::PEER, fixtures::GROUP] {
+                let row = fixtures::chat(jid, 1);
+                s.apply_chats_page(vec![row.clone()], None, cx);
+                s.apply_avatar_ready(jid, "current", cx);
+                s.apply_history_loaded(vec![row.clone()], true, None, cx);
+                assert_eq!(
+                    s.chat_by_jid(jid).unwrap().avatar_cache_key.as_deref(),
+                    Some("current")
+                );
+                let mut stale = row.clone();
+                stale.avatar_cache_key = Some("old".into());
+                stale.avatar_loaded = true;
+                s.apply_chats_page(vec![stale.clone()], None, cx);
+                assert_eq!(
+                    s.chat_by_jid(jid).unwrap().avatar_cache_key.as_deref(),
+                    Some("current")
+                );
+                s.apply_avatar_ready(jid, "", cx);
+                s.apply_archived_chats_page(vec![stale], None, cx);
+                assert!(s.chat_by_jid(jid).unwrap().avatar_cache_key.is_none());
+                assert!(s.avatar_key_for_sender(jid).is_none());
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn avatar_delivery_before_a_row_and_across_reconnects(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| ChatsStore::new());
+        store.update(cx, |s, cx| {
+            let jid = fixtures::PEER;
+            let mut chat = fixtures::chat(jid, 0);
+            s.apply_avatar_ready(jid, "latest", cx);
+            s.apply_chats_page(vec![chat.clone()], None, cx);
+            assert_eq!(
+                s.chat_by_jid(jid).unwrap().avatar_cache_key.as_deref(),
+                Some("latest")
+            );
+            s.begin_avatar_session();
+            chat.avatar_cache_key = Some("refreshed".into());
+            chat.avatar_loaded = true;
+            s.apply_history_loaded(vec![chat], true, None, cx);
+            s.apply_history_loaded(vec![fixtures::chat(jid, 0)], false, None, cx);
+            assert_eq!(s.avatar_key_for_sender(jid).as_deref(), Some("refreshed"));
+            s.apply_avatar_ready(jid, "another", cx);
+            s.clear(cx);
+            s.ensure_chat(jid, cx);
+            assert!(s.avatar_key_for_sender(jid).is_none());
+            assert!(s.chat_by_jid(jid).unwrap().avatar_cache_key.is_none());
+        });
+    }
 
     #[gpui::test]
     fn a_live_message_retires_the_temporary_chat(cx: &mut gpui::TestAppContext) {
