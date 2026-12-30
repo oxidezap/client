@@ -298,6 +298,7 @@ fn render_profile_element(
                 svg()
                     .path(IconName::NavCommunities.path())
                     .size(small_size)
+                    .flex_shrink_0()
                     .text_color(theme.primary)
                     .into_any_element()
             });
@@ -328,12 +329,14 @@ fn render_profile_element(
                 svg()
                     .path(IconName::Megaphone.path())
                     .size(micro_size)
+                    .flex_shrink_0()
                     .text_color(theme.primary)
                     .into_any_element()
             } else {
                 svg()
                     .path(IconName::Users.path())
                     .size(micro_size)
+                    .flex_shrink_0()
                     .text_color(theme.secondary_foreground)
                     .into_any_element()
             });
@@ -363,6 +366,7 @@ fn render_profile_element(
         };
         div()
             .id(SharedString::from(format!("chat-avatar-st-{}", chat.jid)))
+            .flex_shrink_0()
             .p(metrics.space_xxs())
             .rounded_full()
             .border_2()
@@ -698,7 +702,10 @@ fn viewport_row(
 ) -> gpui::AnyElement {
     gpui::canvas(
         move |bounds, window, cx| {
-            if !bounds.intersects(&window.content_mask().bounds) {
+            if bounds.size.width <= Pixels::ZERO
+                || bounds.size.height <= Pixels::ZERO
+                || !bounds.intersects(&window.content_mask().bounds)
+            {
                 return None;
             }
             let mut row = build(cx);
@@ -954,6 +961,9 @@ mod tests {
                     .track_scroll(&self.0)
                     .flex()
                     .flex_col()
+                    .child(super::viewport_row(px(0.), |_| {
+                        panic!("zero-height row was painted")
+                    }))
                     .children((0..300).map(|ix| {
                         let demands = self.1.clone();
                         let height = px(if ix % 2 == 0 { 30. } else { 20. });

@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex};
 use oxidezap_core::{AccountId, AvatarDemand};
 use wacore::time::Instant;
 
-use crate::session::media::{clear_image_sources, get_avatar_image, put_avatar_image};
+#[cfg(test)]
+use crate::session::media::get_avatar_image;
+use crate::session::media::{clear_image_sources, has_avatar_image, put_avatar_image};
 
 #[allow(unused_imports)]
 pub use imp::{
@@ -281,7 +283,7 @@ impl AvatarManager {
         }
 
         if let Some(key) = &chat.cache_key {
-            if get_avatar_image(key).is_some() {
+            if has_avatar_image(key) {
                 if self
                     .network_in_flight
                     .lock()

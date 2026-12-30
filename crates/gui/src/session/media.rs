@@ -207,8 +207,6 @@ pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<(Arc<RenderImage>, u64)> {
     if pixels > oxidezap_core::MAX_AVATAR_PIXELS {
         return None;
     }
-    // These are profile-picture previews. Keep all cache slots affordable:
-    // 256 thumbnails at 96x96 RGBA cost 9 MiB, below the 12 MiB budget.
     // Keeping full-size decoded pictures here makes recovery evict the next
     // demanded avatar and repeat forever on an unchanged viewport.
     let image = if width > AVATAR_PREVIEW_EDGE || height > AVATAR_PREVIEW_EDGE {
@@ -232,6 +230,13 @@ pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<(Arc<RenderImage>, u64)> {
         ),])),
         decoded_size,
     ))
+}
+
+pub(crate) fn has_avatar_image(key: &str) -> bool {
+    AVATAR_IMAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(key)
 }
 
 pub(crate) fn get_avatar_image(key: &str) -> Option<ImageSource> {
@@ -343,6 +348,11 @@ struct SourceEntry {
 }
 
 impl SourceCache {
+    // A background scan must leave the eviction order set by the viewport intact.
+    fn contains(&self, key: &str) -> bool {
+        self.entries.contains_key(key)
+    }
+
     fn get(&mut self, key: &str) -> Option<ImageSource> {
         self.clock = self.clock.wrapping_add(1);
         self.entries.get_mut(key).map(|entry| {
@@ -1199,6 +1209,24 @@ mod tests {
         assert_eq!(cache.entries.len(), MAX_SOURCE_ENTRIES);
         assert!(cache.get("0").is_none());
         assert!(cache.get(&MAX_SOURCE_ENTRIES.to_string()).is_some());
+    }
+
+    #[test]
+    fn scanning_for_missing_avatars_does_not_evict_the_visible_photo() {
+        let mut cache = SourceCache::default();
+        let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
+            image::RgbaImage::new(1, 1)
+        )]));
+        for index in 0..MAX_SOURCE_ENTRIES {
+            cache.put(index.to_string(), image.clone(), 4);
+        }
+        assert!(cache.get("0").is_some());
+        for index in 0..MAX_SOURCE_ENTRIES {
+            assert!(cache.contains(&index.to_string()));
+        }
+        cache.put("next".into(), image, 4);
+        assert!(cache.contains("0"));
+        assert!(!cache.contains("1"));
     }
 
     #[test]
