@@ -76,6 +76,7 @@ impl RenderOnce for QuickPrefsBar {
                                 _ => Language::English,
                             };
                             ui_for_lang.update(cx, |ui, cx| ui.set_language(next, window, cx));
+                            crate::hooks::theme_watch::persist_preferences(cx);
                         }),
                     ),
             )
@@ -118,6 +119,6 @@ pub fn appearance_toggle(cx: &App, labels: bool) -> PillToggle<ThemeMode> {
         )
         .on_select(move |next, window, cx| {
             ui.update(cx, |ui, cx| ui.set_theme_mode(next, window, cx));
-            crate::hooks::theme_watch::persist_mode(next, cx);
+            crate::hooks::theme_watch::persist_preferences(cx);
         })
 }

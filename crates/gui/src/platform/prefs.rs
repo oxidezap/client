@@ -46,26 +46,42 @@ pub fn write(document: &str) -> Result<(), String> {
     imp::write(document)
 }
 
-fn with_mode(document: Option<&str>, mode: &str) -> Result<String, String> {
+fn with_preferences(document: Option<&str>, mode: &str, language: &str) -> Result<String, String> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(document.unwrap_or("{}")).map_err(|e| e.to_string())?;
     fields.insert("mode".into(), mode.into());
+    fields.insert("language".into(), language.into());
     let mut json = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string())?;
     json.push('\n');
     Ok(json)
 }
 
-fn save_mode(mode: &str) -> Result<(), String> {
-    write(&with_mode(read()?.as_deref(), mode)?)
+fn save_preferences(mode: &str, language: &str) -> Result<(), String> {
+    write(&with_preferences(read()?.as_deref(), mode, language)?)
 }
 
-pub use imp::persist_mode;
+pub use imp::persist_preferences;
+
+#[test]
+fn saving_appearance_keeps_the_language_selected_before_the_watcher_runs() {
+    use crate::i18n::Language;
+    use crate::theme::{ThemeMode, config::parse_for_appearance};
+    for language in [Language::Portuguese, Language::Spanish] {
+        for original in [None, Some(r#"{"language":"en","font_size":18}"#)] {
+            let updated =
+                with_preferences(original, ThemeMode::Dark.id(), language.code()).unwrap();
+            let reloaded = parse_for_appearance(&updated, false);
+            assert_eq!(reloaded.language, language);
+            assert_eq!(reloaded.mode, ThemeMode::Dark);
+        }
+    }
+}
 
 #[test]
 fn changing_appearance_preserves_existing_preferences() {
     use crate::theme::{ThemeMode, config::parse_for_appearance};
     let legacy = r#"{"extends":"tokyo-night","language":"pt","font_size":18,"mode":"dark"}"#;
-    let updated = with_mode(Some(legacy), ThemeMode::System.id()).unwrap();
+    let updated = with_preferences(Some(legacy), ThemeMode::System.id(), "pt").unwrap();
     let raw: serde_json::Value = serde_json::from_str(&updated).unwrap();
     assert_eq!(raw["extends"], "tokyo-night");
     let light = parse_for_appearance(&updated, false);
@@ -77,7 +93,7 @@ fn changing_appearance_preserves_existing_preferences() {
         parse_for_appearance(legacy, true).palette,
         parse_for_appearance(legacy, false).palette
     );
-    assert!(with_mode(Some("{"), ThemeMode::Light.id()).is_err());
+    assert!(with_preferences(Some("{"), ThemeMode::Light.id(), "es").is_err());
 }
 
 /// What the document's current version is, for the poll that watches it.
@@ -90,8 +106,11 @@ pub fn revision() -> Option<Revision> {
 mod imp {
     use std::path::PathBuf;
 
-    pub async fn persist_mode(mode: &'static str) -> Result<(), String> {
-        smol::unblock(move || super::save_mode(mode)).await
+    pub async fn persist_preferences(
+        mode: &'static str,
+        language: &'static str,
+    ) -> Result<(), String> {
+        smol::unblock(move || super::save_preferences(mode, language)).await
     }
 
     /// Where this platform keeps a per-user configuration file.
@@ -233,8 +252,11 @@ mod imp {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::prelude::Closure;
 
-    pub async fn persist_mode(mode: &'static str) -> Result<(), String> {
-        super::save_mode(mode)
+    pub async fn persist_preferences(
+        mode: &'static str,
+        language: &'static str,
+    ) -> Result<(), String> {
+        super::save_preferences(mode, language)
     }
 
     /// The key the document is kept under.

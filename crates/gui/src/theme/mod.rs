@@ -91,6 +91,10 @@ impl ProductTheme {
         }
     }
 
+    pub fn language(&self) -> crate::i18n::Language {
+        self.language
+    }
+
     /// Live OS/browser dark polarity observed by the window.
     pub fn system_is_dark(&self) -> bool {
         self.system_is_dark
