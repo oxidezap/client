@@ -7118,6 +7118,7 @@ mod composer_tests {
             |_, _| true,
             None,
             async |_| Some(("cached".into(), bytes.clone())),
+            async || None,
             async |_, _| {
                 downloads += 1;
                 Ok(bytes.clone())
@@ -7145,6 +7146,7 @@ mod composer_tests {
                 },
                 eager.then(|| broken.clone()),
                 async |_| Some(("damaged".into(), broken.clone())),
+                async || None,
                 async |_, rejected| {
                     assert_eq!(rejected.as_deref(), Some("damaged"));
                     downloads += 1;
@@ -7177,6 +7179,7 @@ mod composer_tests {
                     assert!(!eager);
                     Some(("valid".into(), valid.clone()))
                 },
+                async || None,
                 async |_, _| panic!("downloaded a playable local video"),
             )
             .await
@@ -7189,6 +7192,7 @@ mod composer_tests {
             |_, _| true,
             [broken, valid.clone()],
             async |_| panic!("refilled before checking the inline copy"),
+            async || None,
             async |_, _| panic!("downloaded despite a playable inline copy"),
         )
         .await
@@ -7199,6 +7203,7 @@ mod composer_tests {
             |_, _| true,
             None,
             async |_| None,
+            async || None,
             async |_, rejected| {
                 assert!(rejected.is_none());
                 Ok(std::sync::Arc::new(vec![0; 20]))

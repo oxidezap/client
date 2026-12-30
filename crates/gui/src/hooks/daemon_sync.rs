@@ -589,7 +589,7 @@ pub fn request_sticker_preview(item: &oxidezap_core::PickerSticker, cx: &mut App
                 && !hash.is_empty()
                 && store.read_with(cx, |s, _| s.generation() == generation)
             {
-                crate::session::write_persistent_media_async(hash, bytes.to_vec());
+                crate::session::write_persistent_media_async(hash, bytes);
             }
         }
         store.update(cx, |s, cx| {

@@ -25,6 +25,7 @@ mod audio;
 mod call;
 /// Getting H.264 out of an MP4, for whichever decoder reads it.
 mod demux;
+pub(crate) use demux::damaged_container;
 /// What every decoded picture obeys, whichever decoder produced it.
 mod geometry;
 mod player;

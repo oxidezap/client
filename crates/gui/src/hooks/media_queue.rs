@@ -18,48 +18,52 @@ use crate::video::{LoadStage, StreamingVideoDecoder};
 const INTER_DOWNLOAD_DELAY: Duration = Duration::from_millis(80);
 pub(crate) const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 
-/// An unsupported codec, a device error or a WebCodecs timeout says
-/// nothing about the integrity of the cached container.
-fn damaged_container(error: &anyhow::Error, bytes: &[u8]) -> bool {
-    match error.downcast_ref::<mp4::Error>() {
-        Some(mp4::Error::IoError(e)) => e.kind() == std::io::ErrorKind::UnexpectedEof,
-        Some(mp4::Error::BoxNotFound(mp4::BoxType::MoovBox | mp4::BoxType::FtypBox)) => true,
-        // InvalidData also includes unsupported handlers and profiles.
-        Some(mp4::Error::InvalidData(_)) => bytes
-            .first_chunk::<4>()
-            .is_some_and(|size| u32::from_be_bytes(*size) as usize > bytes.len()),
-        _ => false,
-    }
-}
-
 type VideoBytes = Arc<Vec<u8>>;
+
 pub(crate) async fn decode_video_sources(
     cx: &mut gpui::AsyncApp,
     mut progress: impl FnMut(&mut gpui::AsyncApp, LoadStage) -> bool,
     local: impl IntoIterator<Item = VideoBytes>,
     refill: impl AsyncFnOnce(&mut gpui::AsyncApp) -> Option<(String, VideoBytes)>,
+    persistent: impl AsyncFnOnce() -> Option<VideoBytes>,
     download: impl AsyncFnOnce(&mut gpui::AsyncApp, Option<String>) -> anyhow::Result<VideoBytes>,
 ) -> anyhow::Result<(StreamingVideoDecoder, VideoBytes)> {
+    let mut playback_error = None;
     for bytes in local {
         anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
         match crate::video::build_decoder(cx, bytes.clone()).await {
             Ok(decoder) => return Ok((decoder, bytes)),
-            Err(error) if !damaged_container(&error, &bytes) => return Err(error),
+            Err(error) if !crate::video::damaged_container(&error, &bytes) => {
+                playback_error = Some(error)
+            }
             Err(_) => {}
         }
     }
     anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
-    let rejected = if let Some((key, bytes)) = refill(cx).await {
+    let mut rejected = None;
+    if let Some((key, bytes)) = refill(cx).await {
         anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
         match crate::video::build_decoder(cx, bytes.clone()).await {
             Ok(decoder) => return Ok((decoder, bytes)),
-            Err(error) if !damaged_container(&error, &bytes) => return Err(error),
-            Err(_) => Some(key),
+            Err(error) if crate::video::damaged_container(&error, &bytes) => rejected = Some(key),
+            Err(error) => playback_error = Some(error),
         }
-    } else {
-        None
-    };
-    anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
+        anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
+    }
+    if let Some(bytes) = persistent().await {
+        anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
+        match crate::video::build_decoder(cx, bytes.clone()).await {
+            Ok(decoder) => return Ok((decoder, bytes)),
+            Err(error) if !crate::video::damaged_container(&error, &bytes) => {
+                playback_error = Some(error)
+            }
+            Err(_) => {}
+        }
+        anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
+    }
+    if let Some(error) = playback_error {
+        return Err(error);
+    }
     let bytes = download(cx, rejected).await?;
     anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
     let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
@@ -72,11 +76,16 @@ pub(crate) async fn load_video(
     key: Option<String>,
     media: Option<DownloadableMedia>,
     client: Option<Arc<crate::session::Session>>,
-    progress: impl FnMut(&mut gpui::AsyncApp, LoadStage) -> bool,
+    mut progress: impl FnMut(&mut gpui::AsyncApp, LoadStage) -> bool,
 ) -> anyhow::Result<(StreamingVideoDecoder, VideoBytes)> {
-    decode_video_sources(
+    let hash = media
+        .as_ref()
+        .map(|m| m.content_hash().to_vec())
+        .unwrap_or_default();
+    let mut fetched = false;
+    let result = decode_video_sources(
         cx,
-        progress,
+        &mut progress,
         local,
         async |_| {
             let key = key?;
@@ -89,10 +98,20 @@ pub(crate) async fn load_video(
                 .ok()?;
             Some((key, bytes))
         },
+        async || {
+            if hash.is_empty() {
+                return None;
+            }
+            crate::session::read_persistent_media_async(hash.clone())
+                .await
+                .ok()?
+                .map(Arc::new)
+        },
         async |_, rejected| {
             let (Some(client), Some(media)) = (&client, media) else {
                 anyhow::bail!(crate::tr!(CouldNotDownloadThatVideo));
             };
+            fetched = true;
             client
                 .download_after_cache_read(media, rejected)
                 .await
@@ -101,7 +120,11 @@ pub(crate) async fn load_video(
                 .ok_or_else(|| anyhow::anyhow!(crate::tr!(CouldNotDownloadThatVideo)))
         },
     )
-    .await
+    .await?;
+    if fetched && !hash.is_empty() && progress(cx, LoadStage::Decoding) {
+        crate::session::write_persistent_media_async(hash, result.1.clone());
+    }
+    Ok(result)
 }
 
 #[derive(Default)]
@@ -386,7 +409,7 @@ fn spawn_worker(cx: &mut App) {
             match rx.await {
                 Ok(Ok(bytes)) => {
                     if !content_hash.is_empty() {
-                        crate::session::write_persistent_media_async(content_hash, bytes.to_vec());
+                        crate::session::write_persistent_media_async(content_hash, bytes.clone());
                     }
                     let decode_ref = bytes.clone();
                     cx.background_spawn(async move {
@@ -448,6 +471,94 @@ mod tests {
         fn drop(&mut self) {
             ACTIVE.set(ACTIVE.get() - 1);
         }
+    }
+
+    #[gpui::test]
+    async fn cached_video_with_missing_sample_data_or_an_oversized_box_is_replaced_once(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let valid = Arc::new(crate::video::synthetic_video());
+        for tag in [b"stco", b"mdat"] {
+            let mut bad = valid.as_ref().clone();
+            let at = bad.windows(4).position(|bytes| bytes == tag).unwrap();
+            let past_end = u32::try_from(bad.len() + 100).unwrap().to_be_bytes();
+            if tag == b"stco" {
+                bad[at + 12..at + 16].copy_from_slice(&past_end);
+                let mut reader =
+                    mp4::Mp4Reader::read_header(std::io::Cursor::new(&bad), bad.len() as u64)
+                        .unwrap();
+                assert!(
+                    matches!(reader.read_sample(1, 1), Err(mp4::Error::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+                );
+            } else {
+                bad[at - 4..at].copy_from_slice(&past_end);
+            }
+            let mut downloads = 0;
+            let (_, recovered) = decode_video_sources(
+                &mut cx.to_async(),
+                |_, _| true,
+                None,
+                async |_| Some(("broken".into(), Arc::new(bad))),
+                async || None,
+                async |_, rejected| {
+                    assert_eq!(rejected.as_deref(), Some("broken"));
+                    downloads += 1;
+                    Ok(valid.clone())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(downloads, 1);
+            assert!(Arc::ptr_eq(&valid, &recovered));
+        }
+    }
+
+    #[gpui::test]
+    async fn an_unsupported_copy_does_not_hide_other_local_video_sources(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let valid = Arc::new(crate::video::synthetic_video());
+        let mut bad = valid.as_ref().clone();
+        let at = bad.windows(4).rposition(|bytes| bytes == b"avc1").unwrap();
+        bad[at..at + 4].copy_from_slice(b"zzzz");
+        for source in ["inline", "disk", "persistent"] {
+            let local = std::iter::once(Arc::new(bad.clone()))
+                .chain((source == "inline").then(|| valid.clone()));
+            let (_, recovered) = decode_video_sources(
+                &mut cx.to_async(),
+                |_, _| true,
+                local,
+                async |_| {
+                    assert_ne!(source, "inline");
+                    (source == "disk").then(|| ("disk".into(), valid.clone()))
+                },
+                async || {
+                    assert_eq!(source, "persistent");
+                    Some(valid.clone())
+                },
+                async |_, _| panic!("playable local copy"),
+            )
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(&valid, &recovered));
+        }
+    }
+
+    #[gpui::test]
+    async fn a_broken_daemon_cache_hit_can_play_offline(cx: &mut gpui::TestAppContext) {
+        let valid = Arc::new(crate::video::synthetic_video());
+        let broken = Arc::new(valid[..20].to_vec());
+        let (_, recovered) = decode_video_sources(
+            &mut cx.to_async(),
+            |_, _| true,
+            [broken.clone()],
+            async |_| Some(("disk".into(), broken)),
+            async || Some(valid.clone()),
+            async |_, _| panic!("downloaded despite a playable persistent copy"),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&valid, &recovered));
     }
 
     #[gpui::test]

@@ -661,6 +661,49 @@ struct Demuxed {
     composition: Vec<i64>,
 }
 
+#[derive(Debug)]
+struct MissingSamples;
+
+impl std::fmt::Display for MissingSamples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No declared video samples could be read")
+    }
+}
+
+impl std::error::Error for MissingSamples {}
+
+pub(crate) fn damaged_container(error: &anyhow::Error, bytes: &[u8]) -> bool {
+    match error.downcast_ref::<mp4::Error>() {
+        Some(mp4::Error::IoError(e)) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+        Some(mp4::Error::BoxNotFound(mp4::BoxType::MoovBox | mp4::BoxType::FtypBox)) => true,
+        // InvalidData can also mean an unsupported format. Only trust structural evidence.
+        Some(mp4::Error::InvalidData(_)) => truncated_box(bytes),
+        _ => error.is::<MissingSamples>(),
+    }
+}
+
+fn truncated_box(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        let Ok(header) = mp4::BoxHeader::read(&mut bytes) else {
+            return true;
+        };
+        if header.size == 0 {
+            return false;
+        }
+        // BoxHeader normalizes extended sizes to include only the base header.
+        let Some(rest) = header
+            .size
+            .checked_sub(8)
+            .and_then(|size| usize::try_from(size).ok())
+            .and_then(|size| bytes.get(size..))
+        else {
+            return true;
+        };
+        bytes = rest;
+    }
+    false
+}
+
 fn extract_samples(
     mp4_data: &[u8],
     track_id: u32,
@@ -757,7 +800,7 @@ fn extract_samples(
     );
 
     if samples.is_empty() {
-        return Err(anyhow!("No video samples could be extracted"));
+        return Err(MissingSamples.into());
     }
     if keyframe_count == 0 {
         log::warn!("No keyframes detected! Video may not decode correctly.");

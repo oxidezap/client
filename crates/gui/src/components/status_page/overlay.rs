@@ -557,7 +557,7 @@ impl StatusOverlay {
             let dl = media.downloadable.clone();
             let kind = media.media_type.clone();
             if kind == MediaType::Video {
-                let mut local = stores::timeline(cx)
+                let local = stores::timeline(cx)
                     .read(cx)
                     .video_sources(&id, media)
                     .collect::<smallvec::SmallVec<[_; 3]>>();
@@ -566,16 +566,6 @@ impl StatusOverlay {
                 self.video_player = Some(player);
                 self.active_video_msg_id = Some(id.clone());
                 self.media_task = Some(cx.spawn(async move |this, cx| {
-                    if local.is_empty()
-                        && let Some(hash) = dl
-                            .as_ref()
-                            .map(|d| d.content_hash())
-                            .filter(|h| !h.is_empty())
-                        && let Ok(Some(bytes)) =
-                            crate::session::read_persistent_media_async(hash.to_vec()).await
-                    {
-                        local.push(std::sync::Arc::new(bytes));
-                    }
                     let result = crate::hooks::media_queue::load_video(
                         cx,
                         local,
@@ -665,7 +655,7 @@ impl StatusOverlay {
                         {
                             asset = prepare_slide(cx, kind.clone(), bytes.clone()).await;
                             if asset.is_some() && !hash.is_empty() && cx.update(|cx| current(cx)) {
-                                crate::session::write_persistent_media_async(hash, bytes.to_vec());
+                                crate::session::write_persistent_media_async(hash, bytes);
                             }
                         }
                     }
