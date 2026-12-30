@@ -94,6 +94,42 @@ pub(super) fn apply_pin_in_chat(
     Ok(true)
 }
 
+pub(super) struct EventResponseRowWrite<'a> {
+    pub chat_jid: &'a str,
+    pub event_id: &'a str,
+    pub responder_jid: &'a str,
+    pub enc_payload: &'a [u8],
+    pub enc_iv: &'a [u8],
+    pub sender_ts_ms: i64,
+}
+
+pub(super) fn apply_event_response(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    write: EventResponseRowWrite<'_>,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use diesel::sql_types::{BigInt, Binary, Integer, Text};
+    let own;
+    let responder = if write.responder_jid.is_empty() {
+        own = super::message_identity::own_jid_for_chat(conn, device_id, write.chat_jid)?;
+        own.as_deref().unwrap_or("")
+    } else {
+        write.responder_jid
+    };
+    let changed=diesel::sql_query("INSERT INTO event_responses (device_id,chat_jid,event_id,responder_jid,enc_payload,enc_iv,sender_ts_ms)
+ VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,chat_jid,event_id,responder_jid) DO UPDATE SET
+ enc_payload=excluded.enc_payload,enc_iv=excluded.enc_iv,sender_ts_ms=excluded.sender_ts_ms
+ WHERE excluded.sender_ts_ms >= event_responses.sender_ts_ms")
+ .bind::<Integer,_>(device_id).bind::<Text,_>(write.chat_jid).bind::<Text,_>(write.event_id)
+ .bind::<Text,_>(responder).bind::<Binary,_>(write.enc_payload).bind::<Binary,_>(write.enc_iv)
+ .bind::<BigInt,_>(write.sender_ts_ms).execute(conn)?;
+    if changed != 0 {
+        cs.message_chats.insert(write.chat_jid.to_owned());
+    }
+    Ok(())
+}
+
 pub(super) struct PollVoteRowWrite<'a> {
     pub(super) chat_jid: &'a str,
     pub(super) poll_msg_id: &'a str,

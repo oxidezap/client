@@ -268,6 +268,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    event_responses (device_id, chat_jid, event_id, responder_jid) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        event_id -> Text,
+        responder_jid -> Text,
+        enc_payload -> Binary,
+        enc_iv -> Binary,
+        sender_ts_ms -> BigInt,
+    }
+}
+
+diesel::table! {
     poll_votes (device_id, chat_jid, poll_msg_id, voter_jid) {
         device_id -> Integer,
         chat_jid -> Text,

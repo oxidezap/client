@@ -19,8 +19,9 @@ pub use media::{
     StickerSource,
 };
 pub use message::{
-    AlbumContent, ChatMessage, EventContent, ForwardedChannel, LinkPreview, PollContent,
-    PollOptionVotes, Resend, ScheduledContent, SharedContact, StickerPackContent,
+    AlbumContent, ChatMessage, EventContent, EventRsvpEntry, EventRsvpStatus, ForwardedChannel,
+    LinkPreview, PollContent, PollOptionVotes, Resend, ScheduledContent, SharedContact,
+    StickerPackContent, StickerPackEntry, ViewOnceContent, ViewOnceKind,
 };
 pub use retain::ReleasedMedia;
 

@@ -65,7 +65,7 @@ pub struct ChatMessage {
     /// on. `None` on every other message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<PollContent>,
-    /// Display-only template, interactive card or business response.
+    /// Template, interactive card or business response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business: Option<crate::BusinessContent>,
     /// Monotonic server id for posts in `@newsletter` channels.
@@ -89,6 +89,8 @@ pub struct ChatMessage {
     /// Parsed event metadata when this is an event message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnceContent>,
     /// Metadata for a sealed scheduled message envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<ScheduledContent>,
@@ -157,6 +159,14 @@ pub struct AlbumContent {
 /// Sticker pack metadata parsed from `sticker_pack_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerPackContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray_icon_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<crate::DownloadableMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::DownloadableMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stickers: Vec<StickerPackEntry>,
     pub pack_id: String,
     pub name: String,
     pub publisher: String,
@@ -166,6 +176,40 @@ pub struct StickerPackContent {
     pub caption: Option<String>,
     #[serde(default)]
     pub sticker_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPackEntry {
+    pub file_name: String,
+    pub is_animated: bool,
+    pub emojis: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOnceKind {
+    Text,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Unknown,
+}
+impl ViewOnceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Image => "Photo",
+            Self::Video => "Video",
+            Self::Audio => "Voice message",
+            Self::Document => "Document",
+            Self::Unknown => "View once",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOnceContent {
+    pub kind: ViewOnceKind,
+    pub available: bool,
 }
 
 /// Structured contact card parsed from `contact_message` / `contacts_array_message`.
@@ -181,9 +225,32 @@ pub struct SharedContact {
     pub vcard: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventRsvpStatus {
+    Going,
+    NotGoing,
+    Maybe,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRsvpEntry {
+    pub responder_jid: String,
+    pub status: EventRsvpStatus,
+    pub extra_guests: i32,
+    pub timestamp_ms: i64,
+}
+
 /// Structured metadata parsed from an `event_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rsvps: Vec<EventRsvpEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_rsvp: Option<EventRsvpStatus>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -291,6 +358,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            view_once: None,
             link_preview: None,
             forwarded_channel: None,
             status_background_argb: None,
@@ -338,6 +406,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            view_once: None,
             link_preview: None,
             forwarded_channel: None,
             status_background_argb: None,
@@ -398,6 +467,14 @@ impl ChatMessage {
         self.quoted = None;
         self.poll = None;
         self.business = None;
+        self.event = None;
+        self.view_once = None;
+        self.contacts.clear();
+        self.link_preview = None;
+        self.sticker_pack = None;
+        self.reactions.clear();
+        self.scheduled = None;
+        self.is_text = false;
     }
 
     /// What sending this again would put on the wire, if anything.
@@ -409,7 +486,7 @@ impl ChatMessage {
     /// with nothing. Text and voice notes are what this client composes, and
     /// therefore what it can compose a second time.
     pub fn resend(&self) -> Option<Resend<'_>> {
-        if !self.is_failed() {
+        if self.view_once.is_some() || !self.is_failed() {
             return None;
         }
         // Text only where there is nothing else: a captioned photo carries
@@ -439,6 +516,9 @@ impl ChatMessage {
     /// - For text-only messages: the message content
     /// - For media messages: "[MediaType] caption" or just "[MediaType]"
     pub fn preview_text(&self) -> String {
+        if let Some(once) = self.view_once {
+            return format!("① {}", once.kind.label());
+        }
         if let Some(business) = &self.business {
             if !self.content.is_empty() {
                 return self.content.clone();

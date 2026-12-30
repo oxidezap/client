@@ -50,7 +50,7 @@ pub use contacts_text::{ParsedContact, parse_shared_contacts, shared_contacts_te
 pub use error::{ChatStoreError, Result, db_err};
 pub use materialize::{
     is_control_only, message_association, message_kind, normalized_message, poll_creation_message,
-    rendition_parent_key, sticker_reaction_emoji, supported_poll_creation_message,
+    rendition_parent_key, sticker_reaction_emoji, supported_poll_creation_message, view_once_kind,
 };
 pub use queries::{ChatMediaStats, MessageReadState};
 pub use store::retirement::AccountRetirement;

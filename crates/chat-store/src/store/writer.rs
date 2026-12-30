@@ -833,6 +833,31 @@ fn apply_writer_msg(
             )?;
             Ok(())
         }
+        WriterMsg::EventResponse {
+            chat,
+            event_id,
+            responder,
+            enc_payload,
+            enc_iv,
+            sender_ts_ms,
+        } => {
+            let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
+            let responder_str = responder.to_non_ad_string();
+            crate::store::pins::apply_event_response(
+                conn,
+                device_id,
+                crate::store::pins::EventResponseRowWrite {
+                    chat_jid: &chat_str,
+                    event_id,
+                    responder_jid: &responder_str,
+                    enc_payload,
+                    enc_iv,
+                    sender_ts_ms: *sender_ts_ms,
+                },
+                cs,
+            )?;
+            Ok(())
+        }
         WriterMsg::GroupHierarchies(writes) => {
             crate::store::group_hierarchy::apply_group_hierarchies(conn, device_id, writes, cs)
         }

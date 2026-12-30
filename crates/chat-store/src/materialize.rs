@@ -36,6 +36,11 @@ pub(crate) enum MessageOp {
     /// A pin or unpin of another message in this chat.
     PinInChat(PinInChatOp),
     /// An encrypted poll vote envelope targeting a poll creation message.
+    EventResponse {
+        event_id: String,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+    },
     PollVote {
         poll_msg_id: String,
         enc_payload: Vec<u8>,
@@ -140,7 +145,7 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "list_response"
     } else if base.interactive_message.is_set() {
         "interactive"
-    } else if base.interactive_response_message.is_set() {
+    } else if base.interactive_response_message.is_set() || base.question_response_message.is_set() {
         "interactive_response"
     } else if wacore::scheduled::ScheduledMessage::from_message(message).is_some() {
         KIND_SCHEDULED_MESSAGE
@@ -194,7 +199,7 @@ pub fn normalized_message(message: &wa::Message) -> &wa::Message {
 /// The drift test in this module mirrors the same list against
 /// `MessageExt::get_base_message`; keep both in step when the engine adds a
 /// wrapper.
-fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
+pub(crate) fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
     std::iter::successors(Some(msg), |&base| {
         base.device_sent_message
             .as_option()
@@ -233,6 +238,40 @@ fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
             })
     })
     .take(33)
+}
+
+pub fn view_once_kind(message: &wa::Message) -> Option<oxidezap_core::ViewOnceKind> {
+    use oxidezap_core::ViewOnceKind as K;
+    let base = normalized_message(message);
+    if !message_layers(message).any(|m| {
+        m.view_once_message.is_set()
+            || m.view_once_message_v2.is_set()
+            || m.view_once_message_v2_extension.is_set()
+    }) && ![
+        base.image_message.as_option().and_then(|m| m.view_once),
+        base.video_message.as_option().and_then(|m| m.view_once),
+        base.audio_message.as_option().and_then(|m| m.view_once),
+        base.extended_text_message
+            .as_option()
+            .and_then(|m| m.view_once),
+    ]
+    .contains(&Some(true))
+    {
+        return None;
+    }
+    Some(if base.image_message.is_set() {
+        K::Image
+    } else if base.video_message.is_set() {
+        K::Video
+    } else if base.audio_message.is_set() {
+        K::Audio
+    } else if base.document_message.is_set() {
+        K::Document
+    } else if base.text_content().is_some() {
+        K::Text
+    } else {
+        K::Unknown
+    })
 }
 
 /// Association carried on any message layer, such as media albums, motion
@@ -352,6 +391,25 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
                 sender_ts_ms: pin.sender_timestamp_ms,
                 duration_secs,
             });
+        }
+        return MessageOp::Ignore;
+    }
+
+    if let Some(rsvp) = base.enc_event_response_message.as_option() {
+        if let Some(id) = rsvp
+            .event_creation_message_key
+            .as_option()
+            .and_then(|key| key.id.as_deref())
+            .filter(|id| !id.is_empty())
+            && let (Some(data), Some(iv)) = (&rsvp.enc_payload, &rsvp.enc_iv)
+            && (16..=4096).contains(&data.len())
+            && iv.len() == 12
+        {
+            return MessageOp::EventResponse {
+                event_id: id.to_owned(),
+                enc_payload: data.clone(),
+                enc_iv: iv.clone(),
+            };
         }
         return MessageOp::Ignore;
     }
@@ -649,6 +707,23 @@ mod tests {
     }
 
     #[test]
+    fn view_once_never_indexes_text_or_captions_as_shared_media() {
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message_v2_extension =
+            MessageField::some(fp_wrap(image_with_caption("private")));
+        let mut outer = wa::Message::default();
+        outer.ephemeral_message = MessageField::some(fp_wrap(wrapped));
+        assert_eq!(store_result(&outer), ("view_once", Some("① Photo".into())));
+
+        let mut inline = wa::Message::default();
+        let mut body = wa::message::ExtendedTextMessage::default();
+        body.text = Some("private".into());
+        body.view_once = Some(true);
+        inline.extended_text_message = MessageField::some(body);
+        assert_eq!(store_result(&inline), ("view_once", Some("① Text".into())));
+    }
+
+    #[test]
     fn classifies_plain_text() {
         let msg = wa::Message::text("hello");
         match classify(&msg) {
@@ -915,6 +990,16 @@ mod tests {
         };
         assert_eq!(message_kind(&ptt), "ptt");
         assert_eq!(message_kind(&audio), "audio");
+    }
+
+    #[test]
+    fn album_count_preserves_both_unsigned_fields() {
+        let mut header = wa::message::AlbumMessage::default();
+        header.expected_image_count = Some(u32::MAX);
+        header.expected_video_count = Some(1);
+        let mut msg = wa::Message::default();
+        msg.album_message = MessageField::some(header);
+        assert_eq!(extract_text(&msg).as_deref(), Some("Album (4294967296 items)"));
     }
 
     #[test]

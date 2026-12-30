@@ -299,6 +299,14 @@ pub(crate) enum WriterMsg {
         enc_iv: Vec<u8>,
         sender_ts_ms: i64,
     },
+    EventResponse {
+        chat: Jid,
+        event_id: String,
+        responder: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    },
     /// Authoritative, typed community relationships read from group overviews.
     GroupHierarchies(Vec<GroupHierarchyWrite>),
     SendFailed {
@@ -1467,6 +1475,27 @@ impl ChatStore {
                 chat,
                 poll_msg_id,
                 voter,
+                enc_payload,
+                enc_iv,
+                sender_ts_ms,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    pub fn record_event_response(
+        &self,
+        chat: Jid,
+        event_id: String,
+        responder: Jid,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+        sender_ts_ms: i64,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::EventResponse {
+                chat,
+                event_id,
+                responder,
                 enc_payload,
                 enc_iv,
                 sender_ts_ms,
