@@ -476,6 +476,13 @@ impl StatusOverlay {
             || !self.viewer_reply_input.read(cx).value().is_empty()
     }
 
+    fn voice_finished(&self, viewer: &StatusViewerState) -> bool {
+        // Pausing after the last full buffer drops the stream before it can
+        // report completion. An active player still owns its final samples.
+        self.audio_player.is_finished()
+            || (!self.audio_player.is_active() && viewer.progress_ms >= viewer.duration_ms)
+    }
+
     fn advance_video(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) -> bool {
         if self.active_video_msg_id.as_deref() != Some(&msg.id) {
             return false;
@@ -567,7 +574,7 @@ impl StatusOverlay {
                             cx.notify();
                             return 1u8;
                         }
-                        if player.is_finished() {
+                        if overlay.voice_finished(&v) {
                             overlay.step_viewer(true, cx);
                             return 0u8;
                         }
@@ -780,7 +787,7 @@ impl StatusOverlay {
                     self.audio_player.stop();
                 }
             } else if !self.audio_player.is_active()
-                && !self.audio_player.is_finished()
+                && !self.voice_finished(viewer)
                 && elapsed < clip.duration()
                 && clip.play_from(&mut self.audio_player, elapsed).is_err()
             {
@@ -993,6 +1000,14 @@ mod tests {
             let duration = stores::status(cx).read(cx).viewer().unwrap().duration_ms;
             assert_eq!(duration, 2000);
             assert!(!v.audio_player.is_active());
+            let mut resumed = stores::status(cx).read(cx).viewer().unwrap().clone();
+            resumed.muted = false;
+            resumed.progress_ms = duration - 1;
+            assert!(!v.voice_finished(&resumed));
+            resumed.progress_ms = duration;
+            v.audio_player.stop();
+            v.sync_active_media(&msg, &resumed, cx);
+            assert!(v.voice_finished(&resumed));
             v.stop_viewer(cx);
         });
     }
