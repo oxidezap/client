@@ -54,10 +54,12 @@ pub(super) fn visible_items(
     items: impl IntoIterator<Item = usize>,
 ) -> Vec<usize> {
     let viewport = scroll.bounds();
+    let offset = scroll.offset();
     items
         .into_iter()
         .filter(|&index| {
-            scroll.bounds_for_item(index).is_some_and(|row| {
+            scroll.bounds_for_item(index).is_some_and(|mut row| {
+                row.origin += offset;
                 let visible = viewport.intersect(&row);
                 visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO
             })

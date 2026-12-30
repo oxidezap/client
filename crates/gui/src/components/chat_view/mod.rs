@@ -1672,6 +1672,16 @@ impl ChatView {
         }));
     }
 
+    fn timeline_scrolled(&mut self, jid: &str, cx: &mut Context<Self>) {
+        self.resume_reading = false;
+        let maximum = f32::from(self.scroll.max_offset().y).max(0.);
+        let position = (-f32::from(self.scroll.offset().y)).max(0.);
+        self.pinned_to_bottom = (maximum - position) <= 1.;
+        self.last_max_scroll_y = maximum;
+        crate::hooks::message_sync::maybe_load_older_on_scroll(jid, position, maximum, cx);
+        cx.notify();
+    }
+
     pub fn page_history(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
         let Some(jid) = self.last_chat_jid.as_deref() else {
             return false;
@@ -6152,19 +6162,7 @@ impl Render for ChatView {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .on_scroll(cx.listener(move |this, _, _, cx| {
-                                this.resume_reading = false;
-                                let max_y = f32::from(this.scroll.max_offset().y).max(0.0);
-                                let scroll_y = (-f32::from(this.scroll.offset().y)).max(0.0);
-                                this.pinned_to_bottom = max_y <= 1.0
-                                    || (max_y - scroll_y) <= f32::from(metrics.chat_row_height());
-                                this.last_max_scroll_y = max_y;
-                                crate::hooks::message_sync::maybe_load_older_on_scroll(
-                                    &jid_scroll_prefetch,
-                                    scroll_y,
-                                    max_y,
-                                    cx,
-                                );
-                                cx.notify();
+                                this.timeline_scrolled(&jid_scroll_prefetch, cx);
                             }))
                             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                                 e_bg_rclick.update(cx, |v, cx| {
@@ -6353,10 +6351,12 @@ impl Render for ChatView {
                             })
                             .children(items),
                     )
-                    .child(CustomScrollbar::vertical(
-                        "chat-timeline-scrollbar",
-                        self.scroll.clone(),
-                    ))
+                    .child({
+                        let view = this.clone();
+                        let jid = jid.clone();
+                        CustomScrollbar::vertical("chat-timeline-scrollbar",self.scroll.clone())
+                            .on_scroll(move |cx|view.update(cx, |v,cx|v.timeline_scrolled(&jid,cx)))
+                    })
                     .when(show_scroll_bottom, |el| {
                         el.child(
                             div()
@@ -6373,7 +6373,11 @@ impl Render for ChatView {
                                 .hover(|s| s.bg(theme.list_hover))
                                 .on_click(move |_, _, cx| {
                                     scroll_bottom_btn.scroll_to_bottom();
-                                    scroll_bottom_notify.update(cx, |_, cx| cx.notify());
+                                    scroll_bottom_notify.update(cx, |v, cx| {
+                                        v.resume_reading = false;
+                                        v.pinned_to_bottom = true;
+                                        cx.notify();
+                                    });
                                 })
                                 .flex()
                                 .items_center()
@@ -7940,6 +7944,45 @@ mod composer_tests {
             assert!(timeline.read(cx).downloaded_video_for("video").is_none());
             assert_eq!(v.video_player.speed(), 1.5);
         });
+    }
+
+    #[gpui::test]
+    fn conversation_opens_at_the_unread_boundary(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let jid = fixtures::PEER;
+        let rows = (0..32)
+            .map(|index| {
+                let mut row = fixtures::message(
+                    &format!("row-{index}"),
+                    jid,
+                    "A visible row in the timeline",
+                );
+                row.timestamp = fixtures::at(index);
+                row.is_read = index < 8;
+                row
+            })
+            .collect();
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(jid, 24)], cx);
+                c.select_chat(Some(jid.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| tl.set_test_messages(jid, rows, cx));
+        });
+        let window = cx.open_window(size(px(717.), px(786.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, _| {
+                let shown = history_scroll::visible_items(&v.scroll, 1..=32);
+                assert_eq!(shown.first().copied(), Some(9));
+                assert!(!shown.contains(&32));
+                assert!(!v.pinned_to_bottom);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
