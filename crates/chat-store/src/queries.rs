@@ -368,7 +368,7 @@ pub(crate) struct MessageRow {
 }
 
 #[diesel::dsl::auto_type(no_type_alias)]
-fn phone_history_anchor() -> _ {
+pub(crate) fn phone_history_anchor() -> _ {
     schema::messages::kind.ne("group_membership").and(
         schema::messages::kind
             .ne("call")

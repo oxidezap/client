@@ -4259,7 +4259,6 @@ impl Bridge {
         };
         // Receipts turn the sender's ticks blue; the bounded chat action
         // persists the read across devices without swallowing anything newer.
-        // Both are what the GUI does on opening a chat.
         hold(
             permit,
             [

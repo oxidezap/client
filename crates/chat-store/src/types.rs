@@ -313,6 +313,14 @@ pub enum MessagePublication {
     },
 }
 
+pub type ReadBoundary = (i64, Vec<(String, bool, Option<String>)>);
+
+#[derive(Default)]
+pub struct ViewportRead {
+    pub receipts: Vec<oxidezap_core::VisibleMessage>,
+    pub sync_boundary: Option<ReadBoundary>,
+}
+
 /// A stored message. `message` is the decoded proto when the row has one and
 /// it decodes cleanly; the denormalized columns (`kind`, `text`) always work
 /// even when it doesn't.

@@ -1644,19 +1644,20 @@ impl ChatStore {
         &self,
         chat: &Jid,
         messages: Vec<oxidezap_core::VisibleMessage>,
-    ) -> Result<Vec<oxidezap_core::VisibleMessage>> {
+    ) -> Result<crate::ViewportRead> {
         use diesel::prelude::*;
         if chat.is_status_broadcast() || messages.len() > oxidezap_core::MAX_VISIBLE_READ {
-            return Ok(Vec::new());
+            return Ok(crate::ViewportRead::default());
         }
         self.flush().await?;
         let device = self.device_id();
+        let syncable = !chat.is_newsletter();
         let chat = chat.to_non_ad_string();
-        let (seen, changed) = self
+        let (result, changed) = self
             .db()
             .run(move |conn| {
                 conn.transaction(|conn| {
-                    read_state::mark_visible_read(conn, device, &chat, &messages)
+                    read_state::mark_visible_read(conn, device, &chat, &messages, syncable)
                 })
                 .map_err(crate::error::db_err)
             })
@@ -1666,7 +1667,7 @@ impl ChatStore {
                 let _ = self.changes.send(StoreChange::Messages { chat });
             }
         }
-        Ok(seen)
+        Ok(result)
     }
 
     /// Apply a locally requested mark-chat-unread/read through the same materializer as App State.

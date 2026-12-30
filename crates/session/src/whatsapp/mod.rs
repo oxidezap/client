@@ -3893,18 +3893,31 @@ impl WhatsAppClient {
                 return Err("invalid viewport read".into());
             }
             let live = session.lock().await.clone().ok_or("no session yet")?;
-            let seen = live
+            let read = live
                 .chat_store
                 .mark_visible_read(&jid, messages)
                 .await
                 .map_err(|e| e.to_string())?;
-            if !jid.is_newsletter() && !seen.is_empty() {
+            if !jid.is_newsletter() && !read.receipts.is_empty() {
                 send_read_receipt_batch(
                     &live.client,
                     &jid,
-                    seen.into_iter().map(|key| (key.id, key.sender)).collect(),
+                    read.receipts
+                        .into_iter()
+                        .map(|key| (key.id, key.sender))
+                        .collect(),
                 )
                 .await;
+            }
+            if let Some(boundary) = read.sync_boundary {
+                let target = mutations::app_state_chat_jid(&live.client, &jid).await;
+                let keys = boundary.1.len();
+                let range = read_message_range(&target, boundary);
+                // An incomplete list can change which messages the receiver
+                // treats as read in the boundary second.
+                if keys > 0 && range.messages.len() == keys {
+                    sync_chat_read(&live.client, &target, range).await;
+                }
             }
             Ok(())
         })
@@ -3937,17 +3950,25 @@ impl WhatsAppClient {
             let client = &live.client;
             let target = mutations::app_state_chat_jid(client, &chat_jid).await;
             let range = match last_displayed {
-                Some(boundary) => Some(read_message_range(&target, boundary)),
-                None => Some(ops::latest_message_range(&live.chat_store, &chat_jid, &target).await),
+                Some(boundary) => read_message_range(&target, boundary),
+                None => ops::latest_message_range(&live.chat_store, &chat_jid, &target).await,
             };
-            if let Err(e) = client
-                .chat_actions()
-                .mark_chat_as_read(&target, true, range)
-                .await
-            {
-                warn!("Failed to mark chat {} as read: {}", target.observe(), e);
-            }
+            sync_chat_read(client, &target, range).await;
         })
+    }
+}
+
+async fn sync_chat_read(
+    client: &Client,
+    chat: &Jid,
+    range: wa::sync_action_value::SyncActionMessageRange,
+) {
+    if let Err(e) = client
+        .chat_actions()
+        .mark_chat_as_read(chat, true, Some(range))
+        .await
+    {
+        warn!("Failed to mark chat {} as read: {}", chat.observe(), e);
     }
 }
 
