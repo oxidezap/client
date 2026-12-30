@@ -5883,10 +5883,14 @@ impl Render for ChatView {
                     );
                 }),
                 on_toggle_sticker_favorite: Rc::new(move |_, cx| {
-                    let next = stores::stickers(cx).update(cx, |s, cx| {
-                        s.toggle_local_favorite(&active_media_for_fav, cx)
+                    stores::stickers(cx).update(cx, |s, cx| {
+                        s.toggle_local_favorite(
+                            &active_media_for_fav,
+                            jid_sfav.clone(),
+                            active_id_sfav.clone(),
+                            cx,
+                        )
                     });
-                    crate::hooks::star_message(jid_sfav.clone(), active_id_sfav.clone(), next, cx);
                 }),
                 on_pin: Rc::new(move |_, cx| {
                     crate::hooks::pin_message(
@@ -6764,6 +6768,45 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn both_sticker_tabs_draw_only_visible_rows(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let items: Vec<_> = (1..=120)
+                .map(|i| stores::stickers::tests::sample_sticker(&i.to_string(), i))
+                .collect();
+            stores::stickers(cx).update(cx, |st, cx| {
+                st.apply_stickers(true, items.clone(), cx);
+                st.apply_stickers(false, items, cx);
+            });
+        });
+        let handle = cx.open_window(size(px(1050.), px(750.)), |_, cx| ChatView::new(cx));
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        for tab in [StickerTab::Favorites, StickerTab::Recent] {
+            handle
+                .update(&mut visual, |v, _, cx| {
+                    v.sync_composer(cx);
+                    v.picker_open = true;
+                    v.picker_tab = PickerTab::Stickers;
+                    v.sticker_tab = tab;
+                    cx.notify();
+                })
+                .unwrap();
+            visual.run_until_parked();
+            assert!(visual.debug_bounds("sticker-cell-0").is_some());
+            assert!(visual.debug_bounds("sticker-cell-119").is_none());
+        }
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]

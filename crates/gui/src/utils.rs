@@ -738,6 +738,11 @@ fn decode_photo_sync(
     }
 }
 
+/// The picker shows a still. Full animations belong to the conversation.
+pub(crate) fn sticker_preview(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    decode_static_photo(bytes, 112).map(|(image, _)| image)
+}
+
 pub(crate) fn decodable_preview(bytes: &[u8]) -> bool {
     decode_static_photo(bytes, MAX_STATIC_PHOTO_EDGE).is_some()
 }

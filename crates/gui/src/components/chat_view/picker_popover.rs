@@ -10,6 +10,7 @@ use gpui::{
 use oxidezap_core::PickerSticker;
 
 use crate::stores;
+use crate::stores::stickers::LibraryState;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{IconName, TextInput, TextInputState};
 
@@ -288,11 +289,13 @@ pub fn render_picker_popover(
         PickerTab::Stickers => {
             let st_store = stores::stickers(cx);
             let st = st_store.read(cx);
-            let items: Vec<PickerSticker> = match sticker_tab {
-                StickerTab::Favorites => st.favorites().to_vec(),
-                StickerTab::Recent => st.recent().to_vec(),
+            let items = match sticker_tab {
+                StickerTab::Favorites => st.favorites(),
+                StickerTab::Recent => st.recent(),
             };
-            let loading = st.is_loading(sticker_tab == StickerTab::Favorites);
+            let favorites = sticker_tab == StickerTab::Favorites;
+            let state = st.state(favorites);
+            let loading = state == LibraryState::Loading;
 
             let on_recent = cb.on_select_sticker_tab.clone();
             let on_fav = cb.on_select_sticker_tab.clone();
@@ -372,7 +375,22 @@ pub fn render_picker_popover(
             let tile_sz = metrics.avatar_call() * 1.15;
             let on_send = cb.on_send_sticker.clone();
 
-            let content_el: gpui::AnyElement = if items.is_empty() {
+            let content_el: gpui::AnyElement = if items.is_empty() && state == LibraryState::Failed
+            {
+                div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        crate::widgets::Button::new("retry-stickers", crate::tr!(TryAgain))
+                            .secondary()
+                            .on_click(move |_, cx| {
+                                crate::hooks::load_synced_stickers(favorites, cx)
+                            }),
+                    )
+                    .into_any_element()
+            } else if items.is_empty() {
                 div()
                     .flex_1()
                     .w_full()
@@ -381,50 +399,86 @@ pub fn render_picker_popover(
                     .justify_center()
                     .text_size(metrics.text_secondary())
                     .text_color(theme.muted_foreground)
-                    .child(if loading {
-                        "Loading stickers…"
-                    } else if sticker_tab == StickerTab::Favorites {
-                        "No favourite stickers yet"
-                    } else {
-                        "No recent stickers yet"
+                    .child(match (loading, sticker_tab) {
+                        (true, StickerTab::Favorites) => crate::tr!(SyncingStickerFavorites),
+                        (true, StickerTab::Recent) => crate::tr!(LoadingRecentStickers),
+                        (false, StickerTab::Favorites) => crate::tr!(NoStickerFavorites),
+                        (false, StickerTab::Recent) => crate::tr!(NoRecentStickers),
                     })
                     .into_any_element()
             } else {
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .gap(metrics.space_sm())
-                    .children(items.into_iter().enumerate().map(|(ix, item)| {
-                        let preview = st
-                            .preview_bytes_for(&item.id)
-                            .and_then(|b| crate::utils::decode_photo_buffer(&b));
-                        let send = on_send.clone();
-                        div()
-                            .id(SharedString::from(format!("pk-sticker-{ix}")))
-                            .size(tile_sz)
-                            .p(metrics.space_xxs())
-                            .rounded(theme.radius_md)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
-                            .on_click(move |_, w, cx| send(item.clone(), w, cx))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(if let Some(src) = preview {
-                                img(src)
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain)
-                                    .into_any_element()
-                            } else {
-                                svg()
-                                    .path(IconName::Sticker.path())
-                                    .size(icon_md)
-                                    .text_color(theme.muted_foreground)
-                                    .into_any_element()
-                            })
-                    }))
-                    .into_any_element()
+                let id = if favorites {
+                    "pk-favorite-grid"
+                } else {
+                    "pk-recent-grid"
+                };
+                let columns = (f32::from(panel_w - metrics.space_md() * 2.)
+                    / f32::from(tile_sz + metrics.space_sm()))
+                .floor()
+                .max(1.) as usize;
+                let hover = theme.list_hover;
+                let muted = theme.muted_foreground;
+                let radius = theme.radius_md;
+                gpui::uniform_list(id, items.len().div_ceil(columns), move |range, _, cx| {
+                    range
+                        .map(|row| {
+                            let store = stores::stickers(cx);
+                            let start = row * columns;
+                            let mut line = div()
+                                .w_full()
+                                .h(tile_sz + metrics.space_sm())
+                                .flex()
+                                .justify_center()
+                                .gap(metrics.space_sm());
+                            for ix in start..start + columns {
+                                let st = store.read(cx);
+                                let items = if favorites {
+                                    st.favorites()
+                                } else {
+                                    st.recent()
+                                };
+                                let Some(item) = items.get(ix).cloned() else {
+                                    line = line.child(div().size(tile_sz));
+                                    continue;
+                                };
+                                let preview = st.preview(&item);
+                                if preview.is_none() {
+                                    crate::hooks::daemon_sync::request_sticker_preview(&item, cx);
+                                }
+                                let send = on_send.clone();
+                                line = line.child(
+                                    div()
+                                        .debug_selector(move || format!("sticker-cell-{ix}"))
+                                        .id(SharedString::from(format!("pk-sticker-{}", item.id)))
+                                        .size(tile_sz)
+                                        .p(metrics.space_xxs())
+                                        .rounded(radius)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(move |_, w, cx| send(item.clone(), w, cx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(if let Some(src) = preview {
+                                            img(src)
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain)
+                                                .into_any_element()
+                                        } else {
+                                            svg()
+                                                .path(IconName::Sticker.path())
+                                                .size(icon_md)
+                                                .text_color(muted)
+                                                .into_any_element()
+                                        }),
+                                );
+                            }
+                            line
+                        })
+                        .collect()
+                })
+                .size_full()
+                .into_any_element()
             };
 
             div()
@@ -457,8 +511,6 @@ pub fn render_picker_popover(
                         .flex_1()
                         .min_h(Pixels::ZERO)
                         .w_full()
-                        .overflow_y_scroll()
-                        .track_scroll(scroll)
                         .p(metrics.space_md())
                         .child(content_el),
                 )

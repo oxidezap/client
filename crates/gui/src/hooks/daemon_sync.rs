@@ -3,13 +3,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::App;
+use gpui::{App, AppContext as _};
 use oxidezap_core::{AccountId, AppState, Fault, Issued, Recovery};
 
 use super::{HooksRuntime, daemon_pump};
 use crate::session::Session;
 use crate::stores;
 use crate::stores::status::PostTarget;
+use crate::stores::stickers::LibraryState;
 use crate::stores::timeline::HistoryRemoval;
 
 const RETRY_SECS: u64 = 5;
@@ -524,92 +525,78 @@ pub fn send_voice_note(
     );
 }
 
-/// Load favorite or recent synced stickers from the daemon and cache their previews.
+/// Fetch the library metadata. The visible grid requests its own thumbnails.
 pub fn load_synced_stickers(favorites: bool, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
-    let already_loading = stores::stickers(cx).read(cx).is_loading(favorites);
-    if already_loading {
+    let store = stores::stickers(cx);
+    if store.read(cx).state(favorites) == LibraryState::Loading {
         return;
     }
-    stores::stickers(cx).update(cx, |s, cx| s.set_loading(favorites, true, cx));
+    let generation = store.update(cx, |s, cx| {
+        s.retry_previews();
+        s.set_state(favorites, LibraryState::Loading, cx);
+        s.generation()
+    });
     let rx = client.sticker_library(favorites);
     cx.spawn(async move |cx| {
-        let items = match rx.await {
-            Ok(Ok(list)) => list,
-            Ok(Err(err)) => {
-                log::warn!("[stickers] load favorites={favorites} failed: {err}");
-                cx.update(|cx| {
-                    stores::stickers(cx).update(cx, |s, cx| s.set_loading(favorites, false, cx));
-                });
+        let result = rx.await;
+        store.update(cx, |s, cx| {
+            if s.generation() != generation {
                 return;
             }
-            Err(_) => {
-                cx.update(|cx| {
-                    stores::stickers(cx).update(cx, |s, cx| s.set_loading(favorites, false, cx));
-                });
-                return;
+            match result {
+                Ok(Ok(items)) => s.apply_stickers(favorites, items, cx),
+                _ => s.set_state(favorites, LibraryState::Failed, cx),
             }
-        };
-        log::info!(
-            "[stickers] loaded favorites={favorites} count={}",
-            items.len()
-        );
-        let preview_jobs: Vec<(String, oxidezap_core::DownloadableMedia)> = items
-            .iter()
-            .take(24)
-            .map(|st| (st.id.clone(), st.media.clone()))
-            .collect();
-        cx.update(|cx| {
-            stores::stickers(cx).update(cx, |s, cx| s.apply_stickers(favorites, items, cx));
         });
-        for (id, media) in preview_jobs {
-            let need = cx.update(|cx| {
-                stores::stickers(cx).update(cx, |s, _| {
-                    if s.needs_preview(&id) {
-                        s.mark_preview_requested(id.clone());
-                        true
-                    } else {
-                        false
-                    }
-                })
-            });
-            if !need {
-                continue;
-            }
-            let hash = media.content_hash().to_vec();
-            if !hash.is_empty()
-                && let Ok(Some(cached)) =
-                    crate::session::read_persistent_media_async(hash.clone()).await
+    })
+    .detach();
+}
+
+/// Called by the virtual list for rows in view. An active account owns
+/// both the download and its decoded image.
+pub fn request_sticker_preview(item: &oxidezap_core::PickerSticker, cx: &mut App) {
+    let store = stores::stickers(cx);
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        return;
+    };
+    if !store.update(cx, |s, _| s.begin_preview(item)) {
+        return;
+    }
+    let generation = store.read(cx).generation();
+    let item = item.clone();
+    cx.spawn(async move |cx| {
+        let hash = item.media.content_hash().to_vec();
+        let mut preview = None;
+        if !hash.is_empty()
+            && let Ok(Some(bytes)) = crate::session::read_persistent_media_async(hash.clone()).await
+        {
+            preview = cx
+                .background_spawn(async move { crate::utils::sticker_preview(&bytes) })
+                .await;
+        }
+        if preview.is_none()
+            && store.read_with(cx, |s, _| s.generation() == generation)
+            && let Ok(Ok(bytes)) = client.download_downloadable_media(item.media.clone()).await
+        {
+            let src = bytes.clone();
+            preview = cx
+                .background_spawn(async move { crate::utils::sticker_preview(&src) })
+                .await;
+            if preview.is_some()
+                && !hash.is_empty()
+                && store.read_with(cx, |s, _| s.generation() == generation)
             {
-                cx.update(|cx| {
-                    stores::stickers(cx).update(cx, |s, cx| {
-                        s.apply_preview_bytes(id.clone(), cached, cx);
-                    });
-                });
-                continue;
-            }
-            let dl_rx = cx.update(|cx| {
-                stores::session(cx)
-                    .read(cx)
-                    .client_arc()
-                    .map(|c| c.download_downloadable_media(media))
-            });
-            let Some(dl_rx) = dl_rx else {
-                continue;
-            };
-            if let Ok(Ok(bytes)) = dl_rx.await {
-                if !hash.is_empty() {
-                    crate::session::write_persistent_media_async(hash, bytes.to_vec());
-                }
-                cx.update(|cx| {
-                    stores::stickers(cx).update(cx, |s, cx| {
-                        s.apply_preview_bytes(id.clone(), bytes.to_vec(), cx)
-                    });
-                });
+                crate::session::write_persistent_media_async(hash, bytes.to_vec());
             }
         }
+        store.update(cx, |s, cx| {
+            if s.generation() == generation {
+                s.finish_preview(&item, preview, cx);
+            }
+        });
     })
     .detach();
 }
