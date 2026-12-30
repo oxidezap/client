@@ -57,11 +57,6 @@ version = "7.1"
 [dependencies.once_cell]
 version = "1"
 
-[dependencies.flate2]
-version = "1.2"
-default-features = false
-features = ["zlib-rs"]
-
 [dependencies.postcard]
 version = "1.1"
 
@@ -99,17 +94,15 @@ version = "0.26"
 [dev-dependencies.rstest_reuse]
 version = "0.7"
 
-[build-dependencies.flate2]
-version = "1.2"
-default-features = false
-features = ["zlib-rs"]
-
 [build-dependencies.postcard]
 version = "1.1"
 features = ["use-std"]
 
 [build-dependencies.quick-xml]
 version = ">=0.28, <=0.41"
+
+[build-dependencies.regex-syntax]
+version = "0.8.12"
 
 [build-dependencies.regex]
 version = "1.7"

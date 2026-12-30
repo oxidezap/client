@@ -25,23 +25,13 @@ use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-const DATABASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/database.zlib"));
+const DATABASE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/database.bin"));
 
 /// The Google provided metadata database, used as default.
 // The bundled metadata is validated by build.rs. User-supplied databases still
 // take the checked path through Database::from.
-pub static DEFAULT: Lazy<Database> = Lazy::new(|| {
-    let len: usize = env!("PHONE_METADATA_LEN").parse().unwrap();
-    let mut data = Vec::with_capacity(len + 1);
-    let status = flate2::Decompress::new(true)
-        .decompress_vec(DATABASE, &mut data, flate2::FlushDecompress::Finish)
-        .expect("invalid bundled phone metadata");
-    assert_eq!(status, flate2::Status::StreamEnd);
-    assert_eq!(data.len(), len);
-    let metadata = postcard::from_bytes(&data).unwrap();
-    drop(data);
-    Database::from_inner(metadata, false).unwrap()
-});
+pub static DEFAULT: Lazy<Database> =
+    Lazy::new(|| Database::from_inner(postcard::from_bytes(DATABASE).unwrap(), false).unwrap());
 
 /// Representation of a database of metadata for phone number.
 #[derive(Clone, Debug)]

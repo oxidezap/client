@@ -5713,6 +5713,7 @@ dependencies = [
  "log",
  "phonenumber",
  "regex",
+ "regex-syntax 0.8.12",
  "serde",
  "serde_json",
  "wacore",
@@ -6202,7 +6203,6 @@ name = "phonenumber"
 version = "0.3.10+9.0.33"
 dependencies = [
  "either",
- "flate2",
  "fnv",
  "nom 7.1.3",
  "once_cell",
@@ -6210,6 +6210,7 @@ dependencies = [
  "quick-xml",
  "regex",
  "regex-cache",
+ "regex-syntax 0.8.12",
  "serde",
  "serde_derive",
  "strum 0.27.2",

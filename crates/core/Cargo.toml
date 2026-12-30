@@ -41,7 +41,9 @@ getrandom_02 = { workspace = true }
 workspace = true
 
 # Exercise the actual build-time visitor against all runtime regex categories.
-# The backend already uses this dependency; this edge is test-only.
+[dev-dependencies.regex-syntax]
+version = "0.8.12"
+
 [dev-dependencies.regex]
 version = "1.13.2"
 

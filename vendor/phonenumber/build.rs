@@ -3,7 +3,7 @@ use std::env;
 #[cfg(not(test))]
 use std::fs::File;
 #[cfg(not(test))]
-use std::io::{BufReader, Write};
+use std::io::{BufReader, BufWriter};
 #[cfg(not(test))]
 use std::path::Path;
 
@@ -20,81 +20,112 @@ mod error;
 #[cfg(not(test))]
 fn main() {
     let pnm_path = "assets/PhoneNumberMetadata.xml";
-    let metadata = loader::load(BufReader::new(
+    let mut metadata = loader::load(BufReader::new(
         File::open(pnm_path).expect("could not open metadata file"),
     ))
     .expect("failed to load metadata");
-    validate_patterns(&metadata);
+    prepare_patterns(&mut metadata);
     println!("cargo:rerun-if-changed={pnm_path}");
 
-    let data = postcard::to_stdvec(&metadata).expect("could not serialize phone metadata");
-    println!("cargo:rustc-env=PHONE_METADATA_LEN={}", data.len());
-    let path = Path::new(&env::var("OUT_DIR").unwrap()).join("database.zlib");
-    let mut encoder = flate2::write::ZlibEncoder::new(
-        File::create(path).expect("could not create database file"),
-        flate2::Compression::best(),
+    let mut out = BufWriter::new(
+        File::create(Path::new(&env::var("OUT_DIR").unwrap()).join("database.bin"))
+            .expect("could not create database file"),
     );
-    encoder
-        .write_all(&data)
-        .expect("could not compress phone metadata");
-    encoder.finish().expect("could not finish phone database");
+
+    postcard::to_io(&metadata, &mut out).expect("failed to serialize database");
 }
 
 #[cfg(test)]
 use phonenumber::metadata::loader;
 
-// Validate the immutable bundled database once at build time. Database::from
-// retains runtime validation for caller-provided metadata.
-fn validate_patterns(metadata: &[loader::Metadata]) {
-    let validate = |pattern: &str| {
-        regex::RegexBuilder::new(pattern)
+fn compact_pattern(pattern: &mut String) {
+    if pattern.bytes().any(|b| b.is_ascii_whitespace()) {
+        let mut parser = regex_syntax::ParserBuilder::new()
             .ignore_whitespace(true)
-            .build()
+            .build();
+        let original = parser
+            .parse(pattern)
             .expect("invalid bundled phone metadata regex");
+        let mut compact = pattern.clone();
+        compact.retain(|c| !c.is_ascii_whitespace());
+        // Escapes, comments and inline flags can make whitespace significant.
+        if parser
+            .parse(&compact)
+            .is_ok_and(|parsed| parsed == original)
+        {
+            *pattern = compact;
+        }
+    }
+    regex::RegexBuilder::new(pattern)
+        .ignore_whitespace(true)
+        .build()
+        .expect("invalid bundled phone metadata regex");
+}
+
+// Database::from still validates caller-provided metadata at runtime.
+fn prepare_patterns(metadata: &mut [loader::Metadata]) {
+    // The validator compares these two pattern strings before it checks
+    // mobile lengths. Preserve that shortcut even for equivalent regexes.
+    let same_pattern = |meta: &loader::Metadata| {
+        fn number(d: &loader::Descriptor) -> Option<&str> {
+            d.national_number.as_deref()
+        }
+        meta.fixed_line.as_ref().and_then(number) == meta.mobile.as_ref().and_then(number)
     };
     for meta in metadata {
+        let same = same_pattern(meta);
         for descriptor in [
-            &meta.general,
-            &meta.fixed_line,
-            &meta.mobile,
-            &meta.toll_free,
-            &meta.premium_rate,
-            &meta.shared_cost,
-            &meta.personal_number,
-            &meta.voip,
-            &meta.pager,
-            &meta.uan,
-            &meta.emergency,
-            &meta.voicemail,
-            &meta.short_code,
-            &meta.standard_rate,
-            &meta.carrier,
-            &meta.no_international,
+            &mut meta.general,
+            &mut meta.fixed_line,
+            &mut meta.mobile,
+            &mut meta.toll_free,
+            &mut meta.premium_rate,
+            &mut meta.shared_cost,
+            &mut meta.personal_number,
+            &mut meta.voip,
+            &mut meta.pager,
+            &mut meta.uan,
+            &mut meta.emergency,
+            &mut meta.voicemail,
+            &mut meta.short_code,
+            &mut meta.standard_rate,
+            &mut meta.carrier,
+            &mut meta.no_international,
         ]
         .into_iter()
         .flatten()
         {
-            validate(
+            compact_pattern(
                 descriptor
                     .national_number
-                    .as_deref()
+                    .as_mut()
                     .expect("missing national number pattern"),
             );
         }
+        assert_eq!(
+            same_pattern(meta),
+            same,
+            "phone type changed for {:?}",
+            meta.id
+        );
         for pattern in [
-            &meta.international_prefix,
-            &meta.national_prefix_for_parsing,
-            &meta.leading_digits,
+            &mut meta.international_prefix,
+            &mut meta.national_prefix_for_parsing,
+            &mut meta.leading_digits,
         ]
         .into_iter()
         .flatten()
         {
-            validate(pattern);
+            compact_pattern(pattern);
         }
-        for format in meta.formats.iter().chain(&meta.international_formats) {
-            validate(format.pattern.as_deref().expect("missing format pattern"));
-            for pattern in &format.leading_digits {
-                validate(pattern);
+        for format in meta
+            .formats
+            .iter_mut()
+            .chain(&mut meta.international_formats)
+        {
+            compact_pattern(format.pattern.as_mut().expect("missing format pattern"));
+            for pattern in &mut format.leading_digits {
+                compact_pattern(pattern);
             }
         }
     }
@@ -157,7 +188,7 @@ mod tests {
             "{category}: checked path accepted invalid regex"
         );
         assert!(
-            catch_unwind(|| validate_patterns(&[metadata])).is_err(),
+            catch_unwind(|| prepare_patterns(&mut [metadata])).is_err(),
             "{category}: build visitor omitted invalid regex"
         );
     }
@@ -166,7 +197,7 @@ mod tests {
     fn every_runtime_regex_category_is_validated_during_build() {
         let valid = valid_metadata();
         assert!(Database::from(vec![valid.clone()]).is_ok());
-        validate_patterns(std::slice::from_ref(&valid));
+        prepare_patterns(&mut [valid.clone()]);
 
         macro_rules! descriptors {
             ($($field:ident),+ $(,)?) => {$(
@@ -246,11 +277,26 @@ mod tests {
     }
 
     #[test]
+    fn compact_only_ignored_whitespace_in_patterns() {
+        for original in [r"(?-x:1 2)", r"1\ 2", "1# comment\n2"] {
+            let mut value = original.to_owned();
+            compact_pattern(&mut value);
+            assert_eq!(value, original);
+        }
+        let mut meta = valid_metadata();
+        meta.general.as_mut().unwrap().national_number = Some(" 1 \n 2 ".into());
+        prepare_patterns(std::slice::from_mut(&mut meta));
+        assert_eq!(meta.general.unwrap().national_number.as_deref(), Some("12"));
+        assert_eq!(meta.formats[0].format.as_deref(), Some("$1 $2"));
+    }
+
+    #[test]
     fn bundled_xml_passes_build_and_original_checked_runtime_paths() {
-        let metadata =
+        let mut metadata =
             loader::load(Cursor::new(include_str!("assets/PhoneNumberMetadata.xml"))).unwrap();
         assert!(metadata.len() > 200);
-        validate_patterns(&metadata);
+        assert!(Database::from(metadata.clone()).is_ok());
+        prepare_patterns(&mut metadata);
         assert!(Database::from(metadata).is_ok());
     }
 }
