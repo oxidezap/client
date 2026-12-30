@@ -1442,6 +1442,11 @@ impl ChatStore {
         use schema::messages::dsl;
         let limit = limit.max(0);
         let device_id = self.device_id();
+        // Status has its own watched state. Its raw activity counter must
+        // still follow insertions and revokes, but it owes no chat receipts.
+        if chat.is_status_broadcast() {
+            return Ok((self.messages(chat, before, limit).await?, 0));
+        }
         let chat = chat.to_string();
         let (messages, unread): (Vec<StoredMessage>, i64) = self
             .db()

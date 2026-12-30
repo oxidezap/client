@@ -726,6 +726,9 @@ fn call_is_ours(
     own: &[Jid],
     party: &Jid,
 ) -> QueryResult<Option<bool>> {
+    if own.is_empty() {
+        return Ok(None);
+    }
     let mut comparable = false;
     for key in crate::lid::chat_key_candidates(conn, device_id, &party.to_non_ad_string())? {
         let Ok(alias) = key.parse::<Jid>() else {
@@ -764,7 +767,7 @@ fn apply_call_log_record(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut own = if direction.is_none() || (direction == Some(true) && group.is_none()) {
+    let mut own = if direction != Some(true) || group.is_none() {
         super::message_identity::own_participant_jids(conn, device_id)?
             .into_iter()
             .filter_map(|s| s.parse::<Jid>().ok())
@@ -772,14 +775,15 @@ fn apply_call_log_record(
     } else {
         Vec::new()
     };
-    let from_me = match direction {
-        Some(known) => known,
-        None => {
-            let Some(ours) = call_is_ours(conn, device_id, &own, &creator)? else {
-                return Ok(());
-            };
-            ours
-        }
+    // A negative SDK snapshot may only have compared one of the two
+    // account identities. A stored alias can still prove this is our call.
+    let from_me = if direction == Some(true) {
+        true
+    } else {
+        let Some(ours) = call_is_ours(conn, device_id, &own, &creator)?.or(direction) else {
+            return Ok(());
+        };
+        ours
     };
     let raw_chat = if let Some(group) = group {
         let Some(jid) = group

@@ -128,3 +128,46 @@ async fn history_uses_device_identities_for_direction_and_skips_both_self_addres
             .from_me
     );
 }
+
+#[tokio::test]
+async fn a_stored_creator_alias_overrides_an_incomplete_history_snapshot() {
+    let (db, store) = test_store().await;
+    add_lid_mapping(&db).await;
+    let device = db.device_id();
+    db.shared()
+        .run(move |conn| {
+            diesel::sql_query("UPDATE device SET pn = ?, lid = '' WHERE id = ?")
+                .bind::<diesel::sql_types::Text, _>(PEER)
+                .bind::<diesel::sql_types::Integer, _>(device)
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    feed(
+        &store,
+        [
+            call("alias", Some(PEER_LID), Some(false), None, &[PEER, OWN]),
+            call("alias-group", Some(PEER_LID), Some(false), Some(GROUP), &[]),
+        ],
+    )
+    .await;
+    assert!(
+        store
+            .messages(&jid(PEER), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for (chat, id) in [(OWN, "call:alias"), (GROUP, "call:alias-group")] {
+        assert!(
+            store
+                .message(&jid(chat), id)
+                .await
+                .unwrap()
+                .unwrap()
+                .from_me
+        );
+    }
+}
