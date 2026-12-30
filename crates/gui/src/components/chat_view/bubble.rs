@@ -19,43 +19,6 @@ use super::rich_text::render_rich_message_body;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{Avatar, Divider, IconName, Spinner};
 
-pub struct AlbumChildRender {
-    pub can_open: bool,
-    pub message_id: String,
-    pub image: Option<ImageSource>,
-    pub downloadable: Option<DownloadableMedia>,
-    pub caption: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum AlbumAction {
-    Open,
-    Download,
-}
-
-fn album_action(can_open: bool, downloadable: bool, selecting: bool) -> Option<AlbumAction> {
-    if selecting {
-        None
-    } else if can_open {
-        Some(AlbumAction::Open)
-    } else {
-        downloadable.then_some(AlbumAction::Download)
-    }
-}
-
-#[test]
-fn album_previews_open_the_child_and_selection_stays_on_the_parent() {
-    assert_eq!(album_action(true, true, false), Some(AlbumAction::Open));
-    assert_eq!(album_action(true, false, false), Some(AlbumAction::Open));
-    assert_eq!(
-        album_action(false, true, false),
-        Some(AlbumAction::Download)
-    );
-    assert_eq!(album_action(false, false, false), None);
-    assert_eq!(album_action(true, true, true), None);
-    assert_eq!(album_action(false, true, true), None);
-}
-
 pub struct VoicePlaybackState {
     pub is_playing: bool,
     pub is_active: bool,
@@ -76,32 +39,36 @@ pub struct BubbleProps {
     pub media_image: Option<ImageSource>,
     pub is_downloading_media: bool,
     pub has_full_media: bool,
+    pub sticker_sound: Option<gpui::AnyElement>,
     pub voice_state: Option<VoicePlaybackState>,
     pub voice_avatar: Option<ImageSource>,
     pub quote_speaker: Option<String>,
     pub select_mode: bool,
     pub selected: bool,
     pub bubble_max_w: Pixels,
-    pub album_items: Vec<AlbumChildRender>,
+    pub(super) album: Option<super::album::Preview>,
     pub poll_voter_avatars: Vec<Vec<ImageSource>>,
 }
 
 pub struct BubbleCallbacks {
     pub on_quick_react: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
     pub on_open_menu: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
-    pub on_toggle_reaction: Rc<dyn Fn(String, String, &mut Window, &mut App)>,
+    pub on_reaction_details: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
     pub on_toggle_select: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_document: super::document::Callback,
     pub on_download_media: Rc<dyn Fn(String, DownloadableMedia, &mut Window, &mut App)>,
     pub on_open_media: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_voice_toggle: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_voice_cycle_speed: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_voice_seek: Rc<dyn Fn(String, f32, &mut Window, &mut App)>,
-    pub on_open_channel: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_open_channel: Rc<dyn Fn(&oxidezap_core::ForwardedChannel, &mut Window, &mut App)>,
     pub on_open_contact: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_open_contact_info: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_copy_phone: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_save_contact: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_vote_poll: Rc<dyn Fn(String, Vec<u32>, &mut Window, &mut App)>,
+    pub on_event: super::event_card::EventAction,
+    pub on_business: super::interactive_modals::Callback,
     pub on_view_poll_votes: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_view_sticker_pack: Rc<dyn Fn(String, &mut Window, &mut App)>,
 }
@@ -525,24 +492,27 @@ pub fn render_system_notice(notice: &SystemNotice, cx: &App) -> gpui::AnyElement
         .into_any_element()
 }
 
-fn is_decoded_sticker_reaction(key: &str) -> bool {
-    key.strip_prefix("webp:")
-        .and_then(oxidezap_core::base64::decode)
-        .is_some_and(|b| image::guess_format(&b).is_ok())
-}
-
-fn render_reaction_glyph(key: &str, size: Pixels, cx: &App) -> gpui::AnyElement {
+pub(super) fn render_reaction_glyph(
+    key: &str,
+    message: &std::sync::Arc<ChatMessage>,
+    id: String,
+    size: Pixels,
+    cx: &App,
+) -> gpui::AnyElement {
     let metrics = cx.product().metrics;
+    if message.reaction_stickers.contains_key(key) {
+        return super::reactions::history_glyph(key, message.clone(), id, cx);
+    }
     if let Some(b64) = key.strip_prefix("webp:")
-        && let Some(bytes) = oxidezap_core::base64::decode(b64)
-        && let Some(src) = crate::utils::decode_photo_buffer(&bytes)
+        && let Some((key, src)) = crate::utils::reaction_image(b64)
     {
         return img(src)
+            .id(SharedString::from(format!("{id}-{key}")))
             .size(metrics.avatar_header())
             .object_fit(ObjectFit::Contain)
             .into_any_element();
     }
-    if key == "[sticker]" {
+    if key == "[sticker]" || key.starts_with("webp:") {
         return svg()
             .path(IconName::Sticker.path())
             .size(Pixels::from(f32::from(size).round()))
@@ -612,7 +582,12 @@ fn render_sticker_bubble_body(
             .cursor_pointer()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, w, cx| on_open_media(mid_open.clone(), w, cx))
-            .child(img(src).size(sticker_sz).object_fit(ObjectFit::Contain))
+            .child(
+                img(src)
+                    .id(SharedString::from(format!("sticker-image-{msg_id}")))
+                    .size(sticker_sz)
+                    .object_fit(ObjectFit::Contain),
+            )
             .into_any_element()
     } else {
         div()
@@ -671,80 +646,6 @@ fn render_sticker_bubble_body(
                     cx,
                 )),
         )
-        .into_any_element()
-}
-
-fn render_album_tile(
-    item: &AlbumChildRender,
-    overflow_more: usize,
-    tile_h: Pixels,
-    cb: &BubbleCallbacks,
-    selecting: bool,
-    cx: &App,
-) -> gpui::AnyElement {
-    let theme = cx.theme();
-    let metrics = cx.product().metrics;
-    let mid = item.message_id.clone();
-    let action = album_action(item.can_open, item.downloadable.is_some(), selecting);
-
-    div()
-        .id(SharedString::from(format!("album-tile-{mid}")))
-        .relative()
-        .flex_1()
-        .min_w(Pixels::ZERO)
-        .h(tile_h)
-        .rounded(theme.radius_sm)
-        .overflow_hidden()
-        .bg(theme.inset)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .when_some(action, |el, action| {
-            let el = el
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            match action {
-                AlbumAction::Open => {
-                    let open = cb.on_open_media.clone();
-                    el.on_click(move |_, w, cx| open(mid.clone(), w, cx))
-                }
-                AlbumAction::Download => {
-                    let download = cb.on_download_media.clone();
-                    el.when_some(item.downloadable.clone(), |el, dl| {
-                        el.on_click(move |_, w, cx| download(mid.clone(), dl.clone(), w, cx))
-                    })
-                }
-            }
-        })
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(if let Some(src) = item.image.clone() {
-            img(src)
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-                .into_any_element()
-        } else {
-            svg()
-                .path(IconName::Image.path())
-                .size(metrics.icon_media())
-                .text_color(theme.muted_foreground)
-                .into_any_element()
-        })
-        .when(overflow_more > 0, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(theme.scrim)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(metrics.text_heading())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(format!("+{overflow_more}")),
-            )
-        })
         .into_any_element()
 }
 
@@ -816,43 +717,48 @@ pub fn render_message_bubble(
             .media
             .as_ref()
             .is_some_and(|m| m.media_type == MediaType::Sticker);
-    let normalized_body = super::rich_text::normalize_mentions(&msg.content);
-    let emoji_only = (!msg.revoked
+
+    let emoji_only = (msg.view_once.is_none()
+        && !msg.revoked
         && msg.quoted.is_none()
         && msg.media.is_none()
+        && msg.business.is_none()
         && msg.poll.is_none()
         && msg.contacts.is_empty()
         && msg.sticker_pack.is_none()
         && msg.forwarded_channel.is_none()
         && !msg.is_forwarded
-        && props.album_items.is_empty())
-    .then(|| crate::emoji::emoji_only_clusters(&normalized_body))
+        && props.album.is_none())
+    .then(|| crate::emoji::emoji_only_clusters(&super::rich_text::normalize_mentions(&msg.content)))
     .flatten();
 
-    let mut reaction_entries: Vec<(String, usize)> = msg
+    let mut reaction_entries: Vec<(&str, usize)> = msg
         .reactions
         .iter()
         .filter(|(_, senders)| !senders.is_empty())
-        .map(|(emoji, senders)| (emoji.clone(), senders.len()))
+        .map(|(emoji, senders)| (emoji.as_str(), senders.len()))
         .collect();
-    reaction_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    reaction_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     let total_reactions: usize = reaction_entries.iter().map(|(_, c)| *c).sum();
 
     let has_sticker_reaction = reaction_entries
         .iter()
         .take(3)
-        .any(|(k, _)| is_decoded_sticker_reaction(k));
+        .any(|(k, _)| k.starts_with("webp:") || msg.reaction_stickers.contains_key(*k));
 
     let reaction_pill = (total_reactions > 0 && !msg.revoked).then(|| {
-        let first_key = reaction_entries[0].0.clone();
-        let on_toggle = cb.on_toggle_reaction.clone();
+        let on_details = cb.on_reaction_details.clone();
         let mid = msg_id.clone();
         let glyph_nodes: Vec<gpui::AnyElement> = reaction_entries
             .iter()
             .take(3)
-            .map(|(k, _)| render_reaction_glyph(k, metrics.text_small(), cx))
+            .map(|(k, _)| {
+                render_reaction_glyph(k, &msg, format!("pill-{mid}"), metrics.text_small(), cx)
+            })
             .collect();
 
+        let animation_id = SharedString::from(format!("pill-enter-{mid}-{total_reactions}"));
+        let distance = metrics.space_xs();
         div()
             .id(SharedString::from(format!("react-pill-{mid}")))
             .mt(-metrics.reaction_overlap())
@@ -869,7 +775,10 @@ pub fn render_message_bubble(
             .border_color(theme.border_subtle)
             .cursor_pointer()
             .hover(|s| s.border_color(theme.border_hover))
-            .on_click(move |_, w, cx| on_toggle(mid.clone(), first_key.clone(), w, cx))
+            .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                cx.stop_propagation();
+                on_details(mid.clone(), ev.position, w, cx);
+            })
             .flex()
             .items_center()
             .gap(metrics.space_xxs())
@@ -884,6 +793,16 @@ pub fn render_message_bubble(
                         .child(total_reactions.to_string()),
                 )
             })
+            .with_animation(
+                animation_id,
+                Animation::new(Duration::from_millis(crate::widgets::FAST_MS))
+                    .with_easing(crate::widgets::ease_out_cubic),
+                move |el, progress| {
+                    el.relative()
+                        .top(distance * (1. - progress))
+                        .opacity(progress)
+                },
+            )
     });
 
     let group_id = SharedString::from(format!("msg-row-{}", msg.id));
@@ -895,38 +814,39 @@ pub fn render_message_bubble(
     let mid_rc = msg_id.clone();
     let mid_sel = msg_id.clone();
 
-    let hover_actions = (!props.select_mode).then(|| {
-        div()
-            .opacity(0.0)
-            .group_hover(group_id.clone(), |s| s.opacity(1.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .id(SharedString::from(format!("msg-react-btn-{}", msg.id)))
-                    .size(metrics.icon_media() + metrics.space_xs())
-                    .rounded_full()
-                    .bg(theme.elevated)
-                    .border_1()
-                    .border_color(theme.border_subtle)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.list_hover))
-                    .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
-                        cx.stop_propagation();
-                        on_react(mid_r.clone(), ev.position, w, cx);
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        svg()
-                            .path(IconName::Smile.path())
-                            .size(micro_sz)
-                            .text_color(theme.muted_foreground),
-                    ),
-            )
-    });
+    let hover_actions =
+        (!props.select_mode && msg.view_once.is_none_or(|m| m.available)).then(|| {
+            div()
+                .opacity(0.0)
+                .group_hover(group_id.clone(), |s| s.opacity(1.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("msg-react-btn-{}", msg.id)))
+                        .size(metrics.icon_media() + metrics.space_xs())
+                        .rounded_full()
+                        .bg(theme.elevated)
+                        .border_1()
+                        .border_color(theme.border_subtle)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.list_hover))
+                        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                            cx.stop_propagation();
+                            on_react(mid_r.clone(), ev.position, w, cx);
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(IconName::Smile.path())
+                                .size(micro_sz)
+                                .text_color(theme.muted_foreground),
+                        ),
+                )
+        });
 
     let make_top_right_chevron = |bg: gpui::Hsla| {
         let on_menu = on_menu_btn.clone();
@@ -940,7 +860,11 @@ pub fn render_message_bubble(
                 .id(SharedString::from(id_str))
                 .absolute()
                 .top(metrics.space_xs())
-                .right(metrics.space_xs())
+                .right(if props.sticker_sound.is_some() {
+                    metrics.avatar_inline() + metrics.space_sm()
+                } else {
+                    metrics.space_xs()
+                })
                 .size(metrics.icon_media())
                 .rounded_full()
                 .bg(bg.opacity(0.92))
@@ -964,7 +888,190 @@ pub fn render_message_bubble(
         })
     };
 
-    let bubble_card: gpui::AnyElement = if is_borderless_sticker {
+    let channel = msg
+        .forwarded_channel
+        .as_ref()
+        .filter(|_| !msg.revoked && msg.view_once.is_none());
+    let show_forwarded =
+        channel.is_some() || (!msg.revoked && !is_borderless_sticker && msg.is_forwarded);
+    let forwarded_el = show_forwarded.then(|| {
+        div()
+            .flex()
+            .items_center()
+            .gap(metrics.space_xs())
+            .text_size(metrics.text_micro())
+            .italic()
+            .text_color(meta_fg)
+            .child(
+                svg()
+                    .path(IconName::Forward.path())
+                    .size(micro_sz)
+                    .text_color(meta_fg),
+            )
+            .child(crate::tr!(Forwarded))
+    });
+
+    let channel_name_el = channel.map(|source| {
+        let title = super::forwarded_channel::title(source);
+        div()
+            .flex()
+            .items_center()
+            .min_w(Pixels::ZERO)
+            .gap(metrics.space_sm())
+            .py(metrics.space_xs())
+            .child(
+                div()
+                    .size(metrics.avatar_inline())
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(bubble_fg.opacity(0.09))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        svg()
+                            .path(IconName::Megaphone.path())
+                            .size(metrics.icon())
+                            .text_color(bubble_fg),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w(Pixels::ZERO)
+                    .text_size(metrics.text_body())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(bubble_fg)
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(title.to_owned()),
+            )
+    });
+
+    let channel_footer = channel.map(|source| {
+        let source = source.clone();
+        let open = cb.on_open_channel.clone();
+        div()
+            .w_full()
+            .pt(metrics.space_xs())
+            .flex()
+            .flex_col()
+            .gap(metrics.space_xs())
+            .child(Divider::new())
+            .child(
+                div()
+                    .debug_selector(|| "view-channel".into())
+                    .id(SharedString::from(format!("btn-view-ch-{msg_id}")))
+                    .w_full()
+                    .py(metrics.space_sm())
+                    .rounded(theme.radius_sm)
+                    .when(!props.select_mode, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, w, cx| open(&source, w, cx))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(metrics.space_xs())
+                    .text_size(metrics.text_secondary())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(bubble_fg)
+                    .child(crate::tr!(ViewChannel))
+                    .child(
+                        svg()
+                            .path(IconName::ChevronRight.path())
+                            .size(metrics.icon_small())
+                            .text_color(bubble_fg),
+                    ),
+            )
+    });
+
+    let bubble_card: gpui::AnyElement = if let Some(once) = msg.view_once {
+        let open = cb.on_open_media.clone();
+        let mid = msg_id.clone();
+        div()
+            .id(SharedString::from(format!("view-once-{mid}")))
+            .debug_selector(move || {
+                if once.available {
+                    "once-card".into()
+                } else {
+                    "once-locked".into()
+                }
+            })
+            .max_w(props.bubble_max_w)
+            .rounded(theme.radius_lg)
+            .bg(bubble_bg)
+            .text_color(bubble_fg)
+            .px(metrics.space_md())
+            .py(metrics.space_sm())
+            .flex()
+            .flex_col()
+            .gap(metrics.space_xs())
+            .when(!once.available, |el| el.opacity(0.62))
+            .when(once.available && !props.select_mode, |el| {
+                el.cursor_pointer().on_click(move |_, w, cx| {
+                    cx.stop_propagation();
+                    open(mid.clone(), w, cx);
+                })
+            })
+            .when(props.is_group && !from_me && props.is_first_in_run, |el| {
+                el.child(
+                    div()
+                        .text_size(metrics.text_small())
+                        .text_color(sender_color)
+                        .child(props.sender_label.clone()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(metrics.space_md())
+                    .child(super::view_once::icon(bubble_fg, cx))
+                    .child(
+                        div()
+                            .min_w(Pixels::ZERO)
+                            .flex()
+                            .flex_col()
+                            .text_size(metrics.text_body())
+                            .when(once.available, |el| {
+                                el.child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                    match once.kind {
+                                        oxidezap_core::ViewOnceKind::Text => crate::tr!(Text),
+                                        oxidezap_core::ViewOnceKind::Image => crate::tr!(Photo),
+                                        oxidezap_core::ViewOnceKind::Video => crate::tr!(Video),
+                                        oxidezap_core::ViewOnceKind::Audio => {
+                                            crate::tr!(VoiceMessage)
+                                        }
+                                        oxidezap_core::ViewOnceKind::Document => {
+                                            crate::tr!(Document)
+                                        }
+                                        oxidezap_core::ViewOnceKind::Unknown => {
+                                            crate::tr!(ViewOnce)
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(metrics.text_small())
+                                        .text_color(meta_fg)
+                                        .child(crate::tr!(TapToView)),
+                                )
+                            })
+                            .when(!once.available, |el| el.child(crate::tr!(ViewOncePhone))),
+                    ),
+            )
+            .child(render_meta_row(
+                time_str,
+                msg.starred,
+                make_tick(),
+                meta_fg,
+                cx,
+            ))
+            .into_any_element()
+    } else if is_borderless_sticker {
         let dl = msg.media.as_ref().and_then(|m| m.downloadable.clone());
         let chevron = make_top_right_chevron(theme.elevated);
         div()
@@ -974,6 +1081,18 @@ pub fn render_message_bubble(
                 cx.stop_propagation();
                 on_menu_rclick(mid_rc.clone(), ev.position, w, cx);
             })
+            .when(channel.is_some(), |el| {
+                el.flex()
+                    .flex_col()
+                    .gap(metrics.space_xxs())
+                    .max_w(props.bubble_max_w)
+                    .px(metrics.space_md())
+                    .py(metrics.space_sm())
+                    .rounded(theme.radius_lg)
+                    .bg(bubble_bg)
+            })
+            .when_some(forwarded_el, |el, header| el.child(header))
+            .when_some(channel_name_el, |el, name| el.child(name))
             .child(render_sticker_bubble_body(
                 &msg_id,
                 props.media_image,
@@ -985,6 +1104,8 @@ pub fn render_message_bubble(
                 cb.on_open_media.clone(),
                 cx,
             ))
+            .when_some(props.sticker_sound, |el, sound| el.child(sound))
+            .when_some(channel_footer, |el, footer| el.child(footer))
             .when_some(chevron, |el, c| el.child(c))
             .into_any_element()
     } else if let Some(clusters) = emoji_only {
@@ -1029,43 +1150,6 @@ pub fn render_message_bubble(
             .when_some(chevron, |el, c| el.child(c))
             .into_any_element()
     } else {
-        let show_forwarded = !msg.revoked && (msg.is_forwarded || msg.forwarded_channel.is_some());
-        let forwarded_el = show_forwarded.then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(metrics.space_xs())
-                .text_size(metrics.text_micro())
-                .italic()
-                .text_color(meta_fg)
-                .child(
-                    svg()
-                        .path(IconName::Forward.path())
-                        .size(micro_sz)
-                        .text_color(meta_fg),
-                )
-                .child(crate::tr!(Forwarded))
-        });
-
-        let channel_name_el = (!msg.revoked)
-            .then(|| {
-                msg.forwarded_channel.as_ref().map(|fc| {
-                    let cname = fc
-                        .newsletter_name
-                        .clone()
-                        .unwrap_or_else(|| "Channel".to_string());
-                    div()
-                        .text_size(metrics.text_small())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(bubble_fg)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(cname)
-                })
-            })
-            .flatten();
-
         let quote_el = (!msg.revoked)
             .then(|| {
                 msg.quoted.as_ref().map(|q| {
@@ -1118,166 +1202,29 @@ pub fn render_message_bubble(
 
         let is_poll = !msg.revoked && msg.poll.is_some();
         let is_contact = !msg.revoked && !msg.contacts.is_empty();
-        let is_pack = !msg.revoked && msg.sticker_pack.is_some();
-        let is_album = !msg.revoked && !props.album_items.is_empty();
+        let is_pack = !msg.revoked && msg.view_once.is_none() && msg.sticker_pack.is_some();
 
-        // Rich special cards: Album, Sticker pack, Contact, Poll
-        let special_body: Option<gpui::AnyElement> = if is_album {
-            let count = props.album_items.len();
-            let tile_h = metrics.thumb_preview() + metrics.space_xxl();
-            let caption = props
-                .album_items
-                .iter()
-                .find_map(|item| item.caption.as_deref().filter(|c| !c.trim().is_empty()))
-                .map(str::to_string);
-            let mut grid = div()
-                .w(props.bubble_max_w.min(metrics.sticker_pack_card_width()))
-                .flex()
-                .flex_col()
-                .gap(metrics.space_xxs());
-            if count == 1 {
-                grid = grid.child(render_album_tile(
-                    &props.album_items[0],
-                    0,
-                    tile_h,
-                    &cb,
-                    props.select_mode,
-                    cx,
-                ));
-            } else if count == 2 {
-                grid = grid
-                    .child(render_album_tile(
-                        &props.album_items[0],
-                        0,
-                        tile_h,
-                        &cb,
-                        props.select_mode,
-                        cx,
-                    ))
-                    .child(render_album_tile(
-                        &props.album_items[1],
-                        0,
-                        tile_h,
-                        &cb,
-                        props.select_mode,
-                        cx,
-                    ));
-            } else {
-                let extra = count.saturating_sub(4);
-                grid = grid
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(metrics.space_xxs())
-                            .child(render_album_tile(
-                                &props.album_items[0],
-                                0,
-                                metrics.thumb_preview() + metrics.space_lg(),
-                                &cb,
-                                props.select_mode,
-                                cx,
-                            ))
-                            .child(render_album_tile(
-                                &props.album_items[1],
-                                0,
-                                metrics.thumb_preview() + metrics.space_lg(),
-                                &cb,
-                                props.select_mode,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_row()
-                            .gap(metrics.space_xxs())
-                            .child(render_album_tile(
-                                &props.album_items[2],
-                                0,
-                                metrics.thumb_preview() + metrics.space_lg(),
-                                &cb,
-                                props.select_mode,
-                                cx,
-                            ))
-                            .when_some(props.album_items.get(3), |row, fourth| {
-                                row.child(render_album_tile(
-                                    fourth,
-                                    extra,
-                                    metrics.thumb_preview() + metrics.space_lg(),
-                                    &cb,
-                                    props.select_mode,
-                                    cx,
-                                ))
-                            }),
-                    );
-            }
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(metrics.space_xs())
-                    .child(grid)
-                    .when_some(caption, |el, cap| {
-                        el.child(render_rich_message_body(&cap, from_me, bubble_fg, cx))
-                    })
-                    .into_any_element(),
-            )
+        let special_body: Option<gpui::AnyElement> = if let Some(album) = props.album {
+            Some(album.render(
+                props.bubble_max_w,
+                from_me,
+                bubble_fg,
+                props.select_mode,
+                &cb,
+                cx,
+            ))
         } else if let Some(pack) = msg.sticker_pack.as_ref().filter(|_| is_pack) {
-            let subtitle = format!("{} stickers", pack.sticker_count);
             Some(
-                div()
-                    .w(props.bubble_max_w.min(metrics.sticker_pack_card_width()))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(metrics.space_md())
-                    .p(metrics.space_xs())
-                    .rounded(theme.radius_md)
-                    .bg(theme.inset.opacity(0.6))
-                    .child(
-                        div()
-                            .size(metrics.thumb_md())
-                            .flex_shrink_0()
-                            .rounded(theme.radius_sm)
-                            .bg(theme.primary_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                svg()
-                                    .path(IconName::Sticker.path())
-                                    .size(metrics.avatar_inline())
-                                    .text_color(theme.primary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(Pixels::ZERO)
-                            .flex()
-                            .flex_col()
-                            .gap(metrics.space_xxs())
-                            .child(
-                                div()
-                                    .text_size(metrics.text_body())
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(bubble_fg)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(pack.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(metrics.text_small())
-                                    .text_color(meta_fg)
-                                    .child(subtitle),
-                            ),
-                    )
-                    .into_any_element(),
+                super::sticker_pack_modal::cover(
+                    pack,
+                    &msg_id,
+                    props.media_image.clone(),
+                    props.bubble_max_w,
+                    bubble_fg,
+                    meta_fg,
+                    cx,
+                )
+                .into_any_element(),
             )
         } else if is_contact {
             let contact = &msg.contacts[0];
@@ -1319,6 +1266,22 @@ pub fn render_message_bubble(
                             }),
                     )
                     .into_any_element(),
+            )
+        } else if let Some(event) = msg
+            .event
+            .as_ref()
+            .filter(|_| !msg.revoked && msg.view_once.is_none())
+        {
+            Some(
+                super::event_card::card(
+                    &msg_id,
+                    event,
+                    props.bubble_max_w,
+                    bubble_fg,
+                    cb.on_event.clone(),
+                    cx,
+                )
+                .into_any_element(),
             )
         } else if let Some(poll) = msg.poll.as_ref().filter(|_| is_poll) {
             let multi = poll.selectable_count > 1;
@@ -1516,6 +1479,17 @@ pub fn render_message_bubble(
         let media_el = (!msg.revoked && special_body.is_none())
             .then(|| {
                 msg.media.as_ref().map(|media| {
+                    if media.media_type == MediaType::Document {
+                        return super::document::card(
+                            &msg_id,
+                            media,
+                            props.bubble_max_w,
+                            bubble_fg,
+                            meta_fg,
+                            cx,
+                        )
+                        .into_any_element();
+                    }
                     if media.media_type == MediaType::Audio {
                         return render_voice_bubble_body(
                             &msg.id,
@@ -1935,6 +1909,18 @@ pub fn render_message_bubble(
                     .child(crate::tr!(ThisMessageWasDeleted))
                     .into_any_element(),
             )
+        } else if let Some(content) = msg.business.as_ref().filter(|_| special_body.is_none()) {
+            Some(
+                super::interactive_modals::card(
+                    &msg,
+                    content,
+                    props.bubble_max_w - metrics.space_xl(),
+                    bubble_fg,
+                    (!props.select_mode).then(|| cb.on_business.clone()),
+                    cx,
+                )
+                .into_any_element(),
+            )
         } else if special_body.is_none() && !msg.content.is_empty() {
             Some(render_rich_message_body(
                 &msg.content,
@@ -1954,161 +1940,147 @@ pub fn render_message_bubble(
             None
         };
 
-        // Footer action buttons matching WhatsApp cards
-        let footer_el: Option<gpui::AnyElement> =
-            if let Some(fc) = msg.forwarded_channel.as_ref().filter(|_| !msg.revoked) {
-                let ch_jid = fc.newsletter_jid.clone();
-                let on_open_ch = cb.on_open_channel.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-view-ch-{msg_id}")))
-                                .w_full()
-                                .py(metrics.space_xs())
-                                .rounded(theme.radius_sm)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                .on_click(move |_, w, cx| on_open_ch(ch_jid.clone(), w, cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(metrics.text_secondary())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bubble_fg)
-                                .child(crate::tr!(ViewChannel)),
-                        )
-                        .into_any_element(),
+        let footer_el: Option<gpui::AnyElement> = if let Some(doc) =
+            msg.media.as_ref().filter(|media| {
+                !msg.revoked
+                    && special_body.is_none()
+                    && media.media_type == MediaType::Document
+                    && super::document::available(media)
+            }) {
+            Some(
+                super::document::actions(
+                    msg.clone(),
+                    doc,
+                    cb.on_document.clone(),
+                    props.select_mode,
+                    bubble_fg,
+                    cx,
                 )
-            } else if is_contact {
-                let phone = msg.contacts[0].phones.first().cloned().unwrap_or_default();
-                let on_msg = cb.on_open_contact.clone();
-                let on_save = cb.on_save_contact.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-cnt-msg-{msg_id}")))
-                                        .flex_1()
-                                        .py(metrics.space_xs())
-                                        .rounded(theme.radius_sm)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                        .on_click(move |_, w, cx| on_msg(phone.clone(), w, cx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(metrics.text_secondary())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(bubble_fg)
-                                        .child(crate::tr!(MessageAction)),
-                                )
-                                .child(
-                                    div()
-                                        .w(metrics.hairline())
-                                        .h(metrics.space_lg())
-                                        .bg(theme.border_subtle),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-cnt-save-{msg_id}")))
-                                        .flex_1()
-                                        .py(metrics.space_xs())
-                                        .rounded(theme.radius_sm)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                        .on_click(move |_, w, cx| on_save(w, cx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(metrics.text_secondary())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(bubble_fg)
-                                        .child(crate::tr!(SaveContact)),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            } else if is_pack {
-                let on_view = cb.on_view_sticker_pack.clone();
-                let mid_pack = msg_id.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-view-pack-{msg_id}")))
-                                .w_full()
-                                .py(metrics.space_xs())
-                                .rounded(theme.radius_sm)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                .on_click(move |_, w, cx| on_view(mid_pack.clone(), w, cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(metrics.text_secondary())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bubble_fg)
-                                .child(crate::tr!(ViewStickerPack)),
-                        )
-                        .into_any_element(),
-                )
-            } else if is_poll {
-                let on_votes = cb.on_view_poll_votes.clone();
-                let mid_votes = msg_id.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-view-votes-{msg_id}")))
-                                .w_full()
-                                .py(metrics.space_xs())
-                                .rounded(theme.radius_sm)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                .on_click(move |_, w, cx| on_votes(mid_votes.clone(), w, cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(metrics.text_secondary())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bubble_fg)
-                                .child(crate::tr!(ViewVotes)),
-                        )
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
+                .into_any_element(),
+            )
+        } else if let Some(contact) = msg.contacts.first().filter(|_| is_contact) {
+            let phone = contact.phones.first().cloned().unwrap_or_default();
+            let on_msg = cb.on_open_contact.clone();
+            let on_save = cb.on_save_contact.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-cnt-msg-{msg_id}")))
+                                    .flex_1()
+                                    .py(metrics.space_xs())
+                                    .rounded(theme.radius_sm)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                                    .on_click(move |_, w, cx| on_msg(phone.clone(), w, cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(metrics.text_secondary())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(bubble_fg)
+                                    .child(crate::tr!(MessageAction)),
+                            )
+                            .child(
+                                div()
+                                    .w(metrics.hairline())
+                                    .h(metrics.space_lg())
+                                    .bg(theme.border_subtle),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-cnt-save-{msg_id}")))
+                                    .flex_1()
+                                    .py(metrics.space_xs())
+                                    .rounded(theme.radius_sm)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                                    .on_click(move |_, w, cx| on_save(w, cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(metrics.text_secondary())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(bubble_fg)
+                                    .child(crate::tr!(SaveContact)),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if is_pack {
+            let on_view = cb.on_view_sticker_pack.clone();
+            let mid_pack = msg_id.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-view-pack-{msg_id}")))
+                            .w_full()
+                            .py(metrics.space_xs())
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                            .on_click(move |_, w, cx| on_view(mid_pack.clone(), w, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(metrics.text_secondary())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bubble_fg)
+                            .child(crate::tr!(ViewStickerPack)),
+                    )
+                    .into_any_element(),
+            )
+        } else if is_poll {
+            let on_votes = cb.on_view_poll_votes.clone();
+            let mid_votes = msg_id.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-view-votes-{msg_id}")))
+                            .w_full()
+                            .py(metrics.space_xs())
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                            .on_click(move |_, w, cx| on_votes(mid_votes.clone(), w, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(metrics.text_secondary())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bubble_fg)
+                            .child(crate::tr!(ViewVotes)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let chevron = make_top_right_chevron(bubble_bg);
         let constrained_bubble_w = msg
@@ -2216,6 +2188,7 @@ pub fn render_message_bubble(
                 ))
             })
             .when_some(footer_el, |el, f| el.child(f))
+            .when_some(channel_footer, |el, f| el.child(f))
             .when_some(chevron, |el, c| el.child(c))
             .into_any_element()
     };

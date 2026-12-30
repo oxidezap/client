@@ -7,6 +7,33 @@ use waproto::whatsapp as wa;
 
 use crate::types::MessageKind;
 
+/// Relay keys describe the sending account's perspective. History keys
+/// already describe the local account and do not go through this translation.
+pub fn relay_revoke_target<'a>(
+    source: &wacore::types::message::MessageSource,
+    sender: &'a str,
+    chat: &'a str,
+    key_from_me: bool,
+    participant: Option<&'a str>,
+    own: &[String],
+) -> (&'a str, bool) {
+    if key_from_me {
+        return (sender, source.is_from_me);
+    }
+    let direct = source.chat.is_pn() || source.chat.is_lid();
+    let author = participant.unwrap_or(if source.is_from_me && direct {
+        chat
+    } else {
+        sender
+    });
+    let mine = !source.is_from_me
+        && (participant.is_none()
+            || own.contains(&crate::store::message_identity::stored_sender(
+                author, false,
+            )));
+    (author, mine)
+}
+
 /// Whether a pin-in-chat message pins or unpins its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinOpKind {
@@ -36,6 +63,11 @@ pub(crate) enum MessageOp {
     /// A pin or unpin of another message in this chat.
     PinInChat(PinInChatOp),
     /// An encrypted poll vote envelope targeting a poll creation message.
+    EventResponse {
+        event_id: String,
+        enc_payload: Vec<u8>,
+        enc_iv: Vec<u8>,
+    },
     PollVote {
         poll_msg_id: String,
         enc_payload: Vec<u8>,
@@ -140,7 +172,8 @@ pub fn message_kind(message: &wa::Message) -> &'static str {
         "list_response"
     } else if base.interactive_message.is_set() {
         "interactive"
-    } else if base.interactive_response_message.is_set() {
+    } else if base.interactive_response_message.is_set() || base.question_response_message.is_set()
+    {
         "interactive_response"
     } else if wacore::scheduled::ScheduledMessage::from_message(message).is_some() {
         KIND_SCHEDULED_MESSAGE
@@ -194,7 +227,7 @@ pub fn normalized_message(message: &wa::Message) -> &wa::Message {
 /// The drift test in this module mirrors the same list against
 /// `MessageExt::get_base_message`; keep both in step when the engine adds a
 /// wrapper.
-fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
+pub(crate) fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
     std::iter::successors(Some(msg), |&base| {
         base.device_sent_message
             .as_option()
@@ -233,6 +266,44 @@ fn message_layers(msg: &wa::Message) -> impl Iterator<Item = &wa::Message> {
             })
     })
     .take(33)
+}
+
+pub fn view_once_kind(message: &wa::Message) -> Option<oxidezap_core::ViewOnceKind> {
+    use oxidezap_core::ViewOnceKind as K;
+    let mut base = message;
+    let mut wrapped = false;
+    for layer in message_layers(message) {
+        wrapped |= layer.view_once_message.is_set()
+            || layer.view_once_message_v2.is_set()
+            || layer.view_once_message_v2_extension.is_set();
+        base = layer;
+    }
+    if !wrapped
+        && ![
+            base.image_message.as_option().and_then(|m| m.view_once),
+            base.video_message.as_option().and_then(|m| m.view_once),
+            base.audio_message.as_option().and_then(|m| m.view_once),
+            base.extended_text_message
+                .as_option()
+                .and_then(|m| m.view_once),
+        ]
+        .contains(&Some(true))
+    {
+        return None;
+    }
+    Some(if base.image_message.is_set() {
+        K::Image
+    } else if base.video_message.is_set() {
+        K::Video
+    } else if base.audio_message.is_set() {
+        K::Audio
+    } else if base.document_message.is_set() {
+        K::Document
+    } else if base.text_content().is_some() {
+        K::Text
+    } else {
+        K::Unknown
+    })
 }
 
 /// Association carried on any message layer, such as media albums, motion
@@ -356,6 +427,25 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
         return MessageOp::Ignore;
     }
 
+    if let Some(rsvp) = base.enc_event_response_message.as_option() {
+        if let Some(id) = rsvp
+            .event_creation_message_key
+            .as_option()
+            .and_then(|key| key.id.as_deref())
+            .filter(|id| !id.is_empty())
+            && let (Some(data), Some(iv)) = (&rsvp.enc_payload, &rsvp.enc_iv)
+            && (16..=4096).contains(&data.len())
+            && iv.len() == 12
+        {
+            return MessageOp::EventResponse {
+                event_id: id.to_owned(),
+                enc_payload: data.clone(),
+                enc_iv: iv.clone(),
+            };
+        }
+        return MessageOp::Ignore;
+    }
+
     if let Some(poll_update) = base.poll_update_message.as_option() {
         let poll_msg_id = poll_update
             .poll_creation_message_key
@@ -418,11 +508,11 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
             }
             (Some(ProtocolType::MESSAGE_EDIT), Some(target_id)) => {
                 if let Some(edited) = pm.edited_message.as_option() {
-                    let edited_base = normalized_message(edited);
+                    let (new_kind, new_text) = storage_projection(edited);
                     return MessageOp::Edit {
                         target_id,
-                        new_text: extract_text(edited_base),
-                        new_kind: message_kind(edited_base),
+                        new_text,
+                        new_kind,
                         new_proto: waproto::codec::message_to_vec(edited),
                         sender_timestamp_ms: pm.timestamp_ms,
                     };
@@ -442,15 +532,22 @@ pub(crate) fn classify(msg: &wa::Message) -> MessageOp {
         return MessageOp::Ignore;
     }
 
-    let kind = message_kind(base);
+    let (kind, text) = storage_projection(msg);
     if kind == "unknown" && !has_any_content(base) {
         // Bare senderKeyDistribution / messageContextInfo carriers.
         return MessageOp::Ignore;
     }
-    MessageOp::Store {
-        kind,
-        text: extract_text(base),
+    MessageOp::Store { kind, text }
+}
+
+/// Keep the original proto for an explicit reveal. The columns used by FTS,
+/// chat previews, gallery queries and bulk downloads carry only a label.
+pub fn storage_projection(message: &wa::Message) -> (&'static str, Option<String>) {
+    if let Some(kind) = view_once_kind(message) {
+        return ("view_once", Some(kind.preview()));
     }
+    let base = normalized_message(message);
+    (message_kind(base), extract_text(base))
 }
 
 /// Text projection for list previews and full-text search: body text or media
@@ -550,8 +647,8 @@ pub(crate) fn extract_text(base: &wa::Message) -> Option<String> {
         return Some(format!("Scheduled call: {title}"));
     }
     if let Some(album) = base.album_message.as_option() {
-        let total =
-            album.expected_image_count.unwrap_or(0) + album.expected_video_count.unwrap_or(0);
+        let total = u64::from(album.expected_image_count.unwrap_or(0))
+            + u64::from(album.expected_video_count.unwrap_or(0));
         return Some(format!("Album ({total} items)"));
     }
     crate::sticker_pack_text(base).or_else(|| {
@@ -646,6 +743,23 @@ mod tests {
             constructed.id = Some(id.into());
             constructed
         })
+    }
+
+    #[test]
+    fn view_once_never_indexes_text_or_captions_as_shared_media() {
+        let mut wrapped = wa::Message::default();
+        wrapped.view_once_message_v2_extension =
+            MessageField::some(fp_wrap(image_with_caption("private")));
+        let mut outer = wa::Message::default();
+        outer.ephemeral_message = MessageField::some(fp_wrap(wrapped));
+        assert_eq!(store_result(&outer), ("view_once", Some("① Photo".into())));
+
+        let mut inline = wa::Message::default();
+        let mut body = wa::message::ExtendedTextMessage::default();
+        body.text = Some("private".into());
+        body.view_once = Some(true);
+        inline.extended_text_message = MessageField::some(body);
+        assert_eq!(store_result(&inline), ("view_once", Some("① Text".into())));
     }
 
     #[test]
@@ -915,6 +1029,19 @@ mod tests {
         };
         assert_eq!(message_kind(&ptt), "ptt");
         assert_eq!(message_kind(&audio), "audio");
+    }
+
+    #[test]
+    fn album_count_preserves_both_unsigned_fields() {
+        let mut header = wa::message::AlbumMessage::default();
+        header.expected_image_count = Some(u32::MAX);
+        header.expected_video_count = Some(1);
+        let mut msg = wa::Message::default();
+        msg.album_message = MessageField::some(header);
+        assert_eq!(
+            extract_text(&msg).as_deref(),
+            Some("Album (4294967296 items)")
+        );
     }
 
     #[test]
@@ -1349,11 +1476,12 @@ mod tests {
                 "{name} disagrees with the engine unwrap"
             );
             assert_eq!(message_kind(&msg), "image", "{name}");
-            assert_eq!(
-                store_result(&msg),
-                ("image", Some("inner image".to_owned())),
-                "{name}"
-            );
+            let projection = if name.starts_with("view_once_") {
+                ("view_once", Some("① Photo".to_owned()))
+            } else {
+                ("image", Some("inner image".to_owned()))
+            };
+            assert_eq!(store_result(&msg), projection, "{name}");
         }
 
         // Wrappers nest: peeling repeats until content, in engine order.

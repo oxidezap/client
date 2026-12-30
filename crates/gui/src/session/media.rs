@@ -77,12 +77,12 @@ pub trait MediaCache: Send + Sync {
 
     #[allow(dead_code)]
     fn image_source(&self, key: &str) -> Option<ImageSource> {
-        cached_image_source(key, || self.read(key))
+        cached_image_source(key, true, || self.read(key))
     }
 
     #[allow(dead_code)]
     fn static_image_source(&self, key: &str) -> Option<ImageSource> {
-        self.image_source(key)
+        cached_image_source(&format!("static:{key}"), false, || self.read(key))
     }
 
     fn clear_cached(&self) {}
@@ -178,15 +178,25 @@ mod imp {
 
 fn cached_image_source(
     key: &str,
+    allow_animation: bool,
     read: impl FnOnce() -> Result<Arc<Vec<u8>>, String>,
 ) -> Option<ImageSource> {
     if let Some(source) = get_avatar_image(key) {
         return Some(source);
     }
     let bytes = read().ok()?;
-    let (image, decoded_size) = decode_avatar(&bytes)?;
+    let (image, decoded_size) = decode_source(&bytes, allow_animation)?;
     put_avatar_image(key.to_string(), image.clone(), decoded_size);
     Some(ImageSource::from(image))
+}
+
+fn decode_source(bytes: &[u8], allow_animation: bool) -> Option<(Arc<RenderImage>, u64)> {
+    if allow_animation && let Some(image) = crate::utils::decode_animated_webp(bytes) {
+        let size = image.size(0);
+        let cost = (image.frame_count() as u64) * size.width.0 as u64 * size.height.0 as u64 * 4;
+        return Some((image, cost));
+    }
+    decode_avatar(bytes)
 }
 
 pub(crate) fn decode_avatar(bytes: &[u8]) -> Option<(Arc<RenderImage>, u64)> {
@@ -446,17 +456,7 @@ fn enqueue_disk_decode(key: String, allow_animation: bool) {
                 while let Ok((k, ck, anim)) = rx.recv() {
                     let decoded = oxidezap_ipc::media_path(&k)
                         .and_then(|path| std::fs::read(path).ok())
-                        .and_then(|bytes| {
-                            if anim && let Some(a) = crate::utils::decode_animated_webp(&bytes) {
-                                let approx = (a.frame_count().max(1) as u64)
-                                    .saturating_mul(u64::from(a.size(0).width.0.max(1) as u32))
-                                    .saturating_mul(u64::from(a.size(0).height.0.max(1) as u32))
-                                    .saturating_mul(4);
-                                Some((a, approx.max(bytes.len() as u64)))
-                            } else {
-                                decode_avatar(&bytes)
-                            }
-                        });
+                        .and_then(|bytes| decode_source(&bytes, anim));
                     if let Some((image, decoded_size)) = decoded {
                         put_avatar_image(ck.clone(), image, decoded_size);
                     } else {
@@ -1172,6 +1172,17 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sticker_sources_charge_each_frame_and_keep_sidebar_previews_still() {
+        let raw = crate::utils::animated_webp_tests::animation(3);
+        let (animated, bytes) = decode_source(&raw, true).unwrap();
+        assert_eq!(animated.frame_count(), 3);
+        assert_eq!(bytes, animated.as_bytes(0).unwrap().len() as u64 * 3);
+        let (still, bytes) = decode_source(&raw, false).unwrap();
+        assert_eq!(still.frame_count(), 1);
+        assert_eq!(bytes, still.as_bytes(0).unwrap().len() as u64);
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use oxidezap_core::{ChatMessage, MessageStatus, PollContent, UiEvent};
 use whatsapp_rust::client::Client;
 use whatsapp_rust::protobuf::Enumeration as _;
-use whatsapp_rust::wacore_binary::jid::JidExt;
+use whatsapp_rust::wacore_binary::jid::{Jid, JidExt};
 use whatsapp_rust::waproto::whatsapp as wa;
 
 use super::media;
@@ -43,6 +43,39 @@ pub(super) fn stored_with_unread_tail(
     messages
 }
 
+pub(super) fn view_once_of(
+    proto: Option<&wa::Message>,
+    placeholder: bool,
+    media: Option<&oxidezap_core::MediaContent>,
+) -> Option<oxidezap_core::ViewOnceContent> {
+    use oxidezap_core::{ViewOnceContent, ViewOnceKind};
+    use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+    let kind = proto
+        .and_then(oxidezap_chat_store::view_once_kind)
+        .or_else(|| placeholder.then_some(ViewOnceKind::Unknown))?;
+    let available = if kind == ViewOnceKind::Text {
+        proto.is_some_and(|m| {
+            oxidezap_chat_store::normalized_message(m)
+                .text_content()
+                .is_some_and(|s| !s.is_empty())
+        })
+    } else {
+        media.is_some_and(|m| {
+            // A still without a download is drawable in an ordinary bubble,
+            // but a JPEG thumbnail alone cannot open the original.
+            let thumbnail = proto
+                .map(oxidezap_chat_store::normalized_message)
+                .and_then(|base| base.image_message.as_option())
+                .and_then(|image| image.jpeg_thumbnail.as_deref());
+            m.downloadable.is_some()
+                || (!m.data_is_preview
+                    && !m.data.is_empty()
+                    && thumbnail != Some(m.data.as_slice()))
+        })
+    };
+    Some(ViewOnceContent { kind, available })
+}
+
 /// Convert a durable store row into the UI message model. Media stays
 /// download-on-demand (the encoded proto lives in the store if needed later).
 pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage) -> ChatMessage {
@@ -54,8 +87,23 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         .flatten()
         .map(oxidezap_chat_store::normalized_message);
     let media = base_message.and_then(|message| media::media_of(message, None));
+    let view_once = (!stored.revoked)
+        .then(|| {
+            view_once_of(
+                stored.message.as_deref(),
+                stored.kind == oxidezap_chat_store::MessageKind::ViewOnce,
+                media.as_ref(),
+            )
+        })
+        .flatten();
+    let media = media
+        .zip(base_message)
+        .map(|(asset, body)| media::with_private_preview(asset, body, view_once));
     let poll = base_message.and_then(poll_of);
-    let business = base_message.and_then(oxidezap_chat_store::business_content);
+    let business = (!stored.revoked)
+        .then_some(stored.message.as_deref())
+        .flatten()
+        .and_then(oxidezap_chat_store::business_content);
     let contacts = base_message.and_then(oxidezap_chat_store::shared_contacts_text);
     let parsed_contacts = base_message.map(contacts_of).unwrap_or_default();
     let event = base_message.and_then(event_of);
@@ -72,6 +120,13 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
     let pack = base_message.and_then(oxidezap_chat_store::sticker_pack_text);
     let content = match (&stored.text, stored.revoked) {
         (_, true) => "[Message deleted]".to_string(),
+        _ if view_once.is_some() => base_message
+            .and_then(|base| {
+                use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
+                base.text_content().or_else(|| base.get_caption())
+            })
+            .unwrap_or_default()
+            .to_owned(),
         (_, _) if business.is_some() => business
             .as_ref()
             .map(|b| b.body.clone())
@@ -121,12 +176,14 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         sender: stored.sender_jid.to_string(),
         sender_name: None,
         content,
-        is_text: stored.kind == oxidezap_chat_store::MessageKind::Text,
+        is_text: business.is_none() && stored.kind == oxidezap_chat_store::MessageKind::Text,
         timestamp: stored.timestamp,
         is_from_me: stored.from_me,
         is_read: is_read || system.is_some(),
+        view_once,
         media,
         reactions: std::collections::HashMap::new(),
+        reaction_stickers: Default::default(),
         // The store has tracked the real delivery state all along; the UI used
         // to flatten it to a bool and lose the delivered/read distinction that
         // the second tick exists to show.
@@ -183,16 +240,8 @@ pub(super) fn forwarded_channel_of(proto: &wa::Message) -> Option<oxidezap_core:
     use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
     let ctx = oxidezap_chat_store::normalized_message(proto).context_info()?;
     let info = ctx.forwarded_newsletter_message_info.as_option()?;
-    let newsletter_jid = info.newsletter_jid.as_deref()?.trim();
-    if newsletter_jid.is_empty() {
-        return None;
-    }
-    let newsletter_name = info
-        .newsletter_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let newsletter_jid = super::channel_forward::channel_address(info.newsletter_jid.as_deref()?)?;
+    let newsletter_name = bounded_display_opt(info.newsletter_name.as_deref().map(str::trim));
     let server_message_id = info.server_message_id.and_then(|id| u64::try_from(id).ok());
     Some(oxidezap_core::ForwardedChannel {
         newsletter_jid: newsletter_jid.to_string(),
@@ -298,7 +347,56 @@ fn bounded_display_opt(value: Option<&str>) -> Option<String> {
 /// Extract structured sticker pack metadata from a normalized message.
 pub(super) fn sticker_pack_of(base: &wa::Message) -> Option<oxidezap_core::StickerPackContent> {
     let pack = base.sticker_pack_message.as_option()?;
+    let archive = media::downloadable_of(pack, "application/zip", None);
+    let thumbnail = pack
+        .thumbnail_direct_path
+        .as_ref()
+        .filter(|p| !p.is_empty())
+        .and_then(|path| {
+            let media_key = pack.media_key.as_deref().unwrap_or_default();
+            let encrypted = pack.thumbnail_enc_sha256.as_deref().unwrap_or_default();
+            let plain = pack.thumbnail_sha256.as_deref().unwrap_or_default();
+            if media_key.is_empty() {
+                if plain.len() != 32 {
+                    return None;
+                }
+            } else if media_key.len() != 32 || encrypted.len() != 32 {
+                return None;
+            }
+            Some(oxidezap_core::DownloadableMedia {
+                direct_path: path.clone(),
+                media_key: media_key.to_vec(),
+                file_enc_sha256: encrypted.to_vec(),
+                file_sha256: plain.to_vec(),
+                static_url: None,
+                is_thumbnail: true,
+                file_length: 0,
+                mime_type: "image/jpeg".into(),
+                duration_secs: None,
+                download_type: whatsapp_rust::download::MediaType::StickerPackThumbnail,
+            })
+        });
     Some(oxidezap_core::StickerPackContent {
+        tray_icon_file_name: bounded_display_opt(pack.tray_icon_file_name.as_deref()),
+        thumbnail,
+        archive,
+        stickers: pack
+            .stickers
+            .iter()
+            .take(oxidezap_core::sticker_pack::MAX_ENTRIES)
+            .filter_map(|s| {
+                Some(oxidezap_core::StickerPackEntry {
+                    file_name: bounded_display_opt(s.file_name.as_deref())?,
+                    is_animated: s.is_animated.unwrap_or(false),
+                    emojis: s
+                        .emojis
+                        .iter()
+                        .take(8)
+                        .map(|v| v.chars().take(32).collect())
+                        .collect(),
+                })
+            })
+            .collect(),
         pack_id: bounded_display(pack.sticker_pack_id.as_deref()),
         name: bounded_display(pack.name.as_deref()),
         publisher: bounded_display(pack.publisher.as_deref()),
@@ -327,6 +425,9 @@ pub(super) fn event_of(base: &wa::Message) -> Option<oxidezap_core::EventContent
     let ev = base.event_message.as_option()?;
     Some(oxidezap_core::EventContent {
         name: bounded_display(ev.name.as_deref()),
+        location_name: bounded_display_opt(ev.location.as_option().and_then(|l| l.name.as_deref())),
+        rsvps: Vec::new(),
+        my_rsvp: None,
         description: bounded_display_opt(ev.description.as_deref()),
         start_time: ev.start_time,
         end_time: ev.end_time,
@@ -372,13 +473,83 @@ pub(super) fn poll_of(message: &wa::Message) -> Option<PollContent> {
     })
 }
 
-/// Minimal metadata retained from stored poll rows before consuming the page,
-/// used to decrypt the current account's own poll ballots.
+/// Keep the original author namespace and creation secret across row projection.
 pub(super) struct PollHydrationMeta {
     pub(super) id: String,
     pub(super) sender_jid: whatsapp_rust::wacore_binary::jid::Jid,
     pub(super) from_me: bool,
     pub(super) secret: Option<Vec<u8>>,
+}
+
+impl PollHydrationMeta {
+    fn creator(&self, client: &Client, responder: &Jid) -> Option<Jid> {
+        if !self.from_me {
+            return Some(self.sender_jid.to_non_ad());
+        }
+        // A chat can migrate after creation. The ballot still uses the original
+        // namespace, even when the conversation now lives under its other key.
+        super::ops::own_address(client, responder.is_lid())
+    }
+
+    pub(super) async fn tallies(
+        &self,
+        client: &Client,
+        store: &oxidezap_chat_store::ChatStore,
+        chat: &Jid,
+        options: &[String],
+        votes: &[oxidezap_chat_store::StoredPollVote],
+    ) -> Option<Vec<Vec<String>>> {
+        let creator = self.creator(client, &votes.last()?.voter_jid)?;
+        let alt = self
+            .from_me
+            .then(|| super::ops::own_address(client, !creator.is_lid()))
+            .flatten()
+            .filter(|id| id != &creator);
+        let refs: Vec<_> = votes
+            .iter()
+            .map(|v| {
+                (
+                    &v.voter_jid,
+                    whatsapp_rust::features::PollVoteCiphertext {
+                        enc_payload: &v.enc_payload,
+                        enc_iv: &v.enc_iv,
+                    },
+                )
+            })
+            .collect();
+        let mut empty = None;
+        for address in std::iter::once(creator).chain(alt) {
+            let Some(secret) = self.message_secret(store, chat, &address).await else {
+                continue;
+            };
+            let Ok(tallies) = client
+                .polls()
+                .aggregate_votes(options, &refs, &secret, &self.id, &address)
+                .await
+            else {
+                continue;
+            };
+            let rows: Vec<_> = tallies.into_iter().map(|r| r.voters).collect();
+            if rows.iter().any(|v| !v.is_empty()) {
+                return Some(rows);
+            }
+            empty = Some(rows);
+        }
+        empty
+    }
+
+    async fn message_secret(
+        &self,
+        store: &oxidezap_chat_store::ChatStore,
+        chat: &Jid,
+        creator: &Jid,
+    ) -> Option<wacore::types::message_secret::MessageSecret> {
+        let secret = match &self.secret {
+            Some(secret) => secret.clone(),
+            None => store.poll_secret(chat, creator, &self.id).await.ok()??,
+        };
+        secret.try_into().ok()
+    }
 }
 
 pub(super) fn poll_hydration_meta_of(
@@ -389,7 +560,9 @@ pub(super) fn poll_hydration_meta_of(
         .filter_map(|row| {
             let proto = row.message.as_deref()?;
             let base = proto.get_base_message();
-            poll_creation_of(base)?;
+            if !base.event_message.is_set() {
+                poll_creation_of(base)?;
+            }
             let secret = base
                 .message_context_info
                 .as_option()
@@ -413,6 +586,7 @@ pub(super) async fn hydrate_my_poll_votes(
     poll_meta: &[PollHydrationMeta],
     messages: &mut [ChatMessage],
 ) {
+    hydrate_event_responses(client, chat_store, chat_jid, poll_meta, messages).await;
     let poll_ids: Vec<String> = messages
         .iter()
         .filter(|m| m.poll.is_some())
@@ -431,27 +605,8 @@ pub(super) async fn hydrate_my_poll_votes(
         return;
     }
 
-    let own_pn = client.pn();
-    let own_lid = client.lid();
-    let own_pn_str = own_pn.as_ref().map(|j| j.to_non_ad_string());
-    let own_lid_str = own_lid.as_ref().map(|j| j.to_non_ad_string());
-    let own_pn_user = own_pn.as_ref().map(|j| j.user.as_str());
-    let own_lid_user = own_lid.as_ref().map(|j| j.user.as_str());
-
-    let is_self_voter = |voter: &whatsapp_rust::wacore_binary::jid::Jid| -> bool {
-        let non_ad = voter.to_non_ad_string();
-        if non_ad == "me" {
-            return true;
-        }
-        if own_pn_str.as_deref() == Some(non_ad.as_str())
-            || own_lid_str.as_deref() == Some(non_ad.as_str())
-        {
-            return true;
-        }
-        let user = voter.user.as_str();
-        own_pn_user == Some(user) || own_lid_user == Some(user)
-    };
-
+    let is_self_voter =
+        |voter: &whatsapp_rust::wacore_binary::jid::Jid| is_self_address(client, voter);
     for msg in messages.iter_mut() {
         let Some(poll) = msg.poll.as_mut() else {
             continue;
@@ -461,52 +616,14 @@ pub(super) async fn hydrate_my_poll_votes(
         };
         poll.my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid));
 
-        let meta = poll_meta.iter().find(|m| m.id == msg.id);
-        let creator = match meta {
-            Some(m) if m.from_me && !chat_jid.is_group() => {
-                if chat_jid.is_lid() {
-                    own_lid.clone().or_else(|| own_pn.clone())
-                } else {
-                    own_pn.clone()
-                }
-            }
-            Some(m) => Some(m.sender_jid.clone()),
-            None => None,
-        };
-        let Some(creator) = creator else {
+        let Some(meta) = poll_meta.iter().find(|m| m.id == msg.id) else {
             continue;
         };
-        let secret = match meta.and_then(|m| m.secret.clone()) {
-            Some(secret) => secret,
-            None => match chat_store.poll_secret(chat_jid, &creator, &msg.id).await {
-                Ok(Some(secret)) => secret,
-                _ => continue,
-            },
-        };
-        let Ok(secret) = wacore::types::message_secret::MessageSecret::try_from(secret) else {
-            continue;
-        };
-        let vote_refs: Vec<(
-            &whatsapp_rust::wacore_binary::jid::Jid,
-            whatsapp_rust::features::PollVoteCiphertext<'_>,
-        )> = votes
-            .iter()
-            .map(|v| {
-                (
-                    &v.voter_jid,
-                    whatsapp_rust::features::PollVoteCiphertext {
-                        enc_payload: &v.enc_payload,
-                        enc_iv: &v.enc_iv,
-                    },
-                )
-            })
-            .collect();
-        if let Ok(results) = client
-            .polls()
-            .aggregate_votes(&poll.options, &vote_refs, &secret, &msg.id, &creator)
+        if let Some(results) = meta
+            .tallies(client, chat_store, chat_jid, &poll.options, votes)
             .await
         {
-            apply_poll_totals(poll, results.into_iter().map(|r| r.voters), |v| {
+            apply_poll_totals(poll, results, |v| {
                 v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
                     .is_ok_and(|j| is_self_voter(&j))
             });
@@ -539,91 +656,184 @@ fn apply_poll_totals(
 /// Decrypt all stored ballots for a single poll and build a live [`UiEvent::PollVotesUpdated`].
 pub(super) async fn aggregate_poll_update_event(
     client: &Client,
+    names: &crate::names::NameBook,
     chat_store: &oxidezap_chat_store::ChatStore,
     chat_jid: &whatsapp_rust::wacore_binary::jid::Jid,
     poll_id: &str,
 ) -> Option<UiEvent> {
+    chat_store.flush().await.ok()?;
     let stored = chat_store.message(chat_jid, poll_id).await.ok()??;
-    let proto = stored.message.as_deref()?;
-    let base = oxidezap_chat_store::normalized_message(proto);
-    let mut poll = poll_of(base)?;
-    let votes = chat_store.poll_votes(chat_jid, poll_id).await.ok()?;
-
-    let own_pn = client.pn();
-    let own_lid = client.lid();
-    let own_pn_str = own_pn.as_ref().map(|j| j.to_non_ad_string());
-    let own_lid_str = own_lid.as_ref().map(|j| j.to_non_ad_string());
-    let own_pn_user = own_pn.as_ref().map(|j| j.user.as_str());
-    let own_lid_user = own_lid.as_ref().map(|j| j.user.as_str());
-
-    let is_self_voter = |voter: &whatsapp_rust::wacore_binary::jid::Jid| -> bool {
-        let non_ad = voter.to_non_ad_string();
-        if non_ad == "me" {
-            return true;
-        }
-        if own_pn_str.as_deref() == Some(non_ad.as_str())
-            || own_lid_str.as_deref() == Some(non_ad.as_str())
-        {
-            return true;
-        }
-        let user = voter.user.as_str();
-        own_pn_user == Some(user) || own_lid_user == Some(user)
-    };
-
-    let creator = if stored.from_me && !chat_jid.is_group() {
-        if chat_jid.is_lid() {
-            own_lid.clone().or_else(|| own_pn.clone())
-        } else {
-            own_pn.clone()
-        }
-    } else {
-        Some(stored.sender_jid.clone())
-    }?;
-
-    let secret = match base
-        .message_context_info
-        .as_option()
-        .and_then(|info| info.message_secret.clone())
-    {
-        Some(s) => s,
-        None => chat_store
-            .poll_secret(chat_jid, &creator, poll_id)
-            .await
-            .ok()??,
-    };
-    let secret = wacore::types::message_secret::MessageSecret::try_from(secret).ok()?;
-    let vote_refs: Vec<(
-        &whatsapp_rust::wacore_binary::jid::Jid,
-        whatsapp_rust::features::PollVoteCiphertext<'_>,
-    )> = votes
-        .iter()
-        .map(|v| {
-            (
-                &v.voter_jid,
-                whatsapp_rust::features::PollVoteCiphertext {
-                    enc_payload: &v.enc_payload,
-                    enc_iv: &v.enc_iv,
-                },
-            )
-        })
-        .collect();
-    let results = client
-        .polls()
-        .aggregate_votes(&poll.options, &vote_refs, &secret, poll_id, &creator)
-        .await
-        .ok()?;
-    poll.my_voted = votes.iter().any(|v| is_self_voter(&v.voter_jid));
-    apply_poll_totals(&mut poll, results.into_iter().map(|r| r.voters), |v| {
-        v.parse::<whatsapp_rust::wacore_binary::jid::Jid>()
-            .is_ok_and(|j| is_self_voter(&j))
-    });
+    let meta = poll_hydration_meta_of(std::slice::from_ref(&stored));
+    let mut msg = stored_to_chat_message(stored);
+    hydrate_my_poll_votes(
+        client,
+        chat_store,
+        chat_jid,
+        &meta,
+        std::slice::from_mut(&mut msg),
+    )
+    .await;
+    let poll = msg.poll?;
+    if poll.option_votes.is_empty() {
+        return None;
+    }
+    log::debug!("[hook:poll_vote] options={}", poll.option_votes.len());
     Some(UiEvent::PollVotesUpdated {
-        chat_jid: chat_jid.to_non_ad_string(),
+        chat_jid: names.chat_key(client, chat_jid).await?,
         poll_id: poll_id.to_string(),
         option_votes: poll.option_votes,
         my_votes: poll.my_votes,
         my_voted: poll.my_voted,
     })
+}
+
+fn is_self_address(client: &Client, jid: &whatsapp_rust::wacore_binary::jid::Jid) -> bool {
+    [client.pn(), client.lid()]
+        .into_iter()
+        .flatten()
+        .any(|own| own.to_non_ad() == jid.to_non_ad())
+}
+
+pub(super) async fn aggregate_event_response(
+    client: &Client,
+    names: &crate::names::NameBook,
+    store: &oxidezap_chat_store::ChatStore,
+    chat: &whatsapp_rust::wacore_binary::jid::Jid,
+    id: &str,
+) -> Option<UiEvent> {
+    store.flush().await.ok()?;
+    let stored = store.message(chat, id).await.ok()??;
+    let meta = poll_hydration_meta_of(std::slice::from_ref(&stored));
+    let mut msg = stored_to_chat_message(stored);
+    hydrate_event_responses(client, store, chat, &meta, std::slice::from_mut(&mut msg)).await;
+    let event = msg.event?;
+    log::debug!("[hook:event_rsvp] responses={}", event.rsvps.len());
+    Some(UiEvent::EventResponsesUpdated {
+        chat_jid: names.chat_key(client, chat).await?,
+        event_id: id.to_owned(),
+        rsvps: event.rsvps,
+        my_rsvp: event.my_rsvp,
+    })
+}
+
+async fn hydrate_event_responses(
+    client: &Client,
+    store: &oxidezap_chat_store::ChatStore,
+    chat: &whatsapp_rust::wacore_binary::jid::Jid,
+    meta: &[PollHydrationMeta],
+    messages: &mut [ChatMessage],
+) {
+    use oxidezap_core::{EventRsvpEntry, EventRsvpStatus};
+    use wa::message::event_response_message::EventResponseType as Status;
+    let ids: Vec<_> = messages
+        .iter()
+        .filter(|m| m.event.is_some())
+        .map(|m| m.id.clone())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    let Ok(mut grouped) = store.event_responses_for_messages(chat, &ids).await else {
+        return;
+    };
+    let identities = crate::names::NameBook::new(None);
+    for msg in messages {
+        let Some(event) = msg.event.as_mut() else {
+            continue;
+        };
+        let Some(rows) = grouped.remove(&msg.id) else {
+            continue;
+        };
+        let Some(m) = meta.iter().find(|m| m.id == msg.id) else {
+            continue;
+        };
+        let Some(creator) = rows
+            .last()
+            .and_then(|row| m.creator(client, &row.voter_jid))
+        else {
+            continue;
+        };
+        let Some(secret) = m.message_secret(store, chat, &creator).await else {
+            continue;
+        };
+        let mut creators = vec![creator.to_non_ad_string()];
+        if m.from_me {
+            if let Some(alt) = super::ops::own_address(client, !creator.is_lid())
+                .filter(|alt| alt.is_lid() != creator.is_lid())
+            {
+                creators.push(alt.to_non_ad_string());
+            }
+        } else {
+            creators.extend(
+                identities
+                    .identity(client, &creator)
+                    .await
+                    .contact_jids
+                    .iter()
+                    .filter(|j| j.is_lid() != creator.is_lid())
+                    .map(|jid| jid.to_non_ad_string()),
+            );
+        }
+        let mut latest = std::collections::HashMap::new();
+        for row in rows {
+            let is_me = is_self_address(client, &row.voter_jid);
+            let jid = row.voter_jid.to_non_ad_string();
+            let identity = identities.identity(client, &row.voter_jid).await;
+            let other = if is_me {
+                super::ops::own_address(client, !row.voter_jid.is_lid())
+            } else {
+                identity
+                    .contact_jids
+                    .iter()
+                    .find(|j| j.is_lid() != row.voter_jid.is_lid())
+                    .cloned()
+            };
+            let alt = other.map(|id| id.to_non_ad_string()).filter(|v| v != &jid);
+            let Some(answer) = creators.iter().find_map(|creator| {
+                std::iter::once(jid.as_str())
+                    .chain(alt.as_deref())
+                    .find_map(|sender| {
+                        wacore::event::decrypt_event_response_with_secret(
+                            &row.enc_payload,
+                            &row.enc_iv,
+                            &secret,
+                            &msg.id,
+                            creator,
+                            sender,
+                        )
+                        .ok()
+                    })
+            }) else {
+                continue;
+            };
+            let status = match answer.response {
+                Some(Status::Going) => EventRsvpStatus::Going,
+                Some(Status::NotGoing) => EventRsvpStatus::NotGoing,
+                Some(Status::Maybe) => EventRsvpStatus::Maybe,
+                _ => EventRsvpStatus::Unknown,
+            };
+            let key = if is_me {
+                String::new()
+            } else {
+                identity.canonical_jid.clone()
+            };
+            let entry = EventRsvpEntry {
+                responder_jid: jid,
+                status,
+                extra_guests: answer.extra_guest_count.unwrap_or_default().max(0),
+                timestamp_ms: answer.timestamp_ms.unwrap_or(row.sender_ts_ms),
+            };
+            let slot = latest.entry(key).or_insert_with(|| entry.clone());
+            if slot.timestamp_ms <= entry.timestamp_ms {
+                *slot = entry;
+            }
+        }
+        event.my_rsvp = latest.get("").map(|r| r.status);
+        event.rsvps = latest.into_values().collect();
+        event.rsvps.sort_by(|a, b| {
+            (a.timestamp_ms, &a.responder_jid).cmp(&(b.timestamp_ms, &b.responder_jid))
+        });
+    }
 }
 
 /// The poll creation a message carries, in any version the store files as
@@ -757,6 +967,39 @@ pub(super) fn account_event(client: &Arc<Client>) -> UiEvent {
 mod tests {
     use super::*;
     use whatsapp_rust::protobuf::MessageField;
+
+    #[test]
+    fn sticker_pack_archive_and_cover_have_independent_hashes_and_paths() {
+        use whatsapp_rust::download::MediaType;
+        let mut pack = wa::message::StickerPackMessage::default();
+        pack.media_key = Some(vec![1; 32]);
+        pack.thumbnail_direct_path = Some("/tray".into());
+        pack.thumbnail_enc_sha256 = Some(vec![2; 32]);
+        pack.thumbnail_sha256 = Some(vec![3; 32]);
+        let mut message = wa::Message::default();
+        message.sticker_pack_message = MessageField::some(pack.clone());
+        let partial = sticker_pack_of(&message).unwrap();
+        assert!(partial.archive.is_none());
+        assert!(partial.thumbnail.is_some());
+        pack.direct_path = Some("/archive".into());
+        pack.file_enc_sha256 = Some(vec![4; 32]);
+        pack.file_sha256 = Some(vec![5; 32]);
+        pack.file_length = Some(4096);
+        message.sticker_pack_message = MessageField::some(pack);
+        let content = sticker_pack_of(&message).unwrap();
+        let archive = content.archive.unwrap();
+        let thumbnail = content.thumbnail.unwrap();
+        assert_eq!(archive.download_type, MediaType::StickerPack);
+        assert_eq!(thumbnail.download_type, MediaType::StickerPackThumbnail);
+        assert_eq!(archive.content_hash(), &[4; 32]);
+        assert_eq!(thumbnail.content_hash(), &[2; 32]);
+        assert_eq!(thumbnail.file_sha256, [3; 32]);
+        assert_eq!(thumbnail.direct_path, "/tray");
+        assert!(thumbnail.is_thumbnail);
+        assert_eq!(archive.file_length, 4096);
+        assert_eq!(thumbnail.file_length, 0);
+        assert_eq!(archive.media_key, thumbnail.media_key);
+    }
 
     #[test]
     fn channel_pack_live_projection_and_legacy_reload_agree_and_revocation_erases_it() {
@@ -928,6 +1171,80 @@ mod tests {
     /// A stored poll creation hydrates as a votable poll, with the question
     /// as its content so previews and search read what the bubble draws.
     #[test]
+    fn view_once_requires_the_original_or_a_download_not_just_a_still() {
+        let mut body = wa::Message::default();
+        let mut image = wa::message::ImageMessage::default();
+        image.view_once = Some(true);
+        image.jpeg_thumbnail = Some(vec![1, 2]);
+        body.image_message = MessageField::some(image);
+        let still = media::media_of(&body, None).unwrap();
+        let original = media::media_of(&body, Some(vec![3, 4])).unwrap();
+        assert!(
+            !view_once_of(Some(&body), false, Some(&still))
+                .unwrap()
+                .available
+        );
+        assert!(
+            view_once_of(Some(&body), false, Some(&original))
+                .unwrap()
+                .available
+        );
+    }
+
+    #[test]
+    fn view_once_audio_is_available_after_wrapping_or_with_an_inline_flag() {
+        use oxidezap_core::{ViewOnceContent, ViewOnceKind};
+        let mut message = wa::Message::default();
+        let mut audio = wa::message::AudioMessage::default();
+        audio.direct_path = Some("/v/synthetic".into());
+        audio.media_key = Some(vec![1; 32]);
+        audio.file_enc_sha256 = Some(vec![2; 32]);
+        message.audio_message = MessageField::some(audio);
+        let wrapped = super::super::outgoing::wrap_once(message, true);
+        let base = oxidezap_chat_store::normalized_message(&wrapped);
+        let media = media::media_of(base, None);
+        for proto in [&wrapped, base] {
+            assert_eq!(
+                view_once_of(Some(proto), false, media.as_ref()),
+                Some(ViewOnceContent {
+                    kind: ViewOnceKind::Audio,
+                    available: true
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn view_once_reload_reveals_only_the_original_and_respects_revocation() {
+        use oxidezap_core::{ViewOnceContent, ViewOnceKind};
+        let mut row = stored_poll_creation();
+        row.kind = oxidezap_chat_store::MessageKind::ViewOnce;
+        row.message = None;
+        row.text = None;
+        assert_eq!(
+            stored_to_chat_message(row.clone()).view_once,
+            Some(ViewOnceContent {
+                kind: ViewOnceKind::Unknown,
+                available: false,
+            })
+        );
+        let mut body = wa::Message::default();
+        body.conversation = Some("private".into());
+        let wrapped = super::super::outgoing::wrap_once(body, true);
+        row.text = oxidezap_chat_store::storage_projection(&wrapped).1;
+        row.message = Some(Box::new(wrapped));
+        let message = stored_to_chat_message(row.clone());
+        assert_eq!(message.content, "private");
+        assert_eq!(message.public_content(), "① Text");
+        assert_eq!(message.preview_text(), "① Text");
+        assert!(message.view_once.unwrap().available);
+        row.revoked = true;
+        let revoked = stored_to_chat_message(row);
+        assert!(revoked.view_once.is_none());
+        assert!(!revoked.content.contains("private"));
+    }
+
+    #[test]
     fn a_stored_poll_creation_hydrates_as_a_votable_poll() {
         let message = stored_to_chat_message(stored_poll_creation());
         let poll = message.poll.expect("a poll creation hydrates a poll");
@@ -1010,6 +1327,37 @@ mod tests {
         let poll = message.poll.expect("a v4 creation hydrates a poll");
         assert_eq!(poll.question, "Onde jantamos?");
         assert_eq!(poll.options.len(), 2);
+    }
+
+    #[test]
+    fn historical_document_with_caption_keeps_its_title_and_download_metadata() {
+        let mut stored = stored_poll_creation();
+        stored.kind = oxidezap_chat_store::MessageKind::Document;
+        stored.chat_jid = stored.sender_jid.clone();
+        let mut proto = wa::Message::default();
+        let doc = proto
+            .document_with_caption_message
+            .get_or_insert_default()
+            .message
+            .get_or_insert_default()
+            .document_message
+            .get_or_insert_default();
+        doc.title = Some("Scan.png".into());
+        doc.file_name = Some("  ".into());
+        doc.mimetype = Some("image/png".into());
+        doc.file_length = Some(531 * 1024);
+        doc.caption = Some("Receipt".into());
+        doc.direct_path = Some("/v/scan".into());
+        doc.media_key = Some(vec![1; 32]);
+        doc.file_enc_sha256 = Some(vec![2; 32]);
+        stored.message = Some(Box::new(proto));
+        let row = stored_to_chat_message(stored);
+        assert!(row.view_once.is_none());
+        let media = row.media.unwrap();
+        assert_eq!(media.media_type, oxidezap_core::MediaType::Document);
+        assert_eq!(media.file_name.as_deref(), Some("Scan.png"));
+        assert_eq!(media.caption.as_deref(), Some("Receipt"));
+        assert_eq!(media.downloadable.unwrap().file_length, 531 * 1024);
     }
 
     #[test]

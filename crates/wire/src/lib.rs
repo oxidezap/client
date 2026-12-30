@@ -5,6 +5,7 @@
 //! to stay minimal in size (< 2 MiB) and fast to compile.
 
 pub mod accounts;
+pub mod business;
 pub mod dto;
 pub mod envelope;
 pub mod error;
@@ -28,6 +29,7 @@ mod tests {
     #[test]
     fn request_serialization_round_trip() {
         let req = ClientRequest::SendText {
+            view_once: false,
             to: "5511999999999@s.whatsapp.net".into(),
             message: "Hello from CLI".into(),
             reply_to: None,

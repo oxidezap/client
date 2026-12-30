@@ -869,6 +869,7 @@ async fn a_command_reaches_the_session_rather_than_being_refused() {
     let (commands, taken) = bridge(CommandOutcome::Accepted);
 
     let request = bare(ClientRequest::SendText(Box::new(oxidezap_ipc::SendText {
+        view_once: false,
         jid: "a@s.whatsapp.net".into(),
         text: "hi".into(),
         local_id: None,
@@ -887,6 +888,48 @@ async fn a_command_reaches_the_session_rather_than_being_refused() {
     ));
 }
 
+#[tokio::test]
+async fn sticker_pack_sends_route_the_upload_key_and_local_reads_work_offline() {
+    let hub = connected_hub();
+    let (commands, taken) = bridge(CommandOutcome::Accepted);
+    let upload = oxidezap_ipc::account_staged_key(hub.account_id(), "pack-test");
+    let answer = handle_request(
+        bare(ClientRequest::SendStickerBytes {
+            chat_jid: "chat".into(),
+            upload: upload.clone(),
+        }),
+        &hub,
+        &no_plugins(),
+        &commands,
+        &outbox(),
+    )
+    .await;
+    assert!(matches!(
+        parse(answer.frame),
+        DaemonMessage::Accepted { .. }
+    ));
+    let sent = taken.await.unwrap().unwrap();
+    assert!(sent.needs_network());
+    assert!(
+        matches!(sent,Action::SendStickerBytes {chat_jid, upload: key} if key == upload && chat_jid == "chat")
+    );
+    assert!(
+        !Action::ListSavedStickerPacks {
+            id: 1,
+            answer_to: outbox()
+        }
+        .needs_network()
+    );
+    assert!(
+        !Action::LoadSavedStickerPack {
+            id: 2,
+            hash: [0; 32],
+            answer_to: outbox()
+        }
+        .needs_network()
+    );
+}
+
 /// The payload moves rather than being unpacked and rebuilt, so what the
 /// session is handed is the struct the client sent. A field dropped between
 /// the two compiles and arrives as a document called "file" with no type on
@@ -899,6 +942,7 @@ async fn a_picked_file_reaches_the_session_as_it_was_described() {
     // Every optional field carries a value, because the ones that default to
     // `None` are exactly the ones a handler can drop without failing anything.
     let sent = oxidezap_ipc::SendMedia {
+        view_once: false,
         jid: "a@s.whatsapp.net".into(),
         upload: "u-local-1".into(),
         kind: oxidezap_core::OutgoingMedia::Image,
@@ -1197,6 +1241,7 @@ async fn a_session_lost_mid_command_is_reported_as_such() {
     let (commands, _taken) = bridge(CommandOutcome::NoSession("not connected".into()));
 
     let request = bare(ClientRequest::SendText(Box::new(oxidezap_ipc::SendText {
+        view_once: false,
         jid: "a@s.whatsapp.net".into(),
         text: "hi".into(),
         local_id: None,
@@ -1222,6 +1267,7 @@ async fn a_command_is_refused_while_there_is_no_session_to_carry_it() {
     let (commands, taken) = bridge(CommandOutcome::Accepted);
 
     let request = bare(ClientRequest::SendText(Box::new(oxidezap_ipc::SendText {
+        view_once: false,
         jid: "a@s.whatsapp.net".into(),
         text: "hi".into(),
         local_id: None,
@@ -1761,6 +1807,7 @@ fn the_local_actions_do_not_need_a_connection() {
     );
     assert!(
         Action::SendText(oxidezap_ipc::SendText {
+            view_once: false,
             jid: "a@s.whatsapp.net".into(),
             text: "hi".into(),
             local_id: None,
@@ -2051,6 +2098,7 @@ async fn a_refusal_names_the_request_it_refused() {
     let request = Request {
         id: Some(42),
         request: ClientRequest::SendText(Box::new(oxidezap_ipc::SendText {
+            view_once: false,
             jid: "a@s.whatsapp.net".into(),
             text: "hi".into(),
             local_id: Some("local_1".into()),
@@ -2301,6 +2349,7 @@ async fn wire_hello_and_diagnostics_flow() {
     // Verify is_mutation flag
     assert!(
         WireRequest::SendText {
+            view_once: false,
             to: "123".into(),
             message: "hi".into(),
             reply_to: None,
@@ -2377,6 +2426,24 @@ async fn assert_wire_routed(
     }
 }
 
+#[tokio::test]
+async fn channel_forward_requires_network_and_reaches_the_session() {
+    let request = oxidezap_wire::ClientRequest::SendChannelForward {
+        to: "1@s.whatsapp.net".into(),
+        channel_jid: "2@newsletter".into(),
+        channel_name: None,
+        server_message_id: None,
+        message: "News".into(),
+    };
+    let action = Action::Wire {
+        id: 1,
+        request: request.clone(),
+        answer_to: outbox(),
+    };
+    assert!(action.needs_network());
+    assert_wire_routed(&connected_hub(), &no_plugins(), request).await;
+}
+
 /// The Phase 4 surface reaches the session instead of being refused as
 /// unsupported: sends, chat mutations, presence and single-chat reads.
 #[tokio::test]
@@ -2392,6 +2459,7 @@ async fn wire_phase4_requests_reach_the_session() {
         &hub,
         &plugins,
         WireRequest::SendText {
+            view_once: false,
             to: chat.clone(),
             message: "oi".into(),
             reply_to: None,
@@ -2414,6 +2482,7 @@ async fn wire_phase4_requests_reach_the_session() {
         &hub,
         &plugins,
         WireRequest::SendMedia {
+            view_once: false,
             to: chat.clone(),
             file_path: "/tmp/foto.jpg".into(),
             caption: None,
@@ -2426,6 +2495,7 @@ async fn wire_phase4_requests_reach_the_session() {
         &hub,
         &plugins,
         WireRequest::SendAudio {
+            view_once: false,
             to: chat.clone(),
             file_path: "/tmp/audio.ogg".into(),
             ptt: true,
@@ -2559,6 +2629,7 @@ async fn wire_phase56_requests_reach_the_session() {
         WireRequest::SendSticker {
             to: chat.clone(),
             file_path: "/tmp/fig.webp".into(),
+            audio_path: None,
         },
         WireRequest::ListStarredMessages {
             limit: 10,
@@ -2775,6 +2846,7 @@ async fn terminal_offline_requests_never_reach_the_session_channel() {
             answer_to: destination.clone(),
         },
         Action::SendText(oxidezap_ipc::SendText {
+            view_once: false,
             jid: "999000@s.whatsapp.net".into(),
             text: "must stay local".into(),
             local_id: None,

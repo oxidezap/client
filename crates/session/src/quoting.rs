@@ -23,9 +23,10 @@ pub fn quoted_from(message: &wa::Message) -> Option<QuotedMessage> {
     // reply to something large, carries the linkage without the original.
     // Dropping the whole quote there left the reply drawn as an ordinary
     // message, with nothing to say it was a reply and nowhere to jump to.
-    let base = context
-        .quoted_message
-        .as_option()
+    let quoted = context.quoted_message.as_option();
+    let once = quoted.and_then(oxidezap_chat_store::view_once_kind);
+    let base = quoted
+        .filter(|_| once.is_none())
         .map(oxidezap_chat_store::normalized_message);
 
     let sender = context.participant.clone().unwrap_or_default();
@@ -38,8 +39,10 @@ pub fn quoted_from(message: &wa::Message) -> Option<QuotedMessage> {
         // know the current name rather than the one at quoting time.
         sender_name: String::new(),
         sender,
-        preview: base
-            .and_then(|base| {
+        preview: once
+            .map(oxidezap_core::ViewOnceKind::preview)
+            .or_else(|| {
+                let base = base?;
                 oxidezap_chat_store::business_content(base)
                     .map(|b| b.summary())
                     .or_else(|| oxidezap_chat_store::sticker_pack_text(base))
@@ -277,6 +280,22 @@ mod tests {
         assert_eq!(quoted.sender, "a@s.whatsapp.net");
         assert_eq!(quoted.preview, "");
         assert_eq!(quoted.kind, None);
+    }
+
+    #[test]
+    fn view_once_quotes_hide_the_caption_and_thumbnail() {
+        let mut context = wa::ContextInfo::default();
+        context.stanza_id = Some("ORIGINAL".into());
+        let mut image = message::ImageMessage::default();
+        image.view_once = Some(true);
+        image.caption = Some("private".into());
+        image.jpeg_thumbnail = Some(vec![1, 2]);
+        let mut original = wa::Message::default();
+        original.image_message = protobuf::MessageField::some(image);
+        context.quoted_message = protobuf::MessageField::some(original);
+        let quote = quoted_from(&text_reply(context)).unwrap();
+        assert_eq!(quote.preview, "① Photo");
+        assert!(quote.thumbnail.is_none() && quote.kind.is_none());
     }
 
     #[test]

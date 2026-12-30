@@ -785,6 +785,35 @@ pub(crate) fn merge_split_chat(
         .bind::<Text, _>(src)
         .execute(conn)?;
 
+    diesel::sql_query(
+        "DELETE FROM event_responses \
+         WHERE device_id = ?1 AND chat_jid IN (?2, ?3) \
+           AND EXISTS (SELECT 1 FROM event_responses s \
+                        WHERE s.device_id = ?1 AND s.chat_jid IN (?2, ?3) \
+                          AND s.event_id = event_responses.event_id \
+                          AND (CASE WHEN s.responder_jid IN (?2, ?3) THEN ?3 ELSE s.responder_jid END) \
+                              = (CASE WHEN event_responses.responder_jid IN (?2, ?3) THEN ?3 \
+                                      ELSE event_responses.responder_jid END) \
+                          AND (s.sender_ts_ms, s.chat_jid, s.responder_jid) \
+                              > (event_responses.sender_ts_ms, event_responses.chat_jid, \
+                                 event_responses.responder_jid))",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query(
+        "UPDATE OR IGNORE event_responses SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(src)
+    .bind::<Text, _>(dest)
+    .execute(conn)?;
+    diesel::sql_query("DELETE FROM event_responses WHERE device_id = ?1 AND chat_jid = ?2")
+        .bind::<Integer, _>(device_id)
+        .bind::<Text, _>(src)
+        .execute(conn)?;
+
     // Favorites & label associations: move without duplicating primary keys.
     diesel::sql_query(
         "UPDATE OR IGNORE app_favorites SET chat_jid = ?3 WHERE device_id = ?1 AND chat_jid = ?2",

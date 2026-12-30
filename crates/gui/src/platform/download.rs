@@ -36,7 +36,7 @@ pub fn save(file_name: &str, data: &[u8]) -> Result<DownloadOutcome, String> {
 pub fn save_with_dialog(
     cx: &gpui::App,
     file_name: &str,
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
 ) -> impl Future<Output = Result<Option<DownloadOutcome>, String>> + use<> {
     imp::save_with_dialog(cx, file_name, data)
 }
@@ -72,7 +72,7 @@ mod imp {
     pub(super) fn save_with_dialog(
         cx: &gpui::App,
         file_name: &str,
-        data: Vec<u8>,
+        data: std::sync::Arc<Vec<u8>>,
     ) -> impl Future<Output = Result<Option<super::DownloadOutcome>, String>> + use<> {
         let dir = downloads_dir();
         let suggested = safe_name(file_name);
@@ -87,7 +87,7 @@ mod imp {
             };
             executor
                 .spawn(async move {
-                    std::fs::write(&path, &data)
+                    std::fs::write(&path, data.as_slice())
                         .map(|()| Some(super::DownloadOutcome::NativeFile(path)))
                         .map_err(|e| e.to_string())
                 })
@@ -298,7 +298,7 @@ mod imp {
     pub(super) fn save_with_dialog(
         _cx: &gpui::App,
         file_name: &str,
-        data: Vec<u8>,
+        data: std::sync::Arc<Vec<u8>>,
     ) -> impl Future<Output = Result<Option<super::DownloadOutcome>, String>> + use<> {
         let name = file_name.to_string();
         async move { save(&name, &data).map(Some) }

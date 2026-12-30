@@ -91,6 +91,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use log::error;
+use oxidezap_core::sticker_pack::SavedStickerPack;
 use oxidezap_core::{
     AccountId, CallState, Chat, ChatMessage, CheckedNumber, DownloadableMedia, QuotedMessage,
     UiEvent,
@@ -366,6 +367,7 @@ pub struct ChannelAdminInfoPayload {
 }
 
 enum Awaiting {
+    SavedStickerPacks(oneshot::Sender<Result<Vec<SavedStickerPack>, Failure>>),
     SyncedStickers(oneshot::Sender<Result<SyncedStickers, Failure>>),
     StatusMutes(oneshot::Sender<Result<Vec<String>, Failure>>),
     StatusPrivacy(oneshot::Sender<Result<oxidezap_ipc::StatusPrivacyDto, Failure>>),
@@ -478,6 +480,7 @@ impl Awaiting {
             Self::Account(tx) => tx.is_closed(),
             Self::Mutation(tx) => tx.is_closed(),
             Self::StagedMutation { tx, .. } => tx.is_closed(),
+            Self::SavedStickerPacks(tx) => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
             Self::StatusMutes(tx) => tx.is_closed(),
             Self::StatusPrivacy(tx) => tx.is_closed(),
@@ -530,6 +533,9 @@ impl Awaiting {
             }
             Self::CallDevices(tx) => {
                 let _ = tx.send(Err(detail.to_string()));
+            }
+            Self::SavedStickerPacks(tx) => {
+                let _ = tx.send(Err(failure.clone()));
             }
             Self::SyncedStickers(tx) => {
                 let _ = tx.send(Err(failure.clone()));
@@ -1280,6 +1286,7 @@ impl SessionHandle {
     ) {
         self.ask(
             ClientRequest::SendText(Box::new(SendText {
+                view_once: false,
                 jid: jid.to_string(),
                 text: text.to_string(),
                 local_id: Some(local_id.clone()),
@@ -1720,23 +1727,74 @@ impl SessionHandle {
         rx
     }
 
-    /// Join a sticker reaction with its WebP payload, base64-encoded.
-    pub fn send_sticker_reaction(
+    pub fn respond_event(
         &self,
         chat_jid: String,
-        message_id: String,
-        webp_base64: String,
+        event_id: String,
+        response: oxidezap_core::EventRsvpStatus,
     ) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
-            ClientRequest::SendStickerReaction {
+            ClientRequest::RespondEvent {
                 chat_jid,
-                message_id,
-                webp_base64,
+                event_id,
+                response,
             },
             Awaiting::Mutation(tx),
         );
         rx
+    }
+
+    pub fn send_business_reply(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        response: oxidezap_core::BusinessReply,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let request = match response {
+            oxidezap_core::BusinessReply::Button { id } => ClientRequest::SendButtonReply {
+                chat_jid,
+                message_id,
+                button_id: id,
+            },
+            oxidezap_core::BusinessReply::Native(response) => {
+                ClientRequest::SendInteractiveResponse {
+                    chat_jid,
+                    message_id,
+                    response,
+                }
+            }
+            oxidezap_core::BusinessReply::Question { text } => {
+                ClientRequest::SendQuestionResponse {
+                    chat_jid,
+                    message_id,
+                    text,
+                }
+            }
+            oxidezap_core::BusinessReply::List { id } => ClientRequest::SendListResponse {
+                chat_jid,
+                message_id,
+                row_id: id,
+            },
+        };
+        self.ask(request, Awaiting::Mutation(tx));
+        rx
+    }
+
+    pub fn send_sticker_reaction(
+        &self,
+        chat_jid: String,
+        message_id: String,
+        bytes: Vec<u8>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        self.stage_mutation("reaction", bytes, |upload| {
+            ClientRequest::SendStickerReaction {
+                chat_jid,
+                message_id,
+                payload: oxidezap_ipc::StickerReactionPayload::Staged { upload },
+            }
+        })
     }
 
     /// Create a custom WhatsApp App State chat list.
@@ -1939,7 +1997,6 @@ impl SessionHandle {
         file: Attachment,
         recipients: Vec<String>,
     ) -> oneshot::Receiver<Result<(), Failure>> {
-        let (tx, rx) = oneshot::channel();
         let Attachment {
             bytes,
             kind,
@@ -1947,6 +2004,68 @@ impl SessionHandle {
             file_name,
             caption,
         } = file;
+        self.stage_mutation("status", bytes, |upload| {
+            ClientRequest::PublishStatusMedia(Box::new(oxidezap_ipc::PublishStatusMedia {
+                upload,
+                kind,
+                mime_type,
+                file_name,
+                caption,
+                recipients,
+            }))
+        })
+    }
+
+    pub fn saved_sticker_packs(&self) -> oneshot::Receiver<Result<Vec<SavedStickerPack>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ListSavedStickerPacks,
+            Awaiting::SavedStickerPacks(tx),
+        );
+        rx
+    }
+
+    pub fn saved_sticker_pack(
+        &self,
+        hash: [u8; 32],
+    ) -> oneshot::Receiver<Result<Arc<Vec<u8>>, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::LoadSavedStickerPack { hash },
+            Awaiting::Download(tx),
+        );
+        rx
+    }
+
+    pub fn save_sticker_pack(
+        &self,
+        pack: SavedStickerPack,
+        bytes: Vec<u8>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        self.stage_mutation("pack", bytes, |upload| ClientRequest::SaveStickerPack {
+            pack: Box::new(pack),
+            upload,
+        })
+    }
+
+    pub fn send_sticker_bytes(
+        &self,
+        chat_jid: String,
+        bytes: Vec<u8>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        self.stage_mutation("sticker", bytes, |upload| ClientRequest::SendStickerBytes {
+            chat_jid,
+            upload,
+        })
+    }
+
+    fn stage_mutation(
+        &self,
+        kind: &str,
+        bytes: Vec<u8>,
+        request: impl FnOnce(String) -> ClientRequest,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
         let size = bytes.len() as u64;
         if size > oxidezap_ipc::MAX_STAGED_BYTES {
             let _ = tx.send(Err(Failure::permanent(format!(
@@ -1967,20 +2086,12 @@ impl SessionHandle {
         let upload = oxidezap_ipc::account_staged_key(
             self.conn.account,
             &sanitize(&format!(
-                "status_{}_{}_{ticket}",
+                "{kind}_{}_{}_{ticket}",
                 crate::platform::front_end_id(),
                 wacore::time::now_millis()
             )),
         );
-        let request =
-            ClientRequest::PublishStatusMedia(Box::new(oxidezap_ipc::PublishStatusMedia {
-                upload: upload.clone(),
-                kind,
-                mime_type,
-                file_name,
-                caption,
-                recipients,
-            }));
+        let request = request(upload.clone());
         let id = self.reserve(Awaiting::StagedMutation {
             tx,
             staged: upload.clone(),
@@ -2002,7 +2113,7 @@ impl SessionHandle {
                             );
                         }
                     }
-                    fail_reserved(&conn, id, format!("that status could not be staged: {e}"));
+                    fail_reserved(&conn, id, format!("that file could not be staged: {e}"));
                 }
             }),
         );
@@ -2074,6 +2185,7 @@ impl SessionHandle {
         } = file;
         self.send_staged(jid, local_id, bytes, "that file", |upload, local_id| {
             ClientRequest::SendMedia(Box::new(SendMedia {
+                view_once: false,
                 jid: jid.to_string(),
                 upload,
                 kind,

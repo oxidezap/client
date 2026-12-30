@@ -246,8 +246,7 @@ pub(super) fn apply(
         // Never recursively download or inject restricted view-once content.
         if base.message_history_bundle.is_set()
             || base.message_history_notice.is_set()
-            || content.is_view_once()
-            || base.is_view_once()
+            || crate::view_once_kind(content).is_some()
         {
             continue;
         }

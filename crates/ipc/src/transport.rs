@@ -347,7 +347,8 @@ use std::path::PathBuf;
 ///
 /// Version 56 lets a viewer reject a damaged download. An older daemon would
 /// ignore the rejected key and return the same bytes on retry.
-pub const PROTOCOL_VERSION: u32 = 56;
+/// Version 57 carries rich bodies, live revocations, event responses and interactive replies.
+pub const PROTOCOL_VERSION: u32 = 57;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

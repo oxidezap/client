@@ -63,7 +63,7 @@ pub fn install(quiet: &'static [&'static str]) {
 
 /// Apply the level this run starts at, and answer what it turned out to be.
 ///
-/// `RUST_LOG` (or `?log=`), then the stored choice, then `info`.
+/// `OXIDEZAP_LOG` or `RUST_LOG` (or `?log=` on the web), then the stored choice, then `info`.
 pub fn activate() -> LogLevel {
     // Read before anything is applied and reported after, in that order and
     // for one reason: `log`'s runtime maximum is `Off` until the first
@@ -96,8 +96,8 @@ pub fn forced() -> Option<LogLevel> {
 /// What that outside answer is called, for a pane that has to explain why the
 /// stored choice is not the one in force.
 #[must_use]
-pub const fn forced_by() -> &'static str {
-    imp::FORCED_BY
+pub fn forced_by() -> &'static str {
+    imp::forced_by()
 }
 
 /// The stored choice, if there is one and it can be read.
@@ -176,11 +176,17 @@ mod imp {
     use super::LogLevel;
 
     /// What a desktop reads a level out of.
-    pub(super) const FORCED_BY: &str = "RUST_LOG";
+    pub(super) fn forced_by() -> &'static str {
+        if std::env::var("OXIDEZAP_LOG").is_ok_and(|s| !s.trim().is_empty()) {
+            "OXIDEZAP_LOG"
+        } else {
+            "RUST_LOG"
+        }
+    }
 
     /// The environment's own filter, exactly as `env_logger` would take it.
     fn directives() -> Option<String> {
-        std::env::var("RUST_LOG")
+        std::env::var(forced_by())
             .ok()
             .filter(|v| !v.trim().is_empty())
     }
@@ -414,6 +420,42 @@ mod imp {
     mod tests {
         use super::{LogLevel, global_level, named_targets};
 
+        #[test]
+        fn daemon_hook_filter_is_applied_to_both_targets() {
+            const CHILD: &str = "OXIDEZAP_FILTER_CHILD";
+            if std::env::var_os(CHILD).is_some() {
+                crate::install(&[]);
+                crate::activate();
+                assert_eq!(crate::forced_by(), "OXIDEZAP_LOG");
+                log::debug!(target:"oxidezap_session::whatsapp","[hook:event_rsvp] responses=1");
+                log::debug!(target:"oxidezap_daemon","[hook:revoke]");
+                log::debug!(target:"other","suppressed");
+                return;
+            }
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "imp::tests::daemon_hook_filter_is_applied_to_both_targets",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("RUST_LOG", "off")
+                .env(
+                    "OXIDEZAP_LOG",
+                    "info,oxidezap_session=debug,oxidezap_daemon=debug",
+                )
+                .output()
+                .unwrap();
+            let logs = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success()
+                    && logs.contains("[hook:event_rsvp]")
+                    && logs.contains("[hook:revoke]")
+                    && !logs.contains("suppressed"),
+                "{logs}"
+            );
+        }
+
         /// The level with no module on it is the global one, and the last
         /// wins — which is `env_filter`'s rule, not one invented here.
         #[test]
@@ -508,7 +550,9 @@ mod imp {
     /// In the query rather than the fragment, beside `backend`: the fragment
     /// is where the daemon token goes precisely because it never leaves the
     /// browser, and a log level is not a secret.
-    pub(super) const FORCED_BY: &str = "?log=";
+    pub(super) fn forced_by() -> &'static str {
+        "?log="
+    }
 
     /// The modules held at `warn` however loud the rest is asked to be.
     ///

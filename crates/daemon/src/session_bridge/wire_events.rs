@@ -112,13 +112,24 @@ pub(crate) fn chat_to_dto(chat: oxidezap_core::Chat) -> ChatDto {
     }
 }
 
-pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDto {
+pub(crate) fn chat_message_to_dto(chat_jid: &str, mut msg: ChatMessage) -> MessageDto {
+    if msg.view_once.is_some() {
+        msg.contacts.clear();
+        msg.poll = None;
+        msg.event = None;
+        msg.sticker_pack = None;
+        msg.scheduled = None;
+        msg.album = None;
+    }
     let summary = match &msg.system {
+        _ if msg.view_once.is_some() => Some(msg.preview_text()),
         Some(oxidezap_core::SystemNotice::GroupMembership(event)) => Some(event.summary()),
         _ => msg.business.as_ref().map(|b| b.summary()),
     };
     let (kind, media) = if msg.revoked {
         ("revoked", None)
+    } else if msg.view_once.is_some() {
+        ("view_once", None)
     } else if matches!(
         msg.system,
         Some(oxidezap_core::SystemNotice::GroupMembership(_))
@@ -180,7 +191,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
         ("text", None)
     };
 
-    let kind = if msg.revoked {
+    let kind = if msg.revoked || msg.view_once.is_some() {
         kind
     } else {
         msg.business.as_ref().map_or(kind, |b| match b.kind {
@@ -188,6 +199,9 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             oxidezap_core::BusinessKind::Buttons => "buttons",
             oxidezap_core::BusinessKind::List => "list",
             oxidezap_core::BusinessKind::Interactive => "interactive",
+            oxidezap_core::BusinessKind::Form => "form",
+            oxidezap_core::BusinessKind::Carousel => "carousel",
+            oxidezap_core::BusinessKind::Question => "question",
             oxidezap_core::BusinessKind::Response => "business_response",
         })
     };
@@ -202,6 +216,11 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
 
     let mut reactions = Vec::new();
     for (emoji, senders) in msg.reactions {
+        let emoji = if msg.reaction_stickers.contains_key(&emoji) {
+            "[sticker]".to_owned()
+        } else {
+            emoji
+        };
         for sender in senders {
             reactions.push(oxidezap_wire::dto::ReactionDto {
                 target_author: None,
@@ -254,6 +273,9 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, msg: ChatMessage) -> MessageDt
             })
             .collect(),
         event: msg.event.map(|e| oxidezap_wire::dto::MessageEventDto {
+            location_name: e.location_name,
+            rsvps: e.rsvps.into_iter().map(rsvp_dto).collect(),
+            my_rsvp: e.my_rsvp.map(rsvp_status),
             name: e.name,
             description: e.description,
             start_time: e.start_time,
@@ -305,8 +327,73 @@ fn translate_state_event(event: LegacyEvent, hub: &StateHub) -> Option<DaemonEve
 /// Messages, connection, presence and revokes cross over; receipts,
 /// reactions, call stages and account bookkeeping stay on the GUI's
 /// frames, where a poll or a follow-up request reads them back.
+fn rsvp_status(s: oxidezap_core::EventRsvpStatus) -> oxidezap_wire::dto::RsvpStatus {
+    use oxidezap_core::EventRsvpStatus as A;
+    use oxidezap_wire::dto::RsvpStatus as B;
+    match s {
+        A::Going => B::Going,
+        A::NotGoing => B::NotGoing,
+        A::Maybe => B::Maybe,
+        A::Unknown => B::Unknown,
+    }
+}
+fn rsvp_dto(e: oxidezap_core::EventRsvpEntry) -> oxidezap_wire::dto::RsvpDto {
+    oxidezap_wire::dto::RsvpDto {
+        responder_jid: e.responder_jid,
+        status: rsvp_status(e.status),
+        timestamp_ms: e.timestamp_ms,
+        extra_guests: e.extra_guests,
+    }
+}
+
 fn translate_session_event(event: UiEvent, hub: &StateHub) -> Option<DaemonEvent> {
     match event {
+        UiEvent::MessageRevoked {
+            author,
+            chat_jid,
+            message_id,
+        } => Some(DaemonEvent::MessageRevoked {
+            author,
+            chat_jid,
+            message_id,
+        }),
+        UiEvent::EventResponsesUpdated {
+            chat_jid,
+            event_id,
+            rsvps,
+            my_rsvp,
+        } => Some(DaemonEvent::EventResponsesUpdated {
+            chat_jid,
+            event_id,
+            rsvps: rsvps.into_iter().map(rsvp_dto).collect(),
+            my_rsvp: my_rsvp.map(rsvp_status),
+        }),
+        UiEvent::PollVotesUpdated {
+            chat_jid,
+            poll_id,
+            option_votes,
+            my_votes,
+            ..
+        } => Some(DaemonEvent::PollVotesUpdated {
+            chat_jid,
+            poll_id,
+            voters: option_votes.into_iter().map(|o| o.voters).collect(),
+            my_votes,
+        }),
+        UiEvent::ReactionReceived {
+            chat_jid,
+            message_id,
+            target_author,
+            sender,
+            emoji,
+            ..
+        } => Some(DaemonEvent::ReactionReceived {
+            chat_jid,
+            message_id,
+            target_author,
+            sender,
+            emoji,
+        }),
         UiEvent::MessageReceived {
             chat_jid, message, ..
         } => Some(DaemonEvent::MessageReceived(chat_message_to_dto(
@@ -376,6 +463,21 @@ fn translate_session_event(event: UiEvent, hub: &StateHub) -> Option<DaemonEvent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_once_wire_events_hide_media_and_text() {
+        use oxidezap_core::{ViewOnceContent, ViewOnceKind, fixtures};
+        let mut row = fixtures::message("once", fixtures::PEER, "private");
+        row.media = Some(fixtures::image(vec![1, 2]));
+        row.view_once = Some(ViewOnceContent {
+            kind: ViewOnceKind::Image,
+            available: true,
+        });
+        let dto = chat_message_to_dto(fixtures::PEER, row);
+        assert_eq!(dto.kind, "view_once");
+        assert_eq!(dto.text.as_deref(), Some("① Photo"));
+        assert!(dto.media.is_none());
+    }
 
     /// What `sync --follow` prints for an incoming message: the wire
     /// message event, not the GUI's frame.

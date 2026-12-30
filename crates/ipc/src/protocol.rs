@@ -96,6 +96,10 @@ pub struct PairingCode {
 /// The newest message in a chat, as much as a list needs to render a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagePreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<oxidezap_core::PreviewKind>,
     /// Which message this describes, when the daemon holds it.
     ///
     /// The identity [`timestamp_ms`](Self::timestamp_ms) is not: WhatsApp
@@ -470,6 +474,10 @@ pub enum DaemonMessage {
         protocol: u32,
         snapshot: Box<StateSnapshot>,
     },
+    SavedStickerPacks {
+        id: RequestId,
+        packs: Vec<oxidezap_core::sticker_pack::SavedStickerPack>,
+    },
     /// The linked account’s favorite or recently sent stickers.
     SyncedStickers {
         id: RequestId,
@@ -824,6 +832,8 @@ fn owns_a_window() -> bool {
 /// Send a text message. See [`ClientRequest::SendText`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendText {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
     pub jid: String,
     pub text: String,
     /// The id to give the message until the server assigns a real one.
@@ -900,6 +910,8 @@ pub struct SendAudio {
 /// facts the front end was handed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMedia {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub view_once: bool,
     pub jid: String,
     /// Cache key the client wrote the file under.
     pub upload: String,
@@ -1246,6 +1258,15 @@ pub struct SharedMediaResult {
     pub has_more: bool,
 }
 
+/// The 1 MiB WebP limit applies before base64. Staging keeps the largest
+/// sticker reactions within the JSON frame limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum StickerReactionPayload {
+    Inline { webp_base64: String },
+    Staged { upload: String },
+}
+
 /// What a client asks the daemon to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
@@ -1320,6 +1341,19 @@ pub enum ClientRequest {
     /// — and the serde working set — of every request. The wire is unchanged:
     /// `Box` is transparent to serde, and the round-trip test pins the bytes.
     SendText(Box<SendText>),
+    ListSavedStickerPacks,
+    LoadSavedStickerPack {
+        hash: [u8; 32],
+    },
+    SaveStickerPack {
+        pack: Box<oxidezap_core::sticker_pack::SavedStickerPack>,
+        upload: String,
+    },
+    /// A single WebP staged under this account's upload key.
+    SendStickerBytes {
+        chat_jid: String,
+        upload: String,
+    },
     SyncedStickers {
         favorites: bool,
     },
@@ -1450,6 +1484,27 @@ pub enum ClientRequest {
     /// from the stored creation message, so a vote on a poll this device
     /// never saw is refused rather than guessed.
     VotePoll(VotePoll),
+    SendButtonReply {
+        chat_jid: String,
+        message_id: String,
+        button_id: String,
+    },
+    SendInteractiveResponse {
+        chat_jid: String,
+        message_id: String,
+        response: oxidezap_core::NativeResponse,
+    },
+    SendQuestionResponse {
+        chat_jid: String,
+        message_id: String,
+        text: String,
+    },
+    SendListResponse {
+        chat_jid: String,
+        message_id: String,
+        row_id: String,
+    },
+
     /// One page of a chat's messages, older than `before`.
     ///
     /// Answered with [`DaemonMessage::Messages`] under the request's id. This
@@ -1775,12 +1830,16 @@ pub enum ClientRequest {
     DeleteChat {
         chat_jid: String,
     },
-    /// Join a sticker reaction with the WebP payload the front end
-    /// already renders, base64-encoded. Bounded by the session (1 MiB).
     SendStickerReaction {
         chat_jid: String,
         message_id: String,
-        webp_base64: String,
+        #[serde(flatten)]
+        payload: StickerReactionPayload,
+    },
+    RespondEvent {
+        chat_jid: String,
+        event_id: String,
+        response: oxidezap_core::EventRsvpStatus,
     },
     /// Create a custom WhatsApp App State chat list.
     CreateChatList {
@@ -1968,6 +2027,44 @@ pub enum ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_pack_requests_use_staged_payloads_and_an_account_scoped_reply() {
+        let pack = oxidezap_core::sticker_pack::SavedStickerPack {
+            hash: [42; 32],
+            name: "Cats".into(),
+            tray_icon_file_name: Some("cover.webp".into()),
+        };
+        let upload = crate::account_staged_key(AccountId::LEGACY, "pack");
+        for request in [
+            ClientRequest::SaveStickerPack {
+                pack: Box::new(pack.clone()),
+                upload: upload.clone(),
+            },
+            ClientRequest::ListSavedStickerPacks,
+            ClientRequest::LoadSavedStickerPack { hash: pack.hash },
+            ClientRequest::SendStickerBytes {
+                chat_jid: "chat".into(),
+                upload,
+            },
+        ] {
+            let encoded = serde_json::to_string(&request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ClientRequest>(&encoded).unwrap(),
+                request
+            );
+            assert!(request.is_account_request());
+        }
+        let frame = DaemonMessage::SavedStickerPacks {
+            id: 42,
+            packs: vec![pack],
+        };
+        let encoded = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DaemonMessage>(&encoded).unwrap(),
+            frame
+        );
+    }
 
     #[test]
     fn sticker_fallback_round_trips_and_legacy_requests_keep_their_shape() {
@@ -2522,6 +2619,42 @@ mod tests {
         assert_eq!(legacy.expected_unread, None);
     }
 
+    #[test]
+    fn business_choices_keep_their_ids_separate_from_the_request_id() {
+        for request in [
+            ClientRequest::SendButtonReply {
+                chat_jid: "example@lid".into(),
+                message_id: "msg".into(),
+                button_id: "yes".into(),
+            },
+            ClientRequest::SendListResponse {
+                chat_jid: "example@lid".into(),
+                message_id: "msg".into(),
+                row_id: "am".into(),
+            },
+            ClientRequest::SendInteractiveResponse {
+                chat_jid: "example@lid".into(),
+                message_id: "msg".into(),
+                response: oxidezap_core::NativeResponse::QuickReply {
+                    card: Some(0),
+                    id: "tea".into(),
+                },
+            },
+            ClientRequest::SendQuestionResponse {
+                chat_jid: "example@lid".into(),
+                message_id: "msg".into(),
+                text: "Tomorrow".into(),
+            },
+        ] {
+            let frame = Request {
+                id: Some(7),
+                request,
+            };
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            assert_eq!(serde_json::from_slice::<Request>(&bytes).unwrap(), frame);
+        }
+    }
+
     /// The envelope is flat on the wire: one object per frame, with the id
     /// beside the request rather than wrapping it.
     #[test]
@@ -2696,6 +2829,8 @@ mod tests {
                 ephemeral_expiration: None,
                 channel_info: None,
                 last_message: Some(MessagePreview {
+                    participant: None,
+                    kind: None,
                     id: Some("3EB0".into()),
                     text: "hi".into(),
                     from_me: false,
@@ -2745,6 +2880,7 @@ mod tests {
         let cases: Vec<(ClientRequest, String)> = vec![
             (
                 ClientRequest::SendText(Box::new(SendText {
+view_once:false,
                     jid: "559900000001@s.whatsapp.net".into(),
                     text: "oi".into(),
                     local_id: Some("local-1".into()),
@@ -2754,6 +2890,7 @@ mod tests {
             ),
             (
                 ClientRequest::SendText(Box::new(SendText {
+view_once:false,
                     jid: "559900000001@s.whatsapp.net".into(),
                     text: "oi".into(),
                     local_id: None,
@@ -2799,6 +2936,7 @@ mod tests {
             ),
             (
                 ClientRequest::SendMedia(Box::new(SendMedia {
+view_once:false,
                     jid: "559900000001@s.whatsapp.net".into(),
                     upload: "u-local-1".into(),
                     kind: OutgoingMedia::Image,
@@ -2812,6 +2950,7 @@ mod tests {
             ),
             (
                 ClientRequest::SendMedia(Box::new(SendMedia {
+view_once:false,
                     jid: "559900000001@s.whatsapp.net".into(),
                     upload: "u-local-2".into(),
                     kind: OutgoingMedia::Document,

@@ -14,7 +14,8 @@ use gpui::{
     StyledImage as _, div, img, prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::{
-    Chat, ComposingKind, GroupHierarchy, MediaType, MessageStatus, SubgroupKind, SystemNotice,
+    BusinessKind, Chat, ComposingKind, GroupHierarchy, MediaType, MessageStatus, PreviewKind,
+    SubgroupKind, SystemNotice,
 };
 
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
@@ -27,11 +28,93 @@ pub struct RowProps {
     pub parent_avatar_key: Option<String>,
     pub presence: Option<ComposingKind>,
     pub show_sticker: bool,
-    pub status_ring: Option<(String, bool)>,
+    pub status_ring: Option<bool>,
     pub selected: bool,
     pub multi_select: bool,
     pub checked: bool,
     pub now: DateTime<Utc>,
+}
+
+// A live summary can arrive before its message page, even in the same second.
+fn current_message(chat: &Chat) -> Option<&oxidezap_core::ChatMessage> {
+    let message = chat.messages.last()?;
+    if chat.preview_kind == Some(PreviewKind::Reaction) {
+        return None;
+    }
+    if let Some(text) = &chat.last_message
+        && *text != message.content
+        && *text != message.preview_text()
+    {
+        return None;
+    }
+    Some(message)
+}
+
+fn activity(kind: PreviewKind, text: &str) -> Option<(IconName, String)> {
+    let labeled = |icon, label: &str, text: &str| {
+        let text = text.trim();
+        Some((
+            icon,
+            if text.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label} · {text}")
+            },
+        ))
+    };
+    match kind {
+        PreviewKind::Poll { voters } => {
+            let text = text.strip_prefix("📊 ").unwrap_or(text);
+            if voters == 0 {
+                return labeled(IconName::ListPlus, crate::tr!(PreviewPoll), text);
+            }
+            let noun = if voters == 1 {
+                crate::tr!(PreviewVoter)
+            } else {
+                crate::tr!(PreviewVoters)
+            };
+            labeled(IconName::ListPlus, &format!("{voters} {noun}"), text)
+        }
+        PreviewKind::Event {
+            responses,
+            canceled,
+        } => {
+            if canceled {
+                return labeled(IconName::Calendar, crate::tr!(EventCanceled), text);
+            }
+            if responses == 0 {
+                return labeled(IconName::Calendar, crate::tr!(PreviewEvent), text);
+            }
+            let noun = if responses == 1 {
+                crate::tr!(PreviewResponse)
+            } else {
+                crate::tr!(PreviewResponses)
+            };
+            labeled(IconName::Calendar, &format!("{responses} {noun}"), text)
+        }
+        PreviewKind::Business(kind) => {
+            let (icon, label) = match kind {
+                BusinessKind::Question => (IconName::MessageSquare, crate::tr!(PreviewQuestion)),
+                BusinessKind::Response => (IconName::Reply, crate::tr!(BusinessResponse)),
+                BusinessKind::List => (IconName::ListPlus, crate::tr!(PreviewList)),
+                BusinessKind::Form => (IconName::CheckSquare, crate::tr!(PreviewForm)),
+                BusinessKind::Carousel => (IconName::Grid, crate::tr!(PreviewCarousel)),
+                BusinessKind::Buttons => (IconName::MessageSquare, crate::tr!(PreviewButtons)),
+                BusinessKind::Template | BusinessKind::Interactive => {
+                    return Some((IconName::MessageSquare, text.to_owned()));
+                }
+            };
+            labeled(icon, label, text)
+        }
+        PreviewKind::Edited => labeled(IconName::Edit, crate::tr!(Edited), text),
+        PreviewKind::ForwardedChannel => labeled(IconName::Megaphone, crate::tr!(Forwarded), text),
+        PreviewKind::Revoked => Some((
+            IconName::MinusCircle,
+            crate::tr!(ThisMessageWasDeleted).to_owned(),
+        )),
+        PreviewKind::ViewOnce(kind) => Some((IconName::CircleDashed, kind.preview())),
+        PreviewKind::Reaction => None,
+    }
 }
 
 /// Infer an icon + clean label from a message or its raw text preview.
@@ -46,8 +129,22 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
     if is_typing {
         return (None, false, "typing…".to_string());
     }
-    if let Some(msg) = chat.messages.last() {
-        // 1. Stub / system messages never carry sender prefix or delivery ticks.
+    let latest = current_message(chat);
+    if let Some(kind) = chat
+        .preview_kind
+        .or_else(|| latest.and_then(|m| m.preview_kind()))
+        && let Some((icon, label)) = activity(
+            kind,
+            chat.last_message
+                .as_deref()
+                .or_else(|| latest.map(|m| m.content.as_str()))
+                .unwrap_or_default(),
+        )
+    {
+        return (Some(icon), false, label);
+    }
+    if let Some(msg) = latest {
+        // System messages never carry sender prefixes or delivery ticks.
         if let Some(notice) = &msg.system {
             let text = match notice {
                 SystemNotice::Call(call) => call.summary(),
@@ -68,33 +165,6 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
         } else {
             ""
         };
-        if msg.revoked {
-            return (
-                Some(IconName::MinusCircle),
-                false,
-                format!("{prefix}{}", crate::tr!(ThisMessageWasDeleted)),
-            );
-        }
-
-        // 2. If the latest message has reactions, surface the reaction summary
-        //    only when it is not replaced by a newer raw reaction text from daemon.
-        if !msg.reactions.is_empty()
-            && let Some(raw_last) = chat.last_message.as_deref()
-            && raw_last.contains("reacted ")
-        {
-            if raw_last.contains("[sticker]") || raw_last.contains("Sticker") {
-                return (Some(IconName::Sticker), true, raw_last.to_string());
-            }
-            return (None, false, raw_last.to_string());
-        }
-
-        if let Some(poll) = &msg.poll {
-            return (
-                Some(IconName::ListPlus),
-                false,
-                format!("{prefix}{}", poll.question),
-            );
-        }
         if !msg.contacts.is_empty() {
             return (
                 Some(IconName::User),
@@ -112,7 +182,8 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
         if let Some(album) = &msg.album
             && album.parent_album_id.is_none()
         {
-            let total = album.expected_image_count + album.expected_video_count;
+            let total =
+                u64::from(album.expected_image_count) + u64::from(album.expected_video_count);
             let text = if total > 0 {
                 format!("{prefix}Album ({total})")
             } else {
@@ -177,7 +248,11 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
             };
             return (Some(IconName::Sticker), true, label);
         }
-        if trimmed.contains("to: \"Sticker") || trimmed.contains("to: \"[sticker]") {
+        if trimmed.contains("to: \"Sticker")
+            || trimmed.contains("to: \"[sticker]")
+            || trimmed.contains("reacted [sticker]")
+            || trimmed.contains("reacted Sticker")
+        {
             return (Some(IconName::Sticker), true, trimmed.to_string());
         }
         return (None, false, trimmed.to_string());
@@ -256,7 +331,7 @@ fn render_profile_element(
     display_name: &str,
     photo: Option<ImageSource>,
     parent_photo: Option<ImageSource>,
-    status_ring: Option<(String, bool)>,
+    status_ring: Option<bool>,
     cx: &App,
 ) -> gpui::AnyElement {
     let theme = cx.theme();
@@ -264,8 +339,7 @@ fn render_profile_element(
     let micro_size = Pixels::from(f32::from(metrics.icon_micro()).round());
     let small_size = Pixels::from(f32::from(metrics.icon_small()).round());
     let has_status = status_ring.is_some() || chat.status_count > 0;
-    let has_unseen_status = status_ring.as_ref().is_some_and(|(_, unseen)| *unseen)
-        || (status_ring.is_none() && chat.status_count > 0);
+    let has_unseen_status = status_ring.unwrap_or(chat.status_count > 0);
     let has_disappearing = chat.ephemeral_expiration.is_some_and(|s| s > 0);
     let is_subgroup = matches!(chat.group_hierarchy, Some(GroupHierarchy::Subgroup { .. }));
     let is_announcement = matches!(
@@ -359,6 +433,7 @@ fn render_profile_element(
     };
 
     let ringed = if has_status {
+        let jid = chat.jid.clone();
         let ring_color = if has_unseen_status {
             theme.primary
         } else {
@@ -366,21 +441,17 @@ fn render_profile_element(
         };
         div()
             .id(SharedString::from(format!("chat-avatar-st-{}", chat.jid)))
+            .debug_selector(|| "chat-avatar-status".into())
             .flex_shrink_0()
             .p(metrics.space_xxs())
             .rounded_full()
             .border_2()
             .border_color(ring_color)
-            .when_some(status_ring, |el, (author_jid, _)| {
-                el.cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        crate::components::status_page::open_author_in_viewer(
-                            author_jid.clone(),
-                            false,
-                            cx,
-                        );
-                    })
+            .cursor_pointer()
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                window.blur(cx);
+                crate::components::status_page::open_chat_status(&jid, cx);
             })
             .child(core_avatar)
             .into_any_element()
@@ -730,7 +801,7 @@ fn viewport_row(
 }
 
 fn sticker_preview(chat: &Chat, cx: &mut App) -> Option<ImageSource> {
-    let msg = chat.messages.last()?;
+    let msg = current_message(chat).filter(|msg| msg.view_once.is_none())?;
     let media = msg
         .media
         .as_ref()
@@ -795,7 +866,7 @@ fn render_visible_row(
         .map(|ts| format_timestamp(ts, props.now))
         .unwrap_or_default();
 
-    let last_msg = chat.messages.last();
+    let last_msg = current_message(&chat);
     let is_typing = props.presence.is_some();
     let out_status = if is_typing {
         None
@@ -941,6 +1012,71 @@ fn render_visible_row(
 mod tests {
     use super::single_line_preview;
 
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn avatar_status_click_opens_the_active_slide_without_selecting_the_chat(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::stores;
+        use gpui::{div, prelude::*, px, size};
+        use oxidezap_core::{STATUS_BROADCAST_JID, fixtures};
+        struct Row;
+        impl Render for Row {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let chat = stores::chats(cx)
+                    .read(cx)
+                    .chat_by_jid(fixtures::PEER)
+                    .unwrap();
+                div()
+                    .id("chat")
+                    .size_full()
+                    .on_click(|_, _, _| panic!("avatar click selected the chat"))
+                    .child(super::render_profile_element(
+                        &chat, "Contact", None, None, None, cx,
+                    ))
+            }
+        }
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            let mut chat = fixtures::chat(fixtures::PEER, 0);
+            chat.status_count = 1;
+            stores::chats(cx).update(cx, |s, cx| {
+                s.set_test_chats(vec![chat], cx);
+                s.apply_phones_resolved(
+                    vec![(fixtures::PEER_LID.into(), fixtures::PEER.into())],
+                    cx,
+                );
+            });
+            let mut slide = fixtures::message("one", fixtures::PEER_LID, "hello");
+            slide.timestamp = oxidezap_core::time::now_utc();
+            stores::timeline(cx).update(cx, |s, cx| {
+                s.set_test_messages(STATUS_BROADCAST_JID, vec![slide], cx)
+            });
+        });
+        let handle = cx.open_window(size(px(340.), px(196.)), |_, _| Row);
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        let bounds = visual.debug_bounds("chat-avatar-status").unwrap();
+        visual.simulate_click(bounds.center(), Default::default());
+        visual.run_until_parked();
+        handle
+            .update(&mut visual, |_, _, cx| {
+                let state = stores::status(cx);
+                let viewer = state.read(cx).viewer().unwrap();
+                assert_eq!(viewer.author_jid, fixtures::PEER_LID);
+                assert_eq!(viewer.message_id, "one");
+                assert!(state.read(cx).is_watched("one"));
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     fn chat_repaints_only_demand_images_inside_the_scrolled_viewport(
         cx: &mut gpui::TestAppContext,
@@ -994,6 +1130,51 @@ mod tests {
             });
             assert_eq!(*demands.borrow(), expected);
         }
+    }
+
+    #[test]
+    fn typed_activity_previews_win_over_cached_rows_and_hide_private_bodies() {
+        use super::{IconName, classify_preview};
+        use oxidezap_core::{BusinessKind, PreviewKind, fixtures};
+        let mut chat = fixtures::chat_with(
+            fixtures::GROUP,
+            1,
+            vec![fixtures::message("old", fixtures::PEER, "old content")],
+        );
+        chat.last_message = Some("Where?".into());
+        chat.preview_kind = Some(PreviewKind::Poll { voters: 2 });
+        let (icon, _, text) = classify_preview(&chat, false);
+        assert_eq!(icon, Some(IconName::ListPlus));
+        assert!(text.contains('2') && text.ends_with("Where?"));
+        chat.preview_kind = Some(PreviewKind::Event {
+            responses: 3,
+            canceled: false,
+        });
+        assert!(classify_preview(&chat, false).2.contains('3'));
+        chat.preview_kind = Some(PreviewKind::Event {
+            responses: 3,
+            canceled: true,
+        });
+        assert!(
+            classify_preview(&chat, false)
+                .2
+                .contains(crate::tr!(EventCanceled))
+        );
+        chat.preview_kind = Some(PreviewKind::Business(BusinessKind::Response));
+        assert!(
+            classify_preview(&chat, false)
+                .2
+                .contains(crate::tr!(BusinessResponse))
+        );
+        chat.preview_kind = Some(PreviewKind::ViewOnce(oxidezap_core::ViewOnceKind::Text));
+        assert_eq!(classify_preview(&chat, false).2, "① Text");
+        assert!(!classify_preview(&chat, true).2.contains("Where?"));
+        chat.preview_kind = Some(PreviewKind::Reaction);
+        chat.last_message = Some("Someone reacted 🎭".into());
+        assert_eq!(classify_preview(&chat, false).2, "Someone reacted 🎭");
+        chat.last_message = Some("Where?".into());
+        chat.preview_kind = None;
+        assert_eq!(classify_preview(&chat, false).2, "Where?");
     }
 
     #[test]

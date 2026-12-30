@@ -68,6 +68,7 @@ diesel::table! {
         emoji -> Text,
         ts_ms -> BigInt,
         unscoped_only -> Bool,
+        sticker_proto -> Nullable<Binary>,
     }
 }
 
@@ -268,6 +269,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    event_responses (device_id, chat_jid, event_id, responder_jid) {
+        device_id -> Integer,
+        chat_jid -> Text,
+        event_id -> Text,
+        responder_jid -> Text,
+        enc_payload -> Binary,
+        enc_iv -> Binary,
+        sender_ts_ms -> BigInt,
+    }
+}
+
+diesel::table! {
     poll_votes (device_id, chat_jid, poll_msg_id, voter_jid) {
         device_id -> Integer,
         chat_jid -> Text,
@@ -285,3 +298,13 @@ diesel::allow_tables_to_appear_in_same_query!(
     pin_in_chat_message,
     poll_votes
 );
+
+diesel::table! {
+    saved_sticker_packs (device_id, hash) {
+        device_id -> Integer,
+        hash -> Binary,
+        name -> Text,
+        tray -> Nullable<Text>,
+        archive -> Binary,
+    }
+}

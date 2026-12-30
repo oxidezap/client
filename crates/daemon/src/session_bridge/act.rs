@@ -244,6 +244,86 @@ impl Bridge {
                 run_command_ack(reply, permit, client.set_status_privacy(mode, user_jids));
                 None
             }
+            Action::ListSavedStickerPacks { id, answer_to } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.saved_sticker_packs();
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(packs)) => Ok(DaemonMessage::SavedStickerPacks { id, packs }),
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
+            Action::LoadSavedStickerPack {
+                id,
+                hash,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let media = crate::media::AccountMedia::new(self.hub.account_id());
+                let epoch = media.epoch();
+                let task = client.saved_sticker_pack(hash);
+                let _ = reply.send(CommandOutcome::Accepted);
+                oxidezap_session::spawn(async move {
+                    let result = match task.await {
+                        Ok(Ok(bytes)) => {
+                            let cached = oxidezap_session::unblock(move || {
+                                let key = crate::media::download_key(&hash).expect("SHA-256");
+                                media.put_owned_since(epoch, &key, bytes)
+                            })
+                            .await;
+                            match cached {
+                                Ok(Ok(key)) if media.claim(&key) => {
+                                    Ok(DaemonMessage::Downloaded { id, key })
+                                }
+                                _ => Err(ProtocolError::Refused {
+                                    detail: "could not cache the sticker pack".into(),
+                                }),
+                            }
+                        }
+                        other => mutation_answer(id, other),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
+            Action::SaveStickerPack { pack, upload } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let media = crate::media::AccountMedia::new(self.hub.account_id());
+                run_command_ack(
+                    reply,
+                    permit,
+                    client.save_sticker_pack(*pack, move || media.take_staged(&upload)),
+                );
+                None
+            }
+            Action::SendStickerBytes { chat_jid, upload } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let media = crate::media::AccountMedia::new(self.hub.account_id());
+                run_command_ack(
+                    reply,
+                    permit,
+                    client.send_sticker_bytes(chat_jid, move || media.take_staged(&upload)),
+                );
+                None
+            }
             Action::SyncedStickers {
                 id,
                 favorites,
@@ -1480,13 +1560,27 @@ impl Bridge {
             Action::SendStickerReaction {
                 chat_jid,
                 message_id,
-                webp,
+                payload,
             } => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.send_sticker_reaction_bytes(chat_jid, message_id, webp);
+                let media = crate::media::AccountMedia::new(self.hub.account_id());
+                let task =
+                    client.send_sticker_reaction_with(
+                        chat_jid,
+                        message_id,
+                        move || match payload {
+                            oxidezap_ipc::StickerReactionPayload::Staged { upload } => media
+                                .take_staged(&upload)
+                                .ok_or_else(|| "no sticker data staged for this account".into()),
+                            oxidezap_ipc::StickerReactionPayload::Inline { webp_base64 } => {
+                                oxidezap_core::base64::decode(&webp_base64)
+                                    .ok_or_else(|| "sticker reaction payload is not base64".into())
+                            }
+                        },
+                    );
                 oxidezap_session::spawn(async move {
                     let outcome = match task.await {
                         Ok(Ok(_)) => CommandOutcome::Accepted,
@@ -1495,6 +1589,52 @@ impl Bridge {
                     };
                     let _ = reply.send(outcome);
                     drop(permit);
+                });
+                None
+            }
+            Action::RespondEvent {
+                chat_jid,
+                event_id,
+                response,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let kind = match response {
+                    oxidezap_core::EventRsvpStatus::Going => "going",
+                    oxidezap_core::EventRsvpStatus::NotGoing => "not-going",
+                    oxidezap_core::EventRsvpStatus::Maybe => "maybe",
+                    oxidezap_core::EventRsvpStatus::Unknown => {
+                        let _ =
+                            reply.send(CommandOutcome::Refused("unknown event response".into()));
+                        return None;
+                    }
+                };
+                let task = client.respond_event(chat_jid, event_id, kind.into(), None);
+                oxidezap_session::spawn(async move {
+                    let outcome = match task.await {
+                        Ok(Ok(_)) => CommandOutcome::Accepted,
+                        Ok(Err(error)) => CommandOutcome::Refused(error),
+                        Err(error) => CommandOutcome::NoSession(error.to_string()),
+                    };
+                    let _ = reply.send(outcome);
+                    drop(permit);
+                });
+                None
+            }
+            Action::BusinessReply {
+                chat_jid,
+                message_id,
+                response,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.send_business_reply(chat_jid, message_id, response);
+                run_command_ack(reply, permit, async move {
+                    task.await.map(|result| result.map(|_| ()))
                 });
                 None
             }
@@ -1595,9 +1735,9 @@ impl Bridge {
                 let answer_to = answer_to.clone();
                 oxidezap_session::spawn(async move {
                     let result = match task.await {
-                        Ok(Ok(Some(msg))) => {
-                            Ok(DaemonResponse::Message(chat_message_to_dto(&chat_jid, msg)))
-                        }
+                        Ok(Ok(Some(msg))) => Ok(DaemonResponse::Message(Box::new(
+                            chat_message_to_dto(&chat_jid, msg),
+                        ))),
                         Ok(Ok(None)) => Err(ApiError::not_found("message not found")),
                         Ok(Err(e)) => Err(ApiError::internal(e)),
                         Err(e) => Err(ApiError::not_connected(e.to_string())),
@@ -1739,6 +1879,7 @@ impl Bridge {
                 });
             }
             WireRequest::SendText {
+                view_once,
                 to,
                 message,
                 reply_to,
@@ -1755,8 +1896,14 @@ impl Bridge {
                     // spawned future owns is the `Task` rather than the
                     // borrowed client.
                     let (announce, announced) = tokio::sync::oneshot::channel();
-                    let pending =
-                        client.send_text_wire(to, message, reply_to, mentions, Some(announce));
+                    let pending = client.send_text_wire(
+                        to,
+                        message,
+                        reply_to,
+                        mentions,
+                        view_once,
+                        Some(announce),
+                    );
                     let answer_to = answer_to.clone();
                     oxidezap_session::spawn(async move {
                         let announced = oxidezap_session::with_timeout(
@@ -1814,7 +1961,8 @@ impl Bridge {
                         drop(permit);
                     });
                 } else {
-                    let task = client.send_text_wire(to, message, reply_to, mentions, None);
+                    let task =
+                        client.send_text_wire(to, message, reply_to, mentions, view_once, None);
                     run_wire(
                         answer_to.clone(),
                         id,
@@ -1844,14 +1992,21 @@ impl Bridge {
                 });
             }
             WireRequest::SendMedia {
+                view_once,
                 to,
                 file_path,
                 caption,
                 mime_type,
                 as_document,
             } => {
-                let task =
-                    client.send_media_from_path(to, file_path, caption, mime_type, as_document);
+                let task = client.send_media_from_path(
+                    to,
+                    file_path,
+                    caption,
+                    mime_type,
+                    as_document,
+                    view_once,
+                );
                 run_wire(
                     answer_to.clone(),
                     id,
@@ -1865,8 +2020,13 @@ impl Bridge {
                     },
                 );
             }
-            WireRequest::SendAudio { to, file_path, ptt } => {
-                let task = client.send_audio_from_path(to, file_path, ptt);
+            WireRequest::SendAudio {
+                to,
+                file_path,
+                ptt,
+                view_once,
+            } => {
+                let task = client.send_audio_from_path(to, file_path, ptt, view_once);
                 run_wire(
                     answer_to.clone(),
                     id,
@@ -2057,6 +2217,62 @@ impl Bridge {
                         enqueued: false,
                     }
                 });
+            }
+            WireRequest::SendButtons { to, body, buttons } => {
+                let task = client.send_buttons(to, body, buttons);
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendList { to, body, sections } => {
+                let task = client.send_list(to, body, sections);
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendInteractive { to, body, content } => {
+                let task = client.send_interactive(to, body, content);
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendForm { to, body, form } => {
+                let task = client.send_form(to, body, form);
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendQuestion { to, question } => {
+                let task = client.send_question(to, question);
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendButtonReply {
+                chat_jid,
+                message_id,
+                id: button_id,
+            } => {
+                let task = client.send_business_reply(
+                    chat_jid,
+                    message_id,
+                    oxidezap_core::BusinessReply::Button { id: button_id },
+                );
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendInteractiveResponse {
+                chat_jid,
+                message_id,
+                response,
+            } => {
+                let task = client.send_business_reply(
+                    chat_jid,
+                    message_id,
+                    oxidezap_core::BusinessReply::Native(response),
+                );
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
+            }
+            WireRequest::SendQuestionResponse {
+                chat_jid,
+                message_id,
+                text,
+            } => {
+                let task = client.send_business_reply(
+                    chat_jid,
+                    message_id,
+                    oxidezap_core::BusinessReply::Question { text },
+                );
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
             }
             WireRequest::SendPoll {
                 to,
@@ -2403,8 +2619,39 @@ impl Bridge {
                     DaemonResponse::Ack
                 });
             }
-            WireRequest::SendSticker { to, file_path } => {
-                let task = client.send_sticker_from_path(to, file_path);
+            WireRequest::SendSticker {
+                to,
+                file_path,
+                audio_path,
+            } => {
+                let task = client.send_sticker_from_path(to, file_path, audio_path);
+                run_wire(
+                    answer_to.clone(),
+                    id,
+                    reply,
+                    permit,
+                    task,
+                    |(sent_id, ts)| DaemonResponse::MessageSent {
+                        id: sent_id,
+                        timestamp_ms: ts,
+                        enqueued: false,
+                    },
+                );
+            }
+            WireRequest::SendChannelForward {
+                to,
+                channel_jid,
+                channel_name,
+                server_message_id,
+                message,
+            } => {
+                let task = client.send_channel_forward(
+                    to,
+                    channel_jid,
+                    channel_name,
+                    server_message_id,
+                    message,
+                );
                 run_wire(
                     answer_to.clone(),
                     id,
@@ -2467,13 +2714,7 @@ impl Bridge {
                 reply_to,
             } => {
                 let task = client.send_list_response(to, title, row_id, reply_to);
-                run_wire(answer_to.clone(), id, reply, permit, task, |sent_id| {
-                    DaemonResponse::MessageSent {
-                        id: sent_id,
-                        timestamp_ms: wacore::time::now_millis(),
-                        enqueued: false,
-                    }
-                });
+                run_wire(answer_to.clone(), id, reply, permit, task, sent_message);
             }
             WireRequest::ListStarredMessages { limit, before } => {
                 let task = client.list_starred(limit as i64, before);
@@ -3409,6 +3650,10 @@ impl Bridge {
             | Action::StatusMutes { .. }
             | Action::GetStatusPrivacy { .. }
             | Action::SetStatusPrivacy { .. }
+            | Action::ListSavedStickerPacks { .. }
+            | Action::LoadSavedStickerPack { .. }
+            | Action::SaveStickerPack { .. }
+            | Action::SendStickerBytes { .. }
             | Action::SyncedStickers { .. }
             | Action::ReuseComposerMedia { .. }
             | Action::DiscoverChannels { .. }
@@ -3439,11 +3684,14 @@ impl Bridge {
             | Action::ClearChat { .. }
             | Action::DeleteChat { .. }
             | Action::SendStickerReaction { .. }
+            | Action::RespondEvent { .. }
+            | Action::BusinessReply { .. }
             | Action::CreateChatList { .. }
             | Action::SetChatListMember { .. } => {
                 unreachable!("addressed actions are handled in begin_slow")
             }
             Action::SendText(oxidezap_ipc::SendText {
+                view_once,
                 jid,
                 text,
                 local_id,
@@ -3459,11 +3707,12 @@ impl Bridge {
                 // wrong send.
                 hold(
                     permit,
-                    [client.send_message(
+                    [client.send_text_options(
                         &jid,
                         &text,
                         local_id.unwrap_or_else(next_local_id),
                         quoted,
+                        view_once,
                     )],
                 );
                 CommandOutcome::Accepted
@@ -3533,6 +3782,7 @@ impl Bridge {
                 CommandOutcome::Accepted
             }
             Action::SendMedia(oxidezap_ipc::SendMedia {
+                view_once,
                 jid,
                 upload,
                 kind,
@@ -3588,6 +3838,7 @@ impl Bridge {
                     [client.send_media_message(
                         &jid,
                         oxidezap_session::OutgoingFile {
+                            view_once,
                             data,
                             kind,
                             mime_type,
@@ -4243,6 +4494,14 @@ fn next_local_id() -> String {
     )
 }
 
+fn sent_message((id, timestamp_ms): (String, i64)) -> DaemonResponse {
+    DaemonResponse::MessageSent {
+        id,
+        timestamp_ms,
+        enqueued: false,
+    }
+}
+
 /// Answer a wire request from the session task that ran it.
 ///
 /// One shape for every awaited mutation: the session's string failure becomes
@@ -4434,6 +4693,7 @@ fn run_wire_opt<T>(
 /// A session contact view as the protocol's contact.
 fn contact_to_dto(contact: oxidezap_session::ContactView) -> ContactDto {
     ContactDto {
+        canonical_jid: contact.canonical_jid,
         jid: contact.jid,
         name: contact.name,
         push_name: contact.push_name,
@@ -4939,6 +5199,7 @@ mod tests {
 
     fn send_media(upload: &str) -> Action {
         Action::SendMedia(oxidezap_ipc::SendMedia {
+            view_once: false,
             jid: fixtures::PEER.to_string(),
             upload: upload.to_string(),
             kind: OutgoingMedia::Image,
@@ -4964,6 +5225,7 @@ mod tests {
 
     fn send_text() -> Action {
         Action::SendText(oxidezap_ipc::SendText {
+            view_once: false,
             jid: fixtures::PEER.to_string(),
             text: "oi".to_string(),
             local_id: None,

@@ -130,7 +130,11 @@ pub fn from_session(event: &UiEvent) -> Option<Event> {
             // them is the one least equipped to.
             .str(
                 fields::TEXT,
-                oxidezap_core::plain_message_text(&message.content).into_owned(),
+                if message.view_once.is_some() {
+                    message.preview_text()
+                } else {
+                    oxidezap_core::plain_message_text(&message.content).into_owned()
+                },
             )
             .flag(fields::FROM_ME, message.is_from_me)
             .int(fields::TIMESTAMP_MS, message.timestamp.timestamp_millis())
@@ -158,6 +162,7 @@ pub fn from_session(event: &UiEvent) -> Option<Event> {
                 message
                     .media
                     .as_ref()
+                    .filter(|_| message.view_once.is_none())
                     .map_or(media::NONE, |m| match m.media_type {
                         MediaType::Image => media::IMAGE,
                         MediaType::Video => media::VIDEO,
@@ -370,6 +375,25 @@ mod tests {
             notification_archived: None,
             chat_muted_until_ms: None,
         }
+    }
+
+    #[test]
+    fn view_once_messages_expose_only_the_label_to_plugins() {
+        let mut event = message(fixtures::PEER, "private", false);
+        let UiEvent::MessageReceived { message, .. } = &mut event else {
+            unreachable!()
+        };
+        message.view_once = Some(oxidezap_core::ViewOnceContent {
+            kind: oxidezap_core::ViewOnceKind::Image,
+            available: true,
+        });
+        message.media = Some(fixtures::image(vec![1]));
+        let observed = from_session(&event).unwrap();
+        assert_eq!(
+            observed.get(fields::TEXT),
+            Some(&Value::Str("① Photo".into()))
+        );
+        assert_eq!(observed.get(fields::MEDIA_KIND), None);
     }
 
     #[test]

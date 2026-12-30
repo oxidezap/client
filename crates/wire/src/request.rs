@@ -106,6 +106,8 @@ pub enum ClientRequest {
 
     // --- Sends ---
     SendText {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
         to: String,
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,8 @@ pub enum ClientRequest {
         enqueue_only: bool,
     },
     SendMedia {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
         to: String,
         file_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -126,6 +130,8 @@ pub enum ClientRequest {
         as_document: bool,
     },
     SendAudio {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        view_once: bool,
         to: String,
         file_path: String,
         #[serde(default)]
@@ -135,6 +141,45 @@ pub enum ClientRequest {
         chat_jid: String,
         message_id: String,
         emoji: String,
+    },
+    SendButtons {
+        to: String,
+        body: String,
+        buttons: Vec<String>,
+    },
+    SendList {
+        to: String,
+        body: String,
+        sections: Vec<crate::business::BusinessListSection>,
+    },
+    SendInteractive {
+        to: String,
+        body: String,
+        content: crate::business::InteractiveContent,
+    },
+    SendForm {
+        to: String,
+        body: String,
+        form: crate::business::BusinessFormSpec,
+    },
+    SendQuestion {
+        to: String,
+        question: String,
+    },
+    SendButtonReply {
+        chat_jid: String,
+        message_id: String,
+        id: String,
+    },
+    SendInteractiveResponse {
+        chat_jid: String,
+        message_id: String,
+        response: crate::business::NativeResponse,
+    },
+    SendQuestionResponse {
+        chat_jid: String,
+        message_id: String,
+        text: String,
     },
     SendPoll {
         to: String,
@@ -244,6 +289,17 @@ pub enum ClientRequest {
     SendSticker {
         to: String,
         file_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_path: Option<String>,
+    },
+    SendChannelForward {
+        to: String,
+        channel_jid: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_message_id: Option<i32>,
+        message: String,
     },
     /// Send a grouped media album (2+ photos/videos).
     SendAlbum {
@@ -750,6 +806,14 @@ impl ClientRequest {
             | Self::SendMedia { .. }
             | Self::SendAudio { .. }
             | Self::SendReaction { .. }
+            | Self::SendButtons { .. }
+            | Self::SendList { .. }
+            | Self::SendInteractive { .. }
+            | Self::SendForm { .. }
+            | Self::SendQuestion { .. }
+            | Self::SendButtonReply { .. }
+            | Self::SendInteractiveResponse { .. }
+            | Self::SendQuestionResponse { .. }
             | Self::SendPoll { .. }
             | Self::SendChannelQuestion { .. }
             | Self::SendStickerReaction { .. }
@@ -765,6 +829,7 @@ impl ClientRequest {
             | Self::DeleteStatus { .. }
             | Self::ViewStatus { .. }
             | Self::SendSticker { .. }
+            | Self::SendChannelForward { .. }
             | Self::SendAlbum { .. }
             | Self::SendStickerPack { .. }
             | Self::InviteChannelAdmin { .. }
@@ -856,6 +921,23 @@ fn default_backfill_count() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Access, ClientRequest as R};
+
+    #[test]
+    fn channel_forward_requires_write_access_and_keeps_the_post_id() {
+        let json = serde_json::json!({
+            "action": "send_channel_forward",
+            "params": {
+                "to": "1@s.whatsapp.net",
+                "channel_jid": "2@newsletter",
+                "channel_name": "News",
+                "server_message_id": 42,
+                "message": "Today"
+            }
+        });
+        let request: R = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(request.access(), Access::Write);
+        assert_eq!(serde_json::to_value(request).unwrap(), json);
+    }
 
     /// The requests the old `matches!` list left out. Each one changes account
     /// or local state, so a read-only connection must refuse it.

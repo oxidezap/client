@@ -19,8 +19,10 @@ pub use media::{
     StickerSource,
 };
 pub use message::{
-    AlbumContent, ChatMessage, EventContent, ForwardedChannel, LinkPreview, PollContent,
-    PollOptionVotes, Resend, ScheduledContent, SharedContact, StickerPackContent,
+    AlbumContent, ChatMessage, EventContent, EventRsvpEntry, EventRsvpStatus, ForwardedChannel,
+    LinkPreview, PollContent, PollOptionVotes, PreviewKind, ReactionSticker, Resend,
+    ScheduledContent, SharedContact, StickerPackContent, StickerPackEntry, ViewOnceContent,
+    ViewOnceKind,
 };
 pub use retain::ReleasedMedia;
 
@@ -277,6 +279,8 @@ pub struct Chat {
     /// Last message preview
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_kind: Option<PreviewKind>,
     /// Time of last message
     pub last_message_time: Option<DateTime<Utc>>,
     /// Number of unread messages
@@ -414,6 +418,7 @@ impl Chat {
             name,
             name_priority,
             last_message: None,
+            preview_kind: None,
             last_message_time: None,
             unread_count: 0,
             manually_unread: false,

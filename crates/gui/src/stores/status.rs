@@ -220,6 +220,9 @@ enum FeedRequest {
     Failed(FeedPage),
 }
 
+pub struct FeedChanged;
+impl gpui::EventEmitter<FeedChanged> for StatusStore {}
+
 /// Pure headless GPUI entity holding all Status-page state.
 pub struct StatusStore {
     sub_page: StatusSubPage,
@@ -245,6 +248,7 @@ pub struct StatusStore {
     privacy_picker_draft: Vec<String>,
     status_loaded: bool,
     feed_request: FeedRequest,
+    pub(crate) pending_avatar: Option<String>,
 }
 
 impl StatusStore {
@@ -263,6 +267,7 @@ impl StatusStore {
             liked_ids: HashSet::new(),
             viewers_by_msg: HashMap::new(),
             viewer: None,
+            pending_avatar: None,
             viewer_open_seq: 0,
             viewer_slide_seq: 0,
             media_pick_seq: 0,
@@ -410,22 +415,11 @@ impl StatusStore {
         chats: &ChatsStore,
     ) -> Option<&'a oxidezap_core::StatusAuthor> {
         let bare = super::chats::bare_jid(&chat.jid);
-        let pn_digits: Option<String> = chats
-            .resolved_phone_for(chat)
-            .map(|p| p.chars().filter(|c| c.is_ascii_digit()).collect());
-        feed.authors().iter().find(|author| {
-            let a_bare = super::chats::bare_jid(&author.jid);
-            if a_bare == bare {
-                return true;
-            }
-            if let Some(ref digits) = pn_digits
-                && !digits.is_empty()
-                && let Some(user) = a_bare.split('@').next()
-                && user == digits.as_str()
-            {
-                return true;
-            }
-            false
+        feed.author(&bare).or_else(|| {
+            feed.authors().iter().find(|author| {
+                let candidate = super::chats::bare_jid(&author.jid);
+                bare == candidate || chats.status_alias_matches(&bare, &candidate)
+            })
         })
     }
 
@@ -507,6 +501,7 @@ impl StatusStore {
     pub fn finish_status_page(&mut self, cx: &mut Context<Self>) -> bool {
         let previous = std::mem::replace(&mut self.feed_request, FeedRequest::Ready);
         self.status_loaded = true;
+        cx.emit(FeedChanged);
         cx.notify();
         matches!(
             previous,
@@ -518,6 +513,7 @@ impl StatusStore {
     }
 
     pub fn lose_status_page(&mut self, cx: &mut Context<Self>) -> bool {
+        self.pending_avatar = None;
         let FeedRequest::Loading {
             page,
             refresh_pending,
@@ -532,6 +528,7 @@ impl StatusStore {
     }
 
     pub fn mark_status_loaded(&mut self, cx: &mut Context<Self>) {
+        cx.emit(FeedChanged);
         if !self.status_loaded {
             self.status_loaded = true;
             cx.notify();
@@ -638,6 +635,7 @@ impl StatusStore {
         synthetic.is_status = true;
         synthetic.messages = status_messages
             .iter()
+            .filter(|m| m.view_once.is_none())
             .filter(|m| m.is_from_me || !self.is_author_muted(&m.sender))
             .map(|arc_m| {
                 let mut m = (**arc_m).clone();
@@ -796,11 +794,13 @@ impl StatusStore {
         };
         self.muted_authors
             .extend(mutes.into_iter().map(|j| super::chats::bare_jid(&j)));
+        cx.emit(FeedChanged);
         cx.notify();
     }
 
     pub fn hide_author(&mut self, jid: &str, cx: &mut Context<Self>) {
         self.muted_authors.insert(super::chats::bare_jid(jid));
+        cx.emit(FeedChanged);
         cx.notify();
     }
 
@@ -812,6 +812,7 @@ impl StatusStore {
             }
         }
         if changed {
+            cx.emit(FeedChanged);
             cx.notify();
         }
     }
@@ -825,6 +826,7 @@ impl StatusStore {
             }
         }
         if changed {
+            cx.emit(FeedChanged);
             cx.notify();
         }
     }
@@ -872,6 +874,7 @@ impl StatusStore {
         }
         self.viewer_slide_seq = self.viewer_slide_seq.wrapping_add(1);
         let prev_muted = self.viewer.as_ref().is_some_and(|v| v.muted);
+        self.pending_avatar = None;
         self.viewer = Some(StatusViewerState {
             author_jid,
             message_id,
@@ -904,6 +907,7 @@ impl StatusStore {
     }
 
     pub fn close_viewer(&mut self, cx: &mut Context<Self>) {
+        self.pending_avatar = None;
         if self.viewer.take().is_some() {
             cx.notify();
         }
@@ -1295,6 +1299,7 @@ mod tests {
         duration_secs: Option<u32>,
     ) -> MediaContent {
         MediaContent {
+            sticker_audio: None,
             media_type,
             data: Arc::new(Vec::new()),
             cache_key: None,

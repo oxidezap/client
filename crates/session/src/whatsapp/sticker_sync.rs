@@ -184,7 +184,7 @@ impl WhatsAppClient {
                             return None;
                         }
                         let message = row.message.as_deref()?;
-                        if message.is_view_once() {
+                        if row.is_view_once() {
                             return None;
                         }
                         let mut media = super::media::media_of(message.get_base_message(), None)?

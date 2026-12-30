@@ -274,6 +274,24 @@ pub(crate) fn apply_business_to(
     body: &str,
 ) {
     business.body = body.to_owned();
+    if let Some(prompt) = &mut business.question_prompt {
+        prompt.clone_from(&business.body);
+    }
+    for card in &mut business.cards {
+        for text in [&mut card.header, &mut card.body, &mut card.footer] {
+            *text = apply_to(pairs, std::mem::take(text));
+        }
+        for button in &mut card.buttons {
+            button.label = apply_to(pairs, std::mem::take(&mut button.label));
+        }
+    }
+    for section in &mut business.sections {
+        section.title = apply_to(pairs, std::mem::take(&mut section.title));
+        for row in &mut section.rows {
+            row.title = apply_to(pairs, std::mem::take(&mut row.title));
+            row.description = apply_to(pairs, std::mem::take(&mut row.description));
+        }
+    }
     business.header = apply_to(pairs, std::mem::take(&mut business.header));
     business.footer = apply_to(pairs, std::mem::take(&mut business.footer));
     for button in &mut business.buttons {

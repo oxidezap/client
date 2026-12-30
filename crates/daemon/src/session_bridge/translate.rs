@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use oxidezap_core::{Chat, ChatMessage, UiEvent};
+use oxidezap_core::{Chat, ChatMessage, PreviewKind, UiEvent};
 use oxidezap_ipc::{
     ChatSummary, ConnectionState, DaemonEvent, DaemonMessage, MessagePreview, PairingCode,
 };
@@ -394,9 +394,22 @@ impl Bridge {
                     arrival >= (current.timestamp_ms, current.id.as_deref().unwrap_or(""))
                 });
                 if newer {
+                    let participant = (!message.is_from_me && participant_keyed(&chat_jid))
+                        .then(|| message.sender.clone());
+                    let prior = summary
+                        .last_message
+                        .as_ref()
+                        .filter(|last| {
+                            last.id.as_deref() == Some(message.id.as_str())
+                                && last.from_me == message.is_from_me
+                                && last.participant == participant
+                        })
+                        .and_then(|last| last.kind);
                     summary.last_message = Some(MessagePreview {
+                        participant,
+                        kind: message.delivered_preview_kind(prior),
                         id: Some(message.id.clone()),
-                        text: message.content.clone(),
+                        text: message.preview_text(),
                         from_me: message.is_from_me,
                         timestamp_ms: message.timestamp.timestamp_millis(),
                     });
@@ -455,6 +468,64 @@ impl Bridge {
                     starred,
                 })]
             }
+            UiEvent::PollVotesUpdated {
+                chat_jid,
+                poll_id,
+                option_votes,
+                ..
+            } => {
+                if let Some(mut summary) = self.hub.chat(&chat_jid)
+                    && let Some(last) = summary.last_message.as_mut()
+                    && last.id.as_deref() == Some(poll_id.as_str())
+                    && matches!(last.kind, Some(PreviewKind::Poll { .. }))
+                {
+                    last.kind = Some(PreviewKind::poll(&option_votes));
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                vec![]
+            }
+            UiEvent::EventResponsesUpdated {
+                chat_jid,
+                event_id,
+                rsvps,
+                ..
+            } => {
+                if let Some(mut summary) = self.hub.chat(&chat_jid)
+                    && let Some(last) = summary.last_message.as_mut()
+                    && last.id.as_deref() == Some(event_id.as_str())
+                    && let Some(PreviewKind::Event {
+                        responses,
+                        canceled: false,
+                    }) = &mut last.kind
+                {
+                    *responses = rsvps.len() as u32;
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                vec![]
+            }
+            UiEvent::MessageRevoked {
+                chat_jid,
+                message_id,
+                author,
+            } => {
+                let counted = self.reads().revoke(&chat_jid, &message_id, &author);
+                let Some(mut summary) = self.hub.chat(&chat_jid) else {
+                    return vec![];
+                };
+                if counted {
+                    summary.unread = summary.unread.saturating_sub(1);
+                }
+                if let Some(last) = summary.last_message.as_mut().filter(|m| {
+                    m.id.as_deref() == Some(message_id.as_str())
+                        && author.matches(m.from_me, m.participant.as_deref().unwrap_or_default())
+                }) {
+                    last.text = "[Message deleted]".into();
+                    last.kind = Some(PreviewKind::Revoked);
+                } else if !counted {
+                    return vec![];
+                }
+                vec![Change::live(DaemonEvent::ChatUpdated(summary))]
+            }
             UiEvent::MessageEdited {
                 chat_jid,
                 message_id,
@@ -471,7 +542,16 @@ impl Bridge {
                     .last_message
                     .as_ref()
                     .is_some_and(|lm| lm.id.as_deref() == Some(message_id.as_str()));
-                if matches_tail && let Some(lm) = summary.last_message.as_mut() {
+                if matches_tail
+                    && let Some(lm) = summary.last_message.as_mut()
+                    && !matches!(
+                        lm.kind,
+                        Some(
+                            PreviewKind::ViewOnce(_) | PreviewKind::Revoked | PreviewKind::Reaction
+                        )
+                    )
+                {
+                    lm.kind = Some(PreviewKind::Edited);
                     lm.text = new_content;
                     return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
                 }
@@ -617,6 +697,12 @@ pub(super) fn chat_updated(chat: &Chat, reads: &mut ReadTracker) -> Change {
         ephemeral_expiration: chat.ephemeral_expiration,
         channel_info: chat.channel_info.clone(),
         last_message: chat.last_message.as_ref().map(|text| MessagePreview {
+            participant: newest
+                .filter(|m| !m.is_from_me && participant_keyed(&chat.jid))
+                .map(|m| m.sender.clone()),
+            kind: chat
+                .preview_kind
+                .or_else(|| newest.and_then(ChatMessage::preview_kind)),
             id: newest.map(|m| m.id.clone()),
             text: text.clone(),
             from_me,

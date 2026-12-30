@@ -1,49 +1,97 @@
 //! Bounded, shared projections of business messages for live traffic and history.
-use oxidezap_core::{BusinessAction, BusinessButton, BusinessContent, BusinessKind};
+use crate::business_actions::{PHONE, action, native, sections_valid};
+use oxidezap_core::{
+    BUSINESS_CARD_LIMIT, BUSINESS_CHOICE_LIMIT as BUTTON_LIMIT,
+    BUSINESS_LABEL_LIMIT as LABEL_LIMIT, BUSINESS_TEXT_LIMIT as TEXT_LIMIT, BusinessAction,
+    BusinessButton, BusinessCarouselCard, BusinessContent, BusinessKind, BusinessListRow,
+    BusinessListSection,
+};
 use waproto::whatsapp as wa;
-
-const TEXT_LIMIT: usize = 16 * 1024;
-const BUTTON_LIMIT: usize = 20;
-const LABEL_LIMIT: usize = 512;
 
 fn text(value: Option<&str>) -> String {
     bounded_text(value, TEXT_LIMIT)
 }
-fn bounded_text(value: Option<&str>, limit: usize) -> String {
+pub(crate) fn bounded_text(value: Option<&str>, limit: usize) -> String {
     let value = value.unwrap_or_default();
     if value.len() <= limit {
         return value.to_owned();
     }
-    let mut end = limit;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &value[..end])
+    let Some(room) = limit.checked_sub('…'.len_utf8()) else {
+        return String::new();
+    };
+    format!("{}…", &value[..value.floor_char_boundary(room)])
 }
 fn card(kind: BusinessKind) -> BusinessContent {
     BusinessContent {
         kind,
-        header: String::new(),
-        body: String::new(),
-        footer: String::new(),
-        buttons: Vec::new(),
-        notice: None,
+        ..Default::default()
     }
 }
-fn button(out: &mut BusinessContent, label: Option<&str>, action: BusinessAction) {
-    if out.buttons.len() >= BUTTON_LIMIT {
-        out.notice = Some("Additional choices are available on your phone.".into());
-        return;
+
+fn push(out: &mut BusinessContent, button: BusinessButton) {
+    if button.action == BusinessAction::Unsupported {
+        out.notice = Some(PHONE.into());
     }
-    out.buttons.push(BusinessButton {
-        label: bounded_text(
-            label
-                .filter(|s| !s.trim().is_empty())
-                .or(Some("Unsupported button")),
-            LABEL_LIMIT,
-        ),
-        action,
-    });
+    out.buttons.push(button);
+}
+
+fn carousel(
+    out: &mut BusinessContent,
+    carousel: &wa::message::interactive_message::CarouselMessage,
+) {
+    use wa::message::interactive_message::InteractiveMessage;
+    out.kind = BusinessKind::Carousel;
+    let mut remaining = TEXT_LIMIT;
+    let mut choices = BUTTON_LIMIT;
+    if carousel.cards.len() > BUSINESS_CARD_LIMIT || carousel.cards.is_empty() {
+        out.notice = Some(PHONE.into());
+    }
+    for source in carousel.cards.iter().take(BUSINESS_CARD_LIMIT) {
+        let mut take = |value: Option<&str>| {
+            let text = bounded_text(value, remaining);
+            remaining = remaining.saturating_sub(text.len());
+            text
+        };
+        let mut card = BusinessCarouselCard {
+            header: take(source.header.as_option().and_then(|h| h.title.as_deref())),
+            body: take(source.body.as_option().and_then(|b| b.text.as_deref())),
+            footer: take(source.footer.as_option().and_then(|f| f.text.as_deref())),
+            buttons: vec![],
+        };
+        if source.header.as_option().is_some_and(|h| h.media.is_some())
+            || source.footer.as_option().is_some_and(|f| f.media.is_some())
+        {
+            out.notice = Some("Carousel attachments are available on your phone.".into());
+        }
+        if source.bloks_widget.is_set() {
+            out.notice = Some(PHONE.into());
+        } else if let Some(InteractiveMessage::NativeFlowMessage(flow)) =
+            source.interactive_message.as_ref()
+        {
+            if flow.buttons.len() > choices {
+                out.notice = Some(PHONE.into());
+            }
+            for item in flow.buttons.iter().take(choices) {
+                let b = native(
+                    item.name.as_deref(),
+                    item.button_params_json.as_deref(),
+                    None,
+                );
+                if b.action == BusinessAction::Unsupported {
+                    out.notice = Some(PHONE.into());
+                }
+                card.buttons.push(b);
+            }
+            choices -= card.buttons.len();
+        } else if source.interactive_message.is_some() {
+            out.notice = Some(PHONE.into());
+        }
+        out.cards.push(card);
+        if remaining == 0 {
+            out.notice = Some(PHONE.into());
+            break;
+        }
+    }
 }
 
 pub fn hydrated_template(
@@ -112,6 +160,8 @@ fn finish(message: &wa::Message, mut out: BusinessContent) -> BusinessContent {
         && out.body.is_empty()
         && out.footer.is_empty()
         && out.buttons.is_empty()
+        && out.sections.is_empty()
+        && out.cards.is_empty()
         && out.notice.is_none()
     {
         out.notice = Some("Business message content is unavailable. Open it on your phone.".into());
@@ -164,7 +214,40 @@ pub fn business_contexts(message: &wa::Message) -> impl Iterator<Item = &wa::Con
 }
 
 pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
-    let message = crate::normalized_message(message);
+    let base = crate::normalized_message(message);
+    if let Some(response) = base.question_response_message.as_option() {
+        let mut out = card(BusinessKind::Response);
+        out.body = text(response.text.as_deref());
+        return Some(finish(base, out));
+    }
+    let ext = base.extended_text_message.as_option();
+    if crate::materialize::message_layers(message).any(|m| m.question_reply_message.is_set()) {
+        let mut out = card(BusinessKind::Response);
+        out.body = text(
+            ext.and_then(|m| m.text.as_deref())
+                .or(base.conversation.as_deref()),
+        );
+        return Some(finish(base, out));
+    }
+    if ext
+        .and_then(|m| m.context_info.as_option())
+        .and_then(|c| c.is_question)
+        == Some(true)
+        || crate::materialize::message_layers(message).any(|m| m.question_message.is_set())
+    {
+        let mut out = card(BusinessKind::Question);
+        out.body = text(
+            ext.and_then(|m| m.text.as_deref())
+                .or(base.conversation.as_deref()),
+        );
+        if !out.body.trim().is_empty() {
+            out.question_prompt = Some(out.body.clone());
+        } else {
+            out.notice = Some(PHONE.into());
+        }
+        return Some(finish(base, out));
+    }
+    let message = base;
     if let Some(interactive) = interactive_business(message) {
         let mut out = card(if template_of(message).is_some() {
             BusinessKind::Template
@@ -189,63 +272,53 @@ pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
                 .and_then(|f| f.text.as_deref()),
         );
         use wa::message::interactive_message::InteractiveMessage;
-        match interactive.interactive_message.as_ref() {
-            Some(InteractiveMessage::NativeFlowMessage(flow)) => {
-                for item in flow.buttons.iter().take(BUTTON_LIMIT + 1) {
-                    // Parse only bounded JSON to read an explicit label. Never expose IDs,
-                    // URLs, tokens, or unknown flow parameters as a fallback.
-                    let params = item
-                        .button_params_json
-                        .as_deref()
-                        .filter(|s| s.len() <= TEXT_LIMIT)
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-                    let label = params
-                        .as_ref()
-                        .and_then(|v| v.get("display_text"))
-                        .and_then(|v| v.as_str());
-                    let action = match item.name.as_deref() {
-                        Some("quick_reply") => BusinessAction::Reply,
-                        Some("cta_url") => BusinessAction::OpenLink,
-                        Some("cta_call") => BusinessAction::Call,
-                        _ => BusinessAction::NativeFlow,
-                    };
-                    button(&mut out, label, action);
-                }
-            }
-            Some(InteractiveMessage::CarouselMessage(carousel)) => {
-                // Keep readable card text even when its attachment/action cannot
-                // be displayed. Do not recurse through nested carousel payloads.
-                for card in carousel.cards.iter().take(10) {
-                    for value in [
-                        card.header.as_option().and_then(|h| h.title.as_deref()),
-                        card.body.as_option().and_then(|b| b.text.as_deref()),
-                        card.footer.as_option().and_then(|f| f.text.as_deref()),
-                    ]
-                    .into_iter()
-                    .flatten()
+        if interactive.bloks_widget.is_set() {
+            out.notice = Some(PHONE.into());
+        } else {
+            match interactive.interactive_message.as_ref() {
+                Some(InteractiveMessage::NativeFlowMessage(flow))
+                    if flow.buttons.len() == 1
+                        && flow.buttons[0].name.as_deref() == Some("form_message") =>
+                {
+                    if let Some((spec, mapping)) =
+                        flow.message_params_json.as_deref().and_then(|json| {
+                            oxidezap_core::BusinessChoiceForm::parse(json, &out.header)
+                        })
                     {
-                        if out.body.len() >= TEXT_LIMIT {
-                            break;
+                        out.buttons.push(BusinessButton {
+                            action: BusinessAction::NativeFlow,
+                            label: spec.title.clone(),
+                            flow_name: Some("form_message".into()),
+                            ..Default::default()
+                        });
+                        if mapping.has_custom_answers {
+                            out.notice =
+                                Some("Open on your phone to enter a custom answer.".into());
                         }
-                        if !out.body.is_empty() {
-                            out.body.push('\n');
-                        }
-                        out.body.push_str(&bounded_text(
-                            Some(value),
-                            TEXT_LIMIT.saturating_sub(out.body.len()),
-                        ));
-                    }
-                    if out.body.len() >= TEXT_LIMIT {
-                        break;
+                        out.kind = BusinessKind::Form;
+                        out.form = Some(spec);
+                        out.choice_form = Some(Box::new(mapping));
+                    } else {
+                        out.notice = Some(PHONE.into());
                     }
                 }
-                out.notice =
-                    Some("Carousel attachments and actions are available on your phone.".into());
+                Some(InteractiveMessage::NativeFlowMessage(flow)) => {
+                    if flow.buttons.len() > BUTTON_LIMIT || flow.buttons.is_empty() {
+                        out.notice = Some(PHONE.into());
+                    }
+                    for item in flow.buttons.iter().take(BUTTON_LIMIT) {
+                        let b = native(
+                            item.name.as_deref(),
+                            item.button_params_json.as_deref(),
+                            Some(&mut out),
+                        );
+                        push(&mut out, b);
+                    }
+                }
+                Some(InteractiveMessage::CarouselMessage(c)) => carousel(&mut out, c),
+                Some(_) => out.notice = Some(PHONE.into()),
+                None => {}
             }
-            Some(_) => {
-                out.notice = Some("This business interaction is available on your phone.".into())
-            }
-            None => {}
         }
         if interactive
             .footer
@@ -277,20 +350,35 @@ pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
         out.body = text(template.hydrated_content_text.as_deref());
         out.footer = text(template.hydrated_footer_text.as_deref());
         use wa::hydrated_template_button::HydratedButton;
-        for item in template.hydrated_buttons.iter().take(BUTTON_LIMIT + 1) {
-            let (label, action) = match item.hydrated_button.as_ref() {
-                Some(HydratedButton::QuickReplyButton(b)) => {
-                    (b.display_text.as_deref(), BusinessAction::Reply)
-                }
-                Some(HydratedButton::UrlButton(b)) => {
-                    (b.display_text.as_deref(), BusinessAction::OpenLink)
-                }
-                Some(HydratedButton::CallButton(b)) => {
-                    (b.display_text.as_deref(), BusinessAction::Call)
-                }
-                _ => (None, BusinessAction::Unsupported),
+        if template.hydrated_buttons.len() > BUTTON_LIMIT {
+            out.notice = Some(PHONE.into());
+        }
+        for (index, item) in template
+            .hydrated_buttons
+            .iter()
+            .take(BUTTON_LIMIT)
+            .enumerate()
+        {
+            let mut button = match item.hydrated_button.as_ref() {
+                Some(HydratedButton::QuickReplyButton(b)) => action(
+                    b.display_text.as_deref(),
+                    BusinessAction::Reply,
+                    b.id.as_deref(),
+                ),
+                Some(HydratedButton::UrlButton(b)) => action(
+                    b.display_text.as_deref(),
+                    BusinessAction::OpenLink,
+                    b.url.as_deref(),
+                ),
+                Some(HydratedButton::CallButton(b)) => action(
+                    b.display_text.as_deref(),
+                    BusinessAction::Call,
+                    b.phone_number.as_deref(),
+                ),
+                _ => action(None, BusinessAction::Unsupported, None),
             };
-            button(&mut out, label, action);
+            button.index = item.index.or(Some(index as u32 + 1));
+            push(&mut out, button);
         }
         return Some(finish(message, out));
     }
@@ -306,18 +394,26 @@ pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
         }
         out.body = text(buttons.content_text.as_deref());
         out.footer = text(buttons.footer_text.as_deref());
-        for item in buttons.buttons.iter().take(BUTTON_LIMIT + 1) {
-            button(
-                &mut out,
-                item.button_text
-                    .as_option()
-                    .and_then(|t| t.display_text.as_deref()),
-                if item.native_flow_info.is_set() {
-                    BusinessAction::NativeFlow
-                } else {
-                    BusinessAction::Reply
-                },
-            );
+        if buttons.buttons.len() > BUTTON_LIMIT {
+            out.notice = Some(PHONE.into());
+        }
+        for item in buttons.buttons.iter().take(BUTTON_LIMIT) {
+            let button = if let Some(info) = item.native_flow_info.as_option() {
+                native(
+                    info.name.as_deref(),
+                    info.params_json.as_deref(),
+                    Some(&mut out),
+                )
+            } else {
+                action(
+                    item.button_text
+                        .as_option()
+                        .and_then(|t| t.display_text.as_deref()),
+                    BusinessAction::Reply,
+                    item.button_id.as_deref(),
+                )
+            };
+            push(&mut out, button);
         }
         return Some(finish(message, out));
     }
@@ -326,41 +422,44 @@ pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
         out.header = text(list.title.as_deref());
         out.body = text(list.description.as_deref());
         out.footer = text(list.footer_text.as_deref());
+        out.list_title = Some(bounded_text(
+            list.button_text
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(Some("Choose an option")),
+            LABEL_LIMIT,
+        ));
+        let mut remaining = BUTTON_LIMIT;
         for section in list.sections.iter().take(BUTTON_LIMIT) {
-            for row in section.rows.iter().take(BUTTON_LIMIT + 1) {
-                let label = [
-                    text(section.title.as_deref()),
-                    text(row.title.as_deref()),
-                    text(row.description.as_deref()),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
-                button(&mut out, Some(&label), BusinessAction::Reply);
-                if out.buttons.len() >= BUTTON_LIMIT {
-                    break;
-                }
+            if section.rows.len() > remaining || list.sections.len() > BUTTON_LIMIT {
+                out.notice = Some(PHONE.into());
+            }
+            let rows = section
+                .rows
+                .iter()
+                .take(remaining)
+                .map(|r| BusinessListRow {
+                    id: r
+                        .row_id
+                        .as_deref()
+                        .filter(|s| s.len() <= LABEL_LIMIT)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    title: bounded_text(r.title.as_deref(), LABEL_LIMIT),
+                    description: bounded_text(r.description.as_deref(), LABEL_LIMIT),
+                })
+                .collect::<Vec<_>>();
+            remaining -= rows.len();
+            if !rows.is_empty() {
+                out.sections.push(BusinessListSection {
+                    title: bounded_text(section.title.as_deref(), LABEL_LIMIT),
+                    rows,
+                });
             }
         }
-        if list.sections.len() > BUTTON_LIMIT
-            || list
-                .sections
-                .iter()
-                .take(BUTTON_LIMIT)
-                .fold(0usize, |count, section| {
-                    count.saturating_add(section.rows.len())
-                })
-                > BUTTON_LIMIT
-        {
-            out.notice = Some("Additional choices are available on your phone.".into());
-        }
-        if out.buttons.is_empty() {
-            button(
-                &mut out,
-                list.button_text.as_deref(),
-                BusinessAction::Unsupported,
-            );
+        if !sections_valid(&out.sections) {
+            out.sections.clear();
+            out.notice = Some(PHONE.into());
         }
         return Some(finish(message, out));
     }
@@ -392,11 +491,17 @@ pub fn business_content(message: &wa::Message) -> Option<BusinessContent> {
                 .and_then(|r| r.body.as_option())
                 .and_then(|b| b.text.as_deref())
         });
-    response.map(|body| {
+    if response.is_some()
+        || message.buttons_response_message.is_set()
+        || message.template_button_reply_message.is_set()
+        || message.list_response_message.is_set()
+        || message.interactive_response_message.is_set()
+    {
         let mut out = card(BusinessKind::Response);
-        out.body = text(Some(body));
-        out
-    })
+        out.body = text(response);
+        return Some(finish(message, out));
+    }
+    None
 }
 
 /// Borrow the attachment without copying a protobuf tree or fetching anything.
@@ -493,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn hydrated_preserves_formatting_and_never_projects_response_ids() {
+    fn hydrated_preserves_formatting_and_hides_ids_in_summary() {
         let out = business_content(&hydrated()).unwrap();
         assert_eq!(out.header, "Order update");
         assert_eq!(out.body, "Hello *customer*\nYour order is ready.");
@@ -638,7 +743,8 @@ mod related_tests {
         message.list_message = MessageField::some(list);
         let out = business_content(&message).unwrap();
         assert_eq!(out.kind, BusinessKind::List);
-        assert_eq!(out.buttons[0].label, "Morning\nBefore noon");
+        assert_eq!(out.sections[0].rows[0].id, "private-row-id");
+        assert!(out.summary().contains("Morning\nBefore noon"));
         assert!(!out.summary().contains("private-row-id"));
     }
 
@@ -680,7 +786,7 @@ mod related_tests {
     }
 
     #[test]
-    fn unsupported_carousel_preserves_readable_card_bodies() {
+    fn carousel_preserves_separate_card_bodies() {
         let mut body = wa::message::interactive_message::Body::default();
         body.text = Some("Example product description".into());
         let mut card = wa::message::InteractiveMessage::default();
@@ -694,7 +800,7 @@ mod related_tests {
         let mut message = wa::Message::default();
         message.interactive_message = MessageField::some(interactive);
         let out = business_content(&message).unwrap();
-        assert_eq!(out.body, "Example product description");
-        assert!(out.notice.is_some());
+        assert_eq!(out.cards[0].body, "Example product description");
+        assert!(out.summary().contains("Example product description"));
     }
 }

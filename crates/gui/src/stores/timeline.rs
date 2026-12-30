@@ -177,6 +177,18 @@ pub struct TimelineStore {
     local_seq: u64,
 }
 
+pub(crate) fn own_reactor(sender: &str, account: Option<&oxidezap_ipc::AccountIdentity>) -> bool {
+    let Some(account) = account else {
+        return sender == "me";
+    };
+    let sender = super::chats::bare_jid(sender);
+    sender == "me"
+        || [account.jid.as_deref(), account.lid.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|id| super::chats::bare_jid(id) == sender)
+}
+
 impl TimelineStore {
     pub fn new() -> Self {
         Self {
@@ -214,7 +226,7 @@ impl TimelineStore {
     pub fn all_messages_snapshot(&self) -> Vec<MediaHubEntry> {
         let mut all = Vec::new();
         for (chat_jid, list) in &self.messages {
-            for message in list {
+            for message in list.iter().filter(|m| m.view_once.is_none()) {
                 all.push(MediaHubEntry {
                     chat_jid: chat_jid.clone(),
                     message: message.clone(),
@@ -731,8 +743,30 @@ impl TimelineStore {
         self.needs_viewer_download(message_id) && !self.settled_media.contains_key(message_id)
     }
 
-    pub fn has_media(&self, jid: &str, id: &str) -> bool {
-        self.media_message(jid, id).is_some()
+    pub fn sticker_pack(&self, jid: &str, id: &str) -> Option<&oxidezap_core::StickerPackContent> {
+        self.messages
+            .get(jid)?
+            .iter()
+            .find(|m| m.id == id && !m.revoked && m.view_once.is_none())?
+            .sticker_pack
+            .as_ref()
+    }
+
+    pub fn viewer_message(&self, jid: &str, id: &str) -> Option<&Arc<ChatMessage>> {
+        let mut candidates = self
+            .messages
+            .get(jid)?
+            .iter()
+            .filter(|m| m.id == id && !m.revoked);
+        let row = candidates.next()?;
+        // Group message IDs are scoped by author. The viewer only has an ID,
+        // so refuse an ambiguous tap that could reveal another sender's row.
+        if candidates.any(|m| row.view_once.is_some() || m.view_once.is_some()) {
+            return None;
+        }
+        row.view_once
+            .map_or_else(|| row.media.is_some(), |once| once.available)
+            .then_some(row)
     }
 
     pub fn media_message(&self, jid: &str, id: &str) -> Option<&Arc<ChatMessage>> {
@@ -840,6 +874,25 @@ impl TimelineStore {
         changed
     }
 
+    pub fn apply_event_responses(
+        &mut self,
+        jid: &str,
+        id: &str,
+        rsvps: Vec<oxidezap_core::EventRsvpEntry>,
+        mine: Option<oxidezap_core::EventRsvpStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(row) = self
+            .messages
+            .get_mut(jid)
+            .and_then(|msgs| msgs.iter_mut().find(|m| m.id == id && !m.revoked))
+            && let Some(event) = Arc::make_mut(row).event.as_mut()
+        {
+            event.rsvps = rsvps;
+            event.my_rsvp = mine;
+            cx.notify();
+        }
+    }
     pub fn apply_poll_votes_updated(
         &mut self,
         chat_jid: &str,
@@ -905,18 +958,20 @@ impl TimelineStore {
         &mut self,
         chat_jid: &str,
         message_id: &str,
+        author: Option<&oxidezap_core::RevokeAuthor>,
         cx: &mut Context<Self>,
     ) {
         let Some(bucket) = self.messages.get_mut(chat_jid) else {
             return;
         };
-        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+        let mut matches = bucket.iter_mut().filter(|m| {
+            m.id == message_id && author.is_none_or(|a| a.matches(m.is_from_me, &m.sender))
+        });
+        if let Some(slot) = matches.next()
+            && (author.is_some() || matches.next().is_none())
+        {
             self.videos.forget(message_id);
-            let mut updated = (**slot).clone();
-            updated.revoked = true;
-            updated.content.clear();
-            updated.media = None;
-            *slot = Arc::new(updated);
+            Arc::make_mut(slot).mark_revoked();
             cx.notify();
         }
     }
@@ -1156,7 +1211,18 @@ impl TimelineStore {
                         !alias.is_empty() && !m.is_from_me && m.accepts_reaction(Some(alias))
                     }))
         }) {
-            Arc::make_mut(slot).add_reaction(emoji.to_owned(), sender.to_owned());
+            let msg = Arc::make_mut(slot);
+            let account = cx
+                .try_global::<super::AppStores>()
+                .and_then(|stores| stores.session.read(cx).account());
+            if own_reactor(sender, account) {
+                for user in msg.reactions.values_mut().flatten() {
+                    if user != sender && own_reactor(user, account) {
+                        sender.clone_into(user);
+                    }
+                }
+            }
+            msg.add_reaction(emoji.to_owned(), sender.to_owned());
             cx.notify();
         }
     }
@@ -1199,6 +1265,7 @@ impl TimelineStore {
             return;
         };
         if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id)
+            && slot.view_once.is_none()
             && slot.content != new_content
         {
             let mut updated = (**slot).clone();
@@ -1425,7 +1492,7 @@ mod tests {
                     let generation = tl.begin_removal(jid).unwrap();
                     assert!(tl.finish_removal(jid, generation, Some(removal), cx));
                 } else {
-                    tl.apply_message_revoked(jid, "gone", cx);
+                    tl.apply_message_revoked(jid, "gone", None, cx);
                 }
                 tl.finish_video_poster(
                     "gone".into(),
@@ -1848,6 +1915,35 @@ mod tests {
             let request = s.begin_removal(jid).unwrap();
             assert!(!s.finish_removal(jid, request, None, cx));
             assert_eq!(s.messages_for(jid).len(), 3);
+        });
+    }
+
+    #[gpui::test]
+    fn sticker_reaction_removal_matches_phone_and_lid_across_devices(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(crate::stores::init);
+        let store = cx.update(|cx| {
+            crate::stores::session(cx).update(cx, |s, cx| {
+                s.set_account(
+                    Some(oxidezap_ipc::AccountIdentity {
+                        jid: Some("77:1@s.whatsapp.net".into()),
+                        lid: Some("88@lid".into()),
+                        name: None,
+                    }),
+                    cx,
+                )
+            });
+            crate::stores::timeline(cx)
+        });
+        store.update(cx, |s, cx| {
+            let mut msg = fixtures::message("id", fixtures::PEER, "body");
+            msg.add_reaction("webp:preview".into(), "77@s.whatsapp.net".into());
+            msg.add_reaction("webp:preview".into(), "77@lid".into());
+            s.set_test_messages(fixtures::PEER, vec![msg], cx);
+            s.apply_reaction_received(fixtures::PEER, "id", (None, None), "88:2@lid", "", cx);
+            let rows = s.messages_for(fixtures::PEER);
+            assert_eq!(rows[0].reactions["webp:preview"], ["77@lid"]);
         });
     }
 

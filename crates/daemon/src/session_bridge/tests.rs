@@ -951,8 +951,10 @@ fn business_cli_summary_includes_labels_without_response_payloads() {
         buttons: vec![BusinessButton {
             label: "Track order".into(),
             action: BusinessAction::OpenLink,
+            ..Default::default()
         }],
         notice: None,
+        ..Default::default()
     });
     let dto = super::wire_events::chat_message_to_dto("example@lid", message);
     assert_eq!(dto.kind, "template");
@@ -1169,4 +1171,187 @@ fn history_load_populates_extended_summary_fields_and_app_state_events_translate
         DaemonEvent::ChatLabelsChanged { chat_jid, label_ids }
             if chat_jid == "1@s.whatsapp.net" && label_ids == &["lbl-2".to_string()]
     )));
+}
+
+#[test]
+fn live_revoke_retires_only_its_own_unread_receipt_and_preview() {
+    let mut bridge = bridge();
+    let chat = "2@g.us";
+    for id in ["first", "tail"] {
+        bridge.observe(received(chat, message(id, "3@lid", 10, false, false), None));
+    }
+    for _ in 0..2 {
+        bridge.observe(UiEvent::MessageRevoked {
+            author: oxidezap_core::RevokeAuthor::Participant {
+                jid: "3@lid".into(),
+                alternate: None,
+            },
+            chat_jid: chat.into(),
+            message_id: "tail".into(),
+        });
+        let summary = bridge.hub.chat(chat).unwrap();
+        assert_eq!(summary.unread, 1);
+        assert_eq!(summary.last_message.unwrap().text, "[Message deleted]");
+    }
+    assert_eq!(bridge.reads().take_receipts(chat).len(), 1);
+}
+
+#[test]
+fn live_event_responses_update_only_the_corresponding_chat_tail() {
+    use oxidezap_core::{EventRsvpEntry, EventRsvpStatus};
+    let mut bridge = bridge();
+    let jid = "2@g.us";
+    let mut row = message("event", "3@lid", 10, false, false);
+    row.event = Some(oxidezap_core::EventContent {
+        name: "Dinner".into(),
+        description: None,
+        start_time: None,
+        end_time: None,
+        join_link: None,
+        is_canceled: false,
+        extra_guests_allowed: false,
+        location_name: None,
+        rsvps: vec![],
+        my_rsvp: None,
+    });
+    bridge.observe(received(jid, row, None));
+    for (id, expected) in [("old", 0), ("event", 1)] {
+        bridge.observe(UiEvent::EventResponsesUpdated {
+            chat_jid: jid.into(),
+            event_id: id.into(),
+            rsvps: vec![EventRsvpEntry {
+                responder_jid: "4@lid".into(),
+                status: EventRsvpStatus::Going,
+                extra_guests: 0,
+                timestamp_ms: 11000,
+            }],
+            my_rsvp: None,
+        });
+        let summary = bridge.hub.chat(jid).unwrap();
+        assert_eq!(summary.unread, 1);
+        assert_eq!(
+            summary.last_message.unwrap().kind,
+            Some(oxidezap_core::PreviewKind::Event {
+                responses: expected,
+                canceled: false
+            })
+        );
+    }
+}
+
+#[test]
+fn live_revoke_does_not_remove_a_different_authors_preview_or_receipt() {
+    let mut bridge = bridge();
+    let chat = "2@g.us";
+    for sender in ["3@lid", "4@lid"] {
+        bridge.observe(received(
+            chat,
+            message("same", sender, 10, false, false),
+            None,
+        ));
+    }
+    assert_eq!(bridge.hub.chat(chat).unwrap().unread, 2);
+    for author in [
+        oxidezap_core::RevokeAuthor::Own,
+        oxidezap_core::RevokeAuthor::Participant {
+            jid: "3@lid".into(),
+            alternate: None,
+        },
+    ] {
+        bridge.observe(UiEvent::MessageRevoked {
+            chat_jid: chat.into(),
+            message_id: "same".into(),
+            author,
+        });
+        assert_eq!(
+            bridge.hub.chat(chat).unwrap().last_message.unwrap().text,
+            "hi"
+        );
+    }
+    assert_eq!(bridge.hub.chat(chat).unwrap().unread, 1);
+    assert_eq!(
+        bridge.reads().take_receipts(chat),
+        [("same".into(), "4@lid".into())]
+    );
+}
+
+#[test]
+fn poll_preview_counts_people_and_preserves_newer_or_revoked_rows() {
+    use oxidezap_core::{PollContent, PollOptionVotes, PreviewKind, RevokeAuthor};
+    let mut bridge = bridge();
+    let jid = "2@g.us";
+    let votes = vec![
+        PollOptionVotes {
+            count: 2,
+            voters: vec!["1@lid".into(), "2@lid".into()],
+        },
+        PollOptionVotes {
+            count: 1,
+            voters: vec!["1@lid".into()],
+        },
+    ];
+    let mut row = message("poll", "3@lid", 10, false, false);
+    row.content = "Where?".into();
+    row.poll = Some(PollContent {
+        question: row.content.clone(),
+        options: vec!["Park".into(), "Cafe".into()],
+        selectable_count: 2,
+        is_quiz: false,
+        my_votes: vec![],
+        my_voted: false,
+        option_votes: vec![],
+    });
+    let update = |option_votes| UiEvent::PollVotesUpdated {
+        chat_jid: jid.into(),
+        poll_id: "poll".into(),
+        option_votes,
+        my_votes: vec![],
+        my_voted: false,
+    };
+    bridge.observe(received(jid, row.clone(), None));
+    bridge.observe(update(votes.clone()));
+    let summary = bridge.hub.chat(jid).unwrap();
+    assert_eq!(summary.unread, 1);
+    let preview = summary.last_message.unwrap();
+    assert_eq!(preview.timestamp_ms, 10000);
+    assert_eq!(preview.kind, Some(PreviewKind::Poll { voters: 2 }));
+    bridge.observe(received(jid, row.clone(), None));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        preview.kind
+    );
+    row.poll.as_mut().unwrap().option_votes = votes.clone();
+    bridge.observe(loaded(vec![stored_chat(jid, 1, vec![row])]));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        preview.kind
+    );
+    bridge.observe(update(vec![]));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        Some(PreviewKind::Poll { voters: 0 })
+    );
+    bridge.observe(UiEvent::MessageRevoked {
+        chat_jid: jid.into(),
+        message_id: "poll".into(),
+        author: RevokeAuthor::Participant {
+            jid: "3@lid".into(),
+            alternate: None,
+        },
+    });
+    bridge.observe(update(votes.clone()));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        Some(PreviewKind::Revoked)
+    );
+    bridge.observe(received(
+        jid,
+        message("later", "3@lid", 11, false, false),
+        None,
+    ));
+    bridge.observe(update(votes));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        None
+    );
 }

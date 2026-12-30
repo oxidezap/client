@@ -603,6 +603,25 @@ pub(super) fn apply_history_message(
                     cs,
                 )?;
             }
+            MessageOp::EventResponse {
+                event_id,
+                enc_payload,
+                enc_iv,
+            } => {
+                super::pins::apply_event_response(
+                    conn,
+                    device_id,
+                    super::pins::EventResponseRowWrite {
+                        chat_jid: chat,
+                        event_id: &event_id,
+                        responder_jid: sender,
+                        enc_payload: &enc_payload,
+                        enc_iv: &enc_iv,
+                        sender_ts_ms: ts_ms,
+                    },
+                    cs,
+                )?;
+            }
             MessageOp::PollVote {
                 poll_msg_id,
                 enc_payload,
@@ -759,7 +778,7 @@ pub(super) fn apply_history_message(
                 sender: reactor,
                 emoji: text,
                 time: reaction_ts,
-                sticker_fallback: false,
+                sticker: None,
             },
         )?;
     }

@@ -3241,6 +3241,61 @@ impl ChatStore {
         Ok(grouped)
     }
 
+    pub async fn event_responses(&self, chat: &Jid, event_id: &str) -> Result<Vec<StoredPollVote>> {
+        Ok(self
+            .event_responses_for_messages(chat, &[event_id.to_owned()])
+            .await?
+            .remove(event_id)
+            .unwrap_or_default())
+    }
+
+    pub async fn event_responses_for_messages(
+        &self,
+        chat: &Jid,
+        event_ids: &[String],
+    ) -> Result<HashMap<String, Vec<StoredPollVote>>> {
+        if event_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        use schema::event_responses::dsl;
+        let device_id = self.device_id();
+        let chat_key = chat.to_non_ad_string();
+        let ids: Vec<String> = event_ids.to_vec();
+        let (rows, own_jid, keys): (Vec<PollVoteRow>, Option<String>, Vec<String>) = self
+            .db()
+            .read(move |conn| {
+                let keys =
+                    crate::lid::chat_key_candidates(conn, device_id, &chat_key).map_err(db_err)?;
+                let own_jid =
+                    crate::store::message_identity::own_jid_for_chat(conn, device_id, &chat_key)
+                        .map_err(db_err)?;
+                let rows = dsl::event_responses
+                    .filter(
+                        dsl::device_id
+                            .eq(device_id)
+                            .and(dsl::chat_jid.eq_any(&keys))
+                            .and(dsl::event_id.eq_any(&ids)),
+                    )
+                    .select((
+                        dsl::event_id,
+                        dsl::responder_jid,
+                        dsl::enc_payload,
+                        dsl::enc_iv,
+                        dsl::sender_ts_ms,
+                    ))
+                    .order(dsl::sender_ts_ms.asc())
+                    .load(conn)
+                    .map_err(db_err)?;
+                Ok((rows, own_jid, keys))
+            })
+            .await?;
+        let mut grouped: HashMap<String, Vec<StoredPollVote>> = HashMap::new();
+        for (event_id, vote) in stored_poll_votes(rows, own_jid.as_deref(), &keys) {
+            grouped.entry(event_id).or_default().push(vote);
+        }
+        Ok(grouped)
+    }
+
     pub async fn poll_secret(
         &self,
         chat: &Jid,
@@ -3430,7 +3485,7 @@ impl ChatStore {
         }
         let device_id = self.device_id();
         let chat = chat.to_string();
-        type ReactionRow = (String, String, String, i64, String);
+        type ReactionRow = (String, String, String, i64, String, Option<Vec<u8>>);
         let rows: Vec<ReactionRow> = self
             .db()
             .read(move |conn| {
@@ -3456,6 +3511,7 @@ impl ChatStore {
                                 dsl::emoji,
                                 dsl::ts_ms,
                                 dsl::target_author,
+                                dsl::sticker_proto,
                             ))
                             .order(dsl::ts_ms.asc())
                             .load::<ReactionRow>(conn)
@@ -3476,7 +3532,7 @@ impl ChatStore {
         // per sender wins.
         type ByReactor = HashMap<(String, String), (i64, ReactionEntry)>;
         let mut by_message: HashMap<String, ByReactor> = HashMap::new();
-        for (msg_id, sender, emoji, ts, author) in rows {
+        for (msg_id, sender, emoji, ts, author, sticker_proto) in rows {
             let (sender_jid, count) = if let Some(rest) = sender.strip_prefix("count:") {
                 let n_str = rest.split(':').next().unwrap_or("");
                 let parsed = n_str.parse::<u64>().ok();
@@ -3485,6 +3541,7 @@ impl ChatStore {
                 (parse_jid(&sender), None)
             };
             let entry = ReactionEntry {
+                sticker_proto,
                 target_author: (author != crate::store::reaction::UNSCOPED).then(|| author.clone()),
                 sender_jid,
                 emoji,
@@ -3735,7 +3792,17 @@ impl ChatStore {
                             .like(pattern.clone())
                             .or(dsl::full_name.like(pattern.clone()))
                             .or(dsl::push_name.like(pattern.clone()))
-                            .or(dsl::business_name.like(pattern)),
+                            .or(dsl::first_name.like(pattern.clone()))
+                            .or(dsl::business_name.like(pattern.clone()))
+                            .or(dsl::jid.eq_any(
+                                schema::contact_labels::table
+                                    .filter(
+                                        schema::contact_labels::device_id
+                                            .eq(device_id)
+                                            .and(schema::contact_labels::alias.like(pattern)),
+                                    )
+                                    .select(schema::contact_labels::jid),
+                            )),
                     );
                 }
                 let rows: Vec<ContactRow> = q
