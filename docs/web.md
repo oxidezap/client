@@ -392,8 +392,11 @@ impossibility it describes before believing it.
 
 **Text and emoji.** Cosmic Text starts with an empty font database in a
 browser. The app embeds its text faces and registers them before opening a
-window. For emoji it first tries browser Canvas through GPUI. If a sequence
-does not produce one color glyph, the app requests `OxideZapEmoji.ttf`.
+window. For emoji it first tries browser Canvas through GPUI. A synthetic
+glyph ID alone cannot prove that a sequence rendered as a single emoji.
+The backend checks for color pixels and compares the width and appearance
+of joined sequences with their components. Uncertain coverage, including
+grayscale artwork, can trigger a request for `OxideZapEmoji.ttf`.
 The browser no longer preloads the file or waits for it to open a window.
 Message text stays Unicode even when an asset is unavailable.
 

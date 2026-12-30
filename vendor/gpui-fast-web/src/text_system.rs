@@ -31,6 +31,7 @@ struct State {
     canvas_font_ids: FxHashMap<FontId, FontId>,
     glyphs: GlyphCache,
     measurements: FxHashMap<(FontId, GlyphId, Pixels), CanvasTextMetrics>,
+    color_coverage: FxHashMap<GlyphId, bool>,
 }
 
 struct CanvasFont {
@@ -186,6 +187,24 @@ impl WebTextSystem {
         Ok((font_id, glyph_id, metrics))
     }
 
+    fn has_color_coverage(&self, font_id: FontId, glyph_id: GlyphId, text: &str) -> Result<bool> {
+        if let Some(&covered) = self.state.read().color_coverage.get(&glyph_id) {
+            return Ok(covered);
+        }
+        // The glyph ID already includes the font and presentation. Probe once
+        // at a consistent resolution, outside the lock across browser calls.
+        let font = self
+            .canvas_font(font_id)
+            .context("invalid Canvas font ID")?;
+        let covered = probe_color_emoji(text, &font.css_font(px(32.), true)?)?;
+        let mut state = self.state.write();
+        if state.color_coverage.len() >= MAX_MEASUREMENTS {
+            state.color_coverage.clear();
+        }
+        state.color_coverage.insert(glyph_id, covered);
+        Ok(covered)
+    }
+
     fn apply_fallback(&self, text: &str, font_runs: &[FontRun], layout: &mut LineLayout) {
         if self.canvas_font_fallback == CanvasFontFallback::Disabled
             || text.is_ascii()
@@ -210,7 +229,7 @@ impl WebTextSystem {
             if old_width < px(0.) {
                 continue;
             }
-            let replacement = (|| -> Result<Replacement> {
+            let replacement = (|| -> Result<Option<Replacement>> {
                 let text = text
                     .get(candidate.source.clone())
                     .context("invalid Canvas fallback source range")?;
@@ -220,7 +239,11 @@ impl WebTextSystem {
                     candidate.color,
                     layout.font_size,
                 )?;
-                Ok(Replacement {
+                if candidate.color && !self.has_color_coverage(font_id, glyph_id, text)? {
+                    // Keep the original missing glyph so the app can load its verified face.
+                    return Ok(None);
+                }
+                Ok(Some(Replacement {
                     glyph_range: glyphs.range,
                     font_id,
                     glyph: ShapedGlyph {
@@ -230,10 +253,11 @@ impl WebTextSystem {
                         is_emoji: candidate.color,
                     },
                     width_delta: px(metrics.advance) - old_width,
-                })
+                }))
             })();
             match replacement {
-                Ok(replacement) => replacements.push(replacement),
+                Ok(Some(replacement)) => replacements.push(replacement),
+                Ok(None) => {}
                 Err(error) => log::warn!("Canvas font fallback failed: {error:#}"),
             }
         }
@@ -442,6 +466,63 @@ impl PlatformTextSystem for WebTextSystem {
     fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
         self.native.glyph_dilation_for_color(color)
     }
+}
+
+// Canvas returns one synthetic ID for the entire string, even for tofu
+// or several separately painted emoji. Only replace a missing color glyph
+// when the browser produces visible color within one emoji cell.
+fn probe_color_emoji(text: &str, css: &str) -> Result<bool> {
+    let metrics = canvas_text::measure(text, css)?;
+    let cell = canvas_text::measure("😀", css)?.advance;
+    if cell <= 0.
+        || metrics.advance <= 0.
+        || metrics.advance > cell + 0.5
+        || metrics.right <= metrics.left
+        || metrics.ascent + metrics.descent <= 0.
+    {
+        return Ok(false);
+    }
+
+    let bounds = Bounds {
+        origin: point(DevicePixels(-8), DevicePixels(-48)),
+        size: size(DevicePixels(64), DevicePixels(64)),
+    };
+    let draw = |s: &str| canvas_text::rasterize(s, css, bounds, (0., 0.), true);
+    let pixels = draw(text)?;
+    if !pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|&[b, g, r, a]| a > 0 && (b != g || g != r))
+    {
+        return Ok(false);
+    }
+
+    let mut chars = text.chars();
+    let Some(base) = chars.next() else {
+        return Ok(false);
+    };
+    let suffix = chars.as_str();
+    if suffix.is_empty() || suffix == "\u{fe0f}" {
+        return Ok(true);
+    }
+
+    // A browser can silently ignore a modifier, tag or joining character.
+    // Compare with the base, then with a deliberately broken ligature.
+    if draw(&text[..base.len_utf8()])? == pixels {
+        return Ok(false);
+    }
+    if text.contains('\u{200d}') || unicode_properties::emoji::is_regional_indicator(base) {
+        let split = if text.contains('\u{200d}') {
+            text.replace('\u{200d}', "\u{200b}")
+        } else {
+            format!("{base}\u{200b}{suffix}")
+        };
+        if canvas_text::measure(&split, css)?.advance <= metrics.advance + 0.5 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl CanvasFont {
