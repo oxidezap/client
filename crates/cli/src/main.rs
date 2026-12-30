@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use args::{Commands, OxidezapCli};
 use output::{
-    OutputMode, print_action, print_error, print_event, print_paged_result, print_result,
+    OutputMode, print_action, print_error, print_event, print_message_id, print_paged_result,
+    print_result,
 };
 use oxidezap_ipc::IpcClient;
 use oxidezap_wire::envelope::CURRENT_PROTOCOL_VERSION;
@@ -947,9 +948,11 @@ fn execute_command(
                     target_chat_jid: recipient_jid(f.to),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Message forwarded with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Message forwarded with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1017,9 +1020,11 @@ fn execute_command(
                     reveal_key_id: u.reveal_key_id,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Scheduled message cancelled (ID: {id})");
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Scheduled message cancelled (ID: {id})"),
+                    );
                 }
                 Ok(())
             }
@@ -1069,9 +1074,7 @@ fn execute_command(
                     as_document: f.as_document,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("File sent with ID: {id}")
-                    });
+                    print_message_id(output_mode, &id, format_args!("File sent with ID: {id}"));
                 }
                 Ok(())
             }
@@ -1082,9 +1085,11 @@ fn execute_command(
                     ptt: true,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Voice note sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Voice note sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1095,9 +1100,11 @@ fn execute_command(
                     emoji: r.emoji,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Reaction sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Reaction sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1110,9 +1117,7 @@ fn execute_command(
                     correct_index: p.correct,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Poll sent with ID: {id}")
-                    });
+                    print_message_id(output_mode, &id, format_args!("Poll sent with ID: {id}"));
                 }
                 Ok(())
             }
@@ -1123,9 +1128,11 @@ fn execute_command(
                     file_path: absolutize_path(sr.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Sticker reaction sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Sticker reaction sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1137,9 +1144,11 @@ fn execute_command(
                     name: loc.name,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Location sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Location sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1151,9 +1160,7 @@ fn execute_command(
                     org: c.org,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Contact sent with ID: {id}")
-                    });
+                    print_message_id(output_mode, &id, format_args!("Contact sent with ID: {id}"));
                 }
                 Ok(())
             }
@@ -1168,9 +1175,7 @@ fn execute_command(
                     extra_guests_allowed: e.extra_guests,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Event sent with ID: {id}")
-                    });
+                    print_message_id(output_mode, &id, format_args!("Event sent with ID: {id}"));
                 }
                 Ok(())
             }
@@ -1215,9 +1220,11 @@ fn execute_command(
                     mentions: st.mention.into_iter().map(recipient_jid).collect(),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Status broadcast sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Status broadcast sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1227,9 +1234,7 @@ fn execute_command(
                     file_path: absolutize_path(s.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Sticker sent with ID: {id}")
-                    });
+                    print_message_id(output_mode, &id, format_args!("Sticker sent with ID: {id}"));
                 }
                 Ok(())
             }
@@ -1240,9 +1245,11 @@ fn execute_command(
                     caption: a.caption,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Album sent with parent ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Album sent with parent ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1256,9 +1263,11 @@ fn execute_command(
                     caption: p.caption,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Sticker pack sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Sticker pack sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1270,9 +1279,11 @@ fn execute_command(
                     reply_to: s.reply_to,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Selection sent with ID: {id}")
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Selection sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -1935,9 +1946,11 @@ fn execute_command(
                     status_id: r.id,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Status reshared with ID: {id}");
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Status reshared with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -2046,9 +2059,11 @@ fn execute_command(
                     text: a.text,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Community announcement sent with ID: {id}");
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Community announcement sent with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -2341,9 +2356,11 @@ fn execute_command(
                     question: q.question,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("Channel question posted with ID: {id}");
-                    });
+                    print_message_id(
+                        output_mode,
+                        &id,
+                        format_args!("Channel question posted with ID: {id}"),
+                    );
                 }
                 Ok(())
             }
@@ -2594,9 +2611,7 @@ fn execute_command(
                     extra_guests: r.extra_guests,
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
-                    print_result(output_mode, &serde_json::json!({ "id": id }), |_| {
-                        println!("RSVP sent with ID: {id}");
-                    });
+                    print_message_id(output_mode, &id, format_args!("RSVP sent with ID: {id}"));
                 }
                 Ok(())
             }
