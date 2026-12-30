@@ -23,6 +23,7 @@ struct Directory {
     active: Option<&'static str>,
     archived: Option<&'static str>,
     alias: Option<&'static str>,
+    repeat_cursor: bool,
 }
 
 fn chat(jid: &str, name: &str, is_archived: bool) -> ChatDto {
@@ -71,7 +72,7 @@ fn serve(listener: UnixListener, directory: Option<Directory>) -> Option<Value> 
                 assert_eq!(query.as_deref(), Some(NAME));
                 assert_eq!(pages.next(), Some((archived, offset.as_deref())));
                 // The daemon filters each page after loading it, so a cursor can follow zero matches.
-                if archived && offset.is_none() {
+                if archived && (offset.is_none() || directory.repeat_cursor) {
                     DaemonResponse::Chats {
                         chats: vec![],
                         next_cursor: Some(PageCursor::new("more")),
@@ -146,7 +147,12 @@ fn serve(listener: UnixListener, directory: Option<Directory>) -> Option<Value> 
         .unwrap();
         line.clear();
     }
-    assert!(!selected || resolved, "incomplete recipient lookup");
+    if directory.is_some_and(|d| d.repeat_cursor) {
+        assert!(selected && !resolved && mutation.is_none());
+        assert_eq!(pages.next(), None);
+    } else {
+        assert!(!selected || resolved, "incomplete recipient lookup");
+    }
     mutation
 }
 
@@ -287,12 +293,12 @@ fn only_one_distinct_exact_match_can_receive_a_message() {
         Directory {
             active: Some(JID),
             archived: Some(OTHER),
-            alias: None,
+            ..Default::default()
         },
         Directory {
             active: Some(JID),
-            archived: None,
             alias: Some(OTHER),
+            ..Default::default()
         },
     ] {
         cli.reject(&args, Some(directory), "ambiguous");
@@ -655,4 +661,21 @@ fn answers_keep_the_target_and_require_exactly_one_response() {
         None,
         "exactly one",
     );
+}
+
+#[test]
+fn an_incomplete_chat_directory_cannot_authorize_a_named_send() {
+    let cli = Cli::new();
+    let (output, mutation) = cli.run(
+        &["send", "text", "--to", NAME, "hello"],
+        Some(Directory {
+            active: Some(JID),
+            repeat_cursor: true,
+            ..Default::default()
+        }),
+    );
+    assert!(!output.status.success());
+    assert!(mutation.is_none());
+    let result: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(result["error"]["code"], "internal_error");
 }

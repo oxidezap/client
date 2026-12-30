@@ -3132,10 +3132,8 @@ fn merge_chat_page(
 }
 
 /// Chats up to `limit`, following the daemon's cursor. A page is read
-/// before channels and the status broadcast are filtered out of it, so
-/// one page can come back short — or empty — while regular chats sit
-/// behind it; the cursor is the only honest end of the list. A cursor
-/// that repeats ends the walk rather than looping on it.
+/// before the daemon filters it, so even an empty page may have a
+/// successor. A partial directory cannot prove a recipient is unique.
 fn fetch_chats(
     client: &mut IpcClient,
     limit: usize,
@@ -3144,7 +3142,7 @@ fn fetch_chats(
 ) -> Result<Vec<oxidezap_wire::dto::ChatDto>, oxidezap_wire::ApiError> {
     let mut collected = Vec::new();
     let mut offset: Option<String> = None;
-    let mut seen_cursors: Vec<String> = Vec::new();
+    let mut seen_cursors = std::collections::HashSet::new();
     while collected.len() < limit {
         let page_limit = (limit - collected.len()).clamp(50, 100);
         let resp = client.request(ClientRequest::ListChats {
@@ -3154,16 +3152,16 @@ fn fetch_chats(
             archived,
         })?;
         let DaemonResponse::Chats { chats, next_cursor } = resp else {
-            break;
+            return Err(oxidezap_wire::ApiError::internal("expected a chat page"));
         };
         merge_chat_page(&mut collected, chats, limit);
-        match next_cursor {
-            Some(cursor) if !seen_cursors.contains(&cursor.0) => {
-                seen_cursors.push(cursor.0.clone());
-                offset = Some(cursor.0);
-            }
-            _ => break,
+        let Some(cursor) = next_cursor else { break };
+        if !seen_cursors.insert(cursor.0.clone()) {
+            return Err(oxidezap_wire::ApiError::internal(
+                "chat directory cursor repeated",
+            ));
         }
+        offset = Some(cursor.0);
     }
     Ok(collected)
 }
