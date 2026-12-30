@@ -64,8 +64,8 @@ warn() {
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::$*"; else echo "warning: $*" >&2; fi
 }
 
-# Copy the licence and readme files into a package's doc directory. The emoji font is compiled
-# into the window, so its licence ships with every package, as it does in the release archives.
+# Copy the licence and readme files into a package's doc directory. The offline emoji font
+# ships with its licence in every package and release archive.
 copy_docs() {
   local dest="$1" f
   for f in README.md LICENSE crates/gui/assets/fonts/noto-color-emoji/NotoColorEmoji-OFL.txt; do

@@ -29,7 +29,8 @@ impl GlyphCache {
         if let Some(glyph_id) = self.id_for(font_id, text, color) {
             return Ok(glyph_id);
         }
-        let glyph_id = GlyphId(u32::try_from(self.glyphs.len())?);
+        // Canvas slots start at zero. GPUI clients reserve GlyphId(0) for .notdef.
+        let glyph_id = GlyphId(u32::try_from(self.glyphs.len() + 1)?);
         let text = SharedString::from(text.to_owned());
         self.glyphs.push(CanvasGlyph {
             font_id,
@@ -45,7 +46,7 @@ impl GlyphCache {
 
     pub(crate) fn glyph(&self, font_id: FontId, glyph_id: GlyphId) -> Option<&CanvasGlyph> {
         self.glyphs
-            .get(glyph_id.0 as usize)
+            .get(glyph_id.0.checked_sub(1)? as usize)
             .filter(|glyph| glyph.font_id == font_id)
     }
 }

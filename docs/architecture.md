@@ -220,22 +220,24 @@ sending still uses the ordinary Send or Enter action. Replies, edits and saved
 drafts therefore use the same text path as typed or pasted emoji. No emoji image
 URLs or shortcode substitutions enter the protocol.
 
-The `emojis` crate supplies the catalog rather than a hand-maintained subset.
-Visible rows alone create buttons. The picker is bounded to the Unicode version
-of the bundled Noto color artwork. Picker buttons and composer tokens display
-PNG images extracted from the bundled asset, with a bounded decoded-image cache.
-Message emoji runs and reaction controls explicitly select the application's
-`OxideZap Emoji` family, independently of installed emoji families. Grapheme
-boundaries retain joiners, skin tones, flags and variation selectors; explicit
-text presentation is left as text. Source messages and clipboard exports remain
-Unicode. Draft restoration rebuilds presentation tokens without changing text.
+The `emojis` crate identifies whole grapheme clusters. Messages, drafts,
+the picker and reactions use the same font selection. The UI keeps Geist
+and Geist Mono. A small face containing just the width metric for `m` lets
+GPUI hand a whole emoji to the platform. In particular, the ordinary text
+font can no longer claim just the first digit of a keycap. Explicit text
+presentation stays in the surrounding text font.
 
-The PNG artwork is stored in a color font so the existing native text layout
-continues to own wrapping, hit testing and selection. The font is embedded on
-desktop and downloaded separately on the web, where it stays outside WASM.
-The [asset README](../crates/gui/assets/fonts/noto-color-emoji/README.md) records
-the source, license and reproducible format conversion. See [web](web.md) for
-the download failure fallback.
+A single nonzero color glyph with positive width qualifies. A split sequence,
+a missing glyph or a monochrome result requests the pinned Noto fallback.
+The application caches coverage by cluster. It registers the verified font
+once, then refreshes the windows. Controls can also draw the fallback PNG
+from the same font bytes. Family overrides preserve the original UTF-8 byte
+ranges for links, selections and caret placement.
+
+Native packages include the complete fallback for offline use. On the web
+the first uncovered sequence can fetch it from the same origin. Requests
+never identify individual emoji. See the [asset notes](../crates/gui/assets/fonts/noto-color-emoji/README.md)
+and [browser cache policy](web.md).
 
 ## Responsiveness
 

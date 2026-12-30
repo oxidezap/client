@@ -39,7 +39,7 @@ const REQUIRED: &[(&str, &str)] = &[
     ),
     (
         "OxideZapEmoji.ttf",
-        "the window fetches the bundled color emoji artwork before opening",
+        "the window needs a fallback for emoji the browser cannot draw",
     ),
     (
         "NotoColorEmoji-OFL.txt",

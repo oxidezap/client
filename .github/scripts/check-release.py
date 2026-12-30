@@ -1,5 +1,6 @@
 """Check packaged native executables without running foreign code."""
 import gzip
+import hashlib
 import io
 import struct
 import sys
@@ -54,6 +55,12 @@ def check(path, version, platform):
     expected = set(binaries)
     notice = f'{root}/NotoColorEmoji-OFL.txt'
     expected.add(notice)
+    emoji = f'{root}/OxideZapEmoji.ttf'
+    expected.add(emoji)
+    assert emoji in files, 'missing offline emoji fallback'
+    assert hashlib.sha256(files[emoji][0]).hexdigest() == (
+        'c396be69c558ea5de27671f808fdbfbcdd0ab20c21368a7cc1ef80cb52f2bd63'
+    ), 'unexpected emoji font'
     assert notice in files, 'missing bundled emoji license'
     license_text = files[notice][0].decode('utf-8')
     assert 'Copyright 2022 Google Inc.' in license_text, 'missing emoji copyright notice'

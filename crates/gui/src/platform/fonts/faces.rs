@@ -11,43 +11,15 @@ pub(crate) const BUNDLED: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/fonts/geist/GeistMono-Regular.ttf"),
     ),
     (
-        "OpenSans",
-        include_bytes!("../../../assets/fonts/open-sans/OpenSans.ttf"),
-    ),
-    (
-        "OpenSans-Italic",
-        include_bytes!("../../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
+        "OxideZapFallback",
+        include_bytes!("../../../assets/fonts/open-sans/OxideZapFallback.ttf"),
     ),
     (
         "IBMPlexSans-Regular",
         include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
     ),
     (
-        "IBMPlexSans-Italic",
-        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBold",
-        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBoldItalic",
-        include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
-    ),
-    (
         "Lilex-Regular",
         include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf"),
-    ),
-    (
-        "Lilex-Bold",
-        include_bytes!("../../../assets/fonts/lilex/Lilex-Bold.ttf"),
-    ),
-    (
-        "Lilex-Italic",
-        include_bytes!("../../../assets/fonts/lilex/Lilex-Italic.ttf"),
-    ),
-    (
-        "Lilex-BoldItalic",
-        include_bytes!("../../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
     ),
 ];

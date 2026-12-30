@@ -85,18 +85,24 @@ impl Multiline {
         caret: gpui::Hsla,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        use gpui::{Bounds, HighlightStyle, StyledText, canvas, fill, point, size};
+        use gpui::{Bounds, HighlightStyle, canvas, fill, point, size};
         let metrics = cx.product().metrics;
         let line_height = metrics.line_height_body().ceil();
         let stroke = metrics.hairline() * 2.;
         let show_cursor = focused && selection.is_empty();
-        let text = StyledText::new(value).with_highlights((!selection.is_empty()).then_some((
-            selection,
-            HighlightStyle {
-                background_color: Some(caret.opacity(0.32)),
-                ..Default::default()
-            },
-        )));
+        let clusters = crate::emoji::ranges(&value);
+        let highlights = (!selection.is_empty())
+            .then_some((
+                selection,
+                HighlightStyle {
+                    background_color: Some(caret.opacity(0.32)),
+                    ..Default::default()
+                },
+            ))
+            .into_iter()
+            .collect();
+        let text =
+            crate::emoji::styled(value.into(), highlights, &clusters, metrics.text_body(), cx);
         let layout = text.layout().clone();
         // GPUI can composite a scroller without prepainting its children.
         // Keep the caret with the text so both reuse the same frame.
