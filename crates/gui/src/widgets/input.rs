@@ -98,22 +98,20 @@ impl Multiline {
             },
         )));
         let layout = text.layout().clone();
+        // GPUI can composite a scroller without prepainting its children.
+        // Keep the caret with the text so both reuse the same frame.
         div()
+            .id("draft-scroll")
             .relative()
-            .w_full()
+            .track_scroll(&self.scroll)
             .overflow_hidden()
-            .child(
-                div()
-                    .id("draft-scroll")
-                    .track_scroll(&self.scroll)
-                    .overflow_y_scroll()
-                    .w_full()
-                    .max_h(line_height * 5.)
-                    .pr(stroke)
-                    .line_height(line_height)
-                    .whitespace_normal()
-                    .child(text),
-            )
+            .overflow_y_scroll()
+            .w_full()
+            .max_h(line_height * 5.)
+            .pr(stroke)
+            .line_height(line_height)
+            .whitespace_normal()
+            .child(text)
             .child(
                 canvas(
                     move |_, window, _| {
@@ -796,7 +794,9 @@ mod tests {
 
     #[test]
     fn composer_reflows_after_paste_resize_and_deletion() {
-        use gpui::{Render, canvas, px, size};
+        use gpui::{
+            PlatformInput, Render, ScrollDelta, ScrollEvent, TouchPhase, canvas, point, px, size,
+        };
         use std::sync::Arc;
 
         struct Fixture {
@@ -805,23 +805,28 @@ mod tests {
             height: Rc<Cell<Pixels>>,
         }
         impl Render for Fixture {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let height = self.height.clone();
-                div().size_full().flex().flex_col().child(
-                    div()
-                        .w(self.width)
-                        .relative()
-                        .child(TextInput::new("draft", self.input.clone()).borderless())
-                        .child(
-                            canvas(
-                                move |bounds, _, _| height.set(bounds.size.height),
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0()
-                            .size_full(),
-                        ),
-                )
+                div()
+                    .size_full()
+                    .bg(cx.theme().elevated)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w(self.width)
+                            .relative()
+                            .child(TextInput::new("draft", self.input.clone()).borderless())
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| height.set(bounds.size.height),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            ),
+                    )
             }
         }
         let mut cx = gpui::HeadlessAppContext::new(Arc::new(
@@ -834,7 +839,10 @@ mod tests {
         let input = cx.new(|cx| TextInputState::new("", cx).multiline());
         let height = Rc::new(Cell::new(Pixels::ZERO));
         let window = cx
-            .open_window(size(px(800.), px(500.)), |_, cx| {
+            .open_window(size(px(800.), px(500.)), |window, cx| {
+                window.set_view_retention(true);
+                window.set_scroll_layers(true);
+                input.read(cx).focus_handle.clone().focus(window, cx);
                 cx.new(|_| Fixture {
                     input: input.clone(),
                     width: px(160.),
@@ -875,6 +883,42 @@ mod tests {
         let capped = measure(&mut cx, 160., &pasted);
         assert!(editor.scroll.max_offset().y > Pixels::ZERO);
         assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.reset_layout_stats();
+        })
+        .unwrap();
+        for _ in 0..12 {
+            cx.update_window(window.into(), |_, w, cx| {
+                let before = editor.scroll.offset().y;
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: editor.scroll.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(Pixels::ZERO, px(6.))),
+                        touch_phase: TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+                assert!(editor.scroll.offset().y > before);
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, w, _| {
+            let stats = w.layout_stats();
+            assert!(
+                stats.layer_frames_composited > stats.layer_frames_repainted,
+                "{stats:?}"
+            );
+        })
+        .unwrap();
+        input.update(&mut cx, |s, cx| s.insert_text("\nnext", cx));
+        cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        assert_eq!(editor.rows.borrow().last().unwrap().end, pasted.len() + 5);
+        measure(&mut cx, 160., &pasted);
         input.update(&mut cx, |s, cx| s.move_cursor(0, false, cx));
         measure(&mut cx, 160., &pasted);
         assert_eq!(editor.scroll.offset().y, Pixels::ZERO);
