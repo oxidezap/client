@@ -139,6 +139,17 @@ mod imp {
         ))
     }
 
+    pub(crate) fn default_output_device(host: &cpal::Host) -> Option<cpal::Device> {
+        let default = host.default_output_device()?;
+        // WASAPI's virtual default activates through an MTA-only path. Resolve
+        // its endpoint ID to the concrete IMMDevice on this same COM thread.
+        if cfg!(windows) {
+            host.device_by_id(&default.id().ok()?)
+        } else {
+            Some(default)
+        }
+    }
+
     pub(crate) fn select(id: Option<&str>, input: bool) -> Result<cpal::Device> {
         let host = cpal::default_host();
         match id {
@@ -151,7 +162,7 @@ mod imp {
             None => if input {
                 host.default_input_device()
             } else {
-                host.default_output_device()
+                default_output_device(&host)
             }
             .ok_or_else(|| anyhow!("no system default audio device")),
         }
@@ -401,7 +412,7 @@ mod imp {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use imp::{MicrophoneChoice, microphone_choice, select};
+pub(crate) use imp::{MicrophoneChoice, default_output_device, microphone_choice, select};
 
 #[cfg(test)]
 mod tests {

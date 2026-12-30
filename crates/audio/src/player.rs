@@ -15,7 +15,7 @@ mod cpal_output {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
     use log::{error, info, warn};
     use ogg::reading::PacketReader;
@@ -25,16 +25,19 @@ mod cpal_output {
     use super::PlayerError;
     use crate::playback_start::PlaybackStart;
 
-    /// Samples ready for the output callback.
-    ///
-    /// The expensive work (Opus decode, output-rate conversion and WSOLA) is
-    /// done before this reaches the UI thread. The stream itself still belongs
-    /// to `AudioPlayer`, so pause/seek/stop remain cheap UI operations.
+    /// Pitch-preserving stretch runs on mono PCM before the output thread
+    /// selects a device. A default endpoint can change while a note loads.
     pub struct PreparedAudio {
-        samples: Vec<f32>,
-        config: StreamConfig,
-        sample_format: SampleFormat,
+        samples: Arc<[f32]>,
         time_scale: f32,
+    }
+
+    impl PreparedAudio {
+        fn into_output(self, config: StreamConfig) -> Result<Output, PlayerError> {
+            let mut output = Output::new(self.samples, 0, 48000, 1.0, config)?;
+            output.time_scale = self.time_scale;
+            Ok(output)
+        }
     }
 
     enum StreamCmd {
@@ -308,27 +311,20 @@ mod cpal_output {
             }
 
             info!("Decoded {} samples for playback", samples.len());
-            let (config, sample_format) = output_config()?;
-            Ok(prepare_samples(
-                &samples,
-                48000,
-                speed,
-                config,
-                sample_format,
-            ))
+            let before = samples.len();
+            let samples = crate::timescale::stretch(samples, 1, speed);
+            if samples.is_empty() {
+                return Err(PlayerError::EmptyAudio);
+            }
+            Ok(PreparedAudio {
+                time_scale: before as f32 / samples.len() as f32,
+                samples: samples.into(),
+            })
         }
 
-        /// Install samples prepared off the UI thread and start their stream.
         pub fn play_prepared(&mut self, prepared: PreparedAudio) -> Result<(), PlayerError> {
-            let PreparedAudio {
-                samples,
-                config,
-                sample_format,
-                time_scale,
-            } = prepared;
-
             self.replace_stream();
-            self.start_output(Output::Prepared(samples), config, sample_format, time_scale)
+            self.start_output(move |config| prepared.into_output(config))
         }
 
         /// Play PCM at its original rate, independent of the voice note speed.
@@ -360,10 +356,9 @@ mod cpal_output {
             if offset >= samples.len() || src_sample_rate == 0 {
                 return Err(PlayerError::EmptyAudio);
             }
-            let (config, sample_format) = output_config()?;
-            let video = VideoPcm::new(samples, offset, src_sample_rate, speed, config)?;
-            let scale = video.time_scale;
-            self.start_output(Output::Video(video), config, sample_format, scale)
+            self.start_output(move |config| {
+                Output::new(samples, offset, src_sample_rate, speed, config)
+            })
         }
 
         fn replace_stream(&mut self) {
@@ -376,27 +371,13 @@ mod cpal_output {
 
         fn start_output(
             &mut self,
-            audio_data: Output,
-            config: StreamConfig,
-            sample_format: SampleFormat,
-            time_scale: f32,
+            for_device: impl FnOnce(StreamConfig) -> Result<Output, PlayerError> + Send + 'static,
         ) -> Result<(), PlayerError> {
-            self.sample_rate = config.sample_rate;
-            let output_channels = config.channels as usize;
-            self.channels = output_channels.max(1);
-            self.time_scale = time_scale;
-            self.total_samples = audio_data.len() as u64;
-
-            info!(
-                "Output config: {} Hz, {} channels, {:?}",
-                config.sample_rate, output_channels, sample_format
-            );
-
             // A fresh state for this clip; the previous stream's callback
             // keeps writing its own, never this one's.
             self.track = TrackState::new(self.completion_tx.take());
             let track = self.track.clone();
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), PlayerError>>(1);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<StreamCmd>();
 
             // Build and start the stream on a fresh OS thread so Windows WASAPI
@@ -404,25 +385,17 @@ mod cpal_output {
             let spawn_res = std::thread::Builder::new()
                 .name("oxidezap-audio-out".to_string())
                 .spawn(move || {
-                    let Some(device) = pick_output_device() else {
-                        let _ = ready_tx.send(Err(PlayerError::NoOutputDevice));
-                        return;
+                    let open = || {
+                        let device = crate::devices::default_output_device(&cpal::default_host())
+                            .ok_or(PlayerError::NoOutputDevice)?;
+                        let (config, build) = output_config(&device)?;
+                        let audio = for_device(config)?;
+                        let len = audio.len;
+                        let scale = audio.time_scale;
+                        let stream = build(&device, config, audio, track.clone())?;
+                        Ok((stream, config, len, scale))
                     };
-                    let stream = match sample_format {
-                        SampleFormat::F32 => {
-                            build_stream::<f32>(&device, config, audio_data, track.clone())
-                        }
-                        SampleFormat::I16 => {
-                            build_stream::<i16>(&device, config, audio_data, track.clone())
-                        }
-                        SampleFormat::U16 => {
-                            build_stream::<u16>(&device, config, audio_data, track.clone())
-                        }
-                        other => Err(PlayerError::StreamError(format!(
-                            "unsupported output sample format {other:?}"
-                        ))),
-                    };
-                    let stream = match stream {
+                    let (stream, config, len, scale) = match open() {
                         Ok(stream) => stream,
                         Err(e) => {
                             let _ = ready_tx.send(Err(e));
@@ -435,7 +408,7 @@ mod cpal_output {
                         let _ = ready_tx.send(Err(PlayerError::StreamError(e.to_string())));
                         return;
                     }
-                    let _ = ready_tx.send(Ok(()));
+                    let _ = ready_tx.send(Ok((config, len, scale)));
                     let mut stream = Some(stream);
                     while let Ok(cmd) = cmd_rx.recv() {
                         match cmd {
@@ -469,14 +442,16 @@ mod cpal_output {
                 Err(e) => Err(PlayerError::StreamError(e.to_string())),
             };
 
-            if let Err(e) = result {
+            let (config, len, scale) = result.inspect_err(|_| {
                 self.track.is_playing.store(false, Ordering::Relaxed);
                 // Hand the completion sender back instead of stranding
                 // whoever is awaiting it.
                 self.completion_tx = self.track.completion.lock().ok().and_then(|mut g| g.take());
-                return Err(e);
-            }
-
+            })?;
+            self.sample_rate = config.sample_rate;
+            self.channels = usize::from(config.channels);
+            self.time_scale = scale;
+            self.total_samples = len as u64;
             self.stream = Some(StreamHandle { cmd_tx });
             info!("Audio playback started");
 
@@ -518,23 +493,9 @@ mod cpal_output {
         }
     }
 
-    enum Output {
-        Prepared(Vec<f32>),
-        Video(VideoPcm),
-    }
-
-    impl Output {
-        fn len(&self) -> usize {
-            match self {
-                Self::Prepared(samples) => samples.len(),
-                Self::Video(video) => video.len,
-            }
-        }
-    }
-
     /// The cursor is absolute so a seek and a callback boundary use the
     /// same filter neighbourhood as one pass over the entire PCM slice.
-    struct VideoPcm {
+    struct Output {
         samples: Arc<[f32]>,
         offset: usize,
         step: f64,
@@ -544,7 +505,7 @@ mod cpal_output {
         time_scale: f32,
     }
 
-    impl VideoPcm {
+    impl Output {
         fn new(
             samples: Arc<[f32]>,
             offset: usize,
@@ -606,29 +567,20 @@ mod cpal_output {
         track: &TrackState,
     ) {
         let pos = track.position.load(Ordering::Relaxed);
-        let count = data.len().min(audio.len().saturating_sub(pos));
+        let count = data.len().min(audio.len.saturating_sub(pos));
         let (out, silence) = data.split_at_mut(count);
         if count > 0 {
             track.started.samples(1);
-            match audio {
-                Output::Prepared(samples) => {
-                    for (dst, &src) in out.iter_mut().zip(&samples[pos..]) {
-                        *dst = T::from_sample(src);
-                    }
-                }
-                Output::Video(video) => {
-                    let mut cursor = pos;
-                    let mut remaining = out;
-                    while !remaining.is_empty() {
-                        let n = remaining
-                            .len()
-                            .min(video.channels - cursor % video.channels);
-                        let (frame, rest) = remaining.split_at_mut(n);
-                        frame.fill(T::from_sample(video.frame(cursor / video.channels)));
-                        cursor += n;
-                        remaining = rest;
-                    }
-                }
+            let mut cursor = pos;
+            let mut remaining = out;
+            while !remaining.is_empty() {
+                let n = remaining
+                    .len()
+                    .min(audio.channels - cursor % audio.channels);
+                let (frame, rest) = remaining.split_at_mut(n);
+                frame.fill(T::from_sample(audio.frame(cursor / audio.channels)));
+                cursor += n;
+                remaining = rest;
             }
         }
         silence.fill(T::from_sample(0.0));
@@ -641,34 +593,6 @@ mod cpal_output {
         {
             track.finish();
         }
-    }
-
-    fn pick_output_device() -> Option<cpal::Device> {
-        let host = cpal::default_host();
-        #[cfg(windows)]
-        {
-            // cpal 0.18.2's `DefaultOutput` path initializes STA before calling
-            // `activate_audio_interface_sync` (which needs MTA), triggering
-            // `RPC_E_CHANGED_MODE` even on a fresh thread. Picking the matching
-            // enumerated device uses `IMMDevice::Activate`, which works in STA.
-            if let Ok(mut devices) = host.output_devices()
-                && let Some(first) = devices.next()
-            {
-                let wanted = host.default_output_device().and_then(|d| d.id().ok());
-                if let Some(wanted) = wanted {
-                    if first.id().ok().as_ref() == Some(&wanted) {
-                        return Some(first);
-                    }
-                    for dev in devices {
-                        if dev.id().ok().as_ref() == Some(&wanted) {
-                            return Some(dev);
-                        }
-                    }
-                }
-                return Some(first);
-            }
-        }
-        host.default_output_device()
     }
 
     /// Build the output stream for the device's sample format, converting our
@@ -787,6 +711,7 @@ mod cpal_output {
         Ok(all_samples)
     }
 
+    #[cfg(test)]
     fn resample_audio(samples: &[f32], src_rate: u32, dst_rate: u32, channels: usize) -> Vec<f32> {
         if src_rate == 0 || dst_rate == 0 {
             return samples.to_vec();
@@ -811,69 +736,34 @@ mod cpal_output {
         output
     }
 
-    fn prepare_samples(
-        samples: &[f32],
-        src_sample_rate: u32,
-        speed: f32,
-        config: StreamConfig,
-        sample_format: SampleFormat,
-    ) -> PreparedAudio {
-        let output_channels = config.channels as usize;
-        let resampled = resample_audio(
-            samples,
-            src_sample_rate,
-            config.sample_rate,
-            output_channels,
-        );
-        let before = resampled.len();
-        let resampled = crate::timescale::stretch(resampled, output_channels, speed);
-        // The ratio achieved, not the one asked for. A short clip may not be
-        // stretched at all, and both clocks describe what actually plays.
-        let time_scale = if resampled.is_empty() {
-            1.0
-        } else {
-            before as f32 / resampled.len() as f32
-        };
-        PreparedAudio {
-            samples: resampled,
-            config,
-            sample_format,
-            time_scale,
-        }
+    type StreamBuilder =
+        fn(&cpal::Device, StreamConfig, Output, Arc<TrackState>) -> Result<Stream, PlayerError>;
+
+    fn stream_builder(format: SampleFormat) -> Option<StreamBuilder> {
+        Some(match format {
+            SampleFormat::F32 => build_stream::<f32>,
+            SampleFormat::I16 => build_stream::<i16>,
+            SampleFormat::U16 => build_stream::<u16>,
+            SampleFormat::I24 => build_stream::<cpal::I24>,
+            SampleFormat::I32 => build_stream::<i32>,
+            SampleFormat::F64 => build_stream::<f64>,
+            SampleFormat::U8 => build_stream::<u8>,
+            SampleFormat::I64 => build_stream::<i64>,
+            _ => return None,
+        })
     }
 
-    /// Select the output format once, before the expensive preparation starts.
-    ///
-    /// The returned value is plain data and is safe to move through GPUI's
-    /// background executor. The device is looked up again only when the
-    /// prepared samples are installed, where CPAL needs its handle.
-    fn output_config() -> Result<(StreamConfig, SampleFormat), PlayerError> {
-        let device = pick_output_device().ok_or(PlayerError::NoOutputDevice)?;
-
-        // Try the device's own default shared-mode output config first so WASAPI
-        // (and other backends) never reject a synthesized rate/channel combination.
-        if let Ok(default_cfg) = device.default_output_config() {
-            let sample_format = default_cfg.sample_format();
-            if matches!(
-                sample_format,
-                SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-            ) {
-                return Ok((default_cfg.into(), sample_format));
-            }
+    fn output_config(device: &cpal::Device) -> Result<(StreamConfig, StreamBuilder), PlayerError> {
+        if let Ok(default_cfg) = device.default_output_config()
+            && let Some(build) = stream_builder(default_cfg.sample_format())
+        {
+            return Ok((default_cfg.into(), build));
         }
 
-        // Fallback: prefer F32 (native to our samples), but i16/u16-only devices
-        // still play: the callback converts per sample.
-        // dispatch (i32/f64/...) are filtered out up front.
         let supported_configs: Vec<_> = device
             .supported_output_configs()
             .map_err(|e| PlayerError::DeviceError(e.to_string()))?
-            .filter(|c| {
-                matches!(
-                    c.sample_format(),
-                    SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16
-                )
-            })
+            .filter(|c| stream_builder(c.sample_format()).is_some())
             .collect();
 
         let supports_48k = |c: &cpal::SupportedStreamConfigRange| {
@@ -895,11 +785,54 @@ mod cpal_output {
             chosen.with_sample_rate(chosen.min_sample_rate())
         }
         .into();
-        Ok((config, sample_format))
+        Ok((
+            config,
+            stream_builder(sample_format).ok_or(PlayerError::NoSupportedConfig)?,
+        ))
     }
 
     #[cfg(test)]
     mod tests {
+
+        #[test]
+        fn wasapi_mix_formats_have_matching_output_callbacks() {
+            for format in [
+                SampleFormat::U8,
+                SampleFormat::I16,
+                SampleFormat::I24,
+                SampleFormat::I32,
+                SampleFormat::I64,
+                SampleFormat::F32,
+                SampleFormat::F64,
+            ] {
+                assert!(stream_builder(format).is_some(), "{format:?}");
+            }
+        }
+
+        #[test]
+        fn preparing_voice_does_not_require_an_output_endpoint() {
+            let note = crate::RecordedAudio {
+                samples: (0..16000).map(|n| (n as f32 * 0.03).sin() * 0.2).collect(),
+                sample_rate: 16000,
+                duration_secs: 1,
+            }
+            .prepare();
+            let ogg = crate::encode_to_opus_ogg(&note).unwrap();
+            for (sample_rate, channels) in [(44100, 2), (48000, 1), (48000, 6)] {
+                let prepared = AudioPlayer::prepare(ogg.clone(), 1.0).unwrap();
+                let expected =
+                    resample_audio(&prepared.samples, 48000, sample_rate, usize::from(channels));
+                let config = StreamConfig {
+                    channels,
+                    sample_rate,
+                    buffer_size: cpal::BufferSize::Default,
+                };
+                let output = prepared.into_output(config).unwrap();
+                let mut actual = vec![0_f32; output.len];
+                fill_output(&mut actual, &output, &TrackState::new(None));
+                assert_eq!(actual, expected);
+            }
+        }
 
         #[test]
         fn video_rate_changes_playout_duration_but_preserves_clip_time() {
@@ -910,7 +843,7 @@ mod cpal_output {
             };
             for (speed, expected) in [(0.5, 9600), (1.0, 4800), (1.5, 3200), (2.0, 2400)] {
                 let prepared =
-                    VideoPcm::new(vec![0.0; 4800].into(), 0, 48000, speed, config).unwrap();
+                    Output::new(vec![0.0; 4800].into(), 0, 48000, speed, config).unwrap();
                 assert_eq!(prepared.len, expected);
                 assert_eq!(prepared.len as f32 * prepared.time_scale, 4800.0);
             }
@@ -938,10 +871,10 @@ mod cpal_output {
                     config.sample_rate,
                     usize::from(channels),
                 );
-                let pcm = VideoPcm::new(samples.clone(), offset, rate, speed, config).unwrap();
+                let pcm = Output::new(samples.clone(), offset, rate, speed, config).unwrap();
                 assert!(Arc::ptr_eq(&samples, &pcm.samples));
-                let audio = Output::Video(pcm);
-                assert_eq!(audio.len(), expected.len());
+                let audio = pcm;
+                assert_eq!(audio.len, expected.len());
                 let track = TrackState::new(None);
                 for start in [0, expected.len() / 2, 7, expected.len() - 1] {
                     track.position.store(start, Ordering::Relaxed);
@@ -967,7 +900,7 @@ mod cpal_output {
                 buffer_size: cpal::BufferSize::Default,
             };
             for (offset, rate) in [(9, 48000), (usize::MAX, 48000), (0, 0)] {
-                assert!(VideoPcm::new(Arc::from([0.0; 9]), offset, rate, 1.5, config).is_err());
+                assert!(Output::new(Arc::from([0.0; 9]), offset, rate, 1.5, config).is_err());
             }
         }
 
@@ -994,7 +927,13 @@ mod cpal_output {
             player.track.is_playing.store(true, Ordering::Relaxed);
 
             let mut buffer = [0.0f32; 8];
-            fill_output(&mut buffer, &Output::Prepared(vec![1.0, 2.0]), &old);
+            let config = StreamConfig {
+                channels: 1,
+                sample_rate: 48000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let output = Output::new(Arc::from([1.0, 2.0]), 0, 48000, 1., config).unwrap();
+            fill_output(&mut buffer, &output, &old);
             assert!(old.finished.load(Ordering::Relaxed));
             assert_eq!(player.track.position.load(Ordering::Relaxed), 0);
             assert!(player.is_playing());
