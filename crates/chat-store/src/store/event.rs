@@ -859,6 +859,11 @@ fn apply_call_log_record(
     };
     let msg_id = format!("call:{call_id}");
     super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
+    // Fold prior identities before applying the current call result. The
+    // generic merge deliberately favors older rows when content ties.
+    if from_me {
+        reconcile_outgoing_call(conn, device_id, &chat, &sender, &msg_id, is_group, cs)?;
+    }
     super::message_rows::insert_with_source(
         conn,
         device_id,
@@ -881,9 +886,6 @@ fn apply_call_log_record(
         cs,
         super::message_rows::RowSource::ReadHistory,
     )?;
-    if from_me {
-        reconcile_outgoing_call(conn, device_id, &chat, &sender, &msg_id, is_group, cs)?;
-    }
     super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
     super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
     cs.chats = true;
@@ -922,18 +924,17 @@ fn reconcile_outgoing_call(
     if old.is_empty() {
         return Ok(());
     }
-    let Some(outgoing) = message_row(device, chat, id)
+    let outgoing = message_row(device, chat, id)
         .filter(m::from_me.eq(true))
         .filter(m::kind.eq("call"))
         .filter(m::proto.is_null())
         .select(m::id)
         .first::<i64>(conn)
-        .optional()?
-    else {
-        return Ok(());
-    };
-    let mut ids = vec![outgoing];
-    ids.extend(old.iter().map(|row| row.0));
+        .optional()?;
+    let ids: Vec<_> = outgoing
+        .into_iter()
+        .chain(old.iter().map(|row| row.0))
+        .collect();
     super::message_identity::merge_rows(conn, device, id, chat, &ids, true)?;
     for (_, previous, timestamp) in old {
         if previous != chat {

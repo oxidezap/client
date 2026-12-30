@@ -187,13 +187,22 @@ async fn reclassifying_a_call_retires_the_original_direction_in_groups_and_direc
         })
         .await
         .unwrap();
-    let events = || {
-        [
+    let events = |result| {
+        let mut batch = [
             call("dm", Some(PEER_LID), Some(false), None, &[OWN]),
             call("room", Some(PEER_LID), Some(false), Some(GROUP), &[]),
-        ]
+        ];
+        for event in &mut batch {
+            let Event::CallLogHistory(history) = event else {
+                unreachable!()
+            };
+            history.record.call_result = Some(result);
+            history.record.duration = Some(30);
+        }
+        batch
     };
-    feed(&store, events()).await;
+    use wa::call_log_record::CallResult;
+    feed(&store, events(CallResult::ONGOING)).await;
     assert!(
         !store
             .message(&jid(PEER_LID), "call:dm")
@@ -203,8 +212,22 @@ async fn reclassifying_a_call_retires_the_original_direction_in_groups_and_direc
             .from_me
     );
     add_lid_mapping(&db).await;
-    feed(&store, events()).await;
-    feed(&store, events()).await;
+    feed(&store, events(CallResult::CONNECTED)).await;
+    for (chat, label) in [(GROUP, "Group call (30s)"), (OWN, "Voice call (30s)")] {
+        let rows = store.messages(&jid(chat), None, 10).await.unwrap();
+        assert_eq!(rows[0].text.as_deref(), Some(label));
+        assert_eq!(
+            store
+                .chat(&jid(chat))
+                .await
+                .unwrap()
+                .unwrap()
+                .last_message_preview
+                .as_deref(),
+            Some(label)
+        );
+    }
+    feed(&store, events(CallResult::CONNECTED)).await;
     for chat in [GROUP, OWN] {
         let rows = store.messages(&jid(chat), None, 10).await.unwrap();
         assert_eq!(rows.len(), 1, "{chat}");
