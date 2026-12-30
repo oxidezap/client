@@ -6269,6 +6269,7 @@ impl Render for ChatView {
                 el.child(
                     div()
                         .relative()
+                        .flex_shrink_0()
                         .w_full()
                         .when(self.attach_menu_open, |wrap| {
                             let e_att = this.clone();
@@ -6277,7 +6278,7 @@ impl Render for ChatView {
                                 deferred(
                                     div()
                                         .absolute()
-                                        .bottom(metrics.touch_target())
+                                        .bottom(gpui::relative(1.))
                                         .left(metrics.space_lg())
                                         .child(render_attach_menu(
                                             Rc::new(move |action, _, cx| {
@@ -6366,7 +6367,7 @@ impl Render for ChatView {
                                 deferred(
                                     div()
                                         .absolute()
-                                        .bottom(metrics.touch_target())
+                                        .bottom(gpui::relative(1.))
                                         .left(metrics.space_lg())
                                         .child(render_picker_popover(
                                             self.picker_tab,

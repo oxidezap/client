@@ -1,5 +1,11 @@
 //! Pure GPUI reusable text input (`TextInputState` + `TextInput`).
 
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+};
+
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, RenderOnce,
@@ -29,6 +35,123 @@ pub enum InputEvent {
     Submit(String),
 }
 
+#[derive(Default)]
+struct Multiline {
+    scroll: gpui::ScrollHandle,
+    rows: RefCell<Vec<Range<usize>>>,
+    reveal: Cell<bool>,
+    viewport: Cell<gpui::Size<Pixels>>,
+}
+
+impl Multiline {
+    fn edited(&self) {
+        self.rows.borrow_mut().clear();
+        self.reveal.set(true);
+    }
+
+    fn row(&self, cursor: usize) -> usize {
+        self.rows
+            .borrow()
+            .partition_point(|row| row.start <= cursor)
+            .saturating_sub(1)
+    }
+
+    fn update_rows(&self, layout: &gpui::TextLayout) -> bool {
+        let mut rows = self.rows.borrow_mut();
+        let old_count = rows.len();
+        rows.clear();
+        let mut base = 0;
+        for paragraph in layout.line_layouts() {
+            let mut start = base;
+            for b in paragraph.wrap_boundaries() {
+                let end = base + paragraph.runs()[b.run_ix].glyphs[b.glyph_ix].index;
+                if end > start {
+                    rows.push(start..end);
+                    start = end;
+                }
+            }
+            rows.push(start..base + paragraph.len());
+            base += paragraph.len() + 1;
+        }
+        old_count != rows.len()
+    }
+
+    fn render(
+        self: Rc<Self>,
+        value: String,
+        selection: Range<usize>,
+        cursor: usize,
+        focused: bool,
+        caret: gpui::Hsla,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        use gpui::{Bounds, HighlightStyle, StyledText, canvas, fill, point, size};
+        let metrics = cx.product().metrics;
+        let line_height = metrics.line_height_body().ceil();
+        let stroke = metrics.hairline() * 2.;
+        let show_cursor = focused && selection.is_empty();
+        let text = StyledText::new(value).with_highlights((!selection.is_empty()).then_some((
+            selection,
+            HighlightStyle {
+                background_color: Some(caret.opacity(0.32)),
+                ..Default::default()
+            },
+        )));
+        let layout = text.layout().clone();
+        // GPUI can composite a scroller without prepainting its children.
+        // Keep the caret with the text so both reuse the same frame.
+        div()
+            .id("draft-scroll")
+            .relative()
+            .track_scroll(&self.scroll)
+            .overflow_hidden()
+            .overflow_y_scroll()
+            .w_full()
+            .max_h(line_height * 5.)
+            .pr(stroke)
+            .line_height(line_height)
+            .whitespace_normal()
+            .child(text)
+            .child(
+                canvas(
+                    move |_, window, _| {
+                        let bounds = self.scroll.bounds();
+                        let reflowed = self.update_rows(&layout);
+                        let mut pos = layout.position_for_index(cursor)?;
+                        // GPUI places a shared wrap boundary at the previous line's end.
+                        // Arrow keys and the caret both treat it as the new line's start.
+                        let row = self.row(cursor);
+                        if self.rows.borrow().get(row)?.start == cursor {
+                            pos = layout.bounds().origin + point(Pixels::ZERO, line_height * row);
+                        }
+                        let resized = self.viewport.replace(bounds.size) != bounds.size;
+                        if self.reveal.replace(false) || resized || reflowed {
+                            let offset = self.scroll.offset().y;
+                            let delta = (bounds.bottom() - line_height - pos.y).min(Pixels::ZERO)
+                                + (bounds.top() - pos.y).max(Pixels::ZERO);
+                            let new_y =
+                                (offset + delta).clamp(-self.scroll.max_offset().y, Pixels::ZERO);
+                            if new_y != offset {
+                                self.scroll.set_offset(point(Pixels::ZERO, new_y));
+                                window.request_animation_frame();
+                            }
+                        }
+                        pos.x = pos.x.min(bounds.right() - stroke).max(bounds.left());
+                        show_cursor.then(|| Bounds::new(pos, size(stroke, line_height)))
+                    },
+                    move |_, cursor, window, _| {
+                        if let Some(cursor) = cursor {
+                            window.paint_quad(fill(cursor, caret));
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+    }
+}
+
 /// Stateful controller for a pure-GPUI [`TextInput`].
 pub struct TextInputState {
     focus_handle: FocusHandle,
@@ -36,7 +159,7 @@ pub struct TextInputState {
     cursor: usize,
     anchor: usize,
     preferred_column: Option<usize>,
-    multiline: bool,
+    multiline: Option<Rc<Multiline>>,
     placeholder: SharedString,
     digits_only: bool,
     max_len: Option<usize>,
@@ -50,7 +173,7 @@ impl TextInputState {
             cursor: 0,
             anchor: 0,
             preferred_column: None,
-            multiline: false,
+            multiline: None,
             placeholder: placeholder.into(),
             digits_only: false,
             max_len: None,
@@ -58,7 +181,7 @@ impl TextInputState {
     }
 
     pub fn multiline(mut self) -> Self {
-        self.multiline = true;
+        self.multiline = Some(Default::default());
         self
     }
 
@@ -97,6 +220,9 @@ impl TextInputState {
     pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         let filtered = self.filter_text(&value.into());
         self.value = filtered;
+        if let Some(editor) = &self.multiline {
+            editor.edited();
+        }
         self.cursor = self.value.len();
         self.anchor = self.cursor;
         self.preferred_column = None;
@@ -110,6 +236,9 @@ impl TextInputState {
             return;
         }
         self.value.clear();
+        if let Some(editor) = &self.multiline {
+            editor.edited();
+        }
         self.cursor = 0;
         self.anchor = 0;
         self.preferred_column = None;
@@ -127,7 +256,7 @@ impl TextInputState {
 
     fn filter_text(&self, text: &str) -> String {
         let iter = text.chars().filter(|c| {
-            (!c.is_control() || (self.multiline && *c == '\n'))
+            (!c.is_control() || (self.multiline.is_some() && *c == '\n'))
                 && (!self.digits_only || c.is_ascii_digit())
         });
         if let Some(max) = self.max_len {
@@ -137,20 +266,23 @@ impl TextInputState {
         }
     }
 
-    fn selection(&self) -> std::ops::Range<usize> {
+    fn selection(&self) -> Range<usize> {
         self.anchor.min(self.cursor)..self.anchor.max(self.cursor)
     }
 
     fn move_cursor(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
         self.preferred_column = None;
         self.cursor = to;
+        if let Some(editor) = &self.multiline {
+            editor.reveal.set(true);
+        }
         if !extend {
             self.anchor = to;
         }
         cx.notify();
     }
 
-    fn line_bounds(&self, at: usize) -> std::ops::Range<usize> {
+    fn line_bounds(&self, at: usize) -> Range<usize> {
         let start = self.value[..at].rfind('\n').map_or(0, |i| i + 1);
         let end = self.value[at..]
             .find('\n')
@@ -159,24 +291,47 @@ impl TextInputState {
     }
 
     fn move_vertical(&mut self, up: bool, extend: bool, cx: &mut Context<Self>) {
-        let line = self.line_bounds(self.cursor);
-        let column = self
-            .preferred_column
-            .unwrap_or_else(|| self.value[line.start..self.cursor].graphemes(true).count());
-        let target = if up {
-            line.start.checked_sub(1)
+        let (line, next, soft_end) = if let Some(editor) = &self.multiline
+            && !editor.rows.borrow().is_empty()
+        {
+            let ix = editor.row(self.cursor);
+            let rows = editor.rows.borrow();
+            let target = if up { ix.checked_sub(1) } else { Some(ix + 1) };
+            let next = target.and_then(|i| rows.get(i).cloned());
+            let soft_end = target.is_some_and(|i| {
+                rows.get(i + 1)
+                    .is_some_and(|following| rows[i].end == following.start)
+            });
+            (rows[ix].clone(), next, soft_end)
         } else {
-            (line.end < self.value.len()).then_some(line.end + 1)
+            let line = self.line_bounds(self.cursor);
+            let target = if up {
+                line.start.checked_sub(1)
+            } else {
+                (line.end < self.value.len()).then_some(line.end + 1)
+            };
+            (line, target.map(|at| self.line_bounds(at)), false)
         };
-        let Some(at) = target else {
+        let Some(next) = next else {
             self.move_cursor(if up { 0 } else { self.value.len() }, extend, cx);
             return;
         };
-        let next = self.line_bounds(at);
+        let column = self
+            .preferred_column
+            .unwrap_or_else(|| self.value[line.start..self.cursor].graphemes(true).count());
         let to = self.value[next.clone()]
             .grapheme_indices(true)
             .nth(column)
-            .map_or(next.end, |(i, _)| next.start + i);
+            .map_or_else(
+                || {
+                    if soft_end {
+                        self.prev_char_boundary(next.end)
+                    } else {
+                        next.end
+                    }
+                },
+                |(i, _)| next.start + i,
+            );
         self.move_cursor(to, extend, cx);
         self.preferred_column = Some(column);
     }
@@ -191,6 +346,9 @@ impl TextInputState {
         let range = self.selection();
         let end = range.start + text.len();
         self.value.replace_range(range, text);
+        if let Some(editor) = &self.multiline {
+            editor.edited();
+        }
         // Insertion can join the following combining marks or emoji into a cluster.
         let end = if end == self.value.len() {
             end
@@ -282,7 +440,9 @@ impl TextInputState {
                     self.replace_selection("", cx);
                 }
             }
-            "up" | "down" if self.multiline => self.move_vertical(key == "up", mods.shift, cx),
+            "up" | "down" if self.multiline.is_some() => {
+                self.move_vertical(key == "up", mods.shift, cx)
+            }
             "left" | "right" | "home" | "end" => {
                 let range = self.selection();
                 let collapse = !mods.shift && !range.is_empty();
@@ -296,7 +456,7 @@ impl TextInputState {
                 };
                 self.move_cursor(to, mods.shift, cx);
             }
-            "enter" if self.multiline && mods.shift => self.insert_text("\n", cx),
+            "enter" if self.multiline.is_some() && mods.shift => self.insert_text("\n", cx),
             "enter" if !mods.alt && !mods.shift => cx.emit(InputEvent::Submit(self.value.clone())),
             "enter" => {}
             _ => {
@@ -428,7 +588,7 @@ impl RenderOnce for TextInput {
         let theme = cx.theme();
         let metrics = cx.product().metrics;
 
-        let (focus_handle, value, selection, cursor, placeholder) = {
+        let (focus_handle, value, selection, cursor, placeholder, editor) = {
             let s = self.state.read(cx);
             (
                 s.focus_handle.clone(),
@@ -436,6 +596,7 @@ impl RenderOnce for TextInput {
                 s.selection(),
                 s.cursor,
                 s.placeholder.clone(),
+                s.multiline.clone(),
             )
         };
         let is_focused = focus_handle.is_focused(window);
@@ -467,7 +628,15 @@ impl RenderOnce for TextInput {
         let text_sz = self
             .text_size_override
             .unwrap_or_else(|| metrics.text_body());
-        let text_body = if value.is_empty() && !is_focused {
+        let text_body = if let Some(editor) = editor.filter(|_| !self.masked && !value.is_empty()) {
+            div()
+                .w_full()
+                .text_size(text_sz)
+                .text_color(fg)
+                .when_some(self.font_weight_override, |el, w| el.font_weight(w))
+                .child(editor.render(value, selection, cursor, is_focused, caret_color, cx))
+                .into_any_element()
+        } else if value.is_empty() && !is_focused {
             div()
                 .overflow_hidden()
                 .text_ellipsis()
@@ -479,66 +648,47 @@ impl RenderOnce for TextInput {
                 .child(placeholder)
                 .into_any_element()
         } else {
-            let active_line = value[..cursor].bytes().filter(|b| *b == b'\n').count();
-            let mut offset = 0;
-            let mut lines = div()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
+            let line = value.as_str();
+            let from = selection.start;
+            let to = selection.end;
+            div()
                 .text_size(text_sz)
+                .text_color(fg)
                 .when_some(self.font_weight_override, |el, w| el.font_weight(w))
-                .text_color(fg);
-            for (index, line) in value.split('\n').enumerate() {
-                let start = offset;
-                offset += line.len() + 1;
-                if index < active_line.saturating_sub(4) {
-                    continue;
-                }
-                if index >= active_line.saturating_sub(4) + 5 {
-                    break;
-                }
-                let from = selection.start.saturating_sub(start).min(line.len());
-                let to = selection.end.saturating_sub(start).min(line.len());
-                let row = div()
-                    .flex()
-                    .items_center()
-                    .min_h(text_sz)
-                    .when(self.centered, |el| el.justify_center())
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .when(from > 0, |el| el.child(display(&line[..from])))
-                    .when(from < to, |el| {
-                        el.child(
-                            div()
-                                .bg(caret_color.opacity(0.32))
-                                .child(display(&line[from..to])),
-                        )
-                    })
-                    .when(
-                        is_focused && selection.is_empty() && index == active_line,
-                        |el| {
-                            el.child(
-                                div()
-                                    .w(metrics.hairline() * 2.0)
-                                    .h(text_sz)
-                                    .bg(caret_color)
-                                    .flex_shrink_0(),
-                            )
-                        },
+                .flex()
+                .items_center()
+                .min_h(text_sz)
+                .when(self.centered, |el| el.justify_center())
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .when(from > 0, |el| el.child(display(&line[..from])))
+                .when(from < to, |el| {
+                    el.child(
+                        div()
+                            .bg(caret_color.opacity(0.32))
+                            .child(display(&line[from..to])),
                     )
-                    .when(to < line.len(), |el| el.child(display(&line[to..])))
-                    .when(value.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .text_color(muted)
-                                .child(placeholder.clone()),
-                        )
-                    });
-                lines = lines.child(row);
-            }
-            lines.into_any_element()
+                })
+                .when(is_focused && selection.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w(metrics.hairline() * 2.0)
+                            .h(text_sz)
+                            .bg(caret_color)
+                            .flex_shrink_0(),
+                    )
+                })
+                .when(to < line.len(), |el| el.child(display(&line[to..])))
+                .when(value.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_color(muted)
+                            .child(placeholder.clone()),
+                    )
+                })
+                .into_any_element()
         };
 
         let icon_size = Pixels::from(f32::from(metrics.icon_small()).round());
@@ -641,6 +791,165 @@ impl RenderOnce for TextInput {
 mod tests {
     use super::*;
     use gpui::AppContext as _;
+
+    #[test]
+    fn composer_reflows_after_paste_resize_and_deletion() {
+        use gpui::{
+            PlatformInput, Render, ScrollDelta, ScrollEvent, TouchPhase, canvas, point, px, size,
+        };
+        use std::sync::Arc;
+
+        struct Fixture {
+            input: Entity<TextInputState>,
+            width: Pixels,
+            height: Rc<Cell<Pixels>>,
+        }
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let height = self.height.clone();
+                div()
+                    .size_full()
+                    .bg(cx.theme().elevated)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w(self.width)
+                            .relative()
+                            .child(TextInput::new("draft", self.input.clone()).borderless())
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| height.set(bounds.size.height),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0()
+                                .size_full(),
+                            ),
+                    )
+            }
+        }
+        let mut cx = gpui::HeadlessAppContext::new(Arc::new(
+            gpui_wgpu::CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"),
+        ));
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+        });
+        let input = cx.new(|cx| TextInputState::new("", cx).multiline());
+        let height = Rc::new(Cell::new(Pixels::ZERO));
+        let window = cx
+            .open_window(size(px(800.), px(500.)), |window, cx| {
+                window.set_view_retention(true);
+                window.set_scroll_layers(true);
+                input.read(cx).focus_handle.clone().focus(window, cx);
+                cx.new(|_| Fixture {
+                    input: input.clone(),
+                    width: px(160.),
+                    height: height.clone(),
+                })
+            })
+            .unwrap();
+        let editor = cx.update(|cx| input.read(cx).multiline.clone().unwrap());
+        let measure = |cx: &mut gpui::HeadlessAppContext, width, text: &str| {
+            input.update(cx, |s, cx| {
+                if s.value() != text {
+                    s.select_all(cx);
+                    s.insert_text(text, cx);
+                }
+            });
+            window
+                .update(cx, |fixture, w, cx| {
+                    fixture.width = px(width);
+                    w.refresh();
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+                .unwrap();
+            height.get()
+        };
+        let single = measure(&mut cx, 160., "hi");
+        let two = measure(&mut cx, 160., "hi\n");
+        assert!(two > single, "{single:?}, {two:?}");
+        let word = "W".repeat(36);
+        let wrapped = measure(&mut cx, 160., &word);
+        assert!(
+            wrapped >= two,
+            "long token must wrap: {wrapped:?} vs {two:?}"
+        );
+        assert_eq!(measure(&mut cx, 780., &word), single);
+        let pasted = "word ".repeat(200);
+        let capped = measure(&mut cx, 160., &pasted);
+        assert!(editor.scroll.max_offset().y > Pixels::ZERO);
+        assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        cx.update_window(window.into(), |_, w, cx| {
+            w.draw(cx).clear(cx);
+            w.reset_layout_stats();
+        })
+        .unwrap();
+        for _ in 0..12 {
+            cx.update_window(window.into(), |_, w, cx| {
+                let before = editor.scroll.offset().y;
+                w.dispatch_event(
+                    PlatformInput::Scroll(ScrollEvent {
+                        position: editor.scroll.bounds().center(),
+                        delta: ScrollDelta::Pixels(point(Pixels::ZERO, px(6.))),
+                        touch_phase: TouchPhase::Moved,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                w.draw(cx).clear(cx);
+                assert!(editor.scroll.offset().y > before);
+            })
+            .unwrap();
+        }
+        cx.update_window(window.into(), |_, w, _| {
+            let stats = w.layout_stats();
+            assert!(
+                stats.layer_frames_composited > stats.layer_frames_repainted,
+                "{stats:?}"
+            );
+        })
+        .unwrap();
+        input.update(&mut cx, |s, cx| s.insert_text("\nnext", cx));
+        cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        assert_eq!(editor.rows.borrow().last().unwrap().end, pasted.len() + 5);
+        measure(&mut cx, 160., &pasted);
+        input.update(&mut cx, |s, cx| s.move_cursor(0, false, cx));
+        measure(&mut cx, 160., &pasted);
+        assert_eq!(editor.scroll.offset().y, Pixels::ZERO);
+        input.update(&mut cx, |s, cx| s.move_cursor(s.value.len(), false, cx));
+        measure(&mut cx, 160., &pasted);
+        assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        editor
+            .scroll
+            .set_offset(gpui::point(Pixels::ZERO, Pixels::ZERO));
+        assert_eq!(measure(&mut cx, 160., &pasted), capped);
+        assert_eq!(editor.scroll.offset().y, Pixels::ZERO);
+        input.update(&mut cx, |s, cx| {
+            s.move_cursor(0, false, cx);
+            s.move_vertical(false, true, cx);
+            assert_eq!(s.cursor, editor.rows.borrow()[1].start);
+            assert_eq!(s.anchor, 0);
+            s.move_vertical(true, false, cx);
+            assert_eq!(s.cursor, 0);
+            s.move_cursor(s.value.len(), false, cx);
+        });
+        measure(&mut cx, 160., &pasted);
+        assert_eq!(editor.scroll.offset().y, -editor.scroll.max_offset().y);
+        assert_eq!(capped, measure(&mut cx, 160., "a\nb\nc\nd\ne"));
+        input.update(&mut cx, |s, cx| {
+            s.move_cursor(1, false, cx);
+            s.move_cursor(s.value.len(), true, cx);
+            s.replace_selection("", cx);
+        });
+        assert_eq!(measure(&mut cx, 160., "a"), single);
+        assert_eq!(editor.scroll.offset().y, Pixels::ZERO);
+    }
 
     #[gpui::test]
     fn horizontal_editing_and_vertical_motion_share_grapheme_boundaries(

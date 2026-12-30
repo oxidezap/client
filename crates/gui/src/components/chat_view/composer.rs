@@ -291,7 +291,7 @@ pub fn render_composer(
                 .min_h(bar_h)
                 .px(metrics.space_md())
                 .py(metrics.space_xxs())
-                .rounded_full()
+                .rounded(bar_h * 0.5)
                 .bg(theme.elevated)
                 .border_1()
                 .border_color(theme.border_subtle)
