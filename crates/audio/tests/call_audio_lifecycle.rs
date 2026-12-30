@@ -236,6 +236,26 @@ async fn a_late_voice_decode_failure_belongs_only_to_the_failed_clip() {
     assert!(player.playback_error().is_none());
 }
 
+#[wasm_bindgen_test]
+fn stop_releases_the_voice_observer_even_before_decoding_finishes() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    let mut old = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Empty)));
+    player.stop();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Closed)));
+    let mut next = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(next.try_recv(), Err(TryRecvError::Empty)));
+    let mut replacement = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+    drop(player);
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Closed)));
+}
+
 fn silent_wave() -> Vec<u8> {
     // Two seconds of mono PCM silence at 8 kHz.
     let mut wav = b"RIFF".to_vec();

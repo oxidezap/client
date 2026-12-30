@@ -96,10 +96,11 @@ impl VoiceClip {
         elapsed: std::time::Duration,
     ) -> Result<(), PlayerError> {
         let context = player.context()?;
-        player.stop();
+        let completion = player.replace_clip();
         let _ = context.resume();
         {
             let mut state = player.state.borrow_mut();
+            state.completion = completion;
             state.duration = self.0.duration();
             state.buffer = Some(self.0.clone());
             state.follows_speed = false;
@@ -229,7 +230,15 @@ pub struct AudioPlayer {
     /// One context, resumed on the first play, is what a browser expects.
     context: Option<AudioContext>,
     state: Rc<RefCell<Playing>>,
+    next_completion: Option<oneshot::Sender<()>>,
     speed: f32,
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        // A pending browser promise can outlive the player and still hold Playing.
+        self.stop();
+    }
 }
 
 impl Default for AudioPlayer {
@@ -244,6 +253,7 @@ impl AudioPlayer {
         Self {
             context: None,
             state: Rc::new(RefCell::new(Playing::default())),
+            next_completion: None,
             speed: 1.0,
         }
     }
@@ -303,10 +313,10 @@ impl AudioPlayer {
         }
     }
 
-    /// A receiver that fires when the clip runs to its end.
+    /// Completion for the next clip. Stopping a clip cancels its receiver.
     pub fn on_complete(&mut self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        self.state.borrow_mut().completion = Some(tx);
+        self.next_completion = Some(tx);
         rx
     }
 
@@ -481,7 +491,7 @@ impl AudioPlayer {
             return Err(PlayerError::EmptyAudio);
         }
         let context = self.context()?;
-        self.stop();
+        let completion = self.replace_clip();
 
         // A page that has not been clicked yet has a suspended context, and a
         // node started on one makes no sound and never fires `ended`.
@@ -493,7 +503,11 @@ impl AudioPlayer {
             .map_err(|e| PlayerError::DecodeError(format!("{e:?}")))?;
 
         // After `stop` above, which cleared it: this run is the one decoding.
-        self.state.borrow_mut().decoding = true;
+        {
+            let mut state = self.state.borrow_mut();
+            state.completion = completion;
+            state.decoding = true;
+        }
 
         let state = Rc::clone(&self.state);
         let context = context.clone();
@@ -619,7 +633,7 @@ impl AudioPlayer {
             return Err(PlayerError::EmptyAudio);
         }
         let context = self.context()?;
-        self.stop();
+        let completion = self.replace_clip();
         let _ = context.resume();
 
         let frames = u32::try_from(samples.len()).unwrap_or(u32::MAX);
@@ -636,6 +650,7 @@ impl AudioPlayer {
 
         {
             let mut state = self.state.borrow_mut();
+            state.completion = completion;
             state.duration = buffer.duration();
             state.offset = 0.0;
             state.finished = false;
@@ -654,10 +669,18 @@ impl AudioPlayer {
         Ok(())
     }
 
+    fn replace_clip(&mut self) -> Option<oneshot::Sender<()>> {
+        let next = self.next_completion.take();
+        self.stop();
+        next
+    }
+
     /// Stop and forget the clip.
     pub fn stop(&mut self) {
+        self.next_completion = None;
         stop_node(&self.state);
         let mut state = self.state.borrow_mut();
+        state.completion = None;
         // Anything still decoding was for the clip being forgotten.
         state.generation = state.generation.wrapping_add(1);
         state.decoding = false;
