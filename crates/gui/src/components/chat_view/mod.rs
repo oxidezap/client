@@ -6594,7 +6594,16 @@ impl Render for ChatView {
                                             self.picker_search_input.clone(),
                                             &self.picker_scroll,
                                             pk_cb,
-                                            viewport,
+                                            // Size against the visible area,
+                                            // not the layout viewport: with
+                                            // the keyboard open the panel
+                                            // must fit above the composer
+                                            // inside what is actually seen.
+                                            gpui::Size {
+                                                width: window.fully_visible_bounds().size.width,
+                                                height: window.fully_visible_bounds().size.height
+                                                    - metrics.composer_height_mobile(),
+                                            },
                                             cx,
                                         )),
                                 )

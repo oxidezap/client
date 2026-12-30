@@ -156,7 +156,7 @@ pub fn render_context_menu(
     let menu_min_w = metrics.gallery_col_date();
     let menu_w_px = f32::from(menu_min_w + metrics.space_lg());
     let sub_w_px = f32::from(menu_min_w);
-    let est_h_px = f32::from(metrics.nav_item_height()) * 8.5;
+    let est_h_px = f32::from(metrics.nav_item_height()) * 9.5;
     let pad = f32::from(metrics.space_md());
     let gap = f32::from(metrics.space_xxs());
     let slide_px = f32::from(metrics.motion_page_offset());
@@ -219,6 +219,21 @@ pub fn render_context_menu(
                 .flex()
                 .flex_col()
                 .gap(metrics.space_xxs())
+                // Name the target: on touch the menu opens after a hold,
+                // and the list may have re-sorted under the finger.
+                .child(
+                    div()
+                        .px(metrics.space_md())
+                        .py(metrics.space_xs())
+                        .text_size(metrics.text_secondary())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(chat.name.clone()),
+                )
+                .child(Divider::new())
                 .child(menu_row(
                     "ctx-archive",
                     Some(IconName::NavArchived),

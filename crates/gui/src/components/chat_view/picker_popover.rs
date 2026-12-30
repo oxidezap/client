@@ -241,6 +241,7 @@ pub fn render_picker_popover(
                             .border_color(theme.border_subtle)
                             .child(
                                 TextInput::new("pk-search-emoji", search_input.clone())
+                                    .kind(crate::widgets::InputKind::Search)
                                     .borderless(),
                             ),
                     ),
@@ -286,7 +287,11 @@ pub fn render_picker_popover(
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .child(TextInput::new("pk-search-gif", search_input.clone()).borderless()),
+                    .child(
+                        TextInput::new("pk-search-gif", search_input.clone())
+                            .kind(crate::widgets::InputKind::Search)
+                            .borderless(),
+                    ),
             )
             .child(
                 div()
@@ -537,6 +542,7 @@ pub fn render_picker_popover(
                             .border_color(theme.border_subtle)
                             .child(
                                 TextInput::new("pk-search-sticker", search_input.clone())
+                                    .kind(crate::widgets::InputKind::Search)
                                     .borderless(),
                             ),
                     ),

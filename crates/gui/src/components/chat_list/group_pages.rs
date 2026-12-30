@@ -343,7 +343,11 @@ pub fn render_group_members_subpage(
                 .w_full()
                 .px(metrics.space_lg())
                 .pb(metrics.space_sm())
-                .child(TextInput::new("ngm-search", search_input).underline()),
+                .child(
+                    TextInput::new("ngm-search", search_input)
+                        .kind(crate::widgets::InputKind::Search)
+                        .underline(),
+                ),
         )
         .child(
             div()

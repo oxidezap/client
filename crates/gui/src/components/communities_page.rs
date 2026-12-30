@@ -1266,7 +1266,7 @@ impl CommunitiesPage {
                     .child(TextInput::new(
                         "comm-existing-search",
                         self.existing_search_input.clone(),
-                    )),
+                    ).kind(crate::widgets::InputKind::Search)),
             )
             .child(
                 div()

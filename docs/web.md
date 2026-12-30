@@ -134,14 +134,17 @@ when none is given), optionally leaving the result marked as still
 composing and underlined. Composition updates, commits, autocorrect
 rewrites, suggestion picks and software-keyboard deletions are that
 one call with different ranges. Two consequences are easy to regress.
-A printable keystroke the field inserts itself must not propagate,
-or the backend offers it to the handler after dispatch and it lands
-twice; `handle_key_down` therefore answers whether it consumed the
-key, and the element stops propagation on exactly those. And a field
-declares what it is for (`InputKind`): the composer asks for
-autocorrect, suggestions and a Send confirm key, while search, phone
+Printable text is inserted by the handler alone, never by the
+keydown listener: Windows queues `WM_CHAR` before `WM_KEYDOWN`
+dispatch, so a field that also inserts on keydown doubles every
+character there, while other backends offer a propagated keystroke
+to the handler after dispatch. `handle_key_down` therefore leaves
+printable keys unconsumed and answers consumption only for the
+editing and navigation keys it owns. And a field declares what it
+is for (`InputKind`): the composer asks for autocorrect,
+suggestions and a Send confirm key, while search, phone, username
 and password fields ask for no assistance at all — a password field
-only ever mirrors bullets to the platform. The configuration cannot
+answers platform text queries with bullets, never its text. The configuration cannot
 ask for a keyboard layout, so a phone field gets the text keyboard
 with digits filtered on the way in.
 

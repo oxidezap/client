@@ -60,6 +60,8 @@ pub enum InputKind {
     /// A password: no assistance, and the platform is only ever shown
     /// bullets for the text it asks about.
     Password,
+    /// A username: autocapitalising or rewriting it corrupts the value.
+    Username,
 }
 
 impl InputKind {
@@ -83,12 +85,14 @@ impl InputKind {
                 suggestions: false,
                 input_action: TextInputAction::Search,
             },
-            InputKind::Phone | InputKind::Password => TextInputConfiguration {
-                autocorrect: false,
-                autocapitalize: Autocapitalize::None,
-                suggestions: false,
-                input_action: TextInputAction::Done,
-            },
+            InputKind::Phone | InputKind::Password | InputKind::Username => {
+                TextInputConfiguration {
+                    autocorrect: false,
+                    autocapitalize: Autocapitalize::None,
+                    suggestions: false,
+                    input_action: TextInputAction::Done,
+                }
+            }
         }
     }
 }
@@ -251,6 +255,10 @@ pub struct TextInputState {
     /// commit replaces, and what renders underlined.
     marked: Option<Range<usize>>,
     kind: InputKind,
+    /// Kind declared by the element currently rendering this state.
+    /// Reassigned every render (including to `None`), so a state reused
+    /// by a different field never keeps the previous field's kind.
+    element_kind: Option<InputKind>,
     preferred_column: Option<usize>,
     multiline: Option<Rc<Multiline>>,
     placeholder: SharedString,
@@ -267,6 +275,7 @@ impl TextInputState {
             anchor: 0,
             marked: None,
             kind: InputKind::default(),
+            element_kind: None,
             preferred_column: None,
             multiline: None,
             placeholder: placeholder.into(),
@@ -298,6 +307,10 @@ impl TextInputState {
     pub fn kind(mut self, kind: InputKind) -> Self {
         self.kind = kind;
         self
+    }
+
+    fn effective_kind(&self) -> InputKind {
+        self.element_kind.unwrap_or(self.kind)
     }
 
     pub fn max_len(mut self, max_len: usize) -> Self {
@@ -581,6 +594,13 @@ impl TextInputState {
             None => self.marked.clone().unwrap_or_else(|| self.selection()),
         };
         let clean = self.filtered_insert(&target, text);
+        // Nonempty input that filters to nothing (a letter pasted into
+        // a digits field) is rejected, not a deletion of the selection.
+        // Empty input still replaces: that is how software keyboards
+        // delete.
+        if !text.is_empty() && clean.is_empty() {
+            return;
+        }
         let landed = self.replace_range(target, &clean, cx);
         if mark && !landed.is_empty() {
             self.marked = Some(landed.clone());
@@ -626,15 +646,15 @@ impl TextInputState {
 
     /// Handle a keystroke; answers whether the field consumed it.
     ///
-    /// Consumed is load-bearing, not bookkeeping: every platform backend
-    /// offers a printable keystroke to the registered input handler
-    /// *after* key dispatch, if dispatch let it propagate. A field that
-    /// inserts the character itself and lets the event through gets it
-    /// twice — once here, once through `replace_text_in_range`. The
-    /// element stops propagation on exactly the keys this returns true
-    /// for, and no others, so app shortcuts and paste (which the web
-    /// backend delivers as its own event, cancelled by a stopped
-    /// keydown) keep working.
+    /// Consumed is load-bearing, not bookkeeping. Printable text is
+    /// deliberately not consumed or inserted here: the registered
+    /// input handler (`replace_text_in_range`) is the single insert
+    /// path, because Windows queues WM_CHAR before WM_KEYDOWN dispatch
+    /// (consuming the keydown cannot retract it) while other backends
+    /// offer a propagated keystroke to the handler after dispatch.
+    /// Editing/navigation keys this returns true for stop propagation,
+    /// so app shortcuts and paste (which the web backend delivers as
+    /// its own event, cancelled by a stopped keydown) keep working.
     pub fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -647,15 +667,18 @@ impl TextInputState {
 
         // While composing, the IME owns editing keys: it is already
         // rewriting the marked range through the input handler, and a
-        // keydown edit underneath it would desynchronise the two. The
-        // keys are still consumed, or the platform would insert the
-        // character a second time through the handler.
-        if self.marked.is_some()
-            && !cmd
-            && (event.keystroke.key_char.is_some()
-                || matches!(key, "backspace" | "delete" | "enter"))
-        {
-            return true;
+        // keydown edit underneath it would desynchronise the two.
+        if self.marked.is_some() && !cmd {
+            // A printable keystroke while composing is the composition
+            // committing (Linux dead keys deliver the composed character
+            // as key_char): leave it unconsumed so the backend offers it
+            // to the handler, which replaces the marked range with it.
+            if event.keystroke.key_char.is_some() {
+                return false;
+            }
+            if matches!(key, "backspace" | "delete" | "enter") {
+                return true;
+            }
         }
 
         if cmd {
@@ -746,17 +769,13 @@ impl TextInputState {
                 true
             }
             "enter" => false,
-            _ => {
-                if let Some(ch) = event.keystroke.key_char.as_deref() {
-                    self.insert_text(ch, cx);
-                    true
-                } else if key.len() == 1 {
-                    self.insert_text(key, cx);
-                    true
-                } else {
-                    false
-                }
-            }
+            // Printable text is not inserted here: the registered
+            // input handler is the single insert path on every
+            // backend. Windows queues WM_CHAR before WM_KEYDOWN is
+            // dispatched, so inserting here too would double every
+            // character there; elsewhere the propagated keydown is
+            // what offers the character to the handler.
+            _ => false,
         }
     }
 }
@@ -792,7 +811,7 @@ impl EntityInputHandler for TextInputState {
         // suggestion strip has no business reading a password. Bullets
         // one per UTF-16 unit keep every offset the platform computes
         // aligned with the real text.
-        if self.kind == InputKind::Password {
+        if self.effective_kind() == InputKind::Password {
             let units: usize = self.value[bytes].chars().map(char::len_utf16).sum();
             return Some("•".repeat(units));
         }
@@ -904,7 +923,7 @@ impl EntityInputHandler for TextInputState {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> TextInputConfiguration {
-        self.kind.configuration()
+        self.effective_kind().configuration()
     }
 
     fn text_input_editable_range(
@@ -1044,15 +1063,20 @@ impl RenderOnce for TextInput {
         // or not the caller remembered to say so. Settled here,
         // silently, so the configuration the platform is forwarded in
         // paint already matches the field being painted.
-        let declared_kind = self.kind.or(match self.leading_icon {
-            Some(IconName::Search) => Some(InputKind::Search),
-            Some(IconName::Phone) => Some(InputKind::Phone),
-            _ => None,
-        });
-        if let Some(kind) = declared_kind
-            && self.state.read(cx).kind != kind
-        {
-            self.state.update(cx, |s, _| s.kind = kind);
+        // Masked wins over an explicit kind: display and platform
+        // configuration must agree that this is a password.
+        let declared_kind = if self.masked {
+            Some(InputKind::Password)
+        } else {
+            self.kind.or(match self.leading_icon {
+                Some(IconName::Search) => Some(InputKind::Search),
+                Some(IconName::Phone) => Some(InputKind::Phone),
+                Some(IconName::AtSign) => Some(InputKind::Username),
+                _ => None,
+            })
+        };
+        if self.state.read(cx).element_kind != declared_kind {
+            self.state.update(cx, |s, _| s.element_kind = declared_kind);
         }
         let theme = cx.theme();
         let metrics = cx.product().metrics;
@@ -1265,11 +1289,6 @@ impl RenderOnce for TextInput {
                         let consumed =
                             key_state.update(cx, |s, cx| s.handle_key_down(event, self.masked, cx));
                         if consumed {
-                            // The platform offers a propagated
-                            // printable keystroke to the input handler
-                            // after dispatch; the field already
-                            // inserted it, so letting it through would
-                            // insert it twice.
                             cx.stop_propagation();
                         }
                     })
@@ -1650,7 +1669,12 @@ mod tests {
         assert!(message.autocorrect && message.suggestions);
         assert_eq!(message.autocapitalize, Autocapitalize::Sentences);
         assert_eq!(message.input_action, TextInputAction::Send);
-        for kind in [InputKind::Search, InputKind::Phone, InputKind::Password] {
+        for kind in [
+            InputKind::Search,
+            InputKind::Phone,
+            InputKind::Password,
+            InputKind::Username,
+        ] {
             let config = kind.configuration();
             assert!(!config.autocorrect && !config.suggestions, "{kind:?}");
             assert_eq!(config.autocapitalize, Autocapitalize::None);
@@ -1662,7 +1686,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn keydown_consumption_is_the_double_insert_guard(cx: &mut gpui::TestAppContext) {
+    fn printable_keydown_is_left_to_the_input_handler(cx: &mut gpui::TestAppContext) {
         use gpui::{Keystroke, Modifiers};
         let key = |key: &str, key_char: Option<&str>| KeyDownEvent {
             keystroke: Keystroke {
@@ -1675,10 +1699,12 @@ mod tests {
         };
         let input = cx.new(|cx| TextInputState::new("", cx));
         input.update(cx, |s, cx| {
-            // Printable keys are consumed, so the platform does not offer
-            // them to the input handler for a second insert.
-            assert!(s.handle_key_down(&key("a", Some("a")), false, cx));
-            assert_eq!(s.value(), "a");
+            // Printable keys are neither inserted nor consumed here:
+            // the platform handler inserts them (Windows queues WM_CHAR
+            // before keydown dispatch, so inserting here would double).
+            assert!(!s.handle_key_down(&key("a", Some("a")), false, cx));
+            assert_eq!(s.value(), "");
+            s.replace_range_utf16(None, "a", false, None, cx);
             assert!(s.handle_key_down(&key("backspace", None), false, cx));
             assert_eq!(s.value(), "");
             // Keys the field does not own propagate to the app.
@@ -1691,6 +1717,12 @@ mod tests {
             assert!(s.handle_key_down(&key("enter", None), false, cx));
             assert_eq!(s.value(), "に");
             assert!(s.marked.is_some());
+            // A composed character commits through the handler, which
+            // replaces the marked range instead of appending to it.
+            assert!(!s.handle_key_down(&key("é", Some("é")), false, cx));
+            s.replace_range_utf16(None, "é", false, None, cx);
+            assert_eq!(s.value(), "é");
+            assert!(s.marked.is_none());
         });
     }
 
@@ -1724,8 +1756,7 @@ mod tests {
             .unwrap();
         cx.update_window(window.into(), |_, w, cx| w.draw(cx).clear(cx))
             .unwrap();
-        // Typing lands once: the keydown insert is consumed, so the
-        // platform is not offered the same character through the handler.
+        // Typing lands once, through the input handler alone.
         cx.simulate_input(window.into(), "ab");
         input.read_with(cx, |s, _| assert_eq!(s.value(), "ab"));
         // The handler answers in UTF-16, with the composer's configuration.

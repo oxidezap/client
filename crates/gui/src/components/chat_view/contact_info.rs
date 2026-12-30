@@ -1077,7 +1077,10 @@ fn render_edit_contact(
                                         .text_color(theme.muted_foreground)
                                         .child(crate::tr!(PhoneNumber)),
                                 )
-                                .child(TextInput::new("edit-phone", props.edit_phone))
+                                .child(
+                                    TextInput::new("edit-phone", props.edit_phone)
+                                        .kind(crate::widgets::InputKind::Phone),
+                                )
                                 .child(
                                     div()
                                         .flex()

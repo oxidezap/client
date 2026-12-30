@@ -656,6 +656,7 @@ pub fn render_phone_number_subpage(
                 .gap(metrics.space_lg())
                 .child(
                     TextInput::new("pn-phone-input", phone_input)
+                        .kind(crate::widgets::InputKind::Phone)
                         .pill()
                         .disabled(placing),
                 )

@@ -327,9 +327,13 @@ impl NavRail {
             // The sheet is a floating surface like any other: its height is
             // clamped to the viewport above the bar, and it scrolls rather
             // than running off the top on a short screen.
+            let visible = window.fully_visible_bounds();
+            let pad_bottom = (viewport.height - visible.bottom()).max(Pixels::ZERO);
+            let pad_left = visible.left().max(Pixels::ZERO);
+            let pad_right = (viewport.width - visible.right()).max(Pixels::ZERO);
             let max_h = LayoutMode::clamp_extent(
-                viewport.height - metrics.phone_nav_bar_height(),
-                viewport.height,
+                visible.size.height - metrics.phone_nav_bar_height(),
+                visible.size.height,
                 metrics,
             );
             deferred(
@@ -350,9 +354,13 @@ impl NavRail {
                                     .id("phone-more-sheet")
                                     .debug_selector(|| "phone-more-sheet".into())
                                     .absolute()
-                                    .left(metrics.space_md())
-                                    .right(metrics.space_md())
-                                    .bottom(metrics.phone_nav_bar_height() + metrics.space_md())
+                                    .left(pad_left + metrics.space_md())
+                                    .right(pad_right + metrics.space_md())
+                                    .bottom(
+                                        pad_bottom
+                                            + metrics.phone_nav_bar_height()
+                                            + metrics.space_md(),
+                                    )
                                     .max_h(max_h)
                                     .overflow_y_scroll()
                                     .p(metrics.space_sm())
