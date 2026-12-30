@@ -310,6 +310,7 @@ pub(crate) fn merge_rows(
     diesel::update(dsl::messages.filter(dsl::id.eq(survivor_id)))
         .set((
             dsl::chat_jid.eq(destination_chat),
+            dsl::from_me.eq(from_me),
             dsl::sender_jid.eq(&sender_jid),
             dsl::timestamp_ms.eq(timestamp_ms),
             dsl::rendition_parent_id.eq(rendition),

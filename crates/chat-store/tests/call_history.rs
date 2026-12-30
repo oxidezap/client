@@ -171,3 +171,50 @@ async fn a_stored_creator_alias_overrides_an_incomplete_history_snapshot() {
         );
     }
 }
+
+#[tokio::test]
+async fn reclassifying_a_call_retires_the_original_direction_in_groups_and_direct_chats() {
+    let (db, store) = test_store().await;
+    let device = db.device_id();
+    db.shared()
+        .run(move |conn| {
+            diesel::sql_query("UPDATE device SET pn = ?, lid = '' WHERE id = ?")
+                .bind::<diesel::sql_types::Text, _>(PEER)
+                .bind::<diesel::sql_types::Integer, _>(device)
+                .execute(conn)
+                .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let events = || {
+        [
+            call("dm", Some(PEER_LID), Some(false), None, &[OWN]),
+            call("room", Some(PEER_LID), Some(false), Some(GROUP), &[]),
+        ]
+    };
+    feed(&store, events()).await;
+    assert!(
+        !store
+            .message(&jid(PEER_LID), "call:dm")
+            .await
+            .unwrap()
+            .unwrap()
+            .from_me
+    );
+    add_lid_mapping(&db).await;
+    feed(&store, events()).await;
+    feed(&store, events()).await;
+    for chat in [GROUP, OWN] {
+        let rows = store.messages(&jid(chat), None, 10).await.unwrap();
+        assert_eq!(rows.len(), 1, "{chat}");
+        assert!(rows[0].from_me);
+    }
+    assert!(
+        store
+            .messages(&jid(PEER), None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

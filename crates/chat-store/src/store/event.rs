@@ -881,9 +881,65 @@ fn apply_call_log_record(
         cs,
         super::message_rows::RowSource::ReadHistory,
     )?;
+    if from_me {
+        reconcile_outgoing_call(conn, device_id, &chat, &sender, &msg_id, is_group, cs)?;
+    }
     super::chat_rows::recompute_chat_preview(conn, device_id, &chat)?;
     super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
     cs.chats = true;
     cs.message_chats.insert(chat);
+    Ok(())
+}
+
+// A previous sync may have seen only the creator's unmapped LID and filed
+// this call as incoming. Only synthetic call rows can change direction.
+fn reconcile_outgoing_call(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    sender: &str,
+    id: &str,
+    group: bool,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::messages as m;
+    let creators = crate::lid::chat_key_candidates(conn, device, sender)?;
+    let old_chats = if group {
+        vec![chat.to_owned()]
+    } else {
+        creators.clone()
+    };
+    let old = m::table
+        .filter(m::device_id.eq(device))
+        .filter(m::chat_jid.eq_any(&old_chats))
+        .filter(m::msg_id.eq(id))
+        .filter(m::kind.eq("call"))
+        .filter(m::proto.is_null())
+        .filter(m::from_me.eq(false))
+        .filter(m::sender_jid.eq_any(creators))
+        .select((m::id, m::chat_jid, m::timestamp_ms))
+        .load::<(i64, String, i64)>(conn)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let Some(outgoing) = message_row(device, chat, id)
+        .filter(m::from_me.eq(true))
+        .filter(m::kind.eq("call"))
+        .filter(m::proto.is_null())
+        .select(m::id)
+        .first::<i64>(conn)
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut ids = vec![outgoing];
+    ids.extend(old.iter().map(|row| row.0));
+    super::message_identity::merge_rows(conn, device, id, chat, &ids, true)?;
+    for (_, previous, timestamp) in old {
+        if previous != chat {
+            super::renditions::repair_chat(conn, device, &previous, timestamp, 0)?;
+            cs.message_chats.insert(previous);
+        }
+    }
     Ok(())
 }
