@@ -2262,11 +2262,17 @@ impl Render for ChatView {
                 .len()
                 .saturating_sub(stores::timeline::AUTO_DOWNLOAD_WINDOW);
             for (msg_idx, msg) in messages.iter().enumerate() {
-                if msg
+                let album_child = msg
                     .album
                     .as_ref()
-                    .is_some_and(|a| a.parent_album_id.is_some())
+                    .is_some_and(|a| a.parent_album_id.is_some());
+                if (msg_idx < auto_dl_start || album_child)
+                    && tl.last_viewed_video() == Some(msg.id.as_str())
+                    && (tl.video_poster_for(&msg.id).is_some() || tl.video_poster_pending(&msg.id))
                 {
+                    poster_candidates.push((msg.as_ref(), None));
+                }
+                if album_child {
                     continue;
                 }
                 // Never filter out timeline messages when SearchMessages drawer is open;
@@ -6788,6 +6794,72 @@ mod composer_tests {
                 stores::timeline(cx)
                     .read(cx)
                     .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn gallery_outside_the_window_reserves_a_slot_before_extraction(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        use stores::timeline::{AUTO_DOWNLOAD_WINDOW, MAX_VIDEO_POSTERS};
+        let first = AUTO_DOWNLOAD_WINDOW + 1 - MAX_VIDEO_POSTERS;
+        let missing = first.to_string();
+        let before = cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                let rows = (0..=AUTO_DOWNLOAD_WINDOW)
+                    .map(|i| {
+                        let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                        if i == 0 || i >= first {
+                            msg.media = Some(fixtures::media(MediaType::Video));
+                        }
+                        msg
+                    })
+                    .collect();
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.note_video_opened("0");
+                tl.apply_video_poster("0".into(), gpui::ImageSource::from("gallery"), cx);
+                for i in first + 1..=AUTO_DOWNLOAD_WINDOW {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("ready"), cx);
+                }
+                tl.apply_video_downloaded(
+                    missing.clone(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                tl.retry_video_posters(cx);
+                tl.request_sequence()
+            })
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = stores::timeline(cx);
+            assert_eq!(store.read(cx).request_sequence(), before);
+            assert!(
+                store.read(cx).needs_video_poster(&missing),
+                "decoded and immediately evicted"
+            );
+            store.update(cx, |tl, cx| {
+                tl.apply_message_revoked(fixtures::PEER, "0", cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for(&missing)
                     .is_some()
             )
         });
