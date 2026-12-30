@@ -265,7 +265,7 @@ impl Decoder {
                 let readback = Rc::clone(&readback);
                 let slot = Rc::clone(&slot);
                 let sink = sink.clone();
-                wasm_bindgen_futures::spawn_local(async move {
+                oxidezap_platform::spawn(async move {
                     let _outstanding = outstanding;
                     let mut work = Some(work);
                     while let Some(frame) = work {
@@ -377,7 +377,7 @@ impl Decoder {
         let submitted = Rc::clone(&self.submitted);
         let slot = Rc::clone(&self.slot);
         let flush = self.inner.flush();
-        wasm_bindgen_futures::spawn_local(async move {
+        oxidezap_platform::spawn(async move {
             let result = wasm_bindgen_futures::JsFuture::from(flush).await;
             if generation.get() == born && (result.is_err() || submitted.get() == 0) {
                 slot.borrow_mut()
