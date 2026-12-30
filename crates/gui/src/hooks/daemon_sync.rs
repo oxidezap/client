@@ -845,22 +845,24 @@ pub(super) fn refresh_open_group(jid: &str, cx: &mut App) {
     if !jid.ends_with("@g.us") || stores::chats(cx).read(cx).selected_jid() != Some(jid) {
         return;
     }
-    let Some(client) = stores::session(cx).read(cx).client_arc() else {
-        return;
-    };
+    refresh_group_roster(jid, cx);
     let refresh = stores::chats(cx).update(cx, |s, _| {
         if !s.needs_chat_info(jid) {
             s.pending_group_refresh = Some(jid.to_owned());
             return false;
         }
-        if s.needs_roster(jid) {
-            s.mark_roster_requested(jid);
-            client.load_group_members(jid.to_owned());
-        }
         true
     });
     if refresh {
         load_chat_info(jid.to_owned(), cx);
+    }
+}
+
+pub(super) fn refresh_group_roster(jid: &str, cx: &mut App) {
+    if let Some(client) = stores::session(cx).read(cx).client_arc()
+        && stores::chats(cx).update(cx, |s, _| s.begin_roster_refresh(jid))
+    {
+        client.load_group_members(jid.to_owned());
     }
 }
 
@@ -890,8 +892,8 @@ pub fn load_chat_info(jid: String, cx: &mut App) {
                     .take_if(|pending| *pending == jid)
                     .is_some()
             });
-            if refresh {
-                refresh_open_group(&jid, cx);
+            if refresh && stores::chats(cx).read(cx).selected_jid() == Some(&jid) {
+                load_chat_info(jid, cx);
             }
         });
     })

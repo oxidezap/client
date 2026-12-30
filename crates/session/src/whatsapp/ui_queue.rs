@@ -225,7 +225,11 @@ impl Sender {
                 Err(Box::new(event))
             } else {
                 purge_expired(&mut state, self.inner.max_data_age, &mut recover);
-                if let Some(index) = coalesce_index(&state, &event, class) {
+                if matches!(event, UiEvent::GroupMetadataChanged { .. })
+                    && state.control.iter().any(|entry| entry.event == event)
+                {
+                    Ok(())
+                } else if let Some(index) = coalesce_index(&state, &event, class) {
                     let old_bytes = state.data[index].bytes;
                     if state.bytes - old_bytes + bytes <= self.inner.max_bytes {
                         let old = state.data.remove(index).expect("coalesced entry exists");
@@ -433,7 +437,6 @@ fn coalesce_index(state: &State, event: &UiEvent, class: Class) -> Option<usize>
 enum CoalesceKey {
     ChatPresence(String, String),
     Presence(String),
-    GroupMetadata(String),
     MessageEdit(String, String),
 }
 
@@ -447,9 +450,6 @@ fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
             chat_jid.clone(),
             sender_jid.clone(),
         )),
-        UiEvent::GroupMetadataChanged { chat_jid } => {
-            Some(CoalesceKey::GroupMetadata(chat_jid.clone()))
-        }
         UiEvent::PresenceUpdated { jid, .. } => Some(CoalesceKey::Presence(jid.clone())),
         UiEvent::MessageEdited {
             chat_jid,
@@ -473,9 +473,7 @@ fn class_of(event: &UiEvent) -> Class {
         | UiEvent::EventResponsesUpdated { .. }
         | UiEvent::MessageRevoked { .. }
         | UiEvent::PollVotesUpdated { .. } => Class::Recoverable,
-        UiEvent::GroupMetadataChanged { .. }
-        | UiEvent::ChatPresence { .. }
-        | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
+        UiEvent::ChatPresence { .. } | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
         // A batch of resolved pictures is control, not data. It is bounded by
         // the chunk the resolver publishes (a handful of small strings), and
         // losing one silently would be worse than dropping a message: the
@@ -1071,6 +1069,21 @@ mod tests {
             max_data_age,
         );
         (sender, receiver, recovery)
+    }
+
+    #[test]
+    fn group_invalidations_survive_data_expiry_and_coalesce_in_control_lane() {
+        let (sender, mut receiver, _) = test_channel(4, 4, 512, std::time::Duration::ZERO);
+        let changed = UiEvent::GroupMetadataChanged {
+            chat_jid: "42@g.us".into(),
+        };
+        for _ in 0..8 {
+            sender.send(changed.clone()).unwrap();
+        }
+        sender.send(UiEvent::Connected).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(changed));
+        assert_eq!(receiver.try_recv(), Ok(UiEvent::Connected));
+        assert_eq!(sender.stats().dropped_control, 0);
     }
 
     #[test]

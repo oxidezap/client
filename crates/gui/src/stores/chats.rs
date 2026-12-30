@@ -260,6 +260,7 @@ pub struct ChatsStore {
     resolved_phones: HashMap<String, String>,
     rosters: HashMap<String, GroupRoster>,
     requested_rosters: HashSet<String>,
+    pending_roster_refresh: HashSet<String>,
     live_avatars: HashMap<String, Option<String>>,
     requested_lids: HashSet<String>,
     requested_avatars: HashSet<String>,
@@ -333,6 +334,7 @@ impl ChatsStore {
             resolved_phones: HashMap::new(),
             rosters: HashMap::new(),
             requested_rosters: HashSet::new(),
+            pending_roster_refresh: HashSet::new(),
             live_avatars: HashMap::new(),
             requested_lids: HashSet::new(),
             requested_avatars: HashSet::new(),
@@ -625,6 +627,7 @@ impl ChatsStore {
 
     pub(crate) fn abandon_group_requests(&mut self) {
         self.requested_rosters.clear();
+        self.pending_roster_refresh.clear();
         self.requested_chat_info.clear();
         self.pending_group_refresh = None;
     }
@@ -1275,6 +1278,19 @@ impl ChatsStore {
 
     pub fn mark_roster_requested(&mut self, jid: &str) {
         self.requested_rosters.insert(jid.to_string());
+    }
+
+    pub(crate) fn begin_roster_refresh(&mut self, jid: &str) -> bool {
+        if self.requested_rosters.insert(jid.to_owned()) {
+            true
+        } else {
+            self.pending_roster_refresh.insert(jid.to_owned());
+            false
+        }
+    }
+
+    pub(crate) fn take_roster_refresh(&mut self, jid: &str) -> bool {
+        self.pending_roster_refresh.remove(jid)
     }
 
     /// Short comma-separated member roster summary for the group header subtitle.
@@ -2257,6 +2273,7 @@ impl ChatsStore {
         self.resolved_phones.clear();
         self.rosters.clear();
         self.requested_rosters.clear();
+        self.pending_roster_refresh.clear();
         self.begin_avatar_session();
         self.requested_lids.clear();
         self.recent_searches.clear();
@@ -2326,6 +2343,22 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[test]
+    fn roster_refresh_is_retained_until_the_inflight_request_finishes() {
+        let mut chats = ChatsStore::new();
+        let jid = "42@g.us";
+        assert!(chats.begin_roster_refresh(jid));
+        assert!(!chats.begin_roster_refresh(jid));
+        assert!(!chats.begin_roster_refresh(jid));
+        chats.clear_roster_request(jid);
+        assert!(chats.take_roster_refresh(jid));
+        assert!(chats.begin_roster_refresh(jid));
+        assert!(!chats.take_roster_refresh(jid));
+        chats.begin_roster_refresh(jid);
+        chats.abandon_group_requests();
+        assert!(!chats.take_roster_refresh(jid));
+    }
 
     #[gpui::test]
     fn avatar_updates_survive_late_history_and_paging(cx: &mut gpui::TestAppContext) {

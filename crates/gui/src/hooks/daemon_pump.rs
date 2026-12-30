@@ -58,6 +58,14 @@ fn handle_control_frame(msg: FromDaemon, cx: &mut App) {
     }
 }
 
+fn resume_roster_refresh(jid: &str, cx: &mut App) {
+    if stores::chats(cx).update(cx, |s, _| s.take_roster_refresh(jid))
+        && stores::chats(cx).read(cx).selected_jid() == Some(jid)
+    {
+        daemon_sync::refresh_group_roster(jid, cx);
+    }
+}
+
 fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
     match msg {
         FromDaemon::OpenChat { phone, text } => {
@@ -237,10 +245,13 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             stores::status(cx).update(cx, |st, cx| st.revert_watched(&ids, cx));
         }
         FromDaemon::Members(roster) => {
+            let jid = roster.jid.clone();
             stores::chats(cx).update(cx, |c, cx| c.apply_group_roster(roster, cx));
+            resume_roster_refresh(&jid, cx);
         }
         FromDaemon::MembersLost { jid } => {
             stores::chats(cx).update(cx, |c, _| c.clear_roster_request(&jid));
+            resume_roster_refresh(&jid, cx);
         }
         FromDaemon::PageLost {
             jid,

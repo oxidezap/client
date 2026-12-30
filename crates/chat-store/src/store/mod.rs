@@ -1646,10 +1646,7 @@ impl ChatStore {
         messages: Vec<oxidezap_core::VisibleMessage>,
     ) -> Result<Vec<oxidezap_core::VisibleMessage>> {
         use diesel::prelude::*;
-        if chat.is_status_broadcast()
-            || messages.is_empty()
-            || messages.len() > oxidezap_core::MAX_VISIBLE_READ
-        {
+        if chat.is_status_broadcast() || messages.len() > oxidezap_core::MAX_VISIBLE_READ {
             return Ok(Vec::new());
         }
         self.flush().await?;

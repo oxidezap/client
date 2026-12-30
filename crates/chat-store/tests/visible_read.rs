@@ -133,3 +133,91 @@ async fn a_channel_refresh_counts_new_posts_without_rereading_backfill() {
     store.flush().await.unwrap();
     assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, 0);
 }
+
+#[tokio::test]
+async fn an_empty_viewport_read_clears_only_the_manual_marker() {
+    let (_, store) = test_store().await;
+    let chat = jid(PEER);
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("unseen"),
+            incoming_info(PEER, PEER, "unseen", 1_700_000_001),
+        )],
+    )
+    .await;
+    store
+        .record_mark_chat_read(&chat, false, ts(1_700_000_002))
+        .unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, -1);
+    assert!(
+        store
+            .mark_visible_read(&chat, vec![])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, 1);
+    assert!(store.messages(&chat, None, 1).await.unwrap()[0].is_unread_candidate());
+}
+
+#[tokio::test]
+async fn visible_incoming_under_a_manual_marker_still_owes_a_receipt() {
+    let (_, store) = test_store().await;
+    let chat = jid(PEER);
+    store
+        .record_mark_chat_read(&chat, false, ts(1_700_000_000))
+        .unwrap();
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("incoming"),
+            incoming_info(PEER, PEER, "new", 1_700_000_001),
+        )],
+    )
+    .await;
+    let key = VisibleMessage {
+        id: "new".into(),
+        sender: PEER.into(),
+    };
+    assert_eq!(
+        store
+            .mark_visible_read(&chat, vec![key.clone()])
+            .await
+            .unwrap(),
+        [key]
+    );
+    assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, 0);
+}
+
+#[tokio::test]
+async fn legacy_fetched_channel_rows_cannot_consume_a_live_badge() {
+    use diesel::connection::SimpleConnection as _;
+    let (db, store) = test_store().await;
+    let chat = "120363000000000004@newsletter";
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("live"),
+            incoming_info(chat, chat, "live", 1_700_000_002),
+        )],
+    )
+    .await;
+    db.shared().run(move |conn| {
+        let sql=format!("INSERT INTO messages(device_id,chat_jid,msg_id,sender_jid,from_me,timestamp_ms,kind,status,unread_live) SELECT id,'{chat}','fetched','{chat}',FALSE,1700000001000,'text',4,TRUE FROM device");
+        diesel::sql_query(sql).execute(conn).map_err(db_err)?;
+        conn.batch_execute(include_str!("../migrations/2026-12-30-130000_visible_read/down.sql")).map_err(db_err)?;
+        conn.batch_execute(include_str!("../migrations/2026-12-30-130000_visible_read/up.sql")).map_err(db_err)
+    }).await.unwrap();
+    let (messages, count) = store.page_with_unread(&jid(chat), None, 8).await.unwrap();
+    assert_eq!(count, 1);
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|row| row.is_unread_candidate())
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["live"]
+    );
+}

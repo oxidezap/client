@@ -430,6 +430,7 @@ pub(super) fn modal(
                     )
                     .child(
                         Button::new("pack-send", crate::tr!(Send))
+                            .disabled(!stores::chats(cx).read(cx).can_post(&jid))
                             .primary()
                             .full_width()
                             .on_click(move |_, cx| {

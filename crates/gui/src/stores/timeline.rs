@@ -238,7 +238,11 @@ impl TimelineStore {
     }
 
     pub fn has_older(&self, jid: &str) -> bool {
-        self.cursors.get(jid).is_some_and(|cursor| cursor.is_some())
+        self.older_cursor(jid).is_some()
+    }
+
+    pub(crate) fn older_cursor(&self, jid: &str) -> Option<&PageCursor> {
+        self.cursors.get(jid).and_then(Option::as_ref)
     }
 
     pub fn is_loading(&self, jid: &str) -> bool {

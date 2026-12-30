@@ -266,8 +266,9 @@ pub struct ChatView {
     last_chat_jid: Option<String>,
     history_start: Option<history_scroll::HistoryStart>,
     resume_reading: bool,
-    resume_requested_from: Option<history_scroll::HistoryStart>,
+    resume_requested_from: Option<oxidezap_ipc::PageCursor>,
     viewport_read_task: Option<Task<()>>,
+    viewport_read_retries: u8,
 
     last_msg_count: usize,
     last_tail_len: usize,
@@ -545,6 +546,7 @@ impl ChatView {
             resume_reading: true,
             resume_requested_from: None,
             viewport_read_task: None,
+            viewport_read_retries: 0,
 
             last_msg_count: 0,
             last_tail_len: 0,
@@ -1618,6 +1620,7 @@ impl ChatView {
         &mut self,
         jid: String,
         candidates: Vec<(usize, std::sync::Arc<oxidezap_core::ChatMessage>)>,
+        visible_tiles: album::VisibleAlbumReads,
         cx: &mut Context<Self>,
     ) {
         if self.viewport_read_task.is_some()
@@ -1642,7 +1645,7 @@ impl ChatView {
         }
         let visible =
             history_scroll::visible_items(&self.scroll, candidates.iter().map(|(index, _)| *index));
-        let messages: Vec<_> = candidates
+        let mut messages: Vec<_> = candidates
             .iter()
             .filter(|(index, _)| visible.contains(index))
             .map(|(_, row)| oxidezap_core::VisibleMessage {
@@ -1650,23 +1653,41 @@ impl ChatView {
                 sender: row.sender.clone(),
             })
             .collect();
-        if messages.is_empty() {
+        let remaining = oxidezap_core::MAX_VISIBLE_READ.saturating_sub(messages.len());
+        messages.extend(visible_tiles.take().into_iter().take(remaining));
+        if messages.is_empty()
+            && !stores::chats(cx)
+                .read(cx)
+                .chat_by_jid(&jid)
+                .is_some_and(|chat| chat.manually_unread)
+        {
             return;
         }
         let rx = client.mark_visible_read(jid.clone(), messages.clone());
+        let retries = self.viewport_read_retries;
         self.viewport_read_task = Some(cx.spawn(async move |view, cx| {
-            let accepted = matches!(rx.await, Ok(Ok(())));
+            let result = rx.await;
+            let retry = retries < 3 && matches!(&result, Ok(Err(error)) if error.retryable);
+            if retry {
+                crate::platform::sleep(Duration::from_millis(250 << retries)).await;
+            }
             let _ = view.update(cx, |v, cx| {
                 v.viewport_read_task = None;
-                if accepted
-                    && stores::session(cx)
-                        .read(cx)
-                        .client_arc()
-                        .is_some_and(|current| std::sync::Arc::ptr_eq(&client, &current))
+                if !stores::session(cx)
+                    .read(cx)
+                    .client_arc()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(&client, &current))
                 {
+                    return;
+                }
+                if matches!(result, Ok(Ok(()))) {
+                    v.viewport_read_retries = 0;
                     stores::timeline(cx).update(cx, |tl, cx| {
                         tl.acknowledge_visible_read(&jid, &messages, cx)
                     });
+                } else if retry && crate::hooks::attention::timeline_visible(&jid, cx) {
+                    v.viewport_read_retries = retries + 1;
+                    cx.notify();
                 }
             });
         }));
@@ -1674,6 +1695,7 @@ impl ChatView {
 
     fn timeline_scrolled(&mut self, jid: &str, cx: &mut Context<Self>) {
         self.resume_reading = false;
+        self.viewport_read_retries = 0;
         let maximum = f32::from(self.scroll.max_offset().y).max(0.);
         let position = (-f32::from(self.scroll.offset().y)).max(0.);
         self.pinned_to_bottom = (maximum - position) <= 1.;
@@ -2055,6 +2077,7 @@ impl Render for ChatView {
             self.resume_reading = true;
             self.resume_requested_from = None;
             self.viewport_read_task = None;
+            self.viewport_read_retries = 0;
             self.sync_composer(cx);
             self.scroll = ScrollHandle::new();
             self.last_chat_jid = Some(jid.clone());
@@ -2368,6 +2391,9 @@ impl Render for ChatView {
         let today = oxidezap_core::time::now_utc().date_naive();
         let mut items: Vec<gpui::AnyElement> = Vec::new();
         let mut unread_items = Vec::new();
+        let mut unread_start = None;
+        let mut unread_album = false;
+        let visible_tiles = album::VisibleAlbumReads::default();
         let mut jump_item = None;
 
         let mut last_date = None;
@@ -2632,6 +2658,7 @@ impl Render for ChatView {
                     jump_item = Some(index);
                 }
                 if msg.is_unread_incoming() {
+                    unread_start.get_or_insert(index);
                     unread_items.push((index, msg.clone()));
                 }
                 if let Some(notice) = &msg.system {
@@ -2743,7 +2770,7 @@ impl Render for ChatView {
                     }
                 }
 
-                let album = album::preview(
+                let mut album = album::preview(
                     msg,
                     album_children
                         .get(msg.id.as_str())
@@ -2753,6 +2780,14 @@ impl Render for ChatView {
                     recent,
                     &mut auto_downloads,
                 );
+
+                if album
+                    .as_mut()
+                    .is_some_and(|album| album.watch_unread(&visible_tiles))
+                {
+                    unread_start.get_or_insert(index);
+                    unread_album = true;
+                }
 
                 let poll_voter_avatars: Vec<Vec<ImageSource>> = msg
                     .poll
@@ -2898,18 +2933,15 @@ impl Render for ChatView {
             self.pinned_to_bottom = false;
             self.scroll.scroll_to_item(index);
         } else if self.resume_reading && !messages.is_empty() && !is_loading {
-            let needs_older = older_unread
+            let next = stores::timeline(cx).read(cx).older_cursor(&jid).cloned();
+            if older_unread
                 && stores::session(cx).read(cx).client_arc().is_some()
-                && first.is_some_and(|row| {
-                    self.resume_requested_from
-                        .as_ref()
-                        .is_none_or(|old| !old.matches(row))
-                });
-            if needs_older && let Some(row) = first {
-                // A refused page leaves the first row unchanged. Fall back to
-                // that row instead of issuing the same request every frame.
-                self.resume_requested_from =
-                    Some(history_scroll::HistoryStart::new(row, first_index));
+                && let Some(next) = next
+                && self.resume_requested_from.as_ref() != Some(&next)
+            {
+                // The cursor can advance through a page consisting entirely
+                // of album children. A refused page leaves it unchanged.
+                self.resume_requested_from = Some(next);
                 let jid = jid.clone();
                 window.on_next_frame(move |_, cx| {
                     if stores::chats(cx).read(cx).selected_jid() == Some(&jid) {
@@ -2918,16 +2950,16 @@ impl Render for ChatView {
                 });
             } else {
                 self.resume_reading = false;
-                if let Some((index, _)) = unread_items.first() {
+                if let Some(index) = unread_start {
                     self.pinned_to_bottom = false;
-                    self.scroll.scroll_to_top_of_item(*index);
+                    self.scroll.scroll_to_top_of_item(index);
                 } else {
                     self.scroll.scroll_to_bottom();
                 }
             }
         }
-        if !self.resume_reading
-            && !unread_items.is_empty()
+        if (!self.resume_reading || (!is_loading && messages.is_empty()))
+            && (!unread_items.is_empty() || unread_album || chat.manually_unread)
             && self.viewport_read_task.is_none()
             && crate::hooks::attention::timeline_visible(&jid, cx)
             && !(is_narrow && (self.contact_info_jid.is_some() || self.search_open))
@@ -2938,7 +2970,7 @@ impl Render for ChatView {
             window.on_next_frame(move |_, cx| {
                 let _ = target.update(cx, |view, cx| {
                     if stores::session(cx).read(cx).active_account() == account {
-                        view.read_viewport(jid, unread_items, cx);
+                        view.read_viewport(jid, unread_items, visible_tiles, cx);
                     }
                 });
             });

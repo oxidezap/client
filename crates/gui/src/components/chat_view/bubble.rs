@@ -1210,7 +1210,7 @@ pub fn render_message_bubble(
                 from_me,
                 bubble_fg,
                 props.select_mode,
-                &cb,
+                &cb.on_open_media,
                 cx,
             ))
         } else if let Some(pack) = msg.sticker_pack.as_ref().filter(|_| is_pack) {

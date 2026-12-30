@@ -567,6 +567,7 @@ pub(super) fn mark_visible_read(
     let mut changes = ChangeSet::default();
     for key in aliases {
         let mut touched = false;
+        let state = read_state(conn, device, &key)?;
         for target in messages {
             let mut was_unread = false;
             for row in super::message_identity::matching_rows(
@@ -578,18 +579,34 @@ pub(super) fn mark_visible_read(
                 &target.sender,
             )? {
                 let candidate = m::table.filter(m::id.eq(row.id)).filter(unread_candidate());
-                was_unread |= remove_row_badge(conn, device, &key, row.id)?;
+                let Some(timestamp) = candidate
+                    .clone()
+                    .select(m::timestamp_ms)
+                    .first::<i64>(conn)
+                    .optional()?
+                else {
+                    continue;
+                };
+                remove_row_badge(conn, device, &key, row.id)?;
                 touched |= diesel::update(candidate)
                     .set(m::viewport_read.eq(true))
                     .execute(conn)?
                     != 0;
+                was_unread |= !state.covers(timestamp, &target.id);
             }
             if was_unread && !seen.contains(target) {
                 seen.push(target.clone());
             }
         }
-        if touched {
+        changes.chats = false;
+        let marker = chat_row(device, &key)
+            .select(schema::chats::unread_count)
+            .first::<i32>(conn)
+            .optional()?;
+        if marker == Some(UNREAD_MARKER) {
             clear_unread_marker(conn, device, &key, &mut changes)?;
+        }
+        if touched || changes.chats {
             changed.push(key);
         }
     }
