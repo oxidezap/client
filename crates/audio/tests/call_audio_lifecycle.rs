@@ -187,6 +187,23 @@ async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     assert!(!player.is_active());
 }
 
+#[wasm_bindgen_test]
+async fn a_late_voice_decode_failure_belongs_only_to_the_failed_clip() {
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    let completed = player.on_complete();
+    player.play(vec![1, 2, 3]).unwrap();
+    assert!(player.is_loading());
+    completed.await.unwrap();
+    assert!(player.is_finished());
+    assert!(
+        player
+            .playback_error()
+            .is_some_and(|detail| detail.contains("EncodingError"))
+    );
+    player.stop();
+    assert!(player.playback_error().is_none());
+}
+
 struct Logger;
 impl log::Log for Logger {
     fn enabled(&self, _: &log::Metadata<'_>) -> bool {

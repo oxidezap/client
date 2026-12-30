@@ -124,6 +124,22 @@ fn format_last_seen(ts: chrono::DateTime<chrono::Utc>) -> String {
     }
 }
 
+fn voice_download<T>(
+    reply: Result<Result<T, crate::session::Failure>, tokio::sync::oneshot::error::RecvError>,
+) -> Result<T, String> {
+    let detail = match reply {
+        Ok(Ok(bytes)) => return Ok(bytes),
+        Ok(Err(error)) => error.detail,
+        Err(error) => error.to_string(),
+    };
+    let label = crate::tr!(CouldNotDownloadThatAudio);
+    if detail.trim().is_empty() {
+        Err(label.to_owned())
+    } else {
+        Err(format!("{label}\n{detail}"))
+    }
+}
+
 pub struct ChatView {
     composer_input: Entity<TextInputState>,
     composer_owner: Option<(oxidezap_core::AccountId, String)>,
@@ -565,21 +581,23 @@ impl ChatView {
                 crate::platform::sleep(Duration::from_millis(50)).await;
                 let keep = this
                     .update(cx, |v, cx| {
-                        if v.voice_msg_id.is_none() || v.audio_player.is_finished() {
-                            v.voice_tick_task = None;
-                            if v.audio_player.is_finished() {
-                                v.voice_msg_id = None;
-                            }
-                            cx.notify();
-                            false
-                        } else if !v.audio_player.is_playing() {
-                            v.voice_tick_task = None;
-                            cx.notify();
-                            false
-                        } else {
-                            cx.notify();
-                            true
+                        let active = v.audio_player.is_playing() || v.audio_player.is_loading();
+                        let finished = v.audio_player.is_finished();
+                        if v.voice_msg_id.is_some()
+                            && let Some(error) = v.audio_player.playback_error()
+                        {
+                            v.voice_failed(error, cx);
+                            return false;
                         }
+                        if finished {
+                            v.voice_msg_id = None;
+                        }
+                        let keep = v.voice_msg_id.is_some() && active;
+                        if !keep {
+                            v.voice_tick_task = None;
+                        }
+                        cx.notify();
+                        keep
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -592,16 +610,15 @@ impl ChatView {
 
     pub fn toggle_voice_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
         if self.voice_msg_id.as_deref() == Some(msg_id.as_str())
-            && self.audio_player.is_active()
+            && (self.audio_player.is_loading() || self.audio_player.total_secs() > 0.0)
             && !self.audio_player.is_finished()
         {
-            if self.audio_player.is_playing() {
+            if self.audio_player.is_active() {
                 self.audio_player.pause();
-                self.voice_tick_task = None;
             } else {
                 self.audio_player.resume();
-                self.spawn_voice_tick(cx);
             }
+            self.spawn_voice_tick(cx);
             cx.notify();
             return;
         }
@@ -663,8 +680,8 @@ impl ChatView {
                 });
                 b
             } else if let (Some(client), Some(dl)) = (client, dl_meta) {
-                match client.download_downloadable_media(dl).await {
-                    Ok(Ok(b)) => {
+                match voice_download(client.download_downloadable_media(dl).await) {
+                    Ok(b) => {
                         let b_store = b.clone();
                         let mid_store = msg_id.clone();
                         cx.update(|cx| {
@@ -674,13 +691,10 @@ impl ChatView {
                         });
                         b
                     }
-                    _ => {
+                    Err(detail) => {
                         let _ = this.update(cx, |v, cx| {
                             if v.voice_load_seq == seq {
-                                v.voice_failed(
-                                    crate::tr!(CouldNotDownloadThatAudio).to_string(),
-                                    cx,
-                                );
+                                v.voice_failed(detail, cx);
                             }
                         });
                         return;
@@ -734,7 +748,7 @@ impl ChatView {
             && let Some(bytes) = stores::timeline(cx).read(cx).downloaded_audio_for(&msg_id)
         {
             let frac = self.audio_player.progress();
-            let was_playing = self.audio_player.is_playing();
+            let was_playing = self.audio_player.is_active();
             self.voice_load_seq = self.voice_load_seq.wrapping_add(1);
             let seq = self.voice_load_seq;
             cx.spawn(async move |this, cx| {
@@ -753,9 +767,8 @@ impl ChatView {
                     let _ = v.audio_player.seek(frac);
                     if !was_playing {
                         v.audio_player.pause();
-                    } else {
-                        v.spawn_voice_tick(cx);
                     }
+                    v.spawn_voice_tick(cx);
                     cx.notify();
                 });
             })
@@ -7669,6 +7682,25 @@ mod composer_tests {
             assert!(v.voice_error.is_some());
             assert!(v.voice_msg_id.is_none() && v.voice_downloading_id.is_none());
         });
+    }
+
+    #[tokio::test]
+    async fn voice_download_reports_daemon_and_transport_details() {
+        let declined = crate::session::Failure::permanent("attachment expired");
+        assert!(
+            voice_download::<()>(Ok(Err(declined)))
+                .unwrap_err()
+                .contains("attachment expired")
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        drop(tx);
+        let error = rx.await.unwrap_err();
+        let detail = error.to_string();
+        assert!(
+            voice_download::<()>(Err(error))
+                .unwrap_err()
+                .contains(&detail)
+        );
     }
 
     #[gpui::test]
