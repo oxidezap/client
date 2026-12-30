@@ -364,6 +364,7 @@ pub(crate) struct MessageRow {
     unread_backfill: bool,
     _unread_live: bool,
     _seed_revoke_ms: Option<i64>,
+    viewport_read: bool,
 }
 
 #[diesel::dsl::auto_type(no_type_alias)]
@@ -434,6 +435,7 @@ fn fold_read_duplicate(
         held.status
     };
     survivor.revoked = revoked;
+    survivor.viewport_read = held.viewport_read || incoming.viewport_read;
     survivor.unread_backfill = (held.unread_backfill || held.received_as_shared_history)
         && (incoming.unread_backfill || incoming.received_as_shared_history);
     survivor.received_as_shared_history =
@@ -647,7 +649,7 @@ impl From<MessageRow> for StoredMessage {
             revoked: row.revoked,
             local_revoke_placeholder: row.local_revoke_placeholder,
             received_as_shared_history: row.received_as_shared_history,
-            unread_backfill: row.unread_backfill,
+            unread_backfill: row.unread_backfill || row.viewport_read,
             seq: row.id,
             channel_server_id: None,
             views_count: None,

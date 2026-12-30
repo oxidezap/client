@@ -114,6 +114,14 @@ impl Bridge {
         reply: tokio::sync::oneshot::Sender<CommandOutcome>,
     ) -> Option<(Action, tokio::sync::oneshot::Sender<CommandOutcome>)> {
         match action {
+            Action::MarkVisibleRead { jid, messages } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                run_command_ack(reply, permit, client.mark_visible_read(jid, messages));
+                None
+            }
             Action::MarkAudioPlayed(request) => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
@@ -3858,6 +3866,7 @@ impl Bridge {
             }) => self.mark_read(client, &jid, through_message_id.as_deref(), expected_unread),
             // Answered from a task of its own. See `begin_slow`.
             Action::MarkAudioPlayed(_)
+            | Action::MarkVisibleRead { .. }
             | Action::MarkStatusWatched(_)
             | Action::LoadMessages { .. }
             | Action::LoadChats { .. }

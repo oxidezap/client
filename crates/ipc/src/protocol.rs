@@ -1459,6 +1459,10 @@ pub enum ClientRequest {
     /// when this is not the message it would name in a snapshot right now, and
     /// the client resends after catching up.
     MarkRead(MarkRead),
+    MarkVisibleRead {
+        jid: String,
+        messages: Vec<oxidezap_core::VisibleMessage>,
+    },
     /// Record actual playback; offline observations are local only.
     MarkAudioPlayed(MarkAudioPlayed),
     /// Remember that these status updates have been watched.
@@ -3499,6 +3503,11 @@ view_once:false,
             DaemonMessage::ChatInfo {
                 id: 7,
                 info: Box::new(ChatInfo {
+                    group: Some(Box::new(oxidezap_core::GroupSettings {
+                        announcement: true,
+                        admins: ["123@lid".to_owned()].into(),
+                        ..Default::default()
+                    })),
                     jid: "120363000000000001@g.us".into(),
                     phone: None,
                     about: None,

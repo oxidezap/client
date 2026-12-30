@@ -2412,6 +2412,9 @@ impl WhatsAppClient {
             // would notice become a row; the rest is bookkeeping, and a line
             // for each would bury the conversation.
             Event::GroupUpdate(update) => {
+                let _ = ui_tx.send(UiEvent::GroupMetadataChanged {
+                    chat_jid: update.group_jid.to_non_ad_string(),
+                });
                 if let Some(mut event) = oxidezap_core::GroupMembership::from_update(update) {
                     // Identified notices come from the committed store, including
                     // their first live projection. Anonymous notices have no safe
@@ -3730,49 +3733,9 @@ impl WhatsAppClient {
                 }
             };
 
-            let parsed_messages: Vec<(String, Jid)> = messages
-                .into_iter()
-                .filter_map(|(msg_id, sender_str)| {
-                    sender_str
-                        .parse::<Jid>()
-                        .inspect_err(|e| {
-                            warn!("Invalid sender JID {}: {}", observe_str(&sender_str), e)
-                        })
-                        .ok()
-                        .map(|jid| (msg_id, jid))
-                })
-                .collect();
-
-            if parsed_messages.is_empty() {
-                return;
-            }
-
-            // Only group/broadcast receipts carry a participant (matches
-            // whatsmeow/WA Web); a plain DM receipt must not.
-            let needs_participant = participant_keyed_chat(&chat_jid);
-
-            // Clone the `Arc` and release the mutex: a slow network call
-            // here must not queue every other client action behind it. What
-            // is cloned is the whole session, so the client that sends and
-            // the store that records the send are the same session's.
             let live = session.lock().await.clone();
             if let Some(live) = live {
-                let client = &live.client;
-                let mut by_sender: HashMap<Jid, Vec<String>> = HashMap::new();
-                for (msg_id, sender) in parsed_messages {
-                    by_sender.entry(sender).or_default().push(msg_id);
-                }
-                for (sender, msg_ids) in by_sender {
-                    let id_refs: Vec<&str> = msg_ids.iter().map(String::as_str).collect();
-                    if let Err(e) = client
-                        .mark_as_read(&chat_jid, needs_participant.then_some(&sender), &id_refs)
-                        .await
-                    {
-                        warn!("Failed to mark messages as read: {}", e);
-                    }
-                }
-            } else {
-                error!("Client not available for sending read receipts");
+                send_read_receipt_batch(&live.client, &chat_jid, messages).await;
             }
         })
     }
@@ -3900,6 +3863,40 @@ impl WhatsAppClient {
         })
     }
 
+    pub fn mark_visible_read(
+        &self,
+        chat: String,
+        messages: Vec<oxidezap_core::VisibleMessage>,
+    ) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let jid: Jid = chat.parse().map_err(|_| "not a chat address".to_owned())?;
+            if jid.is_status_broadcast()
+                || messages.len() > oxidezap_core::MAX_VISIBLE_READ
+                || messages
+                    .iter()
+                    .any(|key| key.id.is_empty() || key.id.len() > 256 || key.sender.len() > 256)
+            {
+                return Err("invalid viewport read".into());
+            }
+            let live = session.lock().await.clone().ok_or("no session yet")?;
+            let seen = live
+                .chat_store
+                .mark_visible_read(&jid, messages)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !jid.is_newsletter() && !seen.is_empty() {
+                send_read_receipt_batch(
+                    &live.client,
+                    &jid,
+                    seen.into_iter().map(|key| (key.id, key.sender)).collect(),
+                )
+                .await;
+            }
+            Ok(())
+        })
+    }
+
     /// Synchronize a bounded read action so newer messages remain unread.
     ///
     /// Returns a handle that completes when the action has run; see
@@ -3938,6 +3935,25 @@ impl WhatsAppClient {
                 warn!("Failed to mark chat {} as read: {}", target.observe(), e);
             }
         })
+    }
+}
+
+async fn send_read_receipt_batch(client: &Client, chat: &Jid, messages: Vec<(String, String)>) {
+    let mut by_sender: HashMap<Jid, Vec<String>> = HashMap::new();
+    for (id, sender) in messages {
+        if let Ok(sender) = sender.parse::<Jid>() {
+            by_sender.entry(sender).or_default().push(id);
+        }
+    }
+    let needs_participant = participant_keyed_chat(chat);
+    for (sender, ids) in by_sender {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if let Err(err) = client
+            .mark_as_read(chat, needs_participant.then_some(&sender), &ids)
+            .await
+        {
+            warn!("Failed to mark messages as read: {err}");
+        }
     }
 }
 

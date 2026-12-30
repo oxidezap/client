@@ -6,7 +6,7 @@ use waproto::whatsapp as wa;
 
 use crate::schema;
 use crate::storage_proto::encode_storage_proto;
-use crate::store::chat_rows::ensure_preference_chat;
+use crate::store::chat_rows::{ChatBump, bump_chat, ensure_preference_chat};
 use crate::store::message_rows::{NewMessage, StoredRow, insert_message};
 use crate::store::writer::ChangeSet;
 use crate::types::{ChannelFollowSnapshot, StoredChannelPost};
@@ -255,6 +255,13 @@ pub(super) fn store_channel_messages(
     use schema::channel_post_meta;
     ensure_preference_chat(conn, device_id, chat_jid)?;
 
+    let previous_head: Option<i64> = channel_post_meta::table
+        .filter(channel_post_meta::device_id.eq(device_id))
+        .filter(channel_post_meta::chat_jid.eq(chat_jid))
+        .filter(channel_post_meta::server_id.gt(0))
+        .select(diesel::dsl::max(channel_post_meta::server_id))
+        .first(conn)?;
+
     let mut changed_any = false;
     for post in posts {
         let encoded = post.proto.as_deref().map(encode_storage_proto);
@@ -285,6 +292,35 @@ pub(super) fn store_channel_messages(
         )?;
         if !matches!(row_result, StoredRow::Skipped) {
             changed_any = true;
+        }
+
+        if row_result == StoredRow::Inserted && !post.is_from_me {
+            let new = !post.revoked
+                && super::read_state::counts_incoming(&post.kind)
+                && previous_head.is_some_and(|head| post.server_id > head as u64);
+            if new {
+                bump_chat(
+                    conn,
+                    device_id,
+                    chat_jid,
+                    ChatBump {
+                        msg_id: &post.message_id,
+                        ts_ms: post.timestamp_ms,
+                        preview: post.text.as_deref(),
+                        kind: Some(&post.kind),
+                        unread_delta: 1,
+                    },
+                )?;
+            } else {
+                use schema::messages as m;
+                // Older posts fetched on demand are backfill, not new attention.
+                diesel::update(
+                    super::message_rows::message_row(device_id, chat_jid, &post.message_id)
+                        .filter(m::from_me.eq(false)),
+                )
+                .set((m::viewport_read.eq(true), m::unread_live.eq(false)))
+                .execute(conn)?;
+            }
         }
 
         // Track channel-specific server id & view count monotonically so a

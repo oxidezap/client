@@ -1639,6 +1639,39 @@ impl ChatStore {
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }
 
+    /// Record exactly the displayed incoming messages, leaving hidden siblings unread.
+    pub async fn mark_visible_read(
+        &self,
+        chat: &Jid,
+        messages: Vec<oxidezap_core::VisibleMessage>,
+    ) -> Result<Vec<oxidezap_core::VisibleMessage>> {
+        use diesel::prelude::*;
+        if chat.is_status_broadcast()
+            || messages.is_empty()
+            || messages.len() > oxidezap_core::MAX_VISIBLE_READ
+        {
+            return Ok(Vec::new());
+        }
+        self.flush().await?;
+        let device = self.device_id();
+        let chat = chat.to_non_ad_string();
+        let (seen, changed) = self
+            .db()
+            .run(move |conn| {
+                conn.transaction(|conn| {
+                    read_state::mark_visible_read(conn, device, &chat, &messages)
+                })
+                .map_err(crate::error::db_err)
+            })
+            .await?;
+        for key in changed {
+            if let Ok(chat) = key.parse() {
+                let _ = self.changes.send(StoreChange::Messages { chat });
+            }
+        }
+        Ok(seen)
+    }
+
     /// Apply a locally requested mark-chat-unread/read through the same materializer as App State.
     pub fn record_mark_chat_read(
         &self,

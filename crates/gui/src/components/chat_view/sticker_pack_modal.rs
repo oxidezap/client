@@ -524,7 +524,7 @@ impl ChatView {
         bytes: Arc<Vec<u8>>,
         cx: &mut Context<Self>,
     ) {
-        if !self.owns_composer(&jid, cx) {
+        if !self.owns_composer(&jid, cx) || !stores::chats(cx).read(cx).can_post(&jid) {
             return;
         }
         let Some(client) = stores::session(cx).read(cx).client_arc() else {

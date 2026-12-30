@@ -74,6 +74,7 @@ pub(crate) fn unread_candidate() -> _ {
     incoming_content()
         .and(m::revoked.eq(false))
         .and(m::unread_backfill.eq(false))
+        .and(m::viewport_read.eq(false))
 }
 
 #[diesel::dsl::auto_type]
@@ -351,6 +352,7 @@ pub(super) fn assign_history_unread(
         .filter(m::chat_jid.eq(chat))
         .filter(incoming_content())
         .filter(m::unread_backfill.eq(false))
+        .filter(m::viewport_read.eq(false))
         .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
         .filter(m::timestamp_ms.gt(state.watermark_ms))
         .select((m::id, m::msg_id, m::unread_live, m::revoked))
@@ -382,6 +384,7 @@ pub(super) fn assign_history_unread(
             .filter(m::chat_jid.eq(chat))
             .filter(incoming_content())
             .filter(m::unread_live.eq(false))
+            .filter(m::viewport_read.eq(false))
             .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
             .filter(m::timestamp_ms.gt(state.watermark_ms))
             // Edit envelopes can carry millisecond precision inside a
@@ -550,6 +553,47 @@ pub(super) fn remove_badge_before_revoke(
     } else {
         RemovedBadge::Local
     }))
+}
+
+pub(super) fn mark_visible_read(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    messages: &[oxidezap_core::VisibleMessage],
+) -> QueryResult<(Vec<oxidezap_core::VisibleMessage>, Vec<String>)> {
+    let aliases = crate::lid::chat_key_candidates(conn, device, chat)?;
+    let mut seen = Vec::new();
+    let mut changed = Vec::new();
+    let mut changes = ChangeSet::default();
+    for key in aliases {
+        let mut touched = false;
+        for target in messages {
+            let mut was_unread = false;
+            for row in super::message_identity::matching_rows(
+                conn,
+                device,
+                &key,
+                &target.id,
+                false,
+                &target.sender,
+            )? {
+                let candidate = m::table.filter(m::id.eq(row.id)).filter(unread_candidate());
+                was_unread |= remove_row_badge(conn, device, &key, row.id)?;
+                touched |= diesel::update(candidate)
+                    .set(m::viewport_read.eq(true))
+                    .execute(conn)?
+                    != 0;
+            }
+            if was_unread && !seen.contains(target) {
+                seen.push(target.clone());
+            }
+        }
+        if touched {
+            clear_unread_marker(conn, device, &key, &mut changes)?;
+            changed.push(key);
+        }
+    }
+    Ok((seen, changed))
 }
 
 /// Incoming rows not covered by the read state.

@@ -855,23 +855,29 @@ impl TimelineStore {
             .map(|m| m.id.clone())
     }
 
-    pub fn mark_incoming_read(&mut self, chat_jid: &str, cx: &mut Context<Self>) -> bool {
-        let Some(bucket) = self.messages.get_mut(chat_jid) else {
-            return false;
+    pub fn acknowledge_visible_read(
+        &mut self,
+        jid: &str,
+        keys: &[oxidezap_core::VisibleMessage],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(jid) else {
+            return;
         };
         let mut changed = false;
-        for slot in bucket.iter_mut() {
-            if slot.is_unread_incoming() {
-                let mut updated = (**slot).clone();
-                updated.is_read = true;
-                *slot = Arc::new(updated);
+        for row in bucket {
+            if row.is_unread_incoming()
+                && keys
+                    .iter()
+                    .any(|key| key.id == row.id && key.sender == row.sender)
+            {
+                Arc::make_mut(row).is_read = true;
                 changed = true;
             }
         }
         if changed {
             cx.notify();
         }
-        changed
     }
 
     pub fn apply_event_responses(

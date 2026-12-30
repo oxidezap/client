@@ -9,6 +9,15 @@ use super::system_notice::SystemNotice;
 
 pub use wacore::types::presence::ReceiptType;
 
+/// Identity of an incoming row that intersected a conversation viewport.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VisibleMessage {
+    pub id: String,
+    pub sender: String,
+}
+
+pub const MAX_VISIBLE_READ: usize = 64;
+
 /// One thing the session has to say.
 ///
 /// Also the daemon's wire format: a front end in another process receives
@@ -327,6 +336,10 @@ pub enum UiEvent {
         /// the account announces a phone number, and neither string matches
         /// the other.
         lid: Option<String>,
+    },
+    /// Invalidate an open group's roster and posting policy without adding a chat row.
+    GroupMetadataChanged {
+        chat_jid: String,
     },
     /// Something happened *to* a chat rather than in it: a group renamed, a
     /// member added, the settings changed.

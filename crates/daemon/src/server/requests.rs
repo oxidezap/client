@@ -545,6 +545,9 @@ pub(super) async fn handle_request(
             )
             .await,
         ),
+        ClientRequest::MarkVisibleRead { jid, messages } => {
+            acted(dispatch(hub, commands, Action::MarkVisibleRead { jid, messages }).await)
+        }
         ClientRequest::MarkRead(request) => {
             acted(dispatch(hub, commands, Action::MarkRead(request)).await)
         }

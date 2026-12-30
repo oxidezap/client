@@ -55,6 +55,7 @@ diesel::table! {
         unread_backfill -> Bool,
         unread_live -> Bool,
         seed_revoke_ms -> Nullable<BigInt>,
+        viewport_read -> Bool,
     }
 }
 

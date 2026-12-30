@@ -441,6 +441,7 @@ pub fn render_chat_header(
                             el.child(
                                 div()
                                     .id("chat-hdr-comm-switcher")
+                                    .debug_selector(|| "chat-hdr-comm-switcher".into())
                                     .h(metrics.icon_button())
                                     .px(metrics.space_sm())
                                     .rounded_full()
@@ -544,6 +545,7 @@ pub fn render_chat_header(
                         .child(if is_channel {
                             div()
                                 .id("chat-hdr-more")
+                                .debug_selector(|| "chat-hdr-more".into())
                                 .size(metrics.icon_button())
                                 .rounded_full()
                                 .cursor_pointer()
@@ -565,6 +567,7 @@ pub fn render_chat_header(
                         } else {
                             div()
                                 .id("chat-hdr-more")
+                                .debug_selector(|| "chat-hdr-more".into())
                                 .size(metrics.icon_button())
                                 .rounded_full()
                                 .cursor_pointer()

@@ -60,15 +60,16 @@ pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
 pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
     ComposerMediaRequest, DownloadableMedia, EventContent, EventRsvpEntry, EventRsvpStatus,
-    ForwardedChannel, GroupHierarchy, LinkPreview, MediaContent, MediaType, OutgoingMedia,
-    PickerSticker, PinDuration, PinnedMessage, PollContent, PollOptionVotes, PreviewKind,
-    ReactionSticker, ReleasedMedia, Resend, ScheduledContent, SharedContact, SharedMediaItem,
-    SharedMediaTab, StickerPackContent, StickerPackEntry, StickerSource, SubgroupKind,
-    ViewOnceContent, ViewOnceKind,
+    ForwardedChannel, GroupHierarchy, GroupSettings, LinkPreview, MediaContent, MediaType,
+    OutgoingMedia, PickerSticker, PinDuration, PinnedMessage, PollContent, PollOptionVotes,
+    PreviewKind, ReactionSticker, ReleasedMedia, Resend, ScheduledContent, SharedContact,
+    SharedMediaItem, SharedMediaTab, StickerPackContent, StickerPackEntry, StickerSource,
+    SubgroupKind, ViewOnceContent, ViewOnceKind,
 };
 pub use chat::{META_AI_ALIASES, META_AI_CHAT, STATUS_BROADCAST_JID, conversation_address};
 pub use chat::{fallback_chat_name, fallback_sender_name};
 pub use events::{AvatarOutcome, AvatarResolution, ReceiptType, UiEvent};
+pub use events::{MAX_VISIBLE_READ, VisibleMessage};
 pub use group::{GroupMember, GroupRoster};
 pub use links::{LinkSpan, find_links as find_message_links, find_links_in};
 pub use log_level::{LogLevel, UnknownLogLevel};

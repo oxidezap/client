@@ -5380,10 +5380,20 @@ view_once:false,                    data,
 
             if chat.is_group() {
                 let mut description = None;
+                let mut group = None;
+                let mut ephemeral_expiration = ephemeral_expiration;
                 let mut participant_count = None;
                 if live.client.is_socket_connected()
                     && let Ok(meta) = live.client.groups().fetch_metadata(&chat).await
                 {
+                    group = Some(Box::new(super::groups::group_settings(
+                        &meta,
+                        &super::history::own_jids(&live.client),
+                    )));
+                    ephemeral_expiration = meta
+                        .ephemeral
+                        .and_then(|e| e.expiration)
+                        .or(ephemeral_expiration);
                     description = meta.description.filter(|d| !d.is_empty());
                     participant_count = Some(
                         meta.participant_count
@@ -5404,6 +5414,7 @@ view_once:false,                    data,
                     participant_count = Some(routing.participants.len());
                 }
                 return Ok(oxidezap_core::ChatInfo {
+                    group,
                     jid: canonical,
                     phone: None,
                     about: None,
@@ -5427,6 +5438,7 @@ view_once:false,                    data,
                     description = meta.description;
                 }
                 return Ok(oxidezap_core::ChatInfo {
+                    group: None,
                     jid: canonical,
                     phone: None,
                     about: None,
@@ -5566,6 +5578,7 @@ view_once:false,                    data,
             }
 
             Ok(oxidezap_core::ChatInfo {
+                group: None,
                 jid: canonical,
                 phone,
                 about,

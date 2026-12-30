@@ -433,6 +433,7 @@ fn coalesce_index(state: &State, event: &UiEvent, class: Class) -> Option<usize>
 enum CoalesceKey {
     ChatPresence(String, String),
     Presence(String),
+    GroupMetadata(String),
     MessageEdit(String, String),
 }
 
@@ -446,6 +447,9 @@ fn coalesce_key(event: &UiEvent) -> Option<CoalesceKey> {
             chat_jid.clone(),
             sender_jid.clone(),
         )),
+        UiEvent::GroupMetadataChanged { chat_jid } => {
+            Some(CoalesceKey::GroupMetadata(chat_jid.clone()))
+        }
         UiEvent::PresenceUpdated { jid, .. } => Some(CoalesceKey::Presence(jid.clone())),
         UiEvent::MessageEdited {
             chat_jid,
@@ -469,7 +473,9 @@ fn class_of(event: &UiEvent) -> Class {
         | UiEvent::EventResponsesUpdated { .. }
         | UiEvent::MessageRevoked { .. }
         | UiEvent::PollVotesUpdated { .. } => Class::Recoverable,
-        UiEvent::ChatPresence { .. } | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
+        UiEvent::GroupMetadataChanged { .. }
+        | UiEvent::ChatPresence { .. }
+        | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
         // A batch of resolved pictures is control, not data. It is bounded by
         // the chunk the resolver publishes (a handful of small strings), and
         // losing one silently would be worse than dropping a message: the
@@ -913,6 +919,7 @@ fn event_strings(event: &UiEvent) -> usize {
                 + string_bytes(sender)
                 + string_bytes(emoji)
         }
+        UiEvent::GroupMetadataChanged { chat_jid } => string_bytes(chat_jid),
         UiEvent::PresenceUpdated { jid, .. } => string_bytes(jid),
         UiEvent::MessageRevoked {
             chat_jid,

@@ -19,6 +19,40 @@ use super::WhatsAppClient;
 use super::history::own_jids;
 use crate::exec::Task;
 
+fn admin_addresses(
+    participants: &[whatsapp_rust::features::GroupParticipant],
+) -> std::collections::BTreeSet<String> {
+    participants
+        .iter()
+        .filter(|p| p.is_admin())
+        .flat_map(|p| [Some(&p.jid), p.lid.as_ref(), p.phone_number.as_ref()])
+        .flatten()
+        .map(|jid| jid.to_non_ad_string())
+        .collect()
+}
+
+pub(super) fn group_settings(
+    meta: &whatsapp_rust::features::GroupMetadata,
+    mine: &[String],
+) -> oxidezap_core::GroupSettings {
+    use whatsapp_rust::features::{MemberAddMode, MemberShareHistoryMode};
+    let admins = admin_addresses(&meta.participants);
+    oxidezap_core::GroupSettings {
+        subject: meta.subject.clone().filter(|s| !s.trim().is_empty()),
+        announcement: meta.is_announcement,
+        own_admin: mine.iter().any(|jid| admins.contains(jid)),
+        admins,
+        locked: meta.is_locked,
+        add_members: meta
+            .member_add_mode
+            .map(|mode| mode == MemberAddMode::AllMemberAdd),
+        share_history: meta
+            .member_share_history_mode
+            .map(|mode| mode == MemberShareHistoryMode::AllMemberShare),
+        membership_approval: meta.membership_approval,
+    }
+}
+
 enum RosterRead {
     CacheOnly,
     AllowNetwork,
@@ -1360,6 +1394,20 @@ mod tests {
 
     /// A partial participant list must not present its subset as the
     /// roster's role counts.
+    #[test]
+    fn group_admin_identity_includes_both_address_families_and_ignores_devices() {
+        use whatsapp_rust::features::{GroupParticipant, ParticipantType};
+        let mut admin = GroupParticipant::new("123@lid".parse().unwrap());
+        admin.phone_number = Some("456:8@s.whatsapp.net".parse().unwrap());
+        admin.participant_type = ParticipantType::SuperAdmin;
+        let mut member = GroupParticipant::new("789@lid".parse().unwrap());
+        member.participant_type = ParticipantType::Member;
+        let admins = admin_addresses(&[admin, member]);
+        assert!(admins.contains("456@s.whatsapp.net"));
+        assert!(admins.contains("123@lid"));
+        assert!(!admins.contains("789@lid"));
+    }
+
     #[test]
     fn role_counts_are_unknown_for_a_partial_roster() {
         assert_eq!(role_counts(2, 10, 10), (Some(2), Some(8)));

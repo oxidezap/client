@@ -109,6 +109,10 @@ pub enum Action {
     SendMedia(oxidezap_ipc::SendMedia),
     SendReaction(oxidezap_ipc::SendReaction),
     MarkRead(oxidezap_ipc::MarkRead),
+    MarkVisibleRead {
+        jid: String,
+        messages: Vec<oxidezap_core::VisibleMessage>,
+    },
     MarkAudioPlayed(oxidezap_ipc::MarkAudioPlayed),
     MarkStatusWatched(oxidezap_ipc::MarkStatusWatched),
     Typing(oxidezap_ipc::Typing),
