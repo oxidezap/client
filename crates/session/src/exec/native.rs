@@ -70,7 +70,10 @@ impl Executor {
         &self,
         future: impl Future<Output = T> + MaybeSend + 'static,
     ) -> Task<T> {
-        Task(self.runtime.spawn(future))
+        // Client commands have many future types but few distinct answers.
+        // Share Tokio's task implementation for each answer type.
+        let command: wacore::runtime::BoxFuture<'static, T> = Box::pin(future);
+        Task(self.runtime.spawn(command))
     }
 
     /// Wait for [`start`](Self::start)'s future to finish, and say whether it
@@ -194,4 +197,22 @@ pub fn spawn_owned<T: MaybeSend + 'static>(
     future: impl Future<Output = T> + MaybeSend + 'static,
 ) -> Task<T> {
     spawn(future)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn executor_shutdown_cancels_a_pending_command() {
+        let executor = Executor::new().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = executor.spawn(async move {
+            let _ = tx.send(());
+            std::future::pending::<String>().await
+        });
+        rx.await.unwrap();
+        let_go(executor).await;
+        assert_eq!(task.await, Err(Cancelled));
+    }
 }
