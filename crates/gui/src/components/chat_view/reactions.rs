@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
+use gpui::StyledImage as _;
 use oxidezap_core::{ChatMessage, DownloadableMedia};
 
 pub(super) enum ReactionPopup {
@@ -81,7 +82,10 @@ impl ChatView {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
-                                    .child(panel),
+                                    .child(crate::widgets::Motion::pop(
+                                        SharedString::from(format!("reaction-panel-{mid}")),
+                                        panel,
+                                    )),
                             ),
                     )
                     .with_priority(24),
@@ -219,7 +223,83 @@ fn valid_reaction(bytes: &[u8]) -> bool {
     bytes.len() <= 1024 * 1024 && matches!(image::guess_format(bytes), Ok(image::ImageFormat::WebP))
 }
 
-fn reaction_details(msg: &ChatMessage, jid: &str, cx: &Context<ChatView>) -> gpui::AnyElement {
+fn history_image(
+    key: &str,
+    sticker: &oxidezap_core::ReactionSticker,
+    cx: &App,
+) -> Option<gpui::ImageSource> {
+    stores::timeline(cx)
+        .read(cx)
+        .downloaded_media_for(key)
+        .and_then(|bytes| crate::utils::decode_photo_buffer(&bytes))
+        .or_else(|| {
+            sticker
+                .thumbnail
+                .as_deref()
+                .and_then(crate::utils::reaction_image)
+                .map(|(_, source)| source)
+        })
+}
+
+pub(super) fn history_glyph(
+    key: &str,
+    message: Arc<ChatMessage>,
+    id: String,
+    cx: &App,
+) -> gpui::AnyElement {
+    let size = cx.product().metrics.avatar_header();
+    let key = key.to_owned();
+
+    // A history page can contain hundreds of stickers. Only visible glyphs
+    // should compete for a slot in the shared sequential download queue.
+    gpui::canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return None;
+            }
+            let sticker = message.reaction_stickers.get(&key)?;
+            if stores::timeline(cx).read(cx).needs_media_download(&key)
+                && stores::session(cx).read(cx).client_arc().is_some()
+            {
+                crate::hooks::ensure_message_media_downloaded(
+                    key.clone(),
+                    sticker.download.clone(),
+                    cx,
+                );
+            }
+            let mut glyph = if let Some(source) = history_image(&key, sticker, cx) {
+                gpui::img(source)
+                    .id(SharedString::from(format!("{id}-{key}")))
+                    .size(size)
+                    .object_fit(gpui::ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                svg()
+                    .path(IconName::Sticker.path())
+                    .size(size)
+                    .text_color(cx.theme().foreground)
+                    .into_any_element()
+            };
+            glyph.prepaint_as_root(
+                bounds.origin,
+                bounds.size.map(gpui::AvailableSpace::Definite),
+                window,
+                cx,
+            );
+            Some(glyph)
+        },
+        |_, glyph, window, cx| {
+            if let Some(mut glyph) = glyph {
+                glyph.paint(window, cx);
+            }
+        },
+    )
+    .size(size)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn reaction_details(msg: &Arc<ChatMessage>, jid: &str, cx: &Context<ChatView>) -> gpui::AnyElement {
     let metrics = cx.product().metrics;
     let theme = cx.theme();
     let session = stores::session(cx);
@@ -227,6 +307,7 @@ fn reaction_details(msg: &ChatMessage, jid: &str, cx: &Context<ChatView>) -> gpu
     let pn = account.and_then(|a| a.jid.as_deref());
     let lid = account.and_then(|a| a.lid.as_deref());
     let mut rows = Vec::new();
+    let message = msg.clone();
     for (key, senders) in &msg.reactions {
         let key: Rc<str> = Rc::from(key.as_str());
         for sender in senders {
@@ -280,13 +361,16 @@ fn reaction_details(msg: &ChatMessage, jid: &str, cx: &Context<ChatView>) -> gpu
                             crate::hooks::resolve_avatar_image(avatar.as_deref(), cx)
                         };
                         let target = target.clone();
+                        let sticker = message.reaction_stickers.get(key.as_ref());
                         let glyph = bubble::render_reaction_glyph(
                             key,
+                            &message,
                             format!("detail-{}-{sender}", target.1),
                             metrics.text_body(),
                             cx,
                         );
                         let view = view.clone();
+                        let download = sticker.map(|s| s.download.clone());
                         let key = key.clone();
                         let theme = cx.theme();
                         div()
@@ -303,7 +387,15 @@ fn reaction_details(msg: &ChatMessage, jid: &str, cx: &Context<ChatView>) -> gpu
                                     .hover(|s| s.bg(theme.list_hover))
                                     .on_click(move |_, _, cx| {
                                         view.update(cx, |v, cx| {
-                                            if !own && let Some(data) = key.strip_prefix("webp:") {
+                                            if !own && let Some(media) = &download {
+                                                v.react_with_sticker(
+                                                    target.clone(),
+                                                    StickerSource::Library(media.clone()),
+                                                    cx,
+                                                );
+                                            } else if !own
+                                                && let Some(data) = key.strip_prefix("webp:")
+                                            {
                                                 v.react_with_sticker(
                                                     target.clone(),
                                                     StickerSource::Reaction(data.to_owned()),
@@ -349,4 +441,27 @@ fn reaction_details(msg: &ChatMessage, jid: &str, cx: &Context<ChatView>) -> gpu
                     .clamp(1, 6) as f32)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod historical_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn downloaded_history_reaction_renders_the_animated_sticker(cx: &mut gpui::TestAppContext) {
+        let bytes = Arc::new(crate::utils::animated_webp_tests::animation(4));
+        crate::utils::predecode_photo_buffer_sync(&bytes);
+        let sticker = oxidezap_core::ReactionSticker {
+            download: crate::stores::stickers::tests::sample_sticker("history", 5).media,
+            thumbnail: None,
+        };
+        let key = "sticker:history";
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            assert!(history_image(key, &sticker, cx).is_none());
+            stores::timeline(cx).update(cx, |tl,cx| tl.apply_media_downloaded(key.into(), bytes.clone(),cx));
+            assert!(matches!(history_image(key, &sticker, cx),Some(gpui::ImageSource::Render(image)) if image.frame_count()==4));
+        });
+    }
 }

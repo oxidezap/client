@@ -577,6 +577,8 @@ impl From<&ChatEntry> for ChatCursor {
 
 #[derive(Debug, Clone)]
 pub struct ReactionEntry {
+    /// Only the sticker download fields. The original message can contain a quote or audio.
+    pub sticker_proto: Option<Vec<u8>>,
     /// Original group author. An empty sender identifies this account.
     pub target_author: Option<String>,
     pub sender_jid: Jid,

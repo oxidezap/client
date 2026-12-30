@@ -1144,6 +1144,7 @@ impl ChatsStore {
             {
                 updated.last_message_time = Some(ts);
             }
+            updated.preview_kind = preview.kind;
             updated.last_message = Some(preview.text.clone());
         }
         if !summary.name.trim().is_empty()
@@ -1332,7 +1333,7 @@ impl ChatsStore {
         }
     }
 
-    /// Apply a live edit to the cached message and sidebar preview.
+    /// Apply a live edit to the cached message.
     pub fn apply_message_edited(
         &mut self,
         chat_jid: &str,
@@ -1350,11 +1351,10 @@ impl ChatsStore {
         };
         let mut updated = (**slot).clone();
         let mut changed = false;
-        let last_idx = updated.messages.len().checked_sub(1);
-        let mut hit_last = false;
-        for (idx, msg) in updated.messages.iter_mut().enumerate() {
+        // The daemon owns the preview ID. A cached page can end before it.
+        for msg in &mut updated.messages {
             if msg.id == message_id {
-                if msg.view_once.is_some() {
+                if msg.view_once.is_some() || msg.revoked {
                     return;
                 }
                 if msg.content != new_content {
@@ -1367,17 +1367,8 @@ impl ChatsStore {
                     }
                     changed = true;
                 }
-                if last_idx == Some(idx) {
-                    hit_last = true;
-                }
                 break;
             }
-        }
-        if (hit_last || updated.messages.is_empty())
-            && updated.last_message.as_deref() != Some(new_content)
-        {
-            updated.last_message = Some(new_content.to_string());
-            changed = true;
         }
         if changed {
             *slot = Arc::new(updated);
@@ -1698,6 +1689,7 @@ impl ChatsStore {
             return;
         };
         let chat = Arc::make_mut(slot);
+        chat.preview_kind = kept.last().and_then(|m| m.preview_kind());
         chat.last_message = kept.last().map(|m| m.preview_text());
         chat.last_message_time = kept.last().map(|m| m.timestamp);
         chat.unread_count = kept
@@ -2094,7 +2086,13 @@ impl ChatsStore {
                 .last_message_time
                 .is_none_or(|t| message.timestamp >= t)
             {
-                updated.last_message = Some(message.public_content());
+                let text = message.preview_text();
+                let prior = updated.preview_kind.filter(|_| {
+                    updated.last_message_time == Some(message.timestamp)
+                        && updated.last_message.as_ref() == Some(&text)
+                });
+                updated.preview_kind = message.delivered_preview_kind(prior);
+                updated.last_message = Some(text);
                 updated.last_message_time = Some(message.timestamp);
             }
             if let Some(name) = chat_name
@@ -2115,7 +2113,8 @@ impl ChatsStore {
             {
                 chat.name = name.to_string();
             }
-            chat.last_message = Some(message.public_content());
+            chat.preview_kind = message.preview_kind();
+            chat.last_message = Some(message.preview_text());
             chat.last_message_time = Some(message.timestamp);
             if message.is_unread_incoming() && !is_selected {
                 chat.unread_count = 1;
@@ -2135,6 +2134,7 @@ impl ChatsStore {
     ) {
         if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == chat_jid) {
             let mut updated = (**slot).clone();
+            updated.preview_kind = None;
             updated.last_message = Some(text.to_string());
             updated.last_message_time = Some(timestamp);
             *slot = Arc::new(updated);

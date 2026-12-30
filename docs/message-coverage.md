@@ -7,7 +7,9 @@ daemon. A revoke removes the original content and clears its preview. Polls
 and events keep their encrypted replies in SQLite. Opening a chat restores
 the totals and the current account’s selections, including polls created by
 the account in a group. Event cards show the time, location, cancellation,
-WhatsApp call link, response totals and attendee list.
+WhatsApp call link, response totals and attendee list. When a poll or
+event is the newest message, its chat preview shows the current voter or
+response count. Updates to older items leave the newer preview in place.
 
 Set `OXIDEZAP_LOG=info,oxidezap_session=debug,oxidezap_daemon=debug` to
 trace `[hook:poll_vote]`, `[hook:event_rsvp]`, `[hook:revoke]`,
@@ -17,7 +19,12 @@ The desktop logger checks this variable before `RUST_LOG`.
 ## Media
 
 * Albums reserve space for pending children, show up to four tiles and
-  keep navigation within the album. A forwarded channel post keeps its
+  keep navigation within the album. Use Left and Right in the chat gallery
+  or Media Hub to move in the same order as the on-screen controls.
+* Documents keep their file name, format and size even when the file is
+  a picture. Open previews supported images and text inside the app.
+  Save as uses the platform's file picker or browser download.
+* A forwarded channel post keeps its
   source and opens a channel preview without following the channel.
 * View-once cards fetch media on tap. Text, pictures, audio and video open
   in the client. Document previews support images and UTF-8 text up to
@@ -30,7 +37,9 @@ The desktop logger checks this variable before `RUST_LOG`.
 * Animated WebP stickers retain up to 48 frames within the decoded image
   budget. Stickers with sound start muted. Playing one stops the previous
   sticker or voice note. Open a reaction to see who reacted, join it or
-  remove your own reaction.
+  remove your own reaction. History retains the download reference and
+  loads the sticker when it becomes visible. Older rows containing only
+  a placeholder need a history replay with the missing reference.
 * Open a pack to preview, send or save its stickers. Saved packs belong
   to the current account. The reader accepts stored and deflated WebP
   entries, at most 64 entries, 2 MiB per entry and 24 MiB total. It checks

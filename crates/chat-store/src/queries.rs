@@ -3485,7 +3485,7 @@ impl ChatStore {
         }
         let device_id = self.device_id();
         let chat = chat.to_string();
-        type ReactionRow = (String, String, String, i64, String);
+        type ReactionRow = (String, String, String, i64, String, Option<Vec<u8>>);
         let rows: Vec<ReactionRow> = self
             .db()
             .read(move |conn| {
@@ -3511,6 +3511,7 @@ impl ChatStore {
                                 dsl::emoji,
                                 dsl::ts_ms,
                                 dsl::target_author,
+                                dsl::sticker_proto,
                             ))
                             .order(dsl::ts_ms.asc())
                             .load::<ReactionRow>(conn)
@@ -3531,7 +3532,7 @@ impl ChatStore {
         // per sender wins.
         type ByReactor = HashMap<(String, String), (i64, ReactionEntry)>;
         let mut by_message: HashMap<String, ByReactor> = HashMap::new();
-        for (msg_id, sender, emoji, ts, author) in rows {
+        for (msg_id, sender, emoji, ts, author, sticker_proto) in rows {
             let (sender_jid, count) = if let Some(rest) = sender.strip_prefix("count:") {
                 let n_str = rest.split(':').next().unwrap_or("");
                 let parsed = n_str.parse::<u64>().ok();
@@ -3540,6 +3541,7 @@ impl ChatStore {
                 (parse_jid(&sender), None)
             };
             let entry = ReactionEntry {
+                sticker_proto,
                 target_author: (author != crate::store::reaction::UNSCOPED).then(|| author.clone()),
                 sender_jid,
                 emoji,

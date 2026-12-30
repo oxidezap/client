@@ -216,6 +216,11 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, mut msg: ChatMessage) -> Messa
 
     let mut reactions = Vec::new();
     for (emoji, senders) in msg.reactions {
+        let emoji = if msg.reaction_stickers.contains_key(&emoji) {
+            "[sticker]".to_owned()
+        } else {
+            emoji
+        };
         for sender in senders {
             reactions.push(oxidezap_wire::dto::ReactionDto {
                 target_author: None,

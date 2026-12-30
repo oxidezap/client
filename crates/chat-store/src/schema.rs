@@ -68,6 +68,7 @@ diesel::table! {
         emoji -> Text,
         ts_ms -> BigInt,
         unscoped_only -> Bool,
+        sticker_proto -> Nullable<Binary>,
     }
 }
 

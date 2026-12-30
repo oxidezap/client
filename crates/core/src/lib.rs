@@ -61,9 +61,10 @@ pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
     ComposerMediaRequest, DownloadableMedia, EventContent, EventRsvpEntry, EventRsvpStatus,
     ForwardedChannel, GroupHierarchy, LinkPreview, MediaContent, MediaType, OutgoingMedia,
-    PickerSticker, PinDuration, PinnedMessage, PollContent, PollOptionVotes, ReleasedMedia, Resend,
-    ScheduledContent, SharedContact, SharedMediaItem, SharedMediaTab, StickerPackContent,
-    StickerPackEntry, StickerSource, SubgroupKind, ViewOnceContent, ViewOnceKind,
+    PickerSticker, PinDuration, PinnedMessage, PollContent, PollOptionVotes, PreviewKind,
+    ReactionSticker, ReleasedMedia, Resend, ScheduledContent, SharedContact, SharedMediaItem,
+    SharedMediaTab, StickerPackContent, StickerPackEntry, StickerSource, SubgroupKind,
+    ViewOnceContent, ViewOnceKind,
 };
 pub use chat::{META_AI_ALIASES, META_AI_CHAT, STATUS_BROADCAST_JID, conversation_address};
 pub use chat::{fallback_chat_name, fallback_sender_name};

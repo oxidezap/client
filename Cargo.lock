@@ -5812,6 +5812,7 @@ dependencies = [
  "smol",
  "symphonia",
  "tokio",
+ "ttf-parser",
  "unicode-segmentation",
  "wacore",
  "wasm-bindgen",

@@ -183,6 +183,7 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
         view_once,
         media,
         reactions: std::collections::HashMap::new(),
+        reaction_stickers: Default::default(),
         // The store has tracked the real delivery state all along; the UI used
         // to flatten it to a bool and lose the delivered/read distinction that
         // the second tick exists to show.
@@ -1326,6 +1327,37 @@ mod tests {
         let poll = message.poll.expect("a v4 creation hydrates a poll");
         assert_eq!(poll.question, "Onde jantamos?");
         assert_eq!(poll.options.len(), 2);
+    }
+
+    #[test]
+    fn historical_document_with_caption_keeps_its_title_and_download_metadata() {
+        let mut stored = stored_poll_creation();
+        stored.kind = oxidezap_chat_store::MessageKind::Document;
+        stored.chat_jid = stored.sender_jid.clone();
+        let mut proto = wa::Message::default();
+        let doc = proto
+            .document_with_caption_message
+            .get_or_insert_default()
+            .message
+            .get_or_insert_default()
+            .document_message
+            .get_or_insert_default();
+        doc.title = Some("Scan.png".into());
+        doc.file_name = Some("  ".into());
+        doc.mimetype = Some("image/png".into());
+        doc.file_length = Some(531 * 1024);
+        doc.caption = Some("Receipt".into());
+        doc.direct_path = Some("/v/scan".into());
+        doc.media_key = Some(vec![1; 32]);
+        doc.file_enc_sha256 = Some(vec![2; 32]);
+        stored.message = Some(Box::new(proto));
+        let row = stored_to_chat_message(stored);
+        assert!(row.view_once.is_none());
+        let media = row.media.unwrap();
+        assert_eq!(media.media_type, oxidezap_core::MediaType::Document);
+        assert_eq!(media.file_name.as_deref(), Some("Scan.png"));
+        assert_eq!(media.caption.as_deref(), Some("Receipt"));
+        assert_eq!(media.downloadable.unwrap().file_length, 531 * 1024);
     }
 
     #[test]

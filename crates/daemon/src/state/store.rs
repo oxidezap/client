@@ -1011,7 +1011,7 @@ mod tests {
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 participant: None,
-                rsvp_count: 0,
+                kind: None,
                 id: None,
                 text: "t".into(),
                 from_me: false,
@@ -1037,7 +1037,7 @@ mod tests {
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 participant: None,
-                rsvp_count: 0,
+                kind: None,
                 id: None,
                 text: "t".into(),
                 from_me: false,

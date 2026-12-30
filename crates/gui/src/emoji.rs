@@ -38,23 +38,20 @@ pub(crate) fn spans(text: &str) -> Vec<EmojiSpan> {
         .collect()
 }
 
-/// Extract the original PNG for a shaped glyph from the bundled sbix table.
-/// Bounds checks keep a missing or truncated web asset from breaking a frame.
-fn glyph_png(face: &[u8], glyph: usize) -> Option<&[u8]> {
-    fn word(bytes: &[u8], offset: usize) -> Option<usize> {
-        Some(u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize)
+fn glyph_png<'a>(face: &'a ttf_parser::Face<'a>, glyph: ttf_parser::GlyphId) -> Option<&'a [u8]> {
+    let image = face.glyph_raster_image(glyph, u16::MAX)?;
+    (image.format == ttf_parser::RasterImageFormat::PNG).then_some(image.data)
+}
+
+// A platform may substitute a different emoji font. Glyph IDs from that
+// font cannot index the bundled bitmap table.
+fn single_glyph(face: &ttf_parser::Face<'_>, text: &str) -> Option<ttf_parser::GlyphId> {
+    let mut chars = text.trim_end_matches('\u{fe0f}').chars();
+    let first = chars.next()?;
+    if chars.next().is_some() {
+        return None;
     }
-    let tables = u16::from_be_bytes(face.get(4..6)?.try_into().ok()?) as usize;
-    let entry = (0..tables)
-        .map(|ix| 12 + ix * 16)
-        .find(|&offset| face.get(offset..offset + 4) == Some(b"sbix"))?;
-    let start = word(face, entry + 8)?;
-    let table = face.get(start..start.checked_add(word(face, entry + 12)?)?)?;
-    let strike = table.get(word(table, 8)?..)?;
-    let start = word(strike, 4 + glyph.checked_mul(4)?)?;
-    let end = word(strike, 8 + glyph.checked_mul(4)?)?;
-    let record = strike.get(start..end)?;
-    (record.get(4..8)? == b"png ").then_some(record.get(8..)?)
+    face.glyph_index(first)
 }
 
 #[derive(Default)]
@@ -113,24 +110,34 @@ fn image_with_face(
     if artwork_missing(text, cx) {
         return None;
     }
-    let face = face?;
-    let runs = [gpui::TextRun {
-        len: text.len(),
-        font: gpui::font(FAMILY),
-        color: gpui::Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    }];
-    let line = window
-        .text_system()
-        .layout_line(text, window.rem_size(), &runs, None);
-    let extracted = line
-        .runs
-        .iter()
-        .flat_map(|run| &run.glyphs)
-        .find(|glyph| glyph.is_emoji && glyph.id.0 != 0)
-        .and_then(|glyph| glyph_png(face, glyph.id.0 as usize));
+    let face = ttf_parser::Face::parse(face?, 0).ok()?;
+    let extracted = single_glyph(&face, text)
+        .or_else(|| {
+            let font = gpui::font(FAMILY);
+            let bundled = window.text_system().resolve_font(&font);
+            let runs = [gpui::TextRun {
+                len: text.len(),
+                font,
+                color: gpui::Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }];
+            let line = window
+                .text_system()
+                .layout_line(text, window.rem_size(), &runs, None);
+            let [run] = line.runs.as_slice() else {
+                return None;
+            };
+            let [glyph] = &run.glyphs[..] else {
+                return None;
+            };
+            if run.font_id != bundled || glyph.id.0 == 0 {
+                return None;
+            }
+            Some(ttf_parser::GlyphId(u16::try_from(glyph.id.0).ok()?))
+        })
+        .and_then(|id| glyph_png(&face, id));
     let Some(png) = extracted else {
         mark_artwork_missing(text, cx);
         return None;
@@ -405,6 +412,7 @@ mod tests {
         let direct = backend.font_id(&gpui::font(FAMILY)).unwrap();
         let system =
             gpui::WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(backend)));
+        let parsed = ttf_parser::Face::parse(face, 0).unwrap();
         let mut checked = 0;
         for base in emojis::iter().filter(|e| e.emoji_version() <= VERSION) {
             let variants: Vec<_> = base
@@ -428,14 +436,18 @@ mod tests {
                 );
                 let glyphs: Vec<_> = line.runs.iter().flat_map(|run| &run.glyphs).collect();
                 assert_eq!(glyphs.len(), 1, "{text} did not form one emoji");
-                let png = glyph_png(face, glyphs[0].id.0 as usize).expect(text);
+                let shaped = ttf_parser::GlyphId(glyphs[0].id.0.try_into().unwrap());
+                let png = glyph_png(&parsed, shaped).expect(text);
+                if let Some(direct) = single_glyph(&parsed, text) {
+                    assert_eq!(glyph_png(&parsed, direct), Some(png), "{text}");
+                }
                 assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "{text} has no PNG");
                 checked += 1;
             }
         }
         assert!(checked > 3500);
-        assert!(glyph_png(&[], 0).is_none());
-        assert!(glyph_png(face, 100_000).is_none());
+        assert!(ttf_parser::Face::parse(&[], 0).is_err());
+        assert!(glyph_png(&parsed, ttf_parser::GlyphId(u16::MAX)).is_none());
     }
 
     #[test]

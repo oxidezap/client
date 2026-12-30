@@ -8,6 +8,7 @@ mod bubble;
 pub(crate) mod channel_info;
 mod composer;
 mod contact_info;
+mod document;
 mod event_card;
 mod forwarded_channel;
 pub mod group_info;
@@ -104,7 +105,7 @@ fn export_chat_transcript(
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
     let file_name = format!("WhatsApp Chat with {safe_title}.txt");
-    let fut = crate::platform::download::save_with_dialog(cx, &file_name, data);
+    let fut = crate::platform::download::save_with_dialog(cx, &file_name, data.into());
     cx.spawn(async move |_cx| {
         if let Err(err) = fut.await {
             log::warn!("[chat] export failed: {err}");
@@ -188,6 +189,7 @@ pub struct ChatView {
     selected_msg_ids: HashSet<String>,
     info_msg_id: Option<String>,
     event_responses_id: Option<String>,
+    document: Option<document::Dialog>,
     business_dialog: Option<interactive_modals::Dialog>,
     business_pending: Option<u64>,
     poll_votes_msg_id: Option<String>,
@@ -375,8 +377,13 @@ impl ChatView {
         })
         .detach();
         cx.observe(&stores::ui(cx), |v, ui, cx| {
-            if v.reveal.is_some() && ui.read(cx).is_app_locked() {
-                v.close_media_viewer(cx);
+            if ui.read(cx).is_app_locked() {
+                if v.reveal.is_some() {
+                    v.close_media_viewer(cx);
+                }
+                if v.document.take().is_some() {
+                    cx.notify();
+                }
             }
         })
         .detach();
@@ -459,6 +466,7 @@ impl ChatView {
             selected_msg_ids: HashSet::new(),
             info_msg_id: None,
             event_responses_id: None,
+            document: None,
             business_dialog: None,
             business_pending: None,
             poll_votes_msg_id: None,
@@ -557,6 +565,7 @@ impl ChatView {
         let changed = owner != selected.map(|jid| (account, jid));
         if changed {
             self.business_dialog = None;
+            self.document = None;
             self.business_pending = None;
             self.sticker_pack_msg_id = None;
             self.composer_owner = selected.map(|jid| (account, jid.to_owned()));
@@ -595,6 +604,11 @@ impl ChatView {
             return;
         };
         if stores::calls(cx).read(cx).calls.is_busy()
+            || self.business_dialog.is_some()
+            || self.document.is_some()
+            || self.event_responses_id.is_some()
+            || self.sticker_pack_msg_id.is_some()
+            || (self.media_viewer_msg_id.is_some() && !self.video_pip)
             || !self.owns_composer(&jid, cx)
             || text.trim().is_empty()
             || input.read(cx).value() != text
@@ -911,6 +925,36 @@ impl ChatView {
         stores::nav(cx).update(cx, |n, cx| {
             n.set_viewer_open(self.media_viewer_msg_id.is_some(), cx)
         });
+    }
+
+    pub(crate) fn step_gallery(
+        &mut self,
+        step: media_viewer::GalleryStep,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active) = self.media_viewer_msg_id.as_deref() else {
+            return false;
+        };
+        if self.video_pip || self.video_fullscreen || self.reveal.is_some() {
+            return false;
+        }
+        let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) else {
+            return false;
+        };
+        let messages = stores::timeline(cx).read(cx).messages_for(&jid);
+        let Some(row) = messages
+            .iter()
+            .find(|m| m.id == active && album::gallery_item(m))
+        else {
+            return false;
+        };
+        let gallery = album::gallery(&messages, row);
+        if let Some(position) = gallery.iter().position(|m| m.id == active)
+            && let Some(next) = step.neighbor(&gallery, position)
+        {
+            self.open_media_viewer(next.id.clone(), cx);
+        }
+        true
     }
 
     pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
@@ -1530,6 +1574,7 @@ impl ChatView {
             || self.bg_menu.is_some()
             || self.info_msg_id.is_some()
             || self.event_responses_id.is_some()
+            || self.document.is_some()
             || self.business_dialog.is_some()
             || self.poll_votes_msg_id.is_some()
             || self.sticker_pack_msg_id.is_some()
@@ -1551,6 +1596,7 @@ impl ChatView {
         self.bg_menu = None;
         self.info_msg_id = None;
         self.event_responses_id = None;
+        self.document = None;
         self.business_dialog = None;
         self.poll_votes_msg_id = None;
         self.sticker_pack_msg_id = None;
@@ -2270,6 +2316,13 @@ impl Render for ChatView {
                     });
                 })
             },
+            on_document: {
+                let view = this.clone();
+                let target = jid.clone();
+                Rc::new(move |msg, action, cx| {
+                    view.update(cx, |v, cx| v.document_action(&target, msg, action, cx));
+                })
+            },
             on_download_media: Rc::new(move |mid, dl, _, cx| {
                 crate::hooks::enqueue_media_priority(mid, dl, cx);
             }),
@@ -2512,7 +2565,12 @@ impl Render for ChatView {
                 {
                     auto_downloads.push((msg.id.clone(), thumbnail.clone()));
                 }
-                let media_image: Option<ImageSource> = if msg.view_once.is_some() {
+                let media_image: Option<ImageSource> = if msg.view_once.is_some()
+                    || msg
+                        .media
+                        .as_ref()
+                        .is_some_and(|m| m.media_type == MediaType::Document)
+                {
                     None
                 } else if video.is_some() {
                     video_image
@@ -2696,6 +2754,7 @@ impl Render for ChatView {
                         on_open_menu: bubble_cb.on_open_menu.clone(),
                         on_reaction_details: bubble_cb.on_reaction_details.clone(),
                         on_toggle_select: bubble_cb.on_toggle_select.clone(),
+                        on_document: bubble_cb.on_document.clone(),
                         on_download_media: bubble_cb.on_download_media.clone(),
                         on_open_media: bubble_cb.on_open_media.clone(),
                         on_voice_toggle: bubble_cb.on_voice_toggle.clone(),
@@ -3555,6 +3614,13 @@ impl Render for ChatView {
                 cx,
             ))
         });
+        let document_overlay = self
+            .document
+            .as_ref()
+            .and_then(|dialog| dialog.render(&messages, this.clone(), cx));
+        if document_overlay.is_none() {
+            self.document = None;
+        }
         let business_overlay = self.business_dialog.as_ref().and_then(|dialog| {
             let content = messages
                 .iter()
@@ -5698,11 +5764,12 @@ impl Render for ChatView {
                 local_ts.format("%d/%m/%Y at %H:%M").to_string()
             };
 
-            let prev_id = pos
-                .and_then(|p| p.checked_sub(1))
-                .and_then(|i| gallery.get(i))
-                .map(|m| m.id.clone());
-            let next_id = pos.and_then(|p| gallery.get(p + 1)).map(|m| m.id.clone());
+            let neighbor = |step: media_viewer::GalleryStep| {
+                pos.and_then(|p| step.neighbor(&gallery, p))
+                    .map(|m| m.id.clone())
+            };
+            let prev_id = neighbor(media_viewer::GalleryStep::Previous);
+            let next_id = neighbor(media_viewer::GalleryStep::Next);
             let album_index = album::parent(&active_msg).and(pos);
             let strip = if let Some(index) = album_index {
                 let available = viewport.width - metrics.space_lg() * 2. + metrics.space_sm();
@@ -5941,11 +6008,7 @@ impl Render for ChatView {
                             "jpg"
                         };
                         let name = format!("oxidezap-{}.{ext}", active_id_dl);
-                        let fut = crate::platform::download::save_with_dialog(
-                            cx,
-                            &name,
-                            bytes.as_ref().clone(),
-                        );
+                        let fut = crate::platform::download::save_with_dialog(cx, &name, bytes);
                         cx.spawn(async move |_cx| match fut.await {
                             Ok(Some(_)) => {
                                 log::info!("[media] saved {name}");
@@ -6487,6 +6550,7 @@ impl Render for ChatView {
             .when_some(bg_overlay, |el, ov| el.child(ov))
             .when_some(info_overlay, |el, ov| el.child(ov))
             .when_some(event_overlay,|el,ov|el.child(ov))
+            .when_some(document_overlay, |el, ov| el.child(ov))
             .when_some(business_overlay, |el, ov| el.child(ov))
             .when_some(poll_votes_overlay, |el, ov| el.child(ov))
             .when_some(sticker_pack_overlay, |el, ov| el.child(ov))
@@ -6791,6 +6855,131 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn chat_gallery_arrows_skip_revoked_rows_and_stop_at_album_edges(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use media_viewer::GalleryStep::{Next, Previous};
+        let view = cx.update(|cx| {
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            let jid = fixtures::PEER;
+            stores::chats(cx).update(cx, |chats, cx| {
+                chats.set_test_chats(vec![fixtures::chat(jid, 0)], cx);
+                chats.select_chat(Some(jid.into()), cx);
+            });
+            let mut rows = Vec::new();
+            for id in ["one", "gone", "two", "outside"] {
+                let mut item = fixtures::message(id, jid, "");
+                item.media = Some(fixtures::image(stores::generate_qr_png(id).unwrap()));
+                if id != "outside" {
+                    item.album = Some(oxidezap_core::AlbumContent {
+                        parent_album_id: Some("album".into()),
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                    });
+                }
+                if id == "gone" {
+                    item.mark_revoked();
+                }
+                rows.push(item);
+            }
+            stores::timeline(cx).update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+            cx.new(ChatView::new)
+        });
+        view.update(cx, |v, cx| {
+            v.sync_composer(cx);
+            assert!(!v.step_gallery(Next, cx));
+            v.open_media_viewer("one".into(), cx);
+            assert!(v.step_gallery(Next, cx));
+            assert_eq!(v.media_viewer_msg_id.as_deref(), Some("two"));
+            let seq = v.media_viewer_seq;
+            assert!(v.step_gallery(Next, cx));
+            assert_eq!(v.media_viewer_seq, seq);
+            assert!(v.step_gallery(Previous, cx));
+            assert_eq!(v.media_viewer_msg_id.as_deref(), Some("one"));
+            v.close_media_viewer(cx);
+            assert!(!v.step_gallery(Previous, cx));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter"]
+    fn quick_reactions_paint_each_bundled_emoji_in_deferred_menu() {
+        use gpui::{px, size};
+        use std::sync::Arc;
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
+                "Geist",
+            )),
+            Arc::new(crate::assets::Assets),
+            || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
+        );
+        cx.update(|cx| {
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(
+                    include_bytes!("../../../assets/fonts/geist/Geist-Regular.ttf").as_slice(),
+                )])
+                .unwrap();
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(
+                    fixtures::PEER,
+                    vec![fixtures::message("sample", fixtures::PEER, "hello")],
+                    cx,
+                );
+            });
+        });
+        let window = cx
+            .open_window(size(px(800.), px(650.)), |_, cx| cx.new(ChatView::new))
+            .unwrap();
+        cx.run_until_parked();
+        for context in [true, false] {
+            cx.update(|cx| {
+                window
+                    .update(cx, |v, _, cx| {
+                        let menu = ("sample".into(), point(px(200.), px(135.)), 1);
+                        v.msg_menu = context.then_some(menu.clone());
+                        v.react_menu = (!context).then_some(menu);
+                        cx.notify();
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(350));
+            cx.update_window(*window, |_, w, _| w.refresh()).unwrap();
+            cx.run_until_parked();
+            let pixels = cx.capture_screenshot(*window).unwrap();
+            let metrics = cx.update(|cx| cx.product().metrics);
+            let scale = pixels.width() as f32 / 800.;
+            let side = f32::from(metrics.avatar_inline());
+            for (idx, emoji) in QUICK_REACTIONS.into_iter().enumerate() {
+                let x = 200. + f32::from(metrics.space_xs()) + idx as f32 * side;
+                let y = 135. + f32::from(metrics.space_xxs());
+                let colored = image::imageops::crop_imm(
+                    &pixels,
+                    (x * scale) as u32,
+                    (y * scale) as u32,
+                    (side * scale) as u32,
+                    (side * scale) as u32,
+                )
+                .to_image()
+                .pixels()
+                .filter(|p| p[0].abs_diff(p[2]) > 40)
+                .count();
+                assert!(colored > 10, "{emoji} was blank in context={context}");
+            }
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[gpui::test]
@@ -7631,6 +7820,36 @@ mod composer_tests {
             v.poll_votes_msg_id = None;
             v.sticker_pack_msg_id = Some("three".into());
             assert!(!v.page_history(false, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn reply_dialog_never_submits_a_focused_chat_draft(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.sync_composer(cx);
+            v.composer_input
+                .update(cx, |i, cx| i.set_value("draft", cx));
+            v.interact(
+                fixtures::PEER.into(),
+                "question".into(),
+                interactive_modals::Interaction::Show(interactive_modals::Panel::Question),
+                cx,
+            );
+            assert!(v.business_dialog.is_some());
+            v.submit_text("draft".into(), v.composer_input.clone(), cx);
+            assert_eq!(v.composer_input.read(cx).value(), "draft");
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .messages_for(fixtures::PEER)
+                    .is_empty()
+            );
         });
     }
 

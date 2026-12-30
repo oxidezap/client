@@ -21,6 +21,33 @@ use crate::video::VideoPlayerState;
 use crate::widgets::motion::{FAST_MS, ease_out_cubic};
 use crate::widgets::{Avatar, IconButton, IconName, Spinner};
 
+#[derive(Clone, Copy)]
+pub(crate) enum GalleryStep {
+    Previous,
+    Next,
+}
+
+impl GalleryStep {
+    pub(crate) fn from_key(key: &gpui::Keystroke) -> Option<Self> {
+        if key.modifiers != Default::default() {
+            return None;
+        }
+        match key.key.as_str() {
+            "left" => Some(Self::Previous),
+            "right" => Some(Self::Next),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn neighbor<T>(self, items: &[T], position: usize) -> Option<&T> {
+        let index = match self {
+            Self::Previous => position.checked_sub(1)?,
+            Self::Next => position.checked_add(1)?,
+        };
+        items.get(index)
+    }
+}
+
 pub struct MediaFilmstripItem {
     pub message_id: String,
     pub thumb: Option<ImageSource>,
@@ -1070,4 +1097,18 @@ pub fn render_media_viewer(
             ),
     )
     .with_priority(40)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GalleryStep;
+    #[test]
+    fn only_plain_horizontal_arrows_navigate_the_gallery() {
+        let step = |key| GalleryStep::from_key(&gpui::Keystroke::parse(key).unwrap());
+        assert!(matches!(step("left"), Some(GalleryStep::Previous)));
+        assert!(matches!(step("right"), Some(GalleryStep::Next)));
+        for key in ["up", "down", "shift-left", "ctrl-right"] {
+            assert!(step(key).is_none());
+        }
+    }
 }

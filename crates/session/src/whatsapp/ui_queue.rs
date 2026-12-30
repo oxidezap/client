@@ -737,6 +737,16 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
         + message.business.as_ref().map_or(0, business_bytes)
         + media
         + message
+            .reaction_stickers
+            .iter()
+            .map(|(key, sticker)| {
+                std::mem::size_of_val(sticker)
+                    + string_bytes(key)
+                    + download_bytes(&sticker.download)
+                    + opt_string_bytes(sticker.thumbnail.as_deref())
+            })
+            .sum::<usize>()
+        + message
             .reactions
             .iter()
             .map(|(emoji, senders)| {

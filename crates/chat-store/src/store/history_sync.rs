@@ -778,7 +778,7 @@ pub(super) fn apply_history_message(
                 sender: reactor,
                 emoji: text,
                 time: reaction_ts,
-                sticker_fallback: false,
+                sticker: None,
             },
         )?;
     }

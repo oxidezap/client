@@ -19,7 +19,7 @@ pub(super) fn parent(row: &ChatMessage) -> Option<&str> {
 }
 
 pub(super) fn is_grouped(row: &ChatMessage) -> bool {
-    row.view_once.is_none() && parent(row).is_some()
+    parent(row).is_some() && (row.revoked || gallery_item(row))
 }
 
 pub(super) fn gallery_item(row: &ChatMessage) -> bool {
@@ -401,6 +401,14 @@ mod tests {
         });
         row.media = Some(fixtures::media(kind));
         row
+    }
+
+    #[test]
+    fn documents_outside_the_gallery_keep_their_own_bubble() {
+        let doc = child("scan", "set", MediaType::Document);
+        assert!(!gallery_item(&doc));
+        assert!(!is_grouped(&doc));
+        assert!(is_grouped(&child("photo", "set", MediaType::Image)));
     }
 
     #[test]

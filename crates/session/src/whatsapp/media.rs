@@ -411,9 +411,22 @@ pub(super) fn media_of(msg: &wa::Message, fetched: Option<Vec<u8>>) -> Option<Me
         let mime = doc.mimetype.clone().unwrap_or_default();
         let downloadable = downloadable_of(doc, &mime, None);
         return Some(
-            MediaContent::document(mime, doc.file_name.clone())
-                .with_caption(doc.caption.clone())
-                .with_download(downloadable),
+            MediaContent::document(
+                mime,
+                doc.file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .or_else(|| {
+                        doc.title
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                    })
+                    .map(str::to_owned),
+            )
+            .with_caption(doc.caption.clone())
+            .with_download(downloadable),
         );
     }
 

@@ -118,6 +118,42 @@ impl WorkspaceScreen {
                     return;
                 }
             }
+            if let Some(step) =
+                crate::components::chat_view::media_viewer::GalleryStep::from_key(&event.keystroke)
+                && !stores::ui(cx).read(cx).is_app_locked()
+                && cx
+                    .global::<crate::hooks::HooksRuntime>()
+                    .window
+                    .is_none_or(|w| w.window_id() == window.window_handle().window_id())
+                && stores::status(cx).read(cx).viewer().is_none()
+                && stores::status(cx).read(cx).composer().is_none()
+                && stores::status(cx).read(cx).privacy_picker_mode().is_none()
+            {
+                let nav = stores::nav(cx);
+                let handled = if nav.read(cx).is_media_modal_open() {
+                    media_modal_esc
+                        .update(cx, |m, cx| m.step_gallery(step, cx))
+                        .unwrap_or(false)
+                } else if nav.read(cx).viewer_open()
+                    && matches!(
+                        nav.read(cx).active_page(),
+                        NavPage::Chats
+                            | NavPage::Archived
+                            | NavPage::Channels
+                            | NavPage::Communities
+                    )
+                {
+                    chat_view_esc
+                        .update(cx, |v, cx| v.step_gallery(step, cx))
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if handled {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if key != "escape" {
                 return;
             }

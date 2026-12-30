@@ -2415,6 +2415,7 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         is_read: false,
         media: None,
         reactions: HashMap::new(),
+        reaction_stickers: Default::default(),
         status: MessageStatus::default(),
         quoted: None,
         revoked: false,
@@ -2475,6 +2476,7 @@ fn watched_updates_come_back_watched() {
         is_read: false,
         media: None,
         reactions: HashMap::new(),
+        reaction_stickers: Default::default(),
         status: MessageStatus::default(),
         quoted: None,
         revoked: false,
@@ -5849,3 +5851,38 @@ fn rejected_references_and_transient_routes_are_distinct() {
 }
 
 mod rich_hooks;
+
+#[tokio::test]
+async fn hydration_recovers_a_sticker_annotation_without_a_thumbnail() {
+    let (store, client) = test_session("hydrated-sticker").await;
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    let mut msg = wa::Message::default();
+    let sticker = msg.sticker_message.get_or_insert_default();
+    sticker.direct_path = Some("/sticker".into());
+    sticker.media_key = Some(vec![3; 32]);
+    sticker.file_enc_sha256 = Some(vec![7; 32]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("older".into());
+    feed(&store, incoming(wa::Message::text("target"), "older", 100)).await;
+    feed(&store, incoming(msg, "annotation", 101)).await;
+    let mut page = [ChatMessage::new_incoming(
+        "older".into(),
+        TEST_PEER.into(),
+        "target".into(),
+    )];
+    WhatsAppClient::hydrate_reactions(&store, &client, &book_with(&store), &chat, &mut page).await;
+    let row = &mut page[0];
+    let key = row.reactions.keys().next().unwrap();
+    assert_ne!(key, "[sticker]");
+    let reference = &row.reaction_stickers[key];
+    assert_eq!(reference.download.direct_path, "/sticker");
+    assert_eq!(reference.download.content_hash(), [7; 32]);
+    assert_eq!(row.reactions[key], [TEST_PEER]);
+    row.add_reaction(String::new(), TEST_PEER.into());
+    assert!(row.reaction_stickers.is_empty());
+}

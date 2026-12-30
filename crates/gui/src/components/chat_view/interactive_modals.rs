@@ -378,9 +378,7 @@ impl Dialog {
             .id("business-fields")
             .flex()
             .flex_col()
-            .gap(metrics.space_sm())
-            .max_h(metrics.touch_target() * 8.)
-            .overflow_y_scroll();
+            .gap(metrics.space_sm());
         let mut form = None;
         let title = match self.panel.clone() {
             Panel::List => {

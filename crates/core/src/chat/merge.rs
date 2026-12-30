@@ -18,8 +18,10 @@ impl Chat {
             self.unread_count = self.unread_count.saturating_sub(1);
         }
         if let Some(newest) = self.messages.last() {
+            self.preview_kind = newest.preview_kind();
             self.last_message = Some(newest.preview_text());
         } else {
+            self.preview_kind = None;
             self.last_message = None;
         }
         // The chat-list position is its latest activity, not the timestamp
@@ -82,6 +84,7 @@ impl Chat {
         }
 
         if is_newer_or_same {
+            self.preview_kind = message.preview_kind();
             self.last_message = Some(message.preview_text());
             self.last_message_time = Some(message.timestamp);
         }
@@ -164,6 +167,7 @@ impl Chat {
             // live label is the stale one. The timestamp moves either way: a
             // cleared chat keeps its activity time on purpose.
             if hydrated.last_message.is_some() || !hydrated_has_messages {
+                self.preview_kind = hydrated.preview_kind;
                 self.last_message = hydrated.last_message;
             }
             self.last_message_time = hydrated.last_message_time;

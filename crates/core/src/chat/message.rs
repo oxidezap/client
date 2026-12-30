@@ -10,6 +10,12 @@ use crate::message_status::MessageStatus;
 use crate::quoted::QuotedMessage;
 use crate::system_notice::SystemNotice;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionSticker {
+    pub download: crate::DownloadableMedia,
+    pub thumbnail: Option<String>,
+}
+
 /// A chat message
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -37,6 +43,8 @@ pub struct ChatMessage {
     /// Reactions on this message (emoji -> list of sender JIDs)
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reactions: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reaction_stickers: std::collections::BTreeMap<String, ReactionSticker>,
     /// How far an outgoing message got. Meaningless for an incoming one:
     /// read it through [`Self::delivery`], which returns `None` there rather
     /// than reporting our own send state for someone else's message.
@@ -314,7 +322,76 @@ pub struct PollContent {
     pub option_votes: Vec<PollOptionVotes>,
 }
 
+/// Metadata for the sidebar, which can receive a summary before the message page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewKind {
+    Poll { voters: u32 },
+    Event { responses: u32, canceled: bool },
+    Business(crate::BusinessKind),
+    ViewOnce(ViewOnceKind),
+    Reaction,
+    Edited,
+    Revoked,
+    ForwardedChannel,
+}
+
+impl PreviewKind {
+    pub fn poll(options: &[PollOptionVotes]) -> Self {
+        // Multiple selections from one voter count once. Channel aggregates
+        // can carry counts without identities.
+        let mut voters = std::collections::HashSet::new();
+        let mut anonymous = 0u32;
+        for option in options {
+            voters.extend(option.voters.iter().map(String::as_str));
+            anonymous =
+                anonymous.saturating_add(option.count.saturating_sub(option.voters.len() as u32));
+        }
+        Self::Poll {
+            voters: anonymous.saturating_add(voters.len() as u32),
+        }
+    }
+}
+
 impl ChatMessage {
+    pub fn preview_kind(&self) -> Option<PreviewKind> {
+        self.delivered_preview_kind(None)
+    }
+
+    /// A duplicate creation carries no replies. Only a tally update or a
+    /// hydrated snapshot can explicitly reset the count to zero.
+    pub fn delivered_preview_kind(&self, previous: Option<PreviewKind>) -> Option<PreviewKind> {
+        if self.revoked {
+            Some(PreviewKind::Revoked)
+        } else if let Some(once) = self.view_once {
+            Some(PreviewKind::ViewOnce(once.kind))
+        } else if let Some(poll) = &self.poll {
+            if poll.option_votes.is_empty() && matches!(previous, Some(PreviewKind::Poll { .. })) {
+                return previous;
+            }
+            Some(PreviewKind::poll(&poll.option_votes))
+        } else if let Some(event) = &self.event {
+            if !event.is_canceled
+                && event.rsvps.is_empty()
+                && matches!(previous, Some(PreviewKind::Event { .. }))
+            {
+                return previous;
+            }
+            Some(PreviewKind::Event {
+                responses: event.rsvps.len() as u32,
+                canceled: event.is_canceled,
+            })
+        } else if let Some(business) = &self.business {
+            Some(PreviewKind::Business(business.kind))
+        } else if self.edited {
+            Some(PreviewKind::Edited)
+        } else {
+            self.forwarded_channel
+                .as_ref()
+                .map(|_| PreviewKind::ForwardedChannel)
+        }
+    }
+
     /// What to draw for whoever wrote this: the name somebody has for them,
     /// or the number if nobody has one yet.
     ///
@@ -345,6 +422,7 @@ impl ChatMessage {
             is_read: false,
             media: None,
             reactions: HashMap::new(),
+            reaction_stickers: Default::default(),
             status: MessageStatus::Pending,
             quoted: None,
             revoked: false,
@@ -393,6 +471,7 @@ impl ChatMessage {
             is_read: false,
             media: None,
             reactions: HashMap::new(),
+            reaction_stickers: Default::default(),
             status: MessageStatus::default(),
             quoted: None,
             revoked: false,
@@ -477,6 +556,7 @@ impl ChatMessage {
         self.link_preview = None;
         self.sticker_pack = None;
         self.reactions.clear();
+        self.reaction_stickers.clear();
         self.scheduled = None;
         self.is_text = false;
     }
@@ -538,6 +618,16 @@ impl ChatMessage {
             return format!("\u{1f4ca} {}", poll.question);
         }
         if let Some(media) = &self.media {
+            if media.media_type == MediaType::Document
+                && media.caption.as_deref().is_none_or(|c| c.trim().is_empty())
+                && let Some(name) = media
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return format!("📄 {name}");
+            }
             let label = media.media_type.display_label();
             // Check caption first, then fall back to content
             let caption = media
@@ -634,6 +724,18 @@ mod tests {
 
         message.sender_name = Some("Ana".into());
         assert_eq!(message.author_label(), "Ana");
+    }
+
+    #[test]
+    fn documents_preview_the_file_name_but_never_the_private_name() {
+        let mut row = ChatMessage::new_outgoing("doc".into(), String::new());
+        row.media = Some(crate::fixtures::media(MediaType::Document));
+        assert!(row.preview_text().contains("fixture.pdf"));
+        row.view_once = Some(ViewOnceContent {
+            kind: ViewOnceKind::Document,
+            available: true,
+        });
+        assert_eq!(row.preview_text(), "① Document");
     }
 
     /// A poll reads as its question in the list, marked as a poll so it

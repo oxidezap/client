@@ -14,6 +14,9 @@ catalog! {
     EditingMessage => ("Editing message", "Editando mensagem", "Editando mensaje");
     Cancel => ("Cancel", "Cancelar", "Cancelar");
     AttachAPhotoAVideoOrADocument => ("Attach a photo, a video or a document", "Anexar foto, vídeo ou documento", "Adjuntar foto, video o documento");
+    DocumentSaveAs => ("Save as…", "Salvar como…", "Guardar como…");
+    DocumentSaveFailed => ("Could not save this file", "Não foi possível salvar o arquivo", "No se pudo guardar el archivo");
+    DocumentNoPreview => ("Preview unavailable. Save the file to open it in another app.", "Prévia indisponível. Salve o arquivo para abrir em outro app.", "Vista previa no disponible. Guarda el archivo para abrirlo en otra aplicación.");
     Document => ("Document", "Documento", "Documento");
     PhotosAndVideos => ("Photos and videos", "Fotos e vídeos", "Fotos y videos");
     ChooseEmoji => ("Choose emoji", "Escolher emoji", "Elegir emoji");
@@ -720,6 +723,17 @@ catalog! {
     ViewOncePhoneFile => ("Open this file on your phone. This format has no preview here.", "Abra o arquivo no celular. A prévia deste formato não está disponível aqui.", "Abre el archivo en tu teléfono. No hay vista previa para este formato.");
     ViewOnceAudioError => ("Could not play this voice message", "Não foi possível reproduzir a mensagem de voz", "No se pudo reproducir el mensaje de voz");
     ViewOnceFinished => ("Playback finished", "Reprodução concluída", "Reproducción finalizada");
+    PreviewPoll => ("Poll", "Enquete", "Encuesta");
+    PreviewVoter => ("voter", "participante", "participante");
+    PreviewVoters => ("voters", "participantes", "participantes");
+    PreviewEvent => ("Event", "Evento", "Evento");
+    PreviewResponse => ("response", "resposta", "respuesta");
+    PreviewResponses => ("responses", "respostas", "respuestas");
+    PreviewForm => ("Form", "Formulário", "Formulario");
+    PreviewQuestion => ("Question", "Pergunta", "Pregunta");
+    PreviewList => ("List", "Lista", "Lista");
+    PreviewCarousel => ("Carousel", "Carrossel", "Carrusel");
+    PreviewButtons => ("Buttons", "Botões", "Botones");
     EventGoing => ("Going", "Vou", "Asistiré");
     EventMaybe => ("Maybe", "Talvez", "Tal vez");
     EventDecline => ("Not going", "Não vou", "No asistiré");

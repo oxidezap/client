@@ -1201,11 +1201,20 @@ fn live_event_responses_update_only_the_corresponding_chat_tail() {
     use oxidezap_core::{EventRsvpEntry, EventRsvpStatus};
     let mut bridge = bridge();
     let jid = "2@g.us";
-    bridge.observe(received(
-        jid,
-        message("event", "3@lid", 10, false, false),
-        None,
-    ));
+    let mut row = message("event", "3@lid", 10, false, false);
+    row.event = Some(oxidezap_core::EventContent {
+        name: "Dinner".into(),
+        description: None,
+        start_time: None,
+        end_time: None,
+        join_link: None,
+        is_canceled: false,
+        extra_guests_allowed: false,
+        location_name: None,
+        rsvps: vec![],
+        my_rsvp: None,
+    });
+    bridge.observe(received(jid, row, None));
     for (id, expected) in [("old", 0), ("event", 1)] {
         bridge.observe(UiEvent::EventResponsesUpdated {
             chat_jid: jid.into(),
@@ -1220,7 +1229,13 @@ fn live_event_responses_update_only_the_corresponding_chat_tail() {
         });
         let summary = bridge.hub.chat(jid).unwrap();
         assert_eq!(summary.unread, 1);
-        assert_eq!(summary.last_message.unwrap().rsvp_count, expected);
+        assert_eq!(
+            summary.last_message.unwrap().kind,
+            Some(oxidezap_core::PreviewKind::Event {
+                responses: expected,
+                canceled: false
+            })
+        );
     }
 }
 
@@ -1257,5 +1272,86 @@ fn live_revoke_does_not_remove_a_different_authors_preview_or_receipt() {
     assert_eq!(
         bridge.reads().take_receipts(chat),
         [("same".into(), "4@lid".into())]
+    );
+}
+
+#[test]
+fn poll_preview_counts_people_and_preserves_newer_or_revoked_rows() {
+    use oxidezap_core::{PollContent, PollOptionVotes, PreviewKind, RevokeAuthor};
+    let mut bridge = bridge();
+    let jid = "2@g.us";
+    let votes = vec![
+        PollOptionVotes {
+            count: 2,
+            voters: vec!["1@lid".into(), "2@lid".into()],
+        },
+        PollOptionVotes {
+            count: 1,
+            voters: vec!["1@lid".into()],
+        },
+    ];
+    let mut row = message("poll", "3@lid", 10, false, false);
+    row.content = "Where?".into();
+    row.poll = Some(PollContent {
+        question: row.content.clone(),
+        options: vec!["Park".into(), "Cafe".into()],
+        selectable_count: 2,
+        is_quiz: false,
+        my_votes: vec![],
+        my_voted: false,
+        option_votes: vec![],
+    });
+    let update = |option_votes| UiEvent::PollVotesUpdated {
+        chat_jid: jid.into(),
+        poll_id: "poll".into(),
+        option_votes,
+        my_votes: vec![],
+        my_voted: false,
+    };
+    bridge.observe(received(jid, row.clone(), None));
+    bridge.observe(update(votes.clone()));
+    let summary = bridge.hub.chat(jid).unwrap();
+    assert_eq!(summary.unread, 1);
+    let preview = summary.last_message.unwrap();
+    assert_eq!(preview.timestamp_ms, 10000);
+    assert_eq!(preview.kind, Some(PreviewKind::Poll { voters: 2 }));
+    bridge.observe(received(jid, row.clone(), None));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        preview.kind
+    );
+    row.poll.as_mut().unwrap().option_votes = votes.clone();
+    bridge.observe(loaded(vec![stored_chat(jid, 1, vec![row])]));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        preview.kind
+    );
+    bridge.observe(update(vec![]));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        Some(PreviewKind::Poll { voters: 0 })
+    );
+    bridge.observe(UiEvent::MessageRevoked {
+        chat_jid: jid.into(),
+        message_id: "poll".into(),
+        author: RevokeAuthor::Participant {
+            jid: "3@lid".into(),
+            alternate: None,
+        },
+    });
+    bridge.observe(update(votes.clone()));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        Some(PreviewKind::Revoked)
+    );
+    bridge.observe(received(
+        jid,
+        message("later", "3@lid", 11, false, false),
+        None,
+    ));
+    bridge.observe(update(votes));
+    assert_eq!(
+        bridge.hub.chat(jid).unwrap().last_message.unwrap().kind,
+        None
     );
 }

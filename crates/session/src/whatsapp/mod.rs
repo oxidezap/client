@@ -2942,6 +2942,7 @@ impl WhatsAppClient {
             is_read: false,
             media: None,
             reactions: std::collections::HashMap::new(),
+            reaction_stickers: Default::default(),
             // Our own message echoed back has by definition reached the
             // server; someone else's carries no send state of ours.
             status: if info.source.is_from_me {

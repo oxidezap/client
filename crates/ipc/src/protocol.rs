@@ -98,8 +98,8 @@ pub struct PairingCode {
 pub struct MessagePreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participant: Option<String>,
-    #[serde(default, skip_serializing_if = "zero_responses")]
-    pub rsvp_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<oxidezap_core::PreviewKind>,
     /// Which message this describes, when the daemon holds it.
     ///
     /// The identity [`timestamp_ms`](Self::timestamp_ms) is not: WhatsApp
@@ -113,10 +113,6 @@ pub struct MessagePreview {
     pub text: String,
     pub from_me: bool,
     pub timestamp_ms: i64,
-}
-
-fn zero_responses(n: &u32) -> bool {
-    *n == 0
 }
 
 /// Where a paged list left off.
@@ -2834,7 +2830,7 @@ mod tests {
                 channel_info: None,
                 last_message: Some(MessagePreview {
                     participant: None,
-                    rsvp_count: 0,
+                    kind: None,
                     id: Some("3EB0".into()),
                     text: "hi".into(),
                     from_me: false,

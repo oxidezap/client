@@ -664,7 +664,7 @@ fn apply_writer_msg(
                         sender,
                         emoji,
                         time: super::reaction::ReactionTime::Exact(*timestamp_ms),
-                        sticker_fallback: false,
+                        sticker: None,
                     },
                 )?
             {

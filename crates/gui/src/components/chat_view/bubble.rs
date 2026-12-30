@@ -55,6 +55,7 @@ pub struct BubbleCallbacks {
     pub on_open_menu: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
     pub on_reaction_details: Rc<dyn Fn(String, Point<Pixels>, &mut Window, &mut App)>,
     pub on_toggle_select: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_document: super::document::Callback,
     pub on_download_media: Rc<dyn Fn(String, DownloadableMedia, &mut Window, &mut App)>,
     pub on_open_media: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_voice_toggle: Rc<dyn Fn(String, &mut Window, &mut App)>,
@@ -493,11 +494,15 @@ pub fn render_system_notice(notice: &SystemNotice, cx: &App) -> gpui::AnyElement
 
 pub(super) fn render_reaction_glyph(
     key: &str,
+    message: &std::sync::Arc<ChatMessage>,
     id: String,
     size: Pixels,
     cx: &App,
 ) -> gpui::AnyElement {
     let metrics = cx.product().metrics;
+    if message.reaction_stickers.contains_key(key) {
+        return super::reactions::history_glyph(key, message.clone(), id, cx);
+    }
     if let Some(b64) = key.strip_prefix("webp:")
         && let Some((key, src)) = crate::utils::reaction_image(b64)
     {
@@ -739,7 +744,7 @@ pub fn render_message_bubble(
     let has_sticker_reaction = reaction_entries
         .iter()
         .take(3)
-        .any(|(k, _)| k.starts_with("webp:"));
+        .any(|(k, _)| k.starts_with("webp:") || msg.reaction_stickers.contains_key(*k));
 
     let reaction_pill = (total_reactions > 0 && !msg.revoked).then(|| {
         let on_details = cb.on_reaction_details.clone();
@@ -747,9 +752,13 @@ pub fn render_message_bubble(
         let glyph_nodes: Vec<gpui::AnyElement> = reaction_entries
             .iter()
             .take(3)
-            .map(|(k, _)| render_reaction_glyph(k, format!("pill-{mid}"), metrics.text_small(), cx))
+            .map(|(k, _)| {
+                render_reaction_glyph(k, &msg, format!("pill-{mid}"), metrics.text_small(), cx)
+            })
             .collect();
 
+        let animation_id = SharedString::from(format!("pill-enter-{mid}-{total_reactions}"));
+        let distance = metrics.space_xs();
         div()
             .id(SharedString::from(format!("react-pill-{mid}")))
             .mt(-metrics.reaction_overlap())
@@ -784,6 +793,16 @@ pub fn render_message_bubble(
                         .child(total_reactions.to_string()),
                 )
             })
+            .with_animation(
+                animation_id,
+                Animation::new(Duration::from_millis(crate::widgets::FAST_MS))
+                    .with_easing(crate::widgets::ease_out_cubic),
+                move |el, progress| {
+                    el.relative()
+                        .top(distance * (1. - progress))
+                        .opacity(progress)
+                },
+            )
     });
 
     let group_id = SharedString::from(format!("msg-row-{}", msg.id));
@@ -1460,6 +1479,17 @@ pub fn render_message_bubble(
         let media_el = (!msg.revoked && special_body.is_none())
             .then(|| {
                 msg.media.as_ref().map(|media| {
+                    if media.media_type == MediaType::Document {
+                        return super::document::card(
+                            &msg_id,
+                            media,
+                            props.bubble_max_w,
+                            bubble_fg,
+                            meta_fg,
+                            cx,
+                        )
+                        .into_any_element();
+                    }
                     if media.media_type == MediaType::Audio {
                         return render_voice_bubble_body(
                             &msg.id,
@@ -1910,130 +1940,147 @@ pub fn render_message_bubble(
             None
         };
 
-        let footer_el: Option<gpui::AnyElement> =
-            if let Some(contact) = msg.contacts.first().filter(|_| is_contact) {
-                let phone = contact.phones.first().cloned().unwrap_or_default();
-                let on_msg = cb.on_open_contact.clone();
-                let on_save = cb.on_save_contact.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-cnt-msg-{msg_id}")))
-                                        .flex_1()
-                                        .py(metrics.space_xs())
-                                        .rounded(theme.radius_sm)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                        .on_click(move |_, w, cx| on_msg(phone.clone(), w, cx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(metrics.text_secondary())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(bubble_fg)
-                                        .child(crate::tr!(MessageAction)),
-                                )
-                                .child(
-                                    div()
-                                        .w(metrics.hairline())
-                                        .h(metrics.space_lg())
-                                        .bg(theme.border_subtle),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("btn-cnt-save-{msg_id}")))
-                                        .flex_1()
-                                        .py(metrics.space_xs())
-                                        .rounded(theme.radius_sm)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                        .on_click(move |_, w, cx| on_save(w, cx))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(metrics.text_secondary())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(bubble_fg)
-                                        .child(crate::tr!(SaveContact)),
-                                ),
-                        )
-                        .into_any_element(),
+        let footer_el: Option<gpui::AnyElement> = if let Some(doc) =
+            msg.media.as_ref().filter(|media| {
+                !msg.revoked
+                    && special_body.is_none()
+                    && media.media_type == MediaType::Document
+                    && super::document::available(media)
+            }) {
+            Some(
+                super::document::actions(
+                    msg.clone(),
+                    doc,
+                    cb.on_document.clone(),
+                    props.select_mode,
+                    bubble_fg,
+                    cx,
                 )
-            } else if is_pack {
-                let on_view = cb.on_view_sticker_pack.clone();
-                let mid_pack = msg_id.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-view-pack-{msg_id}")))
-                                .w_full()
-                                .py(metrics.space_xs())
-                                .rounded(theme.radius_sm)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                .on_click(move |_, w, cx| on_view(mid_pack.clone(), w, cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(metrics.text_secondary())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bubble_fg)
-                                .child(crate::tr!(ViewStickerPack)),
-                        )
-                        .into_any_element(),
-                )
-            } else if is_poll {
-                let on_votes = cb.on_view_poll_votes.clone();
-                let mid_votes = msg_id.clone();
-                Some(
-                    div()
-                        .w_full()
-                        .pt(metrics.space_xs())
-                        .flex()
-                        .flex_col()
-                        .gap(metrics.space_xs())
-                        .child(Divider::new())
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("btn-view-votes-{msg_id}")))
-                                .w_full()
-                                .py(metrics.space_xs())
-                                .rounded(theme.radius_sm)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(bubble_fg.opacity(0.08)))
-                                .on_click(move |_, w, cx| on_votes(mid_votes.clone(), w, cx))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(metrics.text_secondary())
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bubble_fg)
-                                .child(crate::tr!(ViewVotes)),
-                        )
-                        .into_any_element(),
-                )
-            } else {
-                None
-            };
+                .into_any_element(),
+            )
+        } else if let Some(contact) = msg.contacts.first().filter(|_| is_contact) {
+            let phone = contact.phones.first().cloned().unwrap_or_default();
+            let on_msg = cb.on_open_contact.clone();
+            let on_save = cb.on_save_contact.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-cnt-msg-{msg_id}")))
+                                    .flex_1()
+                                    .py(metrics.space_xs())
+                                    .rounded(theme.radius_sm)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                                    .on_click(move |_, w, cx| on_msg(phone.clone(), w, cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(metrics.text_secondary())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(bubble_fg)
+                                    .child(crate::tr!(MessageAction)),
+                            )
+                            .child(
+                                div()
+                                    .w(metrics.hairline())
+                                    .h(metrics.space_lg())
+                                    .bg(theme.border_subtle),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("btn-cnt-save-{msg_id}")))
+                                    .flex_1()
+                                    .py(metrics.space_xs())
+                                    .rounded(theme.radius_sm)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                                    .on_click(move |_, w, cx| on_save(w, cx))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(metrics.text_secondary())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(bubble_fg)
+                                    .child(crate::tr!(SaveContact)),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if is_pack {
+            let on_view = cb.on_view_sticker_pack.clone();
+            let mid_pack = msg_id.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-view-pack-{msg_id}")))
+                            .w_full()
+                            .py(metrics.space_xs())
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                            .on_click(move |_, w, cx| on_view(mid_pack.clone(), w, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(metrics.text_secondary())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bubble_fg)
+                            .child(crate::tr!(ViewStickerPack)),
+                    )
+                    .into_any_element(),
+            )
+        } else if is_poll {
+            let on_votes = cb.on_view_poll_votes.clone();
+            let mid_votes = msg_id.clone();
+            Some(
+                div()
+                    .w_full()
+                    .pt(metrics.space_xs())
+                    .flex()
+                    .flex_col()
+                    .gap(metrics.space_xs())
+                    .child(Divider::new())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("btn-view-votes-{msg_id}")))
+                            .w_full()
+                            .py(metrics.space_xs())
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(bubble_fg.opacity(0.08)))
+                            .on_click(move |_, w, cx| on_votes(mid_votes.clone(), w, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(metrics.text_secondary())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bubble_fg)
+                            .child(crate::tr!(ViewVotes)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let chevron = make_top_right_chevron(bubble_bg);
         let constrained_bubble_w = msg

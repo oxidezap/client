@@ -1077,6 +1077,7 @@ fn placeholder_chat(summary: &ChatSummary) -> Chat {
     });
     chat.group_hierarchy = summary.group_hierarchy.clone();
     if let Some(preview) = &summary.last_message {
+        chat.preview_kind = preview.kind;
         chat.last_message = Some(preview.text.clone());
         chat.last_message_time = DateTime::from_timestamp_millis(preview.timestamp_ms);
     }
@@ -2466,13 +2467,23 @@ mod tests {
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
                 participant: None,
-                rsvp_count: 0,
+                kind: None,
                 id: Some("3EB0".into()),
                 text: "olá".into(),
                 from_me: false,
                 timestamp_ms: 1_700_000_000_000,
             }),
         }
+    }
+
+    #[test]
+    fn snapshot_preserves_the_poll_total_before_messages_arrive() {
+        let mut chat = summary("1@lid", "Contact", 1);
+        let kind = Some(oxidezap_core::PreviewKind::Poll { voters: 3 });
+        chat.last_message.as_mut().unwrap().kind = kind;
+        let projected = super::placeholder_chat(&chat);
+        assert_eq!(projected.preview_kind, kind);
+        assert!(projected.messages.is_empty());
     }
 
     /// The list the daemon already holds, drawn on the first frame instead of

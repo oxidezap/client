@@ -49,7 +49,7 @@ pub(super) fn badge(cx: &App) -> impl IntoElement + use<> {
         .child(crate::tr!(ViewOnce))
 }
 
-fn document_text(bytes: &[u8]) -> Option<String> {
+pub(super) fn document_text(bytes: &[u8]) -> Option<String> {
     // Never feed an arbitrary binary attachment or an unbounded line to text layout.
     if bytes.len() > 1024 * 1024 || bytes.contains(&0) || bytes.starts_with(b"%PDF-") {
         return None;

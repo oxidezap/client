@@ -25,7 +25,7 @@ use oxidezap_core::{
 };
 
 use crate::components::chat_view::media_viewer::{
-    MediaFilmstripItem, MediaViewerCallbacks, MediaViewerProps, render_media_viewer,
+    GalleryStep, MediaFilmstripItem, MediaViewerCallbacks, MediaViewerProps, render_media_viewer,
 };
 use crate::stores;
 use crate::theme::tokens::Theme;
@@ -374,7 +374,7 @@ fn extract_domain(url: &str) -> String {
     host.strip_prefix("www.").unwrap_or(host).to_string()
 }
 
-fn extract_extension(file_name: Option<&str>, mime: Option<&str>) -> String {
+pub(super) fn extract_extension(file_name: Option<&str>, mime: Option<&str>) -> String {
     if let Some(name) = file_name
         && let Some((_, ext)) = name.rsplit_once('.')
         && !ext.is_empty()
@@ -383,7 +383,19 @@ fn extract_extension(file_name: Option<&str>, mime: Option<&str>) -> String {
     {
         return ext.to_ascii_lowercase();
     }
-    match mime.unwrap_or_default() {
+    match mime
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "image/png" => "png".to_string(),
+        "image/jpeg" => "jpg".to_string(),
+        "image/webp" => "webp".to_string(),
+        "image/gif" => "gif".to_string(),
         "application/pdf" => "pdf".to_string(),
         "application/zip" => "zip".to_string(),
         "application/x-tar" => "tar".to_string(),
@@ -501,6 +513,7 @@ pub struct MediaModal {
     toast_task: Option<gpui::Task<()>>,
     // Embedded full-window Media Viewer lightbox
     lightbox_msg_id: Option<String>,
+    lightbox_items: Vec<MediaItemView>,
     lightbox_seq: u64,
     lightbox_hd: Option<(String, Arc<RenderImage>)>,
     video_player: VideoPlayer,
@@ -597,6 +610,7 @@ impl MediaModal {
             toast: None,
             toast_task: None,
             lightbox_msg_id: None,
+            lightbox_items: Vec::new(),
             lightbox_seq: 0,
             lightbox_hd: None,
             video_player: VideoPlayer::new(),
@@ -1270,6 +1284,27 @@ impl MediaModal {
 
     // ---- Lightbox & video playback ----
 
+    pub(crate) fn step_gallery(&mut self, step: GalleryStep, cx: &mut Context<Self>) -> bool {
+        if self.video_pip
+            || self.video_fullscreen
+            || self.delete_targets.is_some()
+            || self.forward_targets.is_some()
+            || self.row_menu.is_some()
+        {
+            return false;
+        }
+        let Some(id) = self.lightbox_msg_id.as_ref() else {
+            return false;
+        };
+        let Some(position) = self.lightbox_items.iter().position(|m| m.id == *id) else {
+            return false;
+        };
+        if let Some(item) = step.neighbor(&self.lightbox_items, position).cloned() {
+            self.open_lightbox(&item, cx);
+        }
+        true
+    }
+
     fn open_lightbox(&mut self, item: &MediaItemView, cx: &mut Context<Self>) {
         self.lightbox_seq = self.lightbox_seq.wrapping_add(1);
         self.lightbox_msg_id = Some(item.id.clone());
@@ -1295,6 +1330,7 @@ impl MediaModal {
 
     fn close_lightbox(&mut self, cx: &mut Context<Self>) {
         self.lightbox_msg_id = None;
+        self.lightbox_items.clear();
         if let Some((_, old)) = self.lightbox_hd.take() {
             crate::utils::queue_gpu_drop(old);
         }
@@ -1663,11 +1699,7 @@ impl MediaModal {
                 }
                 if let Some(bytes) = bytes {
                     let fut = cx.update(|cx| {
-                        crate::platform::download::save_with_dialog(
-                            cx,
-                            &file_name,
-                            bytes.as_ref().clone(),
-                        )
+                        crate::platform::download::save_with_dialog(cx, &file_name, bytes)
                     });
                     if let Err(err) = fut.await {
                         log::warn!("[media_modal] save failed: {err}");
@@ -3821,11 +3853,11 @@ impl Render for MediaModal {
         let page_loading = self.pages.get(&self.active_tab).is_some_and(|p| p.loading);
 
         // Build embedded lightbox overlay if active.
+        self.lightbox_items.clear();
         let lightbox_overlay = self.lightbox_msg_id.as_ref().and_then(|active_id| {
             let pos = media_items.iter().position(|m| &m.id == active_id)?;
             let active = media_items[pos].clone();
-            let prev_item = (pos > 0).then(|| media_items[pos - 1].clone());
-            let next_item = (pos + 1 < media_items.len()).then(|| media_items[pos + 1].clone());
+            self.lightbox_items.clone_from(&media_items);
             let filmstrip: Vec<MediaFilmstripItem> = media_items
                 .iter()
                 .map(|m| MediaFilmstripItem {
@@ -3877,8 +3909,8 @@ impl Render for MediaModal {
                 video_fullscreen: self.video_fullscreen,
                 video_pip: self.video_pip,
                 album_position: None,
-                can_prev: prev_item.is_some(),
-                can_next: next_item.is_some(),
+                can_prev: pos > 0,
+                can_next: pos + 1 < media_items.len(),
                 filmstrip,
             };
             let e_close = this.clone();
@@ -3898,7 +3930,6 @@ impl Render for MediaModal {
             let e_dl = this.clone();
             let e_cap = this.clone();
             let e_cap_col = this.clone();
-            let list_for_sel = media_items.clone();
             let active_goto = (active.chat_jid.clone(), active.id.clone());
             let active_reply = active.clone();
             let active_star = ActionTarget::from(&active);
@@ -3909,19 +3940,18 @@ impl Render for MediaModal {
                     e_close.update(cx, |m, cx| m.close_lightbox(cx));
                 }),
                 on_prev: Rc::new(move |_, cx| {
-                    if let Some(p) = &prev_item {
-                        e_prev.update(cx, |m, cx| m.open_lightbox(p, cx));
-                    }
+                    e_prev.update(cx, |m, cx| m.step_gallery(GalleryStep::Previous, cx));
                 }),
                 on_next: Rc::new(move |_, cx| {
-                    if let Some(n) = &next_item {
-                        e_next.update(cx, |m, cx| m.open_lightbox(n, cx));
-                    }
+                    e_next.update(cx, |m, cx| m.step_gallery(GalleryStep::Next, cx));
                 }),
                 on_select: Rc::new(move |id, _, cx| {
-                    if let Some(target) = list_for_sel.iter().find(|i| i.id == id) {
-                        e_sel.update(cx, |m, cx| m.open_lightbox(target, cx));
-                    }
+                    e_sel.update(cx, |m, cx| {
+                        if let Some(target) = m.lightbox_items.iter().find(|i| i.id == id).cloned()
+                        {
+                            m.open_lightbox(&target, cx);
+                        }
+                    });
                 }),
                 on_toggle_play: Rc::new(move |_, cx| {
                     e_play.update(cx, |m, cx| m.toggle_video_playback(cx));
@@ -4959,6 +4989,31 @@ mod tests {
             has_link_preview: false,
             media: None,
         }
+    }
+
+    #[gpui::test]
+    fn media_hub_keys_follow_the_filtered_order_and_yield_to_other_dialogs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let modal = cx.update(|cx| {
+            stores::init(cx);
+            cx.new(MediaModal::new)
+        });
+        modal.update(cx, |m, cx| {
+            let first = sample_item("a", 101, 500);
+            m.open_lightbox(&first, cx);
+            m.lightbox_items = vec![first, sample_item("c", 100, 100)];
+            assert!(m.step_gallery(GalleryStep::Next, cx));
+            assert_eq!(m.lightbox_msg_id.as_deref(), Some("c"));
+            m.forward_targets = Some(vec![]);
+            assert!(!m.step_gallery(GalleryStep::Previous, cx));
+            m.forward_targets = None;
+            assert!(m.step_gallery(GalleryStep::Previous, cx));
+            assert_eq!(m.lightbox_msg_id.as_deref(), Some("a"));
+            m.close_lightbox(cx);
+            assert!(m.lightbox_items.is_empty());
+            assert!(!m.step_gallery(GalleryStep::Next, cx));
+        });
     }
 
     #[test]
