@@ -415,6 +415,22 @@ mod tests {
         let open = visual.debug_bounds("document-open-scan").unwrap();
         let save = visual.debug_bounds("document-save-scan").unwrap();
         assert!(open.origin.x < save.origin.x && open.size.width > Pixels::ZERO);
+        visual.simulate_click(save.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.did_prompt_for_new_path());
+        let dir = std::env::temp_dir().join(format!("oxidezap-document-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let output = dir.join("saved.png");
+        visual.simulate_new_path_selection(|_| Some(output.clone()));
+        visual.run_until_parked();
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            *row.media.as_ref().unwrap().data
+        );
+        std::fs::remove_file(output).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(visual.debug_bounds("document-preview").is_none());
+        assert!(visual.debug_bounds("document-scan").is_some());
         visual.simulate_click(open.center(), gpui::Modifiers::default());
         visual.run_until_parked();
         assert!(visual.debug_bounds("document-preview").is_some());

@@ -232,6 +232,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 } else if stores::status(cx).update(cx, |s, cx| s.finish_status_page(cx)) {
                     daemon_sync::reload_status_messages(cx);
                 }
+                crate::components::status_page::resume_chat_status(cx);
             }
             daemon_sync::sync_sender_avatars(senders, cx);
         }
@@ -1192,6 +1193,85 @@ mod tests {
                 oxidezap_core::time::now_utc(),
             );
             assert_eq!(feed.authors().len(), 1);
+        });
+    }
+}
+
+#[cfg(test)]
+mod avatar_status_tests {
+    use super::*;
+    use crate::components::status_page::open_chat_status;
+    use oxidezap_core::{STATUS_BROADCAST_JID as FEED, fixtures};
+
+    #[gpui::test]
+    fn pending_avatar_is_scoped_to_the_current_page_and_account(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            stores::status(cx).update(cx, |s, cx| s.mark_status_requested(None, cx));
+            open_chat_status(fixtures::PEER, cx);
+            assert!(stores::status(cx).read(cx).pending_avatar.is_some());
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Calls, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(stores::status(cx).read(cx).pending_avatar.is_none());
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Chats, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            open_chat_status(fixtures::PEER, cx);
+            let status = stores::status(cx);
+            assert!(status.read(cx).pending_avatar.is_some());
+            status.update(cx, |s, cx| s.clear(cx));
+            assert!(status.read(cx).pending_avatar.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_count_only_avatar_opens_after_the_matching_page_and_does_not_steal_later_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let mut row = fixtures::chat(fixtures::PEER_LID, 0);
+            row.status_count = 1;
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![row], cx);
+                c.apply_phones_resolved(
+                    vec![(fixtures::PEER_LID.into(), fixtures::PEER.into())],
+                    cx,
+                );
+            });
+            let status = stores::status(cx);
+            let timeline = stores::timeline(cx);
+            let generation = timeline.update(cx, |t, _| t.request_page(FEED));
+            status.update(cx, |s, cx| s.mark_status_requested(None, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert!(status.read(cx).viewer().is_none());
+            let mut slide = fixtures::message("slide", fixtures::PEER, "hello");
+            slide.timestamp = oxidezap_core::time::now_utc();
+            handle_account_frame(
+                FromDaemon::Messages {
+                    jid: FEED.into(),
+                    messages: vec![slide],
+                    next: None,
+                    generation,
+                },
+                cx,
+            );
+            let viewer = status.read(cx).viewer().unwrap();
+            assert_eq!(viewer.message_id, "slide");
+            assert_eq!(viewer.author_jid, fixtures::PEER);
+            assert!(status.read(cx).is_watched("slide"));
+            status.update(cx, |s, cx| s.close_viewer(cx));
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(true, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert!(status.read(cx).viewer().is_none());
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert_eq!(status.read(cx).viewer().unwrap().message_id, "slide");
         });
     }
 }

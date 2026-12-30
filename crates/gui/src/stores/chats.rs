@@ -727,6 +727,22 @@ impl ChatsStore {
         }
     }
 
+    pub(crate) fn status_alias_matches(&self, chat: &str, author: &str) -> bool {
+        let (lid, pn) = if is_lid_jid(chat) {
+            (chat, author)
+        } else {
+            (author, chat)
+        };
+        let Some(number) = pn.strip_suffix("@s.whatsapp.net") else {
+            return false;
+        };
+        is_lid_jid(lid)
+            && self
+                .resolved_phones
+                .get(lid)
+                .is_some_and(|mapped| mapped == pn || mapped == number)
+    }
+
     /// Return the resolved phone number string for `chat` when known (never a raw LID).
     #[allow(dead_code)]
     pub fn resolved_phone_for(&self, chat: &Chat) -> Option<String> {

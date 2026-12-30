@@ -110,7 +110,10 @@ fn image_with_face(
     if artwork_missing(text, cx) {
         return None;
     }
-    let face = ttf_parser::Face::parse(face?, 0).ok()?;
+    let Ok(face) = ttf_parser::Face::parse(face?, 0) else {
+        mark_artwork_missing(text, cx);
+        return None;
+    };
     let extracted = single_glyph(&face, text)
         .or_else(|| {
             let font = gpui::font(FAMILY);

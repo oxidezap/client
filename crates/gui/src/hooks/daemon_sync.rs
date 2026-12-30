@@ -395,6 +395,7 @@ pub fn mark_active_chat_read(jid: &str, through_override: Option<String>, cx: &m
 /// Select a conversation, request its first message page if needed, and mark read.
 #[allow(dead_code)]
 pub fn select_chat(jid: Option<String>, cx: &mut App) {
+    stores::status(cx).update(cx, |s, _| s.pending_avatar = None);
     let has_unread = jid.as_deref().is_some_and(|id| {
         stores::chats(cx)
             .read(cx)

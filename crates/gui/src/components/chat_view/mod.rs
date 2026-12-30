@@ -6934,7 +6934,11 @@ mod composer_tests {
                 tl.open_chat(fixtures::PEER.into(), cx);
                 tl.set_test_messages(
                     fixtures::PEER,
-                    vec![fixtures::message("sample", fixtures::PEER, "hello")],
+                    vec![fixtures::message(
+                        "sample",
+                        fixtures::PEER,
+                        "*hello 👍* friend",
+                    )],
                     cx,
                 );
             });
@@ -6961,6 +6965,15 @@ mod composer_tests {
             let pixels = cx.capture_screenshot(*window).unwrap();
             let metrics = cx.update(|cx| cx.product().metrics);
             let scale = pixels.width() as f32 / 800.;
+            let mixed = pixels
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    (*x as f32) < 180. * scale
+                        && (100. * scale..250. * scale).contains(&(*y as f32))
+                        && p[0].abs_diff(p[2]) > 70
+                })
+                .count();
+            assert!(mixed > 10, "emoji inside formatted message was blank");
             let side = f32::from(metrics.avatar_inline());
             for (idx, emoji) in QUICK_REACTIONS.into_iter().enumerate() {
                 let x = 200. + f32::from(metrics.space_xs()) + idx as f32 * side;
