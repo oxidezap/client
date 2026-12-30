@@ -54,18 +54,9 @@ impl Render for CallsPage {
         );
         let theme = cx.theme();
         let metrics = cx.product().metrics;
-        let viewport_w = _window.viewport_size().width;
+        let viewport_w = _window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
-        let sidebar_width = if is_narrow {
-            Pixels::from(
-                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                    .max(f32::from(metrics.sidebar_width_min())),
-            )
-        } else {
-            stores::ui(cx)
-                .read(cx)
-                .effective_sidebar_width(viewport_w, metrics)
-        };
+        let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
         let (own_jid, own_lid) = {
             let s = stores::session(cx);
             let store = s.read(cx);
@@ -374,6 +365,7 @@ pub fn render_calls_detail(page: Entity<CallsPage>, cx: &App) -> impl IntoElemen
                 .child(
                     div()
                         .w(metrics.call_card_width_wide())
+                        .max_w_full()
                         .px(metrics.space_xxl())
                         .py(metrics.space_xxxl())
                         .rounded(metrics.radius_xl())

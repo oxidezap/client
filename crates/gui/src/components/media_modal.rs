@@ -1864,7 +1864,11 @@ impl MediaModal {
                                 .child(
                                     div()
                                         .id("mm-row-menu")
-                                        .w(metrics.gallery_col_date() + metrics.space_lg())
+                                        .w(stores::LayoutMode::clamp_extent(
+                                            metrics.gallery_col_date() + metrics.space_lg(),
+                                            viewport.width,
+                                            metrics,
+                                        ))
                                         .p(metrics.space_xs())
                                         .rounded(theme.radius_lg)
                                         .bg(theme.elevated)
@@ -2053,8 +2057,17 @@ impl MediaModal {
                         .child(
                             div()
                                 .id("mm-fwd-panel")
-                                .w(metrics.sidebar_width() + metrics.space_xxxl() * 2.0)
-                                .max_h(metrics.modal_max_height() * 0.8)
+                                .w(stores::LayoutMode::clamp_extent(
+                                    metrics.sidebar_width() + metrics.space_xxxl() * 2.0,
+                                    viewport.width,
+                                    metrics,
+                                ))
+                                .max_w_full()
+                                .max_h(stores::LayoutMode::clamp_extent(
+                                    metrics.modal_max_height() * 0.8,
+                                    viewport.height,
+                                    metrics,
+                                ))
                                 .rounded(theme.radius_lg)
                                 .bg(theme.elevated)
                                 .border_1()
@@ -2254,7 +2267,14 @@ impl MediaModal {
                         .child(
                             div()
                                 .id("mm-del-panel")
-                                .w(metrics.sidebar_width() + metrics.space_xxxl())
+                                .w(stores::LayoutMode::clamp_extent(
+                                    metrics.sidebar_width() + metrics.space_xxxl(),
+                                    viewport.width,
+                                    metrics,
+                                ))
+                                .max_w_full()
+                                .max_h_full()
+                                .overflow_y_scroll()
                                 .p(metrics.space_xl())
                                 .rounded(theme.radius_lg)
                                 .bg(theme.elevated)
@@ -3306,14 +3326,22 @@ impl Render for MediaModal {
 
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
-        let modal_w = (vw - f32::from(metrics.space_xxxl()) * 2.0).clamp(
-            f32::from(metrics.modal_min_width()).min(vw),
-            f32::from(metrics.modal_max_width()),
-        );
-        let modal_h = (vh - f32::from(metrics.space_xxxl()) * 2.0).clamp(
-            f32::from(metrics.modal_min_height()).min(vh),
-            f32::from(metrics.modal_max_height()),
-        );
+        let modal_w = f32::from(stores::LayoutMode::clamp_extent(
+            Pixels::from((vw - f32::from(metrics.space_xxxl()) * 2.0).clamp(
+                f32::from(metrics.modal_min_width()).min(vw),
+                f32::from(metrics.modal_max_width()),
+            )),
+            Pixels::from(vw),
+            metrics,
+        ));
+        let modal_h = f32::from(stores::LayoutMode::clamp_extent(
+            Pixels::from((vh - f32::from(metrics.space_xxxl()) * 2.0).clamp(
+                f32::from(metrics.modal_min_height()).min(vh),
+                f32::from(metrics.modal_max_height()),
+            )),
+            Pixels::from(vh),
+            metrics,
+        ));
 
         let (own_jid, own_lid) = {
             let s = stores::session(cx);

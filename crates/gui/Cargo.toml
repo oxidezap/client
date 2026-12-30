@@ -173,6 +173,8 @@ web-sys = { version = "0.3.108", features = [
     "Url",
     "Performance",
     "Window",
+    # `(pointer: coarse)`, asked before auto-focusing the composer.
+    "MediaQueryList",
     # Cache Storage API for persistent avatar caching across F5 reloads
     "CacheStorage",
     "Cache",

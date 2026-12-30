@@ -58,6 +58,10 @@ pub struct CommunitiesPage {
 }
 
 impl CommunitiesPage {
+    pub fn is_drilldown(&self) -> bool {
+        self.sub_page != CommunitiesSubPage::Main
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let chats = stores::chats(cx);
         let ui = stores::ui(cx);
@@ -1266,7 +1270,7 @@ impl CommunitiesPage {
                     .child(TextInput::new(
                         "comm-existing-search",
                         self.existing_search_input.clone(),
-                    )),
+                    ).kind(crate::widgets::InputKind::Search)),
             )
             .child(
                 div()
@@ -1609,18 +1613,9 @@ impl Render for CommunitiesPage {
         };
         let theme = cx.theme();
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
-        let sidebar_width = if is_narrow {
-            Pixels::from(
-                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                    .max(f32::from(metrics.sidebar_width_min())),
-            )
-        } else {
-            stores::ui(cx)
-                .read(cx)
-                .effective_sidebar_width(viewport_w, metrics)
-        };
+        let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
 
         div()
             .id("communities-column")

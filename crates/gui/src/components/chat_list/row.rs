@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike as _, Local, Utc};
 use gpui::{
-    App, FontWeight, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, div, img, prelude::FluentBuilder as _, svg,
+    App, FontWeight, ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
+    prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::{
     BusinessKind, Chat, ComposingKind, GroupHierarchy, MediaType, MessageStatus, PreviewKind,
@@ -19,7 +19,7 @@ use oxidezap_core::{
 };
 
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
-use crate::widgets::{Avatar, IconName};
+use crate::widgets::{Avatar, IconName, secondary_press};
 
 pub struct RowProps {
     pub chat: Arc<Chat>,
@@ -937,6 +937,7 @@ fn render_visible_row(
 
     div()
         .id(SharedString::from(format!("chat-row-{jid}")))
+        .relative()
         .w_full()
         .flex_shrink_0()
         .h_full()
@@ -948,10 +949,6 @@ fn render_visible_row(
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(move |_, window, cx| on_select(window, cx))
-        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-            cx.stop_propagation();
-            on_context(ev.position, window, cx);
-        })
         .flex()
         .items_center()
         .gap(metrics.space_lg())
@@ -1005,6 +1002,11 @@ fn render_visible_row(
                         .child(state_el),
                 ),
         )
+        .when(!props.multi_select, |el| {
+            el.child(secondary_press(move |position, window, cx| {
+                on_context(position, window, cx);
+            }))
+        })
         .into_any_element()
 }
 

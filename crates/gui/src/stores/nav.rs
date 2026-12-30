@@ -37,6 +37,7 @@ pub struct NavStore {
     active_page: NavPage,
     link_issues: std::collections::VecDeque<LinkIssue>,
     media_modal_open: bool,
+    phone_more_open: bool,
     viewer_open: bool,
     missed_calls_count: u32,
     has_unseen_status: bool,
@@ -49,6 +50,7 @@ impl NavStore {
             active_page: NavPage::Chats,
             link_issues: Default::default(),
             media_modal_open: false,
+            phone_more_open: false,
             viewer_open: false,
             missed_calls_count: 0,
             has_unseen_status: false,
@@ -110,6 +112,25 @@ impl NavStore {
         self.media_modal_open
     }
 
+    /// Whether the phone bottom bar's More sheet is up. It lives here, next
+    /// to the destinations it offers, so choosing one closes it in the same
+    /// update that navigates — the sheet can never outlive its destination.
+    pub fn is_phone_more_open(&self) -> bool {
+        self.phone_more_open
+    }
+
+    pub fn toggle_phone_more(&mut self, cx: &mut Context<Self>) {
+        self.phone_more_open = !self.phone_more_open;
+        cx.notify();
+    }
+
+    pub fn close_phone_more(&mut self, cx: &mut Context<Self>) {
+        if self.phone_more_open {
+            self.phone_more_open = false;
+            cx.notify();
+        }
+    }
+
     pub fn missed_calls_count(&self) -> u32 {
         self.missed_calls_count
     }
@@ -125,9 +146,10 @@ impl NavStore {
     /// Navigate to a full page and close any open modal overlay.
     pub fn open_page(&mut self, page: NavPage, cx: &mut Context<Self>) {
         let entering = self.active_page != page;
-        let changed = entering || self.media_modal_open;
+        let changed = entering || self.media_modal_open || self.phone_more_open;
         self.active_page = page;
         self.media_modal_open = false;
+        self.phone_more_open = false;
         if entering && page == NavPage::Status {
             cx.emit(StatusOpened);
         }
@@ -138,14 +160,16 @@ impl NavStore {
 
     #[allow(dead_code)]
     pub fn open_media_modal(&mut self, cx: &mut Context<Self>) {
-        if !self.media_modal_open {
+        if !self.media_modal_open || self.phone_more_open {
             self.media_modal_open = true;
+            self.phone_more_open = false;
             cx.notify();
         }
     }
 
     pub fn toggle_media_modal(&mut self, cx: &mut Context<Self>) {
         self.media_modal_open = !self.media_modal_open;
+        self.phone_more_open = false;
         cx.notify();
     }
 
@@ -185,6 +209,7 @@ impl NavStore {
         self.active_page = NavPage::Chats;
         self.viewer_open = false;
         self.media_modal_open = false;
+        self.phone_more_open = false;
         self.missed_calls_count = 0;
         self.has_unseen_status = false;
         self.has_unseen_channels = false;
@@ -281,7 +306,22 @@ mod tests {
             assert!(!s.is_media_modal_open());
         });
 
+        // The More sheet never outlives the destination chosen from it.
+        store.update(cx, |s, cx| s.toggle_phone_more(cx));
+        store.read_with(cx, |s, _| assert!(s.is_phone_more_open()));
+        store.update(cx, |s, cx| s.open_page(NavPage::Settings, cx));
+        store.read_with(cx, |s, _| assert!(!s.is_phone_more_open()));
         store.update(cx, |s, cx| {
+            s.toggle_phone_more(cx);
+            s.toggle_media_modal(cx);
+        });
+        store.read_with(cx, |s, _| {
+            assert!(!s.is_phone_more_open());
+            assert!(s.is_media_modal_open());
+        });
+        store.update(cx, |s, cx| {
+            s.toggle_phone_more(cx);
+            s.close_phone_more(cx);
             s.set_missed_calls(120, cx);
             s.set_status_activity(true, cx);
             s.set_channels_activity(true, cx);

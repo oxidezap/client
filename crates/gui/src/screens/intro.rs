@@ -551,7 +551,11 @@ fn render_pair_code_panel(
                         .relevancy(Relevancy::Secondary)
                         .medium(),
                 )
-                .child(TextInput::new("pair-phone-input", phone_input).prefix(dial_code)),
+                .child(
+                    TextInput::new("pair-phone-input", phone_input)
+                        .kind(crate::widgets::InputKind::Phone)
+                        .prefix(dial_code),
+                ),
         );
 
     if let Some(err) = pair_error {

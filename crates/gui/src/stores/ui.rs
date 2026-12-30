@@ -11,6 +11,54 @@ use crate::i18n::Language;
 use crate::theme::{self, ActiveProductTheme as _, ActiveTheme as _, Metrics, ThemeMode};
 use crate::widgets::motion::{FAST_MS, NORMAL_MS, THEME_MS, is_active};
 
+/// How the workspace arranges navigation and panes at a viewport width.
+///
+/// One typed answer instead of every surface re-deriving "narrow" from its
+/// own threshold: the shell, the columns and the floating surfaces all read
+/// the same mode, so they cannot disagree about whether the rail exists.
+/// Both thresholds are rem-derived through [`Metrics`], like every other
+/// layout question in the tree — a larger base font moves a window into a
+/// smaller mode, because the content got bigger, not the glass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// One pane, navigation as a bottom tab bar; drill-downs hide the bar.
+    Phone,
+    /// One pane beside the navigation rail.
+    SinglePane,
+    /// List column and detail pane side by side beside the rail.
+    Split,
+}
+
+impl LayoutMode {
+    pub fn for_viewport(viewport_w: Pixels, metrics: Metrics) -> Self {
+        if viewport_w < metrics.breakpoint_mobile() {
+            Self::Phone
+        } else if UiStore::is_narrow_viewport(viewport_w, metrics) {
+            Self::SinglePane
+        } else {
+            Self::Split
+        }
+    }
+
+    pub fn is_phone(self) -> bool {
+        self == Self::Phone
+    }
+
+    /// Whether list and detail take turns in the whole content area.
+    pub fn shows_one_pane(self) -> bool {
+        self != Self::Split
+    }
+
+    /// The widest a floating surface may be inside `viewport` on one axis:
+    /// its preferred extent, or the viewport less a margin on both sides,
+    /// whichever is smaller. Never negative, so a viewport narrower than
+    /// the margins yields a zero extent instead of an inverted clamp.
+    pub fn clamp_extent(preferred: Pixels, viewport: Pixels, metrics: Metrics) -> Pixels {
+        let available = (f32::from(viewport) - f32::from(metrics.space_lg()) * 2.0).max(0.0);
+        Pixels::from(f32::from(preferred).clamp(0.0, available))
+    }
+}
+
 fn mode_index(mode: ThemeMode) -> usize {
     match mode {
         ThemeMode::System => 0,
@@ -90,14 +138,31 @@ impl UiStore {
         metrics.sidebar_width()
     }
 
+    /// The narrowest viewport that still holds rail, list column and a
+    /// usable chat pane at once. Below it the layout shows one pane.
+    fn split_min_width(metrics: Metrics) -> Pixels {
+        metrics.nav_rail_width()
+            + metrics.sidebar_width_drag_min()
+            + Self::chat_pane_min_width(metrics)
+            + metrics.space_xl()
+    }
+
     pub fn is_narrow_viewport(viewport_w: Pixels, metrics: Metrics) -> bool {
-        f32::from(viewport_w)
-            < f32::from(
-                metrics.nav_rail_width()
-                    + metrics.sidebar_width_drag_min()
-                    + Self::chat_pane_min_width(metrics)
-                    + metrics.space_xl(),
-            )
+        viewport_w < Self::split_min_width(metrics)
+    }
+
+    /// The list column's width in the current mode: the whole viewport on
+    /// a phone (there is no rail to subtract), the viewport less the rail
+    /// in single-pane, and the user's resizable width in split.
+    pub fn column_width(&self, viewport_w: Pixels, metrics: Metrics) -> Pixels {
+        match LayoutMode::for_viewport(viewport_w, metrics) {
+            LayoutMode::Phone => viewport_w,
+            LayoutMode::SinglePane => Pixels::from(
+                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
+                    .max(f32::from(metrics.sidebar_width_min())),
+            ),
+            LayoutMode::Split => self.effective_sidebar_width(viewport_w, metrics),
+        }
     }
 
     pub fn effective_sidebar_width(&self, viewport_w: Pixels, metrics: Metrics) -> Pixels {
@@ -340,5 +405,83 @@ mod tests {
         let clamped_w = f32::from(store.effective_sidebar_width(Pixels::from(720.0), metrics));
         assert!(clamped_w >= f32::from(metrics.sidebar_width_drag_min()));
         assert!(clamped_w <= f32::from(metrics.sidebar_width()));
+    }
+
+    #[test]
+    fn layout_mode_boundaries_follow_the_rem() {
+        let metrics = Metrics::default();
+        let phone_max = metrics.breakpoint_mobile();
+        let split_min = UiStore::split_min_width(metrics);
+        assert!(phone_max < split_min, "single-pane band must exist");
+
+        assert_eq!(
+            LayoutMode::for_viewport(phone_max - Pixels::from(1.0), metrics),
+            LayoutMode::Phone
+        );
+        assert_eq!(
+            LayoutMode::for_viewport(phone_max, metrics),
+            LayoutMode::SinglePane
+        );
+        assert_eq!(
+            LayoutMode::for_viewport(split_min - Pixels::from(1.0), metrics),
+            LayoutMode::SinglePane
+        );
+        assert_eq!(
+            LayoutMode::for_viewport(split_min, metrics),
+            LayoutMode::Split
+        );
+        assert!(LayoutMode::Phone.shows_one_pane());
+        assert!(LayoutMode::SinglePane.shows_one_pane());
+        assert!(!LayoutMode::Split.shows_one_pane());
+
+        // The same glass at a larger base font is a smaller layout: the
+        // thresholds are about content, not device pixels.
+        let zoomed = Metrics::new(metrics.rem_size() * 1.5, metrics.density());
+        assert_eq!(
+            LayoutMode::for_viewport(phone_max, zoomed),
+            LayoutMode::Phone
+        );
+        assert_eq!(
+            LayoutMode::for_viewport(split_min, zoomed),
+            LayoutMode::Phone
+        );
+        assert_eq!(
+            LayoutMode::for_viewport(zoomed.breakpoint_mobile(), zoomed),
+            LayoutMode::SinglePane
+        );
+    }
+
+    #[test]
+    fn column_width_and_floating_extents_stay_inside_the_viewport() {
+        let metrics = Metrics::default();
+        let store = UiStore::new();
+
+        // Phone: no rail, so the column is the viewport itself.
+        assert_eq!(
+            store.column_width(Pixels::from(360.0), metrics),
+            Pixels::from(360.0)
+        );
+        // Single-pane: the rail still takes its share.
+        assert_eq!(
+            store.column_width(metrics.breakpoint_mobile(), metrics),
+            metrics.breakpoint_mobile() - metrics.nav_rail_width()
+        );
+
+        let margin = metrics.space_lg() * 2.0;
+        // A preferred extent that fits is untouched.
+        assert_eq!(
+            LayoutMode::clamp_extent(Pixels::from(200.0), Pixels::from(360.0), metrics),
+            Pixels::from(200.0)
+        );
+        // One that does not fit exactly inside the margins.
+        assert_eq!(
+            LayoutMode::clamp_extent(Pixels::from(468.0), Pixels::from(360.0), metrics),
+            Pixels::from(360.0) - margin
+        );
+        // A viewport narrower than the margins cannot invert the clamp.
+        assert_eq!(
+            LayoutMode::clamp_extent(Pixels::from(468.0), Pixels::from(10.0), metrics),
+            Pixels::ZERO
+        );
     }
 }

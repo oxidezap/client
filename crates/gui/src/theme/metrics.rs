@@ -354,6 +354,8 @@ tokens! {
     nav_rail_width = dense(55.4);
     /// Slightly larger glyph inside left navigation rail circular buttons.
     nav_icon = scaled(21.0);
+    /// The phone bottom tab bar: an icon button plus its label underneath.
+    phone_nav_bar_height = dense(64.0);
     /// The account row at the foot of the sidebar.
     sidebar_footer_height = dense(56.0);
     /// The conversation header: taller than the sidebar's, because it carries

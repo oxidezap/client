@@ -310,7 +310,11 @@ fn render_text_composer(
                                 .flex()
                                 .flex_wrap()
                                 .gap(metrics.space_xs())
-                                .max_w(metrics.status_menu_width())
+                                .max_w(crate::stores::LayoutMode::clamp_extent(
+                                    metrics.status_menu_width(),
+                                    viewport.width,
+                                    metrics,
+                                ))
                                 .children(COMPOSER_EMOJIS.into_iter().map(|em| {
                                     let ti = target_input.clone();
                                     div()
@@ -1040,7 +1044,9 @@ fn render_channel_picker_modal(
             div()
                 .id("st-channel-picker-card")
                 .w(metrics.status_picker_max_w())
+                .max_w_full()
                 .max_h(metrics.status_picker_max_h())
+                .overflow_y_scroll()
                 .rounded(theme.radius_lg)
                 .bg(theme.elevated)
                 .border_1()

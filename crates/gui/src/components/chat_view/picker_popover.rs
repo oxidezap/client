@@ -4,13 +4,13 @@ use std::rc::Rc;
 
 use gpui::{
     App, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
-    ParentElement as _, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    ParentElement as _, Pixels, ScrollHandle, SharedString, Size, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, Window, div, img, prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::PickerSticker;
 
-use crate::stores;
 use crate::stores::stickers::LibraryState;
+use crate::stores::{self, LayoutMode};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{IconName, TextInput, TextInputState};
 
@@ -114,14 +114,25 @@ pub fn render_picker_popover(
     search_input: Entity<TextInputState>,
     scroll: &ScrollHandle,
     cb: PickerCallbacks,
+    viewport: Size<Pixels>,
     cx: &App,
 ) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let icon_sm = Pixels::from(f32::from(metrics.icon_small()).round());
     let icon_md = Pixels::from(f32::from(metrics.space_xl()).round());
-    let panel_w = metrics.sidebar_width() + metrics.space_xxxl() * 4.0;
-    let panel_h = metrics.call_card_width_wide() * 1.15;
+    // The designed panel is wider than a phone; clamp both axes to the
+    // viewport so the grid reflows instead of running off the edge.
+    let panel_w = LayoutMode::clamp_extent(
+        metrics.sidebar_width() + metrics.space_xxxl() * 4.0,
+        viewport.width,
+        metrics,
+    );
+    let panel_h = LayoutMode::clamp_extent(
+        metrics.call_card_width_wide() * 1.15,
+        viewport.height,
+        metrics,
+    );
     let query = search_input.read(cx).value().trim().to_lowercase();
 
     let body: gpui::AnyElement = match tab {
@@ -230,6 +241,7 @@ pub fn render_picker_popover(
                             .border_color(theme.border_subtle)
                             .child(
                                 TextInput::new("pk-search-emoji", search_input.clone())
+                                    .kind(crate::widgets::InputKind::Search)
                                     .borderless(),
                             ),
                     ),
@@ -275,7 +287,11 @@ pub fn render_picker_popover(
                     .bg(theme.inset)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .child(TextInput::new("pk-search-gif", search_input.clone()).borderless()),
+                    .child(
+                        TextInput::new("pk-search-gif", search_input.clone())
+                            .kind(crate::widgets::InputKind::Search)
+                            .borderless(),
+                    ),
             )
             .child(
                 div()
@@ -526,6 +542,7 @@ pub fn render_picker_popover(
                             .border_color(theme.border_subtle)
                             .child(
                                 TextInput::new("pk-search-sticker", search_input.clone())
+                                    .kind(crate::widgets::InputKind::Search)
                                     .borderless(),
                             ),
                     ),
@@ -623,6 +640,7 @@ pub fn render_picker_popover(
 
     div()
         .id("composer-picker-popover")
+        .debug_selector(|| "composer-picker-popover".into())
         .w(panel_w)
         .h(panel_h)
         .bg(theme.elevated)
@@ -637,4 +655,58 @@ pub fn render_picker_popover(
         .overflow_hidden()
         .child(body)
         .child(bottom_bar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext as _, Context, Render, px, size};
+    use std::rc::Rc;
+
+    struct Picker(Entity<TextInputState>, ScrollHandle);
+    impl Render for Picker {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let callbacks = PickerCallbacks {
+                reacting: false,
+                on_send_pack_sticker: Rc::new(|_, _, _| {}),
+                on_select_tab: Rc::new(|_, _, _| {}),
+                on_select_emoji_cat: Rc::new(|_, _, _| {}),
+                on_insert_emoji: Rc::new(|_, _, _| {}),
+                on_select_sticker_tab: Rc::new(|_, _, _| {}),
+                on_send_sticker: Rc::new(|_, _, _| {}),
+                on_new_sticker: Rc::new(|_, _| {}),
+            };
+            div().size_full().child(render_picker_popover(
+                PickerTab::Emoji,
+                EmojiCategory::Smileys,
+                StickerTab::Favorites,
+                self.0.clone(),
+                &self.1,
+                callbacks,
+                window.viewport_size(),
+                cx,
+            ))
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn picker_panel_clamps_to_a_phone_viewport(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+        });
+        let input = cx.new(|cx| TextInputState::new("Search", cx));
+        let scroll = ScrollHandle::new();
+        let handle = cx.open_window(size(px(360.), px(640.)), |_, _| {
+            Picker(input.clone(), scroll.clone())
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        let panel = visual.debug_bounds("composer-picker-popover").unwrap();
+        assert!(f32::from(panel.size.width) <= 360.0);
+        assert!(f32::from(panel.size.height) <= 640.0);
+        assert!(f32::from(panel.origin.x + panel.size.width) <= 360.0);
+    }
 }

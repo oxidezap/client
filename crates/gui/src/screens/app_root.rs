@@ -88,7 +88,24 @@ impl Render for AppRoot {
         let fg = cx.theme().foreground;
         let shell = WindowShell::new(ViewSlot::child(active_view)).titlebar(titlebar);
 
-        let mut root = div().size_full().text_color(fg).child(shell);
+        // The layout viewport does not shrink for a software keyboard;
+        // the visual one does. Padding the root by the occluded strips
+        // is what keeps the composer above the keyboard (and content
+        // out of the notch under `viewport-fit=cover`) instead of
+        // underneath it. The platform refreshes the window when the
+        // visual viewport moves, so this follows the keyboard.
+        let [pad_top, pad_right, pad_bottom, pad_left] = crate::platform::keyboard::visible_padding(
+            window.viewport_size(),
+            window.fully_visible_bounds(),
+        );
+        let mut root = div()
+            .size_full()
+            .pt(pad_top)
+            .pr(pad_right)
+            .pb(pad_bottom)
+            .pl(pad_left)
+            .text_color(fg)
+            .child(shell);
         root.text_style().font_family = Some(font_family);
         root.text_style().font_fallbacks = Some(crate::emoji::fallbacks());
 

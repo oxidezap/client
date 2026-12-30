@@ -30,7 +30,7 @@ pub use status::{
 pub use stickers::StickersStore;
 #[allow(unused_imports)]
 pub use timeline::{MediaHubEntry, TimelineStore};
-pub use ui::UiStore;
+pub use ui::{LayoutMode, UiStore};
 
 /// Central registry of independent, observable store slices.
 pub struct AppStores {

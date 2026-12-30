@@ -46,8 +46,8 @@ impl ChatView {
         let (ReactionPopup::Details(mid, anchor) | ReactionPopup::Picker(mid, anchor)) = popup;
         let msg = messages.iter().find(|m| &m.id == mid && !m.revoked)?;
         let panel = match popup {
-            ReactionPopup::Details(..) => reaction_details(msg, jid, cx),
-            ReactionPopup::Picker(..) => self.reaction_picker(mid, jid, cx),
+            ReactionPopup::Details(..) => reaction_details(msg, jid, window.viewport_size(), cx),
+            ReactionPopup::Picker(..) => self.reaction_picker(mid, jid, window.viewport_size(), cx),
         };
         let view = cx.entity();
         let viewport = window.viewport_size();
@@ -94,7 +94,13 @@ impl ChatView {
         )
     }
 
-    fn reaction_picker(&self, mid: &str, jid: &str, cx: &Context<Self>) -> gpui::AnyElement {
+    fn reaction_picker(
+        &self,
+        mid: &str,
+        jid: &str,
+        viewport: gpui::Size<Pixels>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
         let tab = cx.entity();
         let cat = cx.entity();
         let library = cx.entity();
@@ -150,6 +156,7 @@ impl ChatView {
             self.picker_search_input.clone(),
             &self.picker_scroll,
             callbacks,
+            viewport,
             cx,
         )
         .into_any_element()
@@ -299,7 +306,12 @@ pub(super) fn history_glyph(
     .into_any_element()
 }
 
-fn reaction_details(msg: &Arc<ChatMessage>, jid: &str, cx: &Context<ChatView>) -> gpui::AnyElement {
+fn reaction_details(
+    msg: &Arc<ChatMessage>,
+    jid: &str,
+    viewport: gpui::Size<Pixels>,
+    cx: &Context<ChatView>,
+) -> gpui::AnyElement {
     let metrics = cx.product().metrics;
     let theme = cx.theme();
     let session = stores::session(cx);
@@ -328,7 +340,11 @@ fn reaction_details(msg: &Arc<ChatMessage>, jid: &str, cx: &Context<ChatView>) -
     let view = cx.entity();
     let height = metrics.avatar_header() + metrics.space_md();
     div()
-        .w(metrics.sidebar_width())
+        .w(stores::LayoutMode::clamp_extent(
+            metrics.sidebar_width(),
+            viewport.width,
+            metrics,
+        ))
         .rounded(theme.radius_lg)
         .bg(theme.elevated)
         .border_1()
@@ -432,13 +448,17 @@ fn reaction_details(msg: &Arc<ChatMessage>, jid: &str, cx: &Context<ChatView>) -
                     .collect()
             })
             .w_full()
-            .h(height
-                * (msg
-                    .reactions
-                    .values()
-                    .map(Vec::len)
-                    .sum::<usize>()
-                    .clamp(1, 6) as f32)),
+            .h(stores::LayoutMode::clamp_extent(
+                height
+                    * (msg
+                        .reactions
+                        .values()
+                        .map(Vec::len)
+                        .sum::<usize>()
+                        .clamp(1, 6) as f32),
+                viewport.height,
+                metrics,
+            )),
         )
         .into_any_element()
 }

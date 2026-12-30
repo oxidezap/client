@@ -123,6 +123,45 @@ extension table where it did not, which is the same table the desktop half has
 nothing but. What comes back is bytes, on both platforms, because what happens
 next is a staged upload.
 
+**A field is a text field only once it registers as one.** GPUI's
+platform backends talk to a focused `EntityInputHandler`; a field that
+only listens for keystrokes gets no composition, no autocorrect
+context and — on a phone — no keyboard at all, because the backend
+summons one only for a registered handler. `TextInput` registers its
+state in paint while focused, and every platform edit lands in one
+place: replace a UTF-16 range (the marked range, or the selection,
+when none is given), optionally leaving the result marked as still
+composing and underlined. Composition updates, commits, autocorrect
+rewrites, suggestion picks and software-keyboard deletions are that
+one call with different ranges. Two consequences are easy to regress.
+Printable text is inserted by the handler alone, never by the
+keydown listener: Windows queues `WM_CHAR` before `WM_KEYDOWN`
+dispatch, so a field that also inserts on keydown doubles every
+character there, while other backends offer a propagated keystroke
+to the handler after dispatch. `handle_key_down` therefore leaves
+printable keys unconsumed and answers consumption only for the
+editing and navigation keys it owns. And a field declares what it
+is for (`InputKind`): the composer asks for autocorrect,
+suggestions and a Send confirm key, while search, phone, username
+and password fields ask for no assistance at all — a password field
+answers platform text queries with bullets, never its text. The configuration cannot
+ask for a keyboard layout, so a phone field gets the text keyboard
+with digits filtered on the way in.
+
+**The keyboard is a gesture, and the layout makes room for it.**
+Dismissing the software keyboard leaves the field focused, so a tap
+on a field requests the keyboard again (`request_virtual_keyboard`);
+repainting must not, or every dismissal would undo itself. For the
+same reason the composer does not auto-focus on a coarse pointer —
+opening a conversation would summon the keyboard over it — while a
+desktop keeps its focus-where-you-left-it behaviour. When the
+keyboard does open, the layout viewport does not shrink; the visual
+one does. The root pads itself by the occluded strips
+(`fully_visible_bounds`, which also carries the safe-area insets
+`viewport-fit=cover` exposes), so the composer rides above the
+keyboard instead of sitting underneath it, and content stays out of
+the notch.
+
 **Media crosses the bridge in both directions.** The daemon's web endpoint
 served media and nothing else, so a page attached to an `oxidezapd` could read
 a photo and hand it nothing: `MediaCache::stage` refused, and a voice note

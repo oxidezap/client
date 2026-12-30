@@ -1,12 +1,13 @@
-//! Connected / Offline workspace shell hosting the fixed left `NavRail`,
-//! WhatsApp-style curved top-left page surface, resizable split-pane columns
+//! Connected / Offline workspace shell hosting navigation (the fixed left
+//! `NavRail`, or the phone bottom tab bar), the WhatsApp-style curved
+//! top-left page surface, resizable split-pane columns
 //! (`Chats`, `Calls`, `Status`, `Channels`, `Communities`), App Lock overlay,
 //! global `Esc` focus/layer dismissal, and deferred `MediaModal`.
 
 use gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, Render, Styled as _, Subscription, Window, deferred, div,
-    prelude::FluentBuilder as _, svg,
+    ParentElement as _, Pixels, Render, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, deferred, div, prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::AppState;
 
@@ -15,7 +16,7 @@ use crate::components::{
     NavRail, StatusOverlay, StatusPage, render_archived_detail, render_calls_detail,
     render_channels_detail, render_communities_detail, render_profile, render_status_detail,
 };
-use crate::stores::{self, NavPage};
+use crate::stores::{self, ChatListSubPage, LayoutMode, NavPage};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{
     Badge, Button, Heading, IconName, InputEvent, Relevancy, Text, TextInput, TextInputState,
@@ -155,6 +156,18 @@ impl WorkspaceScreen {
                 }
             }
             if key != "escape" {
+                return;
+            }
+            // Only swallow Escape for a sheet that is actually mounted:
+            // stale open state after a resize to desktop must not eat it.
+            if stores::nav(cx).read(cx).is_phone_more_open()
+                && LayoutMode::for_viewport(
+                    window.fully_visible_bounds().size.width,
+                    cx.product().metrics,
+                )
+                .is_phone()
+            {
+                stores::nav(cx).update(cx, |n, cx| n.close_phone_more(cx));
                 return;
             }
             let handled_overlay = status_overlay_esc
@@ -367,9 +380,40 @@ impl Render for WorkspaceScreen {
             AppState::Offline | AppState::OfflineLoggedOut { .. }
         );
 
-        let viewport_w_px = window.viewport_size().width;
-        let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w_px, metrics);
+        // Layout against the visible rectangle, not the layout viewport:
+        // safe-area insets (landscape notch) shrink the content box the
+        // root padding leaves, and the mode must match that box.
+        let viewport_w_px = window.fully_visible_bounds().size.width;
+        let layout = LayoutMode::for_viewport(viewport_w_px, metrics);
+        let is_phone = layout.is_phone();
+        let is_narrow = layout.shows_one_pane();
         let has_open_chat = stores::chats(cx).read(cx).selected_jid().is_some();
+        // A phone drill-down owns the whole screen: the conversation (or a
+        // chat-list sub-page) replaces the list, and the tab bar goes with
+        // the list rather than sitting under the composer.
+        let phone_drilldown = media_open
+            || app_locked
+            || match active_page {
+                NavPage::Chats => {
+                    has_open_chat || stores::chats(cx).read(cx).sub_page() != ChatListSubPage::Main
+                }
+                NavPage::Channels => {
+                    self.channels_page.read(cx).is_drilldown()
+                        || stores::chats(cx)
+                            .read(cx)
+                            .selected_jid()
+                            .is_some_and(|j| j.ends_with("@newsletter"))
+                }
+                NavPage::Communities => {
+                    has_open_chat || self.communities_page.read(cx).is_drilldown()
+                }
+                NavPage::Status => {
+                    stores::status(cx).read(cx).sub_page()
+                        != crate::stores::status::StatusSubPage::Main
+                }
+                NavPage::Archived => has_open_chat,
+                _ => false,
+            };
 
         let page_body = match active_page {
             NavPage::Chats => {
@@ -550,7 +594,11 @@ impl Render for WorkspaceScreen {
                     .p(metrics.space_xxl())
                     .child(
                         div()
+                            .id("app-lock-card")
                             .w(metrics.call_card_width_wide())
+                            .max_w_full()
+                            .max_h_full()
+                            .overflow_y_scroll()
                             .p(metrics.space_xxl())
                             .rounded(metrics.radius_xl())
                             .bg(theme.elevated)
@@ -639,13 +687,35 @@ impl Render for WorkspaceScreen {
         });
 
         let viewport_w = f32::from(window.viewport_size().width);
+        let phone_more_open =
+            is_phone && !phone_drilldown && stores::nav(cx).read(cx).is_phone_more_open();
+        let navigation = NavRail::new(
+            active_page,
+            media_open,
+            chats_unread,
+            calls_missed,
+            status_active || chats_unseen_status || status_feed_unseen,
+            channels_active || chats_unseen_channels,
+            archived_unread,
+            profile_photo,
+        );
+        let (rail_nav, bottom_nav) = if is_phone {
+            (
+                None,
+                (!phone_drilldown)
+                    .then(|| navigation.bottom_bar(phone_more_open).into_any_element()),
+            )
+        } else {
+            (Some(navigation.into_any_element()), None)
+        };
 
         div()
             .id("workspace-screen")
             .size_full()
             .bg(theme.rail)
             .flex()
-            .flex_row()
+            .when(is_phone, |el| el.flex_col())
+            .when(!is_phone, |el| el.flex_row())
             .min_h(Pixels::ZERO)
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if !this.resizing_sidebar {
@@ -679,26 +749,22 @@ impl Render for WorkspaceScreen {
                     }
                 }),
             )
-            .child(NavRail::new(
-                active_page,
-                media_open,
-                chats_unread,
-                calls_missed,
-                status_active || chats_unseen_status || status_feed_unseen,
-                channels_active || chats_unseen_channels,
-                archived_unread,
-                profile_photo,
-            ))
+            .when_some(rail_nav, |el, nav| el.child(nav))
             .child(
                 div()
                     .flex_1()
                     .min_w(Pixels::ZERO)
-                    .h_full()
+                    .min_h(Pixels::ZERO)
                     .bg(theme.surface)
-                    .rounded_tl(theme.radius_lg)
-                    .border_t_1()
-                    .border_l_1()
-                    .border_color(theme.border_subtle)
+                    // The curved seam belongs to the rail arrangement; on a
+                    // phone the page is the whole width and meets the tab
+                    // bar square.
+                    .when(!is_phone, |el| {
+                        el.rounded_tl(theme.radius_lg)
+                            .border_t_1()
+                            .border_l_1()
+                            .border_color(theme.border_subtle)
+                    })
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -813,6 +879,7 @@ impl Render for WorkspaceScreen {
                         )
                     }),
             )
+            .when_some(bottom_nav, |el, nav| el.child(nav))
             .when(media_open, |el| el.child(self.media_modal.clone()))
             .child(self.status_overlay.clone())
             .when(!app_locked, |el| el.child(stores::calls(cx)))

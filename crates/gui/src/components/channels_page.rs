@@ -18,7 +18,7 @@ use crate::stores;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{
     Avatar, Button, CustomScrollbar, Heading, IconButton, IconName, InputEvent, Relevancy, Text,
-    TextInput, TextInputState, TextScale,
+    TextInput, TextInputState, TextScale, secondary_press,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,10 @@ pub struct ChannelsPage {
 }
 
 impl ChannelsPage {
+    pub fn is_drilldown(&self) -> bool {
+        self.sub_page != ChannelsSubPage::Main
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| TextInputState::new(crate::tr!(Search), cx));
         cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
@@ -714,18 +718,10 @@ impl Render for ChannelsPage {
             .then(|| self.render_create_modal(window, cx));
 
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
-        let sidebar_width = if is_narrow {
-            Pixels::from(
-                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                    .max(f32::from(metrics.sidebar_width_min())),
-            )
-        } else {
-            stores::ui(cx)
-                .read(cx)
-                .effective_sidebar_width(viewport_w, metrics)
-        };
+        // column_width knows a phone has no rail to subtract.
+        let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
         let now = oxidezap_core::time::now_utc();
 
         let row_menu_overlay = self.row_menu.clone().and_then(|(menu_jid, anchor)| {
@@ -1701,12 +1697,14 @@ impl Render for ChannelsPage {
                                     Avatar::from_name(&name)
                                 };
                                 let jid_rclick = jid.clone();
+                                let page_rclick = cx.entity();
                                 let jid_chev = jid.clone();
                                 let jid_open = jid.clone();
                                 let group_name = SharedString::from(format!("ch-row-g-{jid}"));
 
                                 div()
                                     .id(SharedString::from(format!("channel-row-{jid}")))
+                                    .relative()
                                     .group(group_name.clone())
                                     .w_full()
                                     .flex_shrink_0()
@@ -1715,18 +1713,6 @@ impl Render for ChannelsPage {
                                     .rounded(theme.radius_md)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            log::info!(
-                                                "[channels] row context menu opened jid={jid_rclick}"
-                                            );
-                                            this.row_menu =
-                                                Some((jid_rclick.clone(), ev.position));
-                                            cx.notify();
-                                        }),
-                                    )
                                     .on_click(move |_, _, cx| {
                                         log::info!("[channels] channel row clicked jid={jid_open}");
                                         crate::hooks::select_chat(Some(jid_open.clone()), cx);
@@ -1862,6 +1848,16 @@ impl Render for ChannelsPage {
                                                     ),
                                             ),
                                     )
+                                    .child(secondary_press(move |position, _, cx| {
+                                        log::info!(
+                                            "[channels] row context menu opened jid={jid_rclick}"
+                                        );
+                                        let jid = jid_rclick.clone();
+                                        page_rclick.update(cx, |this, cx| {
+                                            this.row_menu = Some((jid, position));
+                                            cx.notify();
+                                        });
+                                    }))
                             }))
                             .when(!rec_rows.is_empty(), |el| {
                                 el.child(

@@ -343,7 +343,11 @@ pub fn render_group_members_subpage(
                 .w_full()
                 .px(metrics.space_lg())
                 .pb(metrics.space_sm())
-                .child(TextInput::new("ngm-search", search_input).underline()),
+                .child(
+                    TextInput::new("ngm-search", search_input)
+                        .kind(crate::widgets::InputKind::Search)
+                        .underline(),
+                ),
         )
         .child(
             div()
@@ -449,6 +453,9 @@ pub fn render_group_details_subpage(
                     div()
                         .id("disappearing-panel")
                         .w(metrics.call_card_width())
+                        .max_w_full()
+                        .max_h_full()
+                        .overflow_y_scroll()
                         .p(metrics.space_xl())
                         .rounded(metrics.radius_xl())
                         .bg(theme.elevated)
@@ -1212,6 +1219,9 @@ pub fn render_app_lock_subpage(
                     div()
                         .id("app-lock-pw-panel")
                         .w(metrics.call_card_width_wide())
+                        .max_w_full()
+                        .max_h_full()
+                        .overflow_y_scroll()
                         .p(metrics.space_xl())
                         .rounded(metrics.radius_xl())
                         .bg(theme.elevated)

@@ -364,20 +364,15 @@ impl Render for ChatListColumn {
 
         let surface_bg = cx.theme().surface;
         let metrics = cx.product().metrics;
-        let viewport_w = window.viewport_size().width;
+        let viewport_w = window.fully_visible_bounds().size.width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
         let (sidebar_width, app_lock_enabled) = {
             let ui = stores::ui(cx);
             let store = ui.read(cx);
-            let w = if is_narrow {
-                Pixels::from(
-                    (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                        .max(f32::from(metrics.sidebar_width_min())),
-                )
-            } else {
-                store.effective_sidebar_width(viewport_w, metrics)
-            };
-            (w, store.is_app_lock_enabled())
+            (
+                store.column_width(viewport_w, metrics),
+                store.is_app_lock_enabled(),
+            )
         };
         let collapse_favourites = f32::from(sidebar_width)
             < f32::from(metrics.sidebar_width_compact() + metrics.space_lg());

@@ -370,10 +370,13 @@ impl RenderOnce for Dropdown {
                 .on_mouse_down_out(move |_, _, cx| {
                     close_state.update(cx, |s, cx| s.close(cx));
                 })
-                .child(TextInput::new(
-                    SharedString::from(format!("{}-search", self.id)),
-                    search_entity,
-                ))
+                .child(
+                    TextInput::new(
+                        SharedString::from(format!("{}-search", self.id)),
+                        search_entity,
+                    )
+                    .kind(crate::widgets::InputKind::Search),
+                )
                 .child(list);
 
             deferred(
