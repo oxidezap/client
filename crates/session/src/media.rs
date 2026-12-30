@@ -134,12 +134,12 @@ pub fn jpeg_picture_bytes(data: Vec<u8>) -> Result<Vec<u8>, String> {
     }
     let image = decode(&data, format, image::Limits::default())
         .map_err(|e| format!("picture could not be decoded: {e}"))?;
-    let mut out = std::io::Cursor::new(Vec::new());
+    let mut out = Vec::new();
     image
-        .to_rgb8()
-        .write_to(&mut out, ImageFormat::Jpeg)
+        .into_rgb8()
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new(&mut out))
         .map_err(|e| format!("picture could not be converted to JPEG: {e}"))?;
-    Ok(out.into_inner())
+    Ok(out)
 }
 
 #[cfg(test)]

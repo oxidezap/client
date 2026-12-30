@@ -1422,20 +1422,11 @@ impl WhatsAppClient {
             // Encode a small JPEG thumbnail from the cover WebP. The cover
             // was validated above, so a failure here is a failure, not a
             // placeholder thumbnail shipped in its place.
-            let thumb_bytes = crate::exec::unblock({
-                let cover_owned = raw_stickers[0].clone();
-                move || -> Result<Vec<u8>, String> {
-                    let img = image::load_from_memory(&cover_owned)
-                        .map_err(|e| format!("cover sticker does not decode: {e}"))?;
-                    let mut out = std::io::Cursor::new(Vec::new());
-                    img.thumbnail(252, 252)
-                        .write_to(&mut out, image::ImageFormat::Jpeg)
-                        .map_err(|e| format!("cover thumbnail does not encode: {e}"))?;
-                    Ok(out.into_inner())
-                }
-            })
-            .await
-            .map_err(|e| format!("failed to build sticker pack thumbnail: {e}"))??;
+            let cover = raw_stickers.swap_remove(0);
+            drop(raw_stickers);
+            let thumb_bytes = crate::exec::unblock(move || sticker_cover_thumbnail(&cover))
+                .await
+                .map_err(|e| format!("failed to build sticker pack thumbnail: {e}"))??;
 
             let zip_upload = live
                 .client
@@ -6086,6 +6077,17 @@ fn roster_contains(
     })
 }
 
+fn sticker_cover_thumbnail(webp: &[u8]) -> Result<Vec<u8>, String> {
+    let image = crate::media::decode(webp, image::ImageFormat::WebP, image::Limits::default())
+        .map_err(|e| format!("cover sticker does not decode: {e}"))?;
+    let mut jpeg = Vec::new();
+    image
+        .thumbnail(252, 252)
+        .write_with_encoder(image::codecs::jpeg::JpegEncoder::new(&mut jpeg))
+        .map_err(|e| format!("cover thumbnail does not encode: {e}"))?;
+    Ok(jpeg)
+}
+
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }
@@ -6098,11 +6100,9 @@ fn validate_sticker_webp(bytes: &[u8]) -> Result<(), String> {
     if !is_webp(bytes) {
         return Err("not a WebP image".to_string());
     }
-    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("unreadable image: {e}"))?
-        .into_dimensions()
-        .map_err(|e| format!("undecodable WebP: {e}"))?;
+    let (width, height) =
+        crate::media::dimensions(bytes, image::ImageFormat::WebP, image::Limits::default())
+            .map_err(|e| format!("undecodable WebP: {e}"))?;
     if (width, height) != (512, 512) {
         return Err(format!(
             "sticker must be 512x512, this one is {width}x{height}"
@@ -6266,6 +6266,31 @@ mod status_exclusion_tests {
                 .into_iter()
                 .collect();
         assert!(!roster_contains(&routing, &stranger));
+    }
+
+    #[test]
+    fn sticker_cover_preserves_the_default_jpeg_encoding() {
+        let pixels = image::RgbaImage::from_fn(512, 512, |x, y| {
+            image::Rgba([x as u8, y as u8, (x ^ y) as u8, x.wrapping_add(y) as u8])
+        });
+        let mut webp = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut webp, image::ImageFormat::WebP)
+            .unwrap();
+        let webp = webp.into_inner();
+        validate_sticker_webp(&webp).unwrap();
+
+        let mut expected = std::io::Cursor::new(Vec::new());
+        image::load_from_memory(&webp)
+            .unwrap()
+            .thumbnail(252, 252)
+            .write_to(&mut expected, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(
+            sticker_cover_thumbnail(&webp).unwrap(),
+            expected.into_inner()
+        );
+        assert!(sticker_cover_thumbnail(&webp[..24]).is_err());
     }
 
     #[test]
