@@ -123,8 +123,15 @@ struct PendingRemoval {
 pub(crate) enum PosterPriority {
     Inactive,
     Replaceable,
+    Rebuildable,
     Recent,
     Viewed,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PreviewLookup<'a> {
+    Resident,
+    Load(Option<&'a dyn crate::session::MediaCache>),
 }
 
 #[derive(Default)]
@@ -326,7 +333,7 @@ impl TimelineStore {
     pub(crate) fn poster_priority(
         &self,
         row: &ChatMessage,
-        cache: Option<&dyn crate::session::MediaCache>,
+        lookup: PreviewLookup<'_>,
     ) -> PosterPriority {
         let viewed = self.last_viewed_video() == Some(row.id.as_str());
         if !viewed
@@ -345,14 +352,13 @@ impl TimelineStore {
             .and_then(|m| m.preview_cache_key.as_deref());
         let alternate = self.video_preview_with(
             row,
-            if cache.is_some() {
-                crate::utils::decode_photo_buffer
-            } else {
-                crate::utils::cached_photo_buffer
+            match lookup {
+                PreviewLookup::Load(_) => crate::utils::decode_photo_buffer,
+                PreviewLookup::Resident => crate::utils::cached_photo_buffer,
             },
             |key| {
                 if Some(key) == preview_key
-                    && let Some(cache) = cache
+                    && let PreviewLookup::Load(Some(cache)) = lookup
                 {
                     cache.image_source(key)
                 } else {
@@ -364,6 +370,8 @@ impl TimelineStore {
             PosterPriority::Replaceable
         } else if viewed {
             PosterPriority::Viewed
+        } else if row.media.as_ref().is_some_and(|m| m.cache_key.is_some()) {
+            PosterPriority::Rebuildable
         } else {
             PosterPriority::Recent
         }
@@ -415,6 +423,11 @@ impl TimelineStore {
         // Keep the most recently opened gallery video ahead of background
         // work. Completion order can be the reverse of message order.
         let mut priority = [(PosterPriority::Inactive, 0); MAX_VIDEO_POSTERS + 1];
+        let lookup = if limit < MAX_VIDEO_POSTERS {
+            PreviewLookup::Resident
+        } else {
+            PreviewLookup::Load(None)
+        };
         let last = self.videos.posters.len() - 1;
         priority[last] = (PosterPriority::Viewed, 0);
         let (older, recent) = active.split_at(active.len().saturating_sub(AUTO_DOWNLOAD_WINDOW));
@@ -424,7 +437,7 @@ impl TimelineStore {
                 viewed = None;
             }
             if let Some(slot) = self.videos.posters.get_index_of(&row.id) {
-                priority[slot] = (self.poster_priority(row, None), AUTO_DOWNLOAD_WINDOW - i);
+                priority[slot] = (self.poster_priority(row, lookup), AUTO_DOWNLOAD_WINDOW - i);
             }
         }
         if let Some(id) = viewed
@@ -435,7 +448,7 @@ impl TimelineStore {
                 .rev()
                 .find(|row| row.id == id)
                 .map_or(PosterPriority::Viewed, |row| {
-                    self.poster_priority(row, None)
+                    self.poster_priority(row, lookup)
                 });
             priority[slot] = (rank, 0);
         }
@@ -1390,6 +1403,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_cold_embedded_preview_keeps_an_irreplaceable_poster(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        let preview = Arc::new(crate::stores::generate_qr_png("cold on admission").unwrap());
+        store.update(cx, |tl, cx| {
+            let mut rows = poster_rows();
+            let first = AUTO_DOWNLOAD_WINDOW + 1 - MAX_VIDEO_POSTERS;
+            rows[first].media.as_mut().unwrap().cache_key = None;
+            let media = rows.last_mut().unwrap().media.as_mut().unwrap();
+            media.data = preview.clone();
+            media.data_is_preview = true;
+            tl.open_chat(fixtures::PEER.into(), cx);
+            tl.set_test_messages(fixtures::PEER, rows, cx);
+            fill_recent_posters(tl, cx);
+            tl.note_video_opened("0");
+            tl.apply_video_poster("0".into(), gpui::ImageSource::from("old"), cx);
+            assert!(tl.video_poster_for(&first.to_string()).is_some());
+            assert!(tl.video_poster_for("0").is_some());
+            #[cfg(not(target_family = "wasm"))]
+            assert!(crate::utils::photo_decode_started(&preview));
+        });
+    }
+
+    #[gpui::test]
     fn losing_a_downloaded_preview_reopens_local_extraction(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| TimelineStore::new());
         let preview = Arc::new(crate::stores::generate_qr_png("downloaded fallback").unwrap());
@@ -1470,7 +1506,7 @@ mod tests {
             media.data_is_preview = true;
             old.media = Some(media);
             tl.note_video_opened("old");
-            assert!(tl.poster_priority(&old, None) == PosterPriority::Viewed);
+            assert!(tl.poster_priority(&old, PreviewLookup::Resident) == PosterPriority::Viewed);
             tl.apply_video_poster("old".into(), gpui::ImageSource::from("gallery"), cx);
             let rows: Vec<_> = (0..AUTO_DOWNLOAD_WINDOW)
                 .map(|i| {
@@ -1486,7 +1522,7 @@ mod tests {
             assert!(tl.video_poster_for("old").is_some());
             assert_eq!(tl.memory_stats().video_posters, MAX_VIDEO_POSTERS);
             tl.open_chat(fixtures::GROUP.into(), cx);
-            assert!(tl.poster_priority(&old, None) == PosterPriority::Recent);
+            assert!(tl.poster_priority(&old, PreviewLookup::Resident) == PosterPriority::Recent);
             tl.apply_video_poster("new".into(), gpui::ImageSource::from("new"), cx);
             assert!(tl.video_poster_for("old").is_none());
             tl.note_video_opened("new");

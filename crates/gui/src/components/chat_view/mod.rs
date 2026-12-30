@@ -2266,12 +2266,36 @@ impl Render for ChatView {
                     .album
                     .as_ref()
                     .is_some_and(|a| a.parent_album_id.is_some());
-                if (msg_idx < auto_dl_start || album_child)
-                    && tl.last_viewed_video() == Some(msg.id.as_str())
-                    && (tl.video_poster_for(&msg.id).is_some() || tl.video_poster_pending(&msg.id))
-                {
-                    poster_candidates.push((msg.as_ref(), None));
+                let last_viewed = tl.last_viewed_video() == Some(msg.id.as_str());
+                if album_child && !last_viewed {
+                    continue;
                 }
+                let recent = msg_idx >= auto_dl_start;
+                let video = msg
+                    .media
+                    .as_ref()
+                    .filter(|m| m.media_type == MediaType::Video);
+                let video_image = video.and_then(|media| {
+                    let poster = tl.video_poster_for(&msg.id);
+                    let has_poster = poster.is_some();
+                    let image = poster.or_else(|| {
+                        tl.video_preview(msg, |key| media_cache.as_ref()?.image_source(key))
+                    });
+                    if last_viewed || (recent && !album_child) {
+                        if has_poster || tl.video_poster_pending(&msg.id) {
+                            poster_candidates.push((msg.as_ref(), None));
+                        } else if image.is_none() && tl.needs_video_poster(&msg.id) {
+                            let bytes = tl.downloaded_video_for(&msg.id);
+                            if bytes.is_some()
+                                || (media.cache_key.is_some() && media_cache.is_some())
+                            {
+                                poster_candidates
+                                    .push((msg.as_ref(), Some((&media.cache_key, bytes))));
+                            }
+                        }
+                    }
+                    image
+                });
                 if album_child {
                     continue;
                 }
@@ -2326,16 +2350,8 @@ impl Render for ChatView {
                 };
 
                 let downloaded_bytes = tl.downloaded_media_for(&msg.id);
-                let is_video_msg = msg
-                    .media
-                    .as_ref()
-                    .is_some_and(|m| m.media_type == MediaType::Video);
-                let poster = is_video_msg.then(|| tl.video_poster_for(&msg.id)).flatten();
-                let has_poster = poster.is_some();
-                let media_image: Option<ImageSource> = if is_video_msg {
-                    poster.or_else(|| {
-                        tl.video_preview(msg, |key| media_cache.as_ref()?.image_source(key))
-                    })
+                let media_image: Option<ImageSource> = if video.is_some() {
+                    video_image
                 } else {
                     downloaded_bytes
                         .as_deref()
@@ -2363,9 +2379,9 @@ impl Render for ChatView {
                                 .and_then(|k| cache.image_source(k))
                         })
                 };
-                if msg_idx >= auto_dl_start
+                if recent
                     && let Some(media) = msg.media.as_ref()
-                    && (is_video_msg || downloaded_bytes.is_none())
+                    && downloaded_bytes.is_none()
                 {
                     let dl = match media.media_type {
                         MediaType::Image => (media_image.is_none() || media.data_is_preview)
@@ -2386,26 +2402,8 @@ impl Render for ChatView {
                                 })
                                 .flatten()
                         }
-                        MediaType::Video if has_poster => {
-                            poster_candidates.push((msg.as_ref(), None));
-                            None
-                        }
                         MediaType::Video if media_image.is_none() => {
-                            let cached_v = tl.downloaded_video_for(&msg.id);
-                            if tl.video_poster_pending(&msg.id) {
-                                poster_candidates.push((msg.as_ref(), None));
-                            } else if (cached_v.is_some()
-                                || (media.cache_key.is_some() && media_cache.is_some()))
-                                && tl.needs_video_poster(&msg.id)
-                            {
-                                poster_candidates
-                                    .push((msg.as_ref(), Some((&media.cache_key, cached_v))));
-                            }
-                            if downloaded_bytes.is_none() {
-                                media.preview_downloadable.clone()
-                            } else {
-                                None
-                            }
+                            media.preview_downloadable.clone()
                         }
                         _ => None,
                     };
@@ -2421,23 +2419,35 @@ impl Render for ChatView {
                             .iter()
                             .map(|child| {
                                 let child_downloaded = tl.downloaded_media_for(&child.id);
-                                let img_src = child_downloaded
-                                    .as_deref()
-                                    .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                                    .or_else(|| {
-                                        let m = child.media.as_ref()?;
-                                        (!m.data.is_empty())
-                                            .then_some(m.data.as_slice())
-                                            .and_then(crate::utils::decode_photo_buffer)
+                                let img_src = if child
+                                    .media
+                                    .as_ref()
+                                    .is_some_and(|m| m.media_type == MediaType::Video)
+                                {
+                                    tl.video_poster_for(&child.id).or_else(|| {
+                                        tl.video_preview(child, |key| {
+                                            media_cache.as_ref()?.image_source(key)
+                                        })
                                     })
-                                    .or_else(|| {
-                                        let m = child.media.as_ref()?;
-                                        let cache = media_cache.as_ref()?;
-                                        m.cache_key
-                                            .as_deref()
-                                            .or(m.preview_cache_key.as_deref())
-                                            .and_then(|k| cache.image_source(k))
-                                    });
+                                } else {
+                                    child_downloaded
+                                        .as_deref()
+                                        .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
+                                        .or_else(|| {
+                                            let m = child.media.as_ref()?;
+                                            (!m.data.is_empty())
+                                                .then_some(m.data.as_slice())
+                                                .and_then(crate::utils::decode_photo_buffer)
+                                        })
+                                        .or_else(|| {
+                                            let m = child.media.as_ref()?;
+                                            let cache = media_cache.as_ref()?;
+                                            m.cache_key
+                                                .as_deref()
+                                                .or(m.preview_cache_key.as_deref())
+                                                .and_then(|k| cache.image_source(k))
+                                        })
+                                };
                                 let dl = child.media.as_ref().and_then(|m| {
                                     m.downloadable
                                         .clone()
@@ -2614,8 +2624,8 @@ impl Render for ChatView {
         {
             let tl = stores::timeline(cx);
             let tl = tl.read(cx);
-            poster_candidates
-                .sort_by_cached_key(|(row, _)| tl.poster_priority(row, media_cache.as_deref()));
+            let lookup = stores::timeline::PreviewLookup::Load(media_cache.as_deref());
+            poster_candidates.sort_by_cached_key(|(row, _)| tl.poster_priority(row, lookup));
         }
         for (row, (key, bytes)) in poster_candidates
             .into_iter()
@@ -6860,6 +6870,84 @@ mod composer_tests {
                 stores::timeline(cx)
                     .read(cx)
                     .video_poster_for(&missing)
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn older_gallery_video_recovers_after_losing_its_downloaded_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        verify_gallery_refill(cx, false);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn gallery_album_video_recovers_after_losing_its_preview(cx: &mut gpui::TestAppContext) {
+        verify_gallery_refill(cx, true);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn verify_gallery_refill(cx: &mut gpui::TestAppContext, album_child: bool) {
+        use gpui::{px, size};
+        let preview =
+            std::sync::Arc::new(stores::generate_qr_png("older downloaded preview").unwrap());
+        crate::utils::predecode_photo_buffer_sync(&preview);
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                let mut rows: Vec<_> = (0..=stores::timeline::AUTO_DOWNLOAD_WINDOW)
+                    .map(|i| fixtures::message(&i.to_string(), fixtures::PEER, ""))
+                    .collect();
+                rows[0].media = Some(fixtures::media(MediaType::Video));
+                if album_child {
+                    rows[0].album = Some(oxidezap_core::AlbumContent {
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                        parent_album_id: Some("1".into()),
+                    });
+                }
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.note_video_opened("0");
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                tl.apply_media_downloaded("0".into(), preview, cx);
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                assert!(tl.video_poster_for("0").is_none());
+                for i in 0..40 {
+                    tl.apply_media_downloaded(
+                        format!("photo-{i}"),
+                        std::sync::Arc::new(vec![1]),
+                        cx,
+                    );
+                }
+                assert!(tl.downloaded_media_for("0").is_none());
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
                     .is_some()
             )
         });
