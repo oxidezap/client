@@ -77,7 +77,7 @@ impl Render for AppRoot {
             cx,
             |window, cx| {
                 // GPUI's remove_window bypasses the native close callback.
-                stores::session(cx).read(cx).stop_daemon_with_window();
+                stores::session(cx).update(cx, |s, _| s.stop_daemon_with_window());
                 window.remove_window();
             },
         );

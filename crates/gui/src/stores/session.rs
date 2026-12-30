@@ -54,6 +54,7 @@ pub struct SessionStore {
     account_selection: AccountSelection,
     client: Option<Arc<Session>>,
     control: Option<Arc<Session>>,
+    shutdown_requested: bool,
     retry_in: Option<u64>,
     has_retained_history: bool,
     chat_count: usize,
@@ -74,6 +75,7 @@ impl SessionStore {
             account_selection: AccountSelection::load(),
             client: None,
             control: None,
+            shutdown_requested: false,
             retry_in: None,
             has_retained_history: false,
             chat_count: 0,
@@ -285,8 +287,16 @@ impl SessionStore {
         cx.notify();
     }
 
-    pub fn stop_daemon_with_window(&self) {
-        if !crate::platform::background::stops_daemon_on_exit() {
+    pub fn stop_daemon_with_window(&mut self) {
+        if crate::platform::background::stops_daemon_on_exit() {
+            self.request_shutdown_once();
+        }
+    }
+
+    fn request_shutdown_once(&mut self) {
+        // Window close and app quit can both fire, even after the control
+        // connection has been released in response to the first request.
+        if std::mem::replace(&mut self.shutdown_requested, true) {
             return;
         }
         info!("the window is closing and the daemon is not meant to outlive it");
@@ -328,6 +338,36 @@ impl Default for SessionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn window_close_and_app_quit_write_one_shutdown_frame() {
+        use std::io::{BufRead as _, BufReader};
+        let path = std::env::temp_dir().join(format!("oxi-close-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = oxidezap_ipc::Endpoint::connect_at(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let (_, writer) = endpoint.split().unwrap();
+        let mut session = SessionStore::new();
+        session.set_control(Some(Session::with_test_writer(writer).into()));
+        session.request_shutdown_once();
+        session.request_shutdown_once();
+        let mut reader = BufReader::new(peer);
+        let mut frame = String::new();
+        reader.read_line(&mut frame).unwrap();
+        let request: oxidezap_ipc::Request = serde_json::from_str(&frame).unwrap();
+        assert_eq!(
+            request.request,
+            oxidezap_ipc::ClientRequest::ShutdownUnlessOtherWindows
+        );
+        frame.clear();
+        assert_eq!(
+            reader.read_line(&mut frame).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[gpui::test]
     fn changing_accounts_releases_an_unfinished_attach(cx: &mut gpui::TestAppContext) {
