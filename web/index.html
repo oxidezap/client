@@ -56,26 +56,13 @@
 
     <link data-trunk rel="copy-file" href="../crates/gui/assets/fonts/noto-sans-arabic/NotoSansArabic-OFL.txt" />
 
-    <!-- The same pinned color artwork used by the desktop. Loaded by the
-         native text path before opening the window, independently of the
-         browser's own emoji design. -->
+    <!-- Only fetch the verified color font when Canvas cannot draw a cluster. -->
     <link
       data-trunk
       rel="copy-file"
       href="../crates/gui/assets/fonts/noto-color-emoji/OxideZapEmoji.ttf"
     />
     <link data-trunk rel="copy-file" href="../crates/gui/assets/fonts/noto-color-emoji/NotoColorEmoji-OFL.txt" />
-    <!-- Preload the emoji font so the browser downloads it in parallel with
-         the wasm module rather than waiting until the module has loaded and
-         run `main()`. `as="fetch"` and `crossorigin` match the `fetch()` call
-         in `crates/gui/src/platform/fonts.rs`. -->
-    <link
-      rel="preload"
-      href="OxideZapEmoji.ttf"
-      as="fetch"
-      crossorigin="anonymous"
-    />
-
 
     <!-- The window itself. `data-bin` names the binary; wasm-bindgen turns
          its `main` into the module's start function.

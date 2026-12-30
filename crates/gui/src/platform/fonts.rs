@@ -1,74 +1,36 @@
-//! What the window draws text with, where the platform has none of its own.
-//!
-//! A desktop has a font database — `gpui_platform` builds its text system
-//! over font-kit and the system's own families answer for `.SystemUIFont`. A
-//! page has nothing of the sort: `CosmicTextSystem::new_without_system_fonts`
-//! is what the web backend constructs, and a browser exposes no font files to
-//! wasm, so the database starts empty and stays that way until somebody fills
-//! it. Filling it is the application's job, and this is where it is done.
-//!
-//! It used to be gpui's. `gpui_web` bundled IBM Plex Sans and Lilex and added
-//! them to the text system as it built the platform; a revision bump took
-//! that out with the note "applications must add fonts through
-//! `gpui::App::text_system` before opening a window", and this file is that
-//! sentence answered. The failure it fixes is not subtle in the log and is
-//! total on screen: `resolve_font` *panics* when neither the asked-for family
-//! nor one of the fallbacks resolves, so the first frame trapped, and — since
-//! a wasm trap unwinds nothing — every `RefCell` gpui held across that frame
-//! stayed borrowed for the life of the page. The console filled with
-//! "RefCell already borrowed" from a window that never drew a pixel, while
-//! the session behind it connected, hydrated and synced perfectly.
-//!
-//! Which two families, and not some others, is decided upstream rather than
-//! by taste: `gpui::font_name_with_fallbacks` maps `.ZedSans` to "IBM Plex
-//! Sans" and `.ZedMono` to "Lilex", and the web platform passes "IBM Plex
-//! Sans" as the name `.SystemUIFont` resolves to. Those three names are the
-//! whole of what a page asks for by default — the theme's own mono family is
-//! "DejaVu Sans Mono" here, which no page has either, so it reaches Lilex
-//! through gpui's fallback stack — so these are the files that were bundled,
-//! at the revision they were bundled from.
-//!
-//! Persian coverage is loaded only after a missing Arabic-script grapheme is
-//! reported. The same-origin asset is verified and cached separately from WASM;
-//! see `on_demand`. Shaping stays in cosmic-text.
-//!
-//! Emoji artwork is supplied by the application on both targets. The pinned
-//! Noto PNGs are packaged as `OxideZap Emoji`, using sbix so Swash, CoreText
-//! and DirectWrite can consume the same artwork. See the font's README and
-//! regeneration script. The distinct family avoids installed-font collisions.
-//! Message emoji runs select it explicitly; picker and composer controls
-//! extract its PNG artwork as images.
-//!
-//! Desktop embeds the face. The web fetches it as a separately cacheable
-//! same-origin asset, copied by `web/index.html` and required by the bundle
-//! check. Covered color graphemes stay on the native Swash path; browser Canvas
-//! remains a fallback if the face could not be loaded or lacks a grapheme.
+//! Register the UI fonts before the first layout. System and Canvas emoji
+//! get the first chance to draw each cluster. Missing artwork uses the same
+//! verified fallback on desktop and web.
 
-#[cfg(any(target_family = "wasm", test))]
 mod on_demand;
 
-/// Give the text system something to resolve, where the platform hands it
-/// nothing.
-///
-/// Called before the window opens, because the first frame is what resolves
-/// a font and a frame that cannot is a panic rather than a blank page.
+const ANCHOR: &[u8] = include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmojiAnchor.ttf");
+const EMOJI: &str = "OxideZapEmoji.ttf";
+static EMOJI_FACE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+
 pub fn fonts(cx: &mut gpui::App) {
-    imp::fonts(cx);
+    let mut fonts: Vec<_> = imp::BUNDLED
+        .iter()
+        .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
+        .collect();
+    fonts.push(std::borrow::Cow::Borrowed(ANCHOR));
+    if let Err(error) = cx.text_system().add_fonts(fonts) {
+        log::error!("could not load UI fonts: {error:#}");
+    }
+    crate::emoji::install(cx);
+    on_demand::install(cx);
 }
 
-/// Fetch what could not be embedded, then start.
-///
-/// Startup currently waits for the download to reduce first-frame fallback.
-/// This is a startup policy, not a cache limitation: gpui-fast 0.1.13
-/// invalidates cached font resolution and line layouts after `add_fonts`.
-/// A loader that installs fonts later must also request a window refresh.
-///
-/// A deadline is what keeps that from being a page that never draws: the
-/// window opens either way, and a fetch that fails or hangs costs the emoji
-/// rather than the client. On a desktop there is nothing to wait for and
-/// `start` is called where it stands.
-pub fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
-    imp::with_downloaded_fonts(start);
+pub(crate) fn request_emoji(text: &str, cx: &gpui::App) {
+    on_demand::request(text, cx);
+}
+
+pub(crate) fn emoji_bytes(cx: &gpui::App) -> Option<&'static [u8]> {
+    if on_demand::emoji_ready(cx) {
+        EMOJI_FACE.get().map(Vec::as_slice)
+    } else {
+        None
+    }
 }
 
 /// Primary UI family bundled on both desktop and web (Vercel Geist).
@@ -85,206 +47,77 @@ pub const FONT_MONO: &str = "Geist Mono";
 #[cfg(test)]
 const WEB_SYSTEM_FONT: &str = "IBM Plex Sans";
 
-/// Base UI, prose-fallback, and monospace families registered before the
-/// first frame on both desktop and `wasm32-unknown-unknown`. Script fonts are
-/// assets loaded by `on_demand`, never bytes embedded in the production WASM.
-const BUNDLED: &[(&str, &[u8])] = &[
-    (
-        "Geist",
-        include_bytes!("../../assets/fonts/geist/Geist-Regular.ttf"),
-    ),
-    (
-        "GeistMono",
-        include_bytes!("../../assets/fonts/geist/GeistMono-Regular.ttf"),
-    ),
-    (
-        "OpenSans",
-        include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
-    ),
-    (
-        "OpenSans-Italic",
-        include_bytes!("../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
-    ),
-    (
-        "IBMPlexSans-Regular",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"),
-    ),
-    (
-        "IBMPlexSans-Italic",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBold",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
-    ),
-    (
-        "IBMPlexSans-SemiBoldItalic",
-        include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
-    ),
-    (
-        "Lilex-Regular",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf"),
-    ),
-    (
-        "Lilex-Bold",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Bold.ttf"),
-    ),
-    (
-        "Lilex-Italic",
-        include_bytes!("../../assets/fonts/lilex/Lilex-Italic.ttf"),
-    ),
-    (
-        "Lilex-BoldItalic",
-        include_bytes!("../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
-    ),
-];
+#[cfg(any(test, not(target_os = "linux")))]
+mod faces;
 
-/// The face the page fetches, once it has arrived.
-///
-/// A `OnceLock` because `fonts` is handed the `App` and the download is not:
-/// the fetch finishes before `gpui::Application::run` is called at all, so
-/// there is no context to hand it to and nothing to hand it to one with.
-#[cfg(target_family = "wasm")]
-static DOWNLOADED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+#[cfg(test)]
+use faces::BUNDLED;
 
-/// The same artwork backs font rendering and image-based emoji controls.
-pub(crate) fn emoji_bytes() -> Option<&'static [u8]> {
-    imp::emoji_bytes()
-}
+#[cfg(not(target_os = "linux"))]
+use faces as imp;
 
-/// What the emoji face is called in `dist`, and what the page asks for.
-///
-/// Relative, like every other asset in the bundle: the deployment lives in a
-/// directory under a domain that is not ours, so a name from the origin root
-/// would be fetched from that domain's root. `web/index.html` is what copies
-/// the file in under this name.
-#[cfg(any(target_family = "wasm", test))]
-const EMOJI: &str = "OxideZapEmoji.ttf";
-
-#[cfg(not(target_family = "wasm"))]
+#[cfg(target_os = "linux")]
 mod imp {
-    pub(super) fn emoji_bytes() -> Option<&'static [u8]> {
-        Some(include_bytes!(
-            "../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf"
-        ))
-    }
+    pub(super) const BUNDLED: &[(&str, &[u8])] = &[(
+        "OxideZap text faces",
+        include_bytes!(concat!(env!("OUT_DIR"), "/text.ttc")),
+    )];
 
-    /// Supply the bundled UI, prose-fallback, monospace, and color emoji
-    /// faces on desktop identically to web so typography never depends on OS
-    /// font installation.
-    pub(super) fn fonts(cx: &mut gpui::App) {
-        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = super::BUNDLED
-            .iter()
-            .map(|(_, bytes)| std::borrow::Cow::Borrowed(*bytes))
-            .chain(std::iter::once(std::borrow::Cow::Borrowed(
-                include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf").as_slice(),
-            )))
-            .collect();
-        if let Err(error) = cx.text_system().add_fonts(fonts) {
-            log::warn!("bundled fonts could not be loaded: {error:#}");
-        }
-    }
-
-    /// Nothing to wait for either.
-    pub(super) fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
-        start();
-    }
-}
-
-#[cfg(target_family = "wasm")]
-mod imp {
-    use std::borrow::Cow;
-    use std::time::Duration;
-    use wasm_bindgen::JsCast as _;
-    use wasm_bindgen_futures::JsFuture;
-
-    /// How long the window waits for the emoji face before opening without
-    /// it.
-    ///
-    /// Generous, because it is spent on a same-origin file the browser has
-    /// usually already cached and it is reached only after the application
-    /// module has arrived over the same connection. Short enough that a
-    /// host answering nothing costs a visitor a pause rather than the page.
-    const DEADLINE: Duration = Duration::from_secs(10);
-
-    pub(super) fn emoji_bytes() -> Option<&'static [u8]> {
-        super::DOWNLOADED.get().map(Vec::as_slice)
-    }
-
-    /// A failure here is a window that cannot draw, so it is said out loud —
-    /// but it is not a refusal to start: the panic it precedes names the
-    /// family and the fallbacks, and a page that reached that panic with this
-    /// line above it in the console is one whose report says which of the two
-    /// went wrong.
-    ///
-    /// The color emoji face is fetched rather than embedded. If unavailable,
-    /// eligible Canvas emoji may still render using browser fonts.
-    pub(super) fn fonts(cx: &mut gpui::App) {
-        let fonts: Vec<Cow<'static, [u8]>> = super::BUNDLED
-            .iter()
-            .map(|(_, bytes)| Cow::Borrowed(*bytes))
-            .chain(
-                super::DOWNLOADED
-                    .get()
-                    .map(|bytes| Cow::Borrowed(bytes.as_slice())),
-            )
-            .collect();
-        if let Err(error) = cx.text_system().add_fonts(fonts) {
-            log::error!("the page's own fonts could not be loaded: {error:#}");
-        }
-        super::on_demand::install(cx);
-    }
-
-    /// Fetch the emoji face, then start the window whether it arrived or not.
-    pub(super) fn with_downloaded_fonts(start: impl FnOnce() + 'static) {
-        wasm_bindgen_futures::spawn_local(async move {
-            // `oxidezap_platform` rather than a timer of this module's own:
-            // a wait is armed in one place, which /clippy.toml enforces.
-            match oxidezap_platform::with_timeout(emoji(), DEADLINE).await {
-                Some(Ok(face)) => {
-                    // The only writer, and it runs before the window opens,
-                    // so a refusal is impossible rather than tolerated.
-                    let _ = super::DOWNLOADED.set(face);
+    #[cfg(test)]
+    #[test]
+    fn collection_rasterizes_each_face_like_the_individual_fonts() {
+        use gpui::PlatformTextSystem as _;
+        use std::borrow::Cow;
+        let load = |faces: &[(&str, &'static [u8])]| {
+            let system =
+                gpui_wgpu::CosmicTextSystem::new_without_system_fonts(super::WEB_SYSTEM_FONT);
+            system
+                .add_fonts(
+                    faces
+                        .iter()
+                        .map(|(_, bytes)| Cow::Borrowed(*bytes))
+                        .collect(),
+                )
+                .unwrap();
+            system
+        };
+        let originals = load(super::BUNDLED);
+        let collection = load(BUNDLED);
+        for family in [
+            super::FONT_UI,
+            super::FONT_MONO,
+            "OxideZap Fallback",
+            "IBM Plex Sans",
+            "Lilex",
+        ] {
+            for style in [gpui::FontStyle::Normal, gpui::FontStyle::Italic] {
+                for weight in [
+                    gpui::FontWeight::NORMAL,
+                    gpui::FontWeight::SEMIBOLD,
+                    gpui::FontWeight::BOLD,
+                ] {
+                    let mut font = gpui::font(family);
+                    font.weight = weight;
+                    font.style = style;
+                    let raster = |system: &gpui_wgpu::CosmicTextSystem| {
+                        let font_id = system.font_id(&font).unwrap();
+                        let params = gpui::RenderGlyphParams {
+                            font_id,
+                            glyph_id: system.glyph_for_char(font_id, 'ã').unwrap(),
+                            font_size: gpui::px(16.),
+                            subpixel_variant: gpui::point(0, 0),
+                            scale_factor: 1.,
+                            is_emoji: false,
+                            subpixel_rendering: false,
+                            dilation: 0,
+                        };
+                        let bounds = system.glyph_raster_bounds(&params).unwrap();
+                        (bounds, system.rasterize_glyph(&params, bounds).unwrap())
+                    };
+                    assert_eq!(raster(&originals), raster(&collection), "{font:?}");
                 }
-                Some(Err(why)) => {
-                    log::warn!("bundled color emoji {} was not loaded: {why}", super::EMOJI)
-                }
-                None => log::warn!(
-                    "bundled color emoji {} did not arrive within {DEADLINE:?}",
-                    super::EMOJI
-                ),
             }
-            start();
-        });
-    }
-
-    /// The face itself, off the origin that served the page.
-    async fn emoji() -> Result<Vec<u8>, String> {
-        let window =
-            web_sys::window().ok_or_else(|| "there is no window to fetch from".to_string())?;
-        let response = JsFuture::from(window.fetch_with_str(super::EMOJI))
-            .await
-            .map_err(js)?;
-        let response: web_sys::Response = response
-            .dyn_into()
-            .map_err(|_| "the fetch did not answer with a response".to_string())?;
-        if !response.ok() {
-            return Err(format!("the server answered {}", response.status()));
         }
-        let buffer = JsFuture::from(response.array_buffer().map_err(js)?)
-            .await
-            .map_err(js)?;
-        // JS to wasm, which is the direction that is allowed to be a copy and
-        // the only one that is allowed at all: the module is built with
-        // `--shared-memory`, so a view *into* wasm memory is what the browser
-        // refuses. `Uint8Array::new` wraps the JS-owned buffer and `to_vec`
-        // copies out of it.
-        Ok(js_sys::Uint8Array::new(&buffer).to_vec())
-    }
-
-    /// A thrown `JsValue`, in a form a log line can carry.
-    fn js(error: wasm_bindgen::JsValue) -> String {
-        error.as_string().unwrap_or_else(|| format!("{error:?}"))
     }
 }
 
@@ -301,6 +134,80 @@ mod tests {
     use super::*;
     use std::borrow::Cow;
     use std::sync::Arc;
+
+    #[test]
+    fn startup_fonts_keep_all_previously_covered_characters() {
+        use std::collections::BTreeSet;
+        let coverage = |fonts: &[(&str, &[u8])]| {
+            let mut chars = BTreeSet::new();
+            for (_, bytes) in fonts {
+                let face = ttf_parser::Face::parse(bytes, 0).unwrap();
+                for table in face
+                    .tables()
+                    .cmap
+                    .unwrap()
+                    .subtables
+                    .into_iter()
+                    .filter(|t| t.is_unicode())
+                {
+                    table.codepoints(|code| {
+                        if table.glyph_index(code).is_some() {
+                            chars.insert(code);
+                        }
+                    });
+                }
+            }
+            chars
+        };
+        let extra: &[(&str, &[u8])] = &[
+            (
+                "OpenSans",
+                include_bytes!("../../assets/fonts/open-sans/OpenSans.ttf"),
+            ),
+            (
+                "IBMPlexSans-Italic",
+                include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"),
+            ),
+            (
+                "IBMPlexSans-SemiBold",
+                include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
+            ),
+            (
+                "IBMPlexSans-SemiBoldItalic",
+                include_bytes!("../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
+            ),
+            (
+                "Lilex-Bold",
+                include_bytes!("../../assets/fonts/lilex/Lilex-Bold.ttf"),
+            ),
+            (
+                "Lilex-BoldItalic",
+                include_bytes!("../../assets/fonts/lilex/Lilex-BoldItalic.ttf"),
+            ),
+            (
+                "Lilex-Italic",
+                include_bytes!("../../assets/fonts/lilex/Lilex-Italic.ttf"),
+            ),
+            (
+                "OpenSans-Italic",
+                include_bytes!("../../assets/fonts/open-sans/OpenSans-Italic.ttf"),
+            ),
+        ];
+        assert!(coverage(extra).is_subset(&coverage(BUNDLED)));
+        assert!(BUNDLED.iter().map(|(_, data)| data.len()).sum::<usize>() < 900_000);
+    }
+
+    #[test]
+    fn no_emoji_download_on_web_startup() {
+        let html = include_str!("../../../../web/index.html");
+        assert!(html.contains(EMOJI));
+        assert!(
+            !html
+                .split("<link")
+                .filter_map(|t| t.split('>').next())
+                .any(|tag| tag.contains(EMOJI) && tag.contains("preload"))
+        );
+    }
 
     fn a_page_without_fonts() -> gpui::TextSystem {
         gpui::TextSystem::new(Arc::new(
@@ -325,14 +232,6 @@ mod tests {
         gpui::WindowTextSystem::new(Arc::new(text_system))
     }
 
-    /// The face a page fetches, read from the file the bundle copies.
-    ///
-    /// The one `include_bytes!` of it in the tree, and deliberately under
-    /// `cfg(test)`: what ships is the file itself, next to `index.html`, and
-    /// embedding it here would put 878 KB in the module the page downloads
-    /// for the sake of an assertion. Reading it from the same path the copy
-    /// is made from is what keeps the tested face and the served one the
-    /// same file.
     const EMOJI_FACE: &[u8] =
         include_bytes!("../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf");
 
@@ -696,8 +595,8 @@ mod tests {
                 FONT_MONO
             } else if name.starts_with("Geist") {
                 FONT_UI
-            } else if name.starts_with("OpenSans") {
-                "Open Sans"
+            } else if name.starts_with("OxideZapFallback") {
+                "OxideZap Fallback"
             } else if name.starts_with("Akatab") {
                 "Akatab"
             } else if name.starts_with("Lilex") {
@@ -724,13 +623,13 @@ mod tests {
         ));
         backend.set_missing_glyph_sink(Some(sink.clone()));
         let system = gpui::TextSystem::new(backend);
-        // Load only non-OpenSans bundled faces so Persian glyphs are initially
+        // Load only non-Open-Sans bundled faces so Persian glyphs are initially
         // missing and we exercise the on-demand download refresh path.
         system
             .add_fonts(
                 BUNDLED
                     .iter()
-                    .filter(|(name, _)| !name.starts_with("OpenSans"))
+                    .filter(|(name, _)| !name.starts_with("OxideZapFallback"))
                     .map(|(_, b)| Cow::Borrowed(*b))
                     .collect(),
             )

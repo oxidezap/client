@@ -1,35 +1,27 @@
 //! Browser I/O for the bounded catalog. No session data enters an asset URL.
 
-use super::{Asset, CATALOG, Loader, Store, load, should_remove_cached_key};
-use std::{borrow::Cow, cell::RefCell, rc::Rc, time::Duration};
+use super::{Asset, CATALOG, Requests, Store, load, should_remove_cached_key, start};
+use std::time::Duration;
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
 const CACHE: &str = "oxidezap-script-fonts-v1";
-const DEADLINE: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const STORAGE_DEADLINE: Duration = Duration::from_secs(2);
 
-pub(crate) fn install(cx: &mut gpui::App) {
-    let loader = Rc::new(RefCell::new(Loader::default()));
-    let reports = loader.clone();
-    cx.on_missing_glyphs(move |glyphs, cx| {
-        for glyph in glyphs {
-            let id = reports.borrow_mut().claim(glyph.grapheme());
-            if let Some(id) = id {
-                start(id, reports.clone(), cx);
-            }
-        }
-    })
-    .detach();
+pub(super) fn accepts(_: usize) -> bool {
+    true
+}
 
+pub(super) fn listen(cx: &mut gpui::App) {
     // A bounded recovery path independent of GPUI's deduplicated reports.
     // The listener and subscription live for the one application's page lifetime.
     let app = cx.to_async();
     let online = Closure::<dyn FnMut()>::new(move || {
-        let ids = loader.borrow_mut().retry_failed();
         app.update(|cx| {
+            let ids = cx.global::<Requests>().0.borrow_mut().retry_failed();
             for id in ids {
-                start(id, loader.clone(), cx);
+                start(id, cx);
             }
         });
     });
@@ -43,32 +35,8 @@ pub(crate) fn install(cx: &mut gpui::App) {
     }
 }
 
-fn start(id: usize, loader: Rc<RefCell<Loader>>, cx: &mut gpui::App) {
-    cx.spawn(async move |cx| {
-        let asset = &CATALOG[id];
-        let result =
-            match oxidezap_platform::with_timeout(load(&BrowserStore, asset), DEADLINE).await {
-                Some(result) => result,
-                None => Err("font load timed out".into()),
-            };
-        let result = cx.update(|cx| {
-            let bytes = result?;
-            cx.text_system()
-                .add_fonts(vec![Cow::Owned(bytes)])
-                .map_err(|_| "verified font could not be installed".to_string())?;
-            // add_fonts invalidates font/line caches; wake retained visible rows too.
-            cx.refresh_windows();
-            Ok::<_, String>(())
-        });
-        loader.borrow_mut().complete(id, result.is_ok());
-        if let Err(error) = result {
-            log::warn!(
-                "script font {} unavailable: {error}; reconnect or reload to retry",
-                asset.file
-            );
-        }
-    })
-    .detach();
+pub(super) async fn read(asset: &'static Asset) -> Result<Vec<u8>, String> {
+    load(&BrowserStore, asset).await
 }
 
 struct BrowserStore;
@@ -155,8 +123,10 @@ impl Store for BrowserStore {
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_signal(Some(&controller.signal()));
         let request = web_sys::Request::new_with_str_and_init(&url(asset)?, &init).map_err(js)?;
-        let response = JsFuture::from(window()?.fetch_with_request(&request))
+        let headers = JsFuture::from(window()?.fetch_with_request(&request));
+        let response = oxidezap_platform::with_timeout(headers, IDLE_TIMEOUT)
             .await
+            .ok_or_else(|| "font response headers timed out".to_string())?
             .map_err(js)?;
         read_response(response.dyn_into().map_err(js)?, asset).await
     }
@@ -207,17 +177,10 @@ async fn read_response(response: web_sys::Response, asset: &Asset) -> Result<Vec
         .map_err(js)?;
     let reader = CancelOnDrop(reader);
     let mut bytes = Vec::with_capacity(asset.size);
-    loop {
-        let next = JsFuture::from(reader.0.read()).await.map_err(js)?;
-        if js_sys::Reflect::get(&next, &JsValue::from_str("done"))
-            .map_err(js)?
-            .as_bool()
-            == Some(true)
-        {
-            break;
-        }
-        let chunk = js_sys::Reflect::get(&next, &JsValue::from_str("value")).map_err(js)?;
-        let chunk = chunk.dyn_into::<js_sys::Uint8Array>().map_err(js)?;
+    while let Some(chunk) = oxidezap_platform::with_timeout(next_chunk(&reader.0), IDLE_TIMEOUT)
+        .await
+        .ok_or_else(|| "font response stalled".to_string())??
+    {
         let len = chunk.length() as usize;
         if len > asset.size - bytes.len() {
             return Err("font response exceeds catalog size".into());
@@ -227,6 +190,27 @@ async fn read_response(response: web_sys::Response, asset: &Asset) -> Result<Vec
         chunk.copy_to(&mut bytes[offset..]);
     }
     Ok(bytes)
+}
+
+async fn next_chunk(
+    reader: &web_sys::ReadableStreamDefaultReader,
+) -> Result<Option<js_sys::Uint8Array>, String> {
+    loop {
+        let next = JsFuture::from(reader.read()).await.map_err(js)?;
+        if js_sys::Reflect::get(&next, &JsValue::from_str("done"))
+            .map_err(js)?
+            .as_bool()
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        let chunk = js_sys::Reflect::get(&next, &JsValue::from_str("value")).map_err(js)?;
+        let chunk = chunk.dyn_into::<js_sys::Uint8Array>().map_err(js)?;
+        // An empty chunk must not restart the idle timer.
+        if chunk.length() != 0 {
+            return Ok(Some(chunk));
+        }
+    }
 }
 
 fn js<T>(_error: T) -> String {

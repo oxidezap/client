@@ -390,45 +390,30 @@ exactly as its comment described, which says nothing about a function that
 never needed it. When a comment says something is impossible, reproduce the
 impossibility it describes before believing it.
 
-**The page has two text paths.** The cosmic-text font database starts
-without system fonts, so the application registers its base text families
-before opening a window. Covered emoji use the same bundled color artwork as
-desktop. `WebTextSystem` can also use browser Canvas fonts for eligible emoji
-when native glyphs are missing or lack color. Optional `EmojiAndCjk` support covers
-independent horizontal CJK graphemes approximately. This is not general
-fallback for scripts requiring contextual shaping or mixed-direction editing.
+**Text and emoji.** Cosmic Text starts with an empty font database in a
+browser. The app embeds its text faces and registers them before opening a
+window. For emoji it first tries browser Canvas through GPUI. A synthetic
+glyph ID alone cannot prove that a sequence rendered as a single emoji.
+The backend checks for color pixels and compares the width and appearance
+of joined sequences with their components. Uncertain coverage, including
+grayscale artwork, can trigger a request for `OxideZapEmoji.ttf`.
+The browser no longer preloads the file or waits for it to open a window.
+Message text stays Unicode even when an asset is unavailable.
 
-The base UI families are embedded. Noto Sans Arabic is a versioned static asset
-requested only after an Arabic-script grapheme exhausts fallback. Its bytes are
-not embedded in WASM, and it is not preloaded.
-`OxideZapEmoji.ttf` is downloaded separately and explicitly selected for message
-emoji. Picker choices and composer tokens extract its PNGs as images.
-Its sbix PNG artwork is rasterized by Swash in message text, so a
-covered color glyph does not fall through to the browser's emoji design.
-If the download fails, the client still opens. Picker choices and composer
-tokens render their original Unicode text so Canvas can provide a fallback.
-
-The emoji download currently completes before the window opens, with a deadline.
-That ordering is a startup policy. In gpui-fast 0.1.13, `add_fonts` invalidates
-font resolution and line-layout caches, so fonts can also be installed later;
-a loader must request a window refresh after installation. `web/index.html`
-preloads the emoji file to overlap its download with the WASM module.
-
-Script-font requests use the page's own origin and application directory, with
-redirects refused. The limited catalog maps Unicode ranges to pinned assets;
-requests contain filenames only, never message text. The host can observe which
-font is requested. Adding a script requires a suitable licensed font, a catalog
-entry, a same-origin bundle asset and validation, rather than more embedded bytes.
-The catalog currently covers Persian via Noto Sans Arabic, not every writing
-system or every character in the routed blocks.
+Noto Sans Arabic covers Persian on demand. Both fallback fonts use the same
+bounded loader. It requests a fixed filename in the page's own directory,
+only from its own origin, and rejects redirects. The host can tell which
+font was requested but receives no message text or individual glyph IDs.
 
 A verified font is installed through `add_fonts`, then `refresh_windows` wakes
 visible rows. A per-asset state coalesces concurrent missing-glyph reports.
-Requests have a 15-second overall deadline and at most the catalog's exact byte
-length; size and SHA-256 are checked before parsing or persistence. Network,
-HTTP, invalid-byte and installation failures leave the existing fallback text
-visible. Reports after failure do not automatically retry. One later browser
-`online` event permits a second attempt; further recovery requires reloading.
+The browser waits up to 15 seconds for headers, then up to 15 seconds for
+each nonempty chunk. Empty chunks do not reset the timer. The loader rejects
+responses larger than the catalog entry and checks the exact size and SHA-256
+before parsing or saving a font. If the download, verification or installation
+fails, the existing fallback text stays visible. Further reports do not retry
+the request. A later browser `online` event allows one more attempt per font.
+After that, retrying requires a page reload.
 
 Cache Storage is best effort, with two-second storage deadlines. Reads validate
 the bytes again; invalid entries are removed, and retired font versions are
@@ -438,7 +423,7 @@ The existing cache name and keys remain compatible, preserving valid saved bytes
 origin/profile. Cold offline use, denied storage or browser cache eviction can
 leave missing glyphs. Cache failures do not block an online download or prevent
 installation of a verified font. No app font request is needed for Latin or
-scripts without a catalog entry. Desktop font loading is unchanged.
+scripts without a catalog entry. Desktop packages read the emoji fallback locally.
 
 **A fix is not deployed until the service worker agrees.** `coi-serviceworker.js`
 is there because cross-origin isolation needs two response headers GitHub Pages

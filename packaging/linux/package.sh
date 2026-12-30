@@ -81,6 +81,8 @@ sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$BUILD_DATE/g" \
   "$HERE/$DESKTOP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$COMPONENT_ID.metainfo.xml"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$HERE/hicolor" "$STAGE/usr/share/icons/"
+install -Dm644 "$ROOT/crates/gui/assets/fonts/noto-color-emoji/OxideZapEmoji.ttf" \
+  "$STAGE/usr/share/oxidezap/OxideZapEmoji.ttf"
 mkdir -p "$STAGE/usr/share/doc/oxidezap"
 copy_docs "$STAGE/usr/share/doc/oxidezap"
 

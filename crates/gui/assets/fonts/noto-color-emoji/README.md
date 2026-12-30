@@ -18,7 +18,7 @@ CoreText to load the bitmap face. The custom family name `OxideZap Emoji`
 avoids collisions with installed Noto versions and names the modified font.
 An empty Latin `m` glyph supplies the width metric GPUI requires when resolving
 a primary font. Ordinary message text continues to use the UI family.
-Picker and composer controls extract the original PNGs from the same sbix data.
+Picker and reaction controls can read fallback PNGs from the same sbix data.
 The internal PostScript identifier is preserved because gpui-fast 0.1.13
 recognizes that identifier when choosing RGBA glyph rasterization.
 
@@ -32,9 +32,16 @@ python3 make-font.py /path/to/NotoColorEmoji.ttf OxideZapEmoji.ttf
 Output SHA-256:
 `c396be69c558ea5de27671f808fdbfbcdd0ab20c21368a7cc1ef80cb52f2bd63`.
 
-The production web build copies this file alongside WASM and its license.
-It is never embedded in WASM. The desktop binary embeds the same bytes. Native release archives and the web
-bundle also carry the accompanying copyright and OFL notice as a readable file.
-The GUI font tests reproduce a fontless environment, check multi-codepoint
-sequences, and verify that rasterization produces colored pixels. Optional
-`OXIDEZAP_EMOJI_PREVIEW=/tmp/emoji.png` exports their sample strip.
+Native archives and packages ship the font and its license. The web build
+copies both beside the WASM module. The app tries system emoji first and
+loads this fallback only when needed. The size and SHA-256 in the loader
+must match the distributed file.
+
+## Startup faces
+
+Run `python3 ../make-fallbacks.py` with `fonttools==4.69.1` to regenerate
+the two small startup assets from local inputs. `OxideZapEmojiAnchor.ttf`
+contains only a width metric for GPUI. It leaves all emoji bases to the
+platform. `../open-sans/OxideZapFallback.ttf` is the default static instance
+of Open Sans, renamed for the application. The original copyright and
+[license](../open-sans/OFL.txt) apply.

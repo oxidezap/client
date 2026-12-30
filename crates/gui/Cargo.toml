@@ -16,6 +16,9 @@ repository.workspace = true
 name = "oxidezap"
 path = "src/main.rs"
 
+[build-dependencies]
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
+
 [dependencies]
 # The video's own audio track: `mp4` demuxes the container and `symphonia`
 # decodes the AAC out of it. Both were desktop-only while the only caller was
@@ -197,6 +200,10 @@ web-sys = { version = "0.3.108", features = [
 # hold a browser-only failure under `cargo test` by building the same thing —
 # the crate is already in the graph on every platform, and this only names it.
 [dev-dependencies]
+gpui_util = "0.3.0"
+parking_lot = "0.12.5"
+unicode-script = "0.5.9"
+unicode-properties = "0.1.5"
 gpui = { package = "gpui-fast", version = "0.1.25", features = ["test-support"] }
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "0.1.25", features = ["test-support"] }
 # The same synthetic chats and messages every crate above core tests against.

@@ -101,6 +101,9 @@ features = ["use-std"]
 [build-dependencies.quick-xml]
 version = ">=0.28, <=0.41"
 
+[build-dependencies.regex-syntax]
+version = "0.8.12"
+
 [build-dependencies.regex]
 version = "1.7"
 

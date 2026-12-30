@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, FontWeight, HighlightStyle, Hsla, InteractiveText, IntoElement, ParentElement as _,
-    SharedString, StrikethroughStyle, Styled as _, StyledText, UnderlineStyle, div,
+    SharedString, StrikethroughStyle, Styled as _, UnderlineStyle, div,
     prelude::FluentBuilder as _,
 };
 use indexmap::IndexMap;
@@ -252,7 +252,7 @@ fn merge_highlights(
 }
 
 struct CachedParagraph {
-    emoji: Arc<[Range<usize>]>,
+    emoji: Vec<Range<usize>>,
     text: SharedString,
     spans: Vec<(Range<usize>, StyleBits)>,
     link_ranges: Vec<Range<usize>>,
@@ -353,7 +353,7 @@ fn make_paragraph(
         hash_str_fnv1a(&text)
     };
     CachedParagraph {
-        emoji: emoji.into(),
+        emoji,
         text: SharedString::from(text),
         spans: merged,
         link_ranges,
@@ -561,38 +561,22 @@ fn render_cached_paragraph(
     cx: &App,
 ) -> gpui::AnyElement {
     let theme = cx.theme();
-    let artwork = !p.emoji.is_empty() && crate::platform::fonts::emoji_bytes().is_some();
     let link_color = theme.ring;
     let mention_color = theme.primary;
     let code_bg = theme.inset;
 
-    let styled = if p.spans.is_empty() {
-        StyledText::new(p.text.clone())
-    } else {
-        let highlights: Vec<(Range<usize>, HighlightStyle)> = p
-            .spans
-            .iter()
-            .map(|(r, bits)| {
-                let mut style = bits.to_highlight(link_color, mention_color, code_bg, fg);
-                if artwork && bits.emoji && !crate::emoji::artwork_missing(&p.text[r.clone()], cx) {
-                    style.color = Some(gpui::transparent_black());
-                }
-                (r.clone(), style)
-            })
-            .collect();
-        StyledText::new(p.text.clone()).with_highlights(highlights)
-    };
-
-    let styled = if artwork {
-        styled.with_font_family_overrides(
-            p.emoji
-                .iter()
-                .cloned()
-                .map(|range| (range, crate::emoji::FAMILY.into())),
-        )
-    } else {
-        styled
-    };
+    let highlights = p
+        .spans
+        .iter()
+        .map(|(r, bits)| {
+            (
+                r.clone(),
+                bits.to_highlight(link_color, mention_color, code_bg, fg),
+            )
+        })
+        .collect();
+    let (styled, artwork) =
+        crate::emoji::styled_message(p.text.clone(), highlights, &p.emoji, text_size, cx);
     let layout = styled.layout().clone();
     let text_el = if p.link_ranges.is_empty() {
         styled.into_any_element()
@@ -623,13 +607,12 @@ fn render_cached_paragraph(
         })
         .text_color(fg)
         .child(text_el)
-        .when(artwork, |el| {
+        .when(!artwork.is_empty(), |el| {
             let text = p.text.clone();
-            let emoji = p.emoji.clone();
             el.child(
                 gpui::canvas(
                     |_, _, _| (),
-                    move |_, _, window, cx| paint_emoji(&layout, &text, &emoji, window, cx),
+                    move |_, _, window, cx| paint_emoji(&layout, &text, &artwork, window, cx),
                 )
                 .absolute()
                 .inset_0()

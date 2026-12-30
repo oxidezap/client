@@ -25,6 +25,11 @@ runners the archives do, and `package.sh` reads the glibc floor from the
 binaries (2.35 for the nightly of 2026-11-16) into the deb's and rpm's
 dependency on libc.
 
+The AppImage, deb, rpm and Flatpak include `share/oxidezap/OxideZapEmoji.ttf`
+under the installation prefix. The portable archive keeps it beside the
+executables. The complete file counts toward installed size even on systems
+that never need to read it.
+
 ## Decisions
 
 - **Desktop id `org.oxidezap.client.local`**, the window's app id, so Wayland

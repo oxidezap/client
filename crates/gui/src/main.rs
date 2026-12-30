@@ -54,7 +54,7 @@ fn main() {
         return;
     }
 
-    crate::platform::with_downloaded_fonts(move || open_the_window(launch_intent));
+    open_the_window(launch_intent);
 }
 
 fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
