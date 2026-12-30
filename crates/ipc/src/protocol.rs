@@ -1329,13 +1329,7 @@ pub enum ClientRequest {
         #[serde(default)]
         user_jids: Vec<String>,
     },
-    ReuseComposerMedia {
-        source: Option<String>,
-        message_id: String,
-        target: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        favorite_id: Option<Box<str>>,
-    },
+    ReuseComposerMedia(Box<oxidezap_core::ComposerMediaRequest>),
     /// Forward messages from one chat to another, in the order given. At most
     /// [`MAX_FORWARD_MESSAGES`] at a time.
     ForwardMessages {
@@ -1975,11 +1969,15 @@ mod tests {
         let old = r#"{"request":"reuse_composer_media","source":"chat","message_id":"original","target":"other"}"#;
         let mut request = serde_json::from_str::<ClientRequest>(old).unwrap();
         assert_eq!(serde_json::to_string(&request).unwrap(), old);
-        let ClientRequest::ReuseComposerMedia { favorite_id, .. } = &mut request else {
+        let ClientRequest::ReuseComposerMedia(media) = &mut request else {
             panic!()
         };
-        assert!(favorite_id.is_none());
-        *favorite_id = Some("phone".into());
+        assert!(media.favorite_id.is_none() && media.fallbacks.is_empty());
+        media.favorite_id = Some("phone".into());
+        media.fallbacks.push(oxidezap_core::StickerSource {
+            chat_jid: "earlier".into(),
+            message_id: "older".into(),
+        });
         let encoded = serde_json::to_string(&request).unwrap();
         assert_eq!(
             serde_json::from_str::<ClientRequest>(&encoded).unwrap(),

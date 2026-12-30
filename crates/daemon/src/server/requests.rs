@@ -155,12 +155,7 @@ pub(super) async fn handle_request(
             )
             .await
         }
-        ClientRequest::ReuseComposerMedia {
-            source,
-            message_id,
-            target,
-            favorite_id,
-        } => {
+        ClientRequest::ReuseComposerMedia(media) => {
             let id = match addressed(id, "a composer media send needs an id to answer under") {
                 Ok(id) => id,
                 Err(refusal) => return refusal,
@@ -171,10 +166,7 @@ pub(super) async fn handle_request(
                 id,
                 Action::ReuseComposerMedia {
                     id,
-                    source,
-                    message_id,
-                    target,
-                    favorite_id: favorite_id.map(String::from),
+                    media,
                     answer_to: outbox.clone(),
                 },
             )

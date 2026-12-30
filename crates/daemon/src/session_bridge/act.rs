@@ -267,22 +267,14 @@ impl Bridge {
             }
             Action::ReuseComposerMedia {
                 id,
-                source,
-                message_id,
-                target,
-                favorite_id,
+                media,
                 answer_to,
             } => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.reuse_composer_media_with_favorite(
-                    source,
-                    message_id,
-                    target,
-                    favorite_id,
-                );
+                let task = client.send_composer_media(*media);
                 oxidezap_session::spawn(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));

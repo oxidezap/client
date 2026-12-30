@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use gpui::Context;
 use indexmap::IndexMap;
-use oxidezap_core::{DownloadableMedia, MediaContent, PickerSticker};
+use oxidezap_core::{
+    ComposerMediaRequest, DownloadableMedia, MediaContent, PickerSticker, StickerSource,
+};
 
 const MAX_PREVIEWS: usize = 64;
 const MAX_REQUESTS: usize = 4;
@@ -52,12 +54,17 @@ pub enum LibraryState {
     Failed,
 }
 
+struct LocalFavorite {
+    primary: PickerSticker,
+    fallbacks: Vec<StickerSource>,
+}
+
 /// Observable slice holding the account's favorite and recent stickers plus
 /// bounded preview cache and optimistic favorite toggles.
 pub struct StickersStore {
     // Local additions occupy the first slots. While a matching phone
     // favorite exists, its send ID takes precedence over the chat source.
-    local_favorites: Vec<PickerSticker>,
+    local_favorites: Vec<LocalFavorite>,
     favorites: Vec<PickerSticker>,
     recent: Vec<PickerSticker>,
     favorite_index: HashMap<StickerKey, usize>,
@@ -122,7 +129,12 @@ impl StickersStore {
         cx: &mut Context<Self>,
     ) {
         if favorites {
-            self.favorites.clone_from(&self.local_favorites);
+            self.favorites.clear();
+            self.favorites.extend(
+                self.local_favorites
+                    .iter()
+                    .map(|local| local.primary.clone()),
+            );
             self.favorite_index
                 .retain(|_, i| *i < self.local_favorites.len());
             for item in items {
@@ -167,7 +179,15 @@ impl StickersStore {
         let drop = first.max(second);
         self.favorites.remove(drop);
         if drop < self.local_favorites.len() {
-            self.local_favorites.remove(drop);
+            let other = self.local_favorites.remove(drop);
+            let retained = &mut self.local_favorites[keep].fallbacks;
+            if let Some(chat_jid) = other.primary.source {
+                retained.push(StickerSource {
+                    chat_jid,
+                    message_id: other.primary.id,
+                });
+            }
+            retained.extend(other.fallbacks);
         }
         for slot in self.favorite_index.values_mut() {
             if *slot == drop {
@@ -179,11 +199,47 @@ impl StickersStore {
         Some(keep)
     }
 
-    pub fn local_fallback(&self, item: &PickerSticker) -> Option<&PickerSticker> {
-        if item.source.is_some() {
-            return None;
+    pub fn send_request(&self, item: PickerSticker, target: String) -> ComposerMediaRequest {
+        let local = self
+            .index_of(&item.media)
+            .and_then(|i| self.local_favorites.get(i));
+        if let Some(local) = local {
+            let mut fallbacks = local.fallbacks.clone();
+            if let Some(source) = item.source {
+                // Recent stickers keep their own primary stanza, even if a
+                // matching local favorite came from a different conversation.
+                fallbacks.retain(|f| f.chat_jid != source || f.message_id != item.id);
+                if let Some(chat) = &local.primary.source
+                    && (chat != &source || local.primary.id != item.id)
+                {
+                    fallbacks.push(StickerSource {
+                        chat_jid: chat.clone(),
+                        message_id: local.primary.id.clone(),
+                    });
+                }
+                return ComposerMediaRequest {
+                    source: Some(source),
+                    message_id: item.id,
+                    target,
+                    favorite_id: None,
+                    fallbacks,
+                };
+            }
+            return ComposerMediaRequest {
+                source: local.primary.source.clone(),
+                message_id: local.primary.id.clone(),
+                target,
+                favorite_id: Some(item.id),
+                fallbacks,
+            };
         }
-        self.local_favorites.get(self.index_of(&item.media)?)
+        ComposerMediaRequest {
+            source: item.source,
+            message_id: item.id,
+            target,
+            favorite_id: None,
+            fallbacks: Vec::new(),
+        }
     }
 
     fn index_of(&self, sticker: &DownloadableMedia) -> Option<usize> {
@@ -244,7 +300,13 @@ impl StickersStore {
                 source: Some(source),
                 media: dl.clone(),
             };
-            self.local_favorites.insert(0, item.clone());
+            self.local_favorites.insert(
+                0,
+                LocalFavorite {
+                    primary: item.clone(),
+                    fallbacks: Vec::new(),
+                },
+            );
             self.favorites.insert(0, item);
         }
         cx.notify();
@@ -411,9 +473,15 @@ pub(crate) mod tests {
             assert_eq!(s.favorites()[0].source, None);
             assert_eq!(s.favorites()[0].id, "synced");
             let rendered = s.favorites()[0].clone();
-            assert_eq!(s.local_fallback(&rendered).unwrap().id, "original");
+            assert_eq!(
+                s.send_request(rendered.clone(), "other".into()).message_id,
+                "original"
+            );
             s.apply_stickers(true, vec![], cx);
-            assert_eq!(s.local_fallback(&rendered).unwrap().id, "original");
+            assert_eq!(
+                s.send_request(rendered.clone(), "other".into()).message_id,
+                "original"
+            );
             assert_eq!(s.favorites()[0].source.as_deref(), Some("chat"));
             assert_eq!(s.favorites()[0].id, "original");
         });
@@ -470,6 +538,16 @@ pub(crate) mod tests {
             assert_eq!(s.favorites().len(), 2);
             s.apply_stickers(true, vec![synced.clone()], cx);
             assert_eq!(s.favorites().len(), 1);
+            let request = s.send_request(synced.clone(), "other".into());
+            assert_eq!(request.favorite_id.as_deref(), Some("synced"));
+            assert_eq!(
+                request.local_sources().collect::<Vec<_>>(),
+                [("second", "id2"), ("first", "id1")]
+            );
+            s.apply_stickers(true, vec![], cx);
+            let offline = s.send_request(s.favorites()[0].clone(), "other".into());
+            assert_eq!(offline.favorite_id, None);
+            assert!(offline.local_sources().eq(request.local_sources()));
             assert!(!s.toggle_local_favorite(&one, "first".into(), "id1".into(), cx));
             s.apply_stickers(true, vec![synced], cx);
             assert!(s.favorites().is_empty());

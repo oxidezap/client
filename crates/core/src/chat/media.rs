@@ -120,6 +120,38 @@ pub struct PickerSticker {
     pub media: DownloadableMedia,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerSource {
+    pub chat_jid: String,
+    pub message_id: String,
+}
+
+/// Resolve the synced sticker or one of its local copies before sending once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerMediaRequest {
+    pub source: Option<String>,
+    pub message_id: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub favorite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<StickerSource>,
+}
+
+impl ComposerMediaRequest {
+    pub fn local_sources(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.source
+            .as_deref()
+            .map(|chat| (chat, self.message_id.as_str()))
+            .into_iter()
+            .chain(
+                self.fallbacks
+                    .iter()
+                    .map(|s| (s.chat_jid.as_str(), s.message_id.as_str())),
+            )
+    }
+}
+
 /// Implement Downloadable trait for DownloadableMedia to enable downloading
 #[async_trait]
 impl Downloadable for DownloadableMedia {

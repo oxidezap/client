@@ -2093,25 +2093,70 @@ async fn stale_phone_favorite_resolves_the_original_sticker_before_sending() {
     let mut message = wa::Message::default();
     message.sticker_message = MessageField::some(sticker);
     feed(&store, incoming(message, "local-id", 1_700_000_000)).await;
+    let mut newer = wa::Message::default();
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.direct_path = Some("/media/removed".into());
+    newer.sticker_message = MessageField::some(sticker);
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    store
+        .record_outgoing(&chat, "shared-id", &newer, oxidezap_core::time::now_utc())
+        .unwrap();
+    feed(&store, incoming(newer.clone(), "shared-id", 1_700_000_001)).await;
+    assert!(matches!(
+        store.message(&chat, "shared-id").await,
+        Err(oxidezap_chat_store::ChatStoreError::AmbiguousMessageId)
+    ));
+    feed(&store, incoming(newer, "revoked-id", 1_700_000_001)).await;
+    let mut key = wa::MessageKey::default();
+    key.id = Some("revoked-id".into());
+    key.from_me = Some(true);
+    let mut protocol = wa::message::ProtocolMessage::default();
+    protocol.key = MessageField::some(key);
+    protocol.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+    let mut revoke = wa::Message::default();
+    revoke.protocol_message = MessageField::some(protocol);
+    feed(&store, incoming(revoke, "delete", 1_700_000_002)).await;
+    assert!(
+        store
+            .message(&chat, "revoked-id")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
     let sync = super::sticker_sync::StickerSync::default();
-    let (resolved, synced) = super::mutations::resolve_composer_media(
-        &store,
-        &sync,
-        Some(TEST_PEER),
-        "local-id",
-        Some("removed-phone-id"),
-    )
-    .await
-    .unwrap();
+    let mut request = oxidezap_core::ComposerMediaRequest {
+        source: Some(TEST_PEER.into()),
+        message_id: "missing-newer".into(),
+        target: TEST_PEER.into(),
+        favorite_id: Some("removed-phone-id".into()),
+        fallbacks: ["shared-id", "revoked-id", "local-id"]
+            .into_iter()
+            .map(|id| oxidezap_core::StickerSource {
+                chat_jid: TEST_PEER.into(),
+                message_id: id.into(),
+            })
+            .collect(),
+    };
+    let (resolved, synced) = super::mutations::resolve_composer_media(&store, &sync, &request)
+        .await
+        .unwrap();
     assert_eq!(synced, None);
     assert_eq!(
         resolved.sticker_message.direct_path.as_deref(),
         Some("/media/original")
     );
+    request.fallbacks.clear();
     assert!(
-        super::mutations::resolve_composer_media(&store, &sync, None, "removed-phone-id", None,)
+        super::mutations::resolve_composer_media(&store, &sync, &request)
             .await
             .is_err()
+    );
+    request.message_id = "local-id".into();
+    assert!(
+        super::mutations::resolve_composer_media(&store, &sync, &request)
+            .await
+            .is_ok()
     );
 }
 

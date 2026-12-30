@@ -14,7 +14,10 @@ mod reactions;
 mod retain;
 
 pub use group_hierarchy::{GroupHierarchy, SubgroupKind};
-pub use media::{DownloadableMedia, MediaContent, MediaType, OutgoingMedia, PickerSticker};
+pub use media::{
+    ComposerMediaRequest, DownloadableMedia, MediaContent, MediaType, OutgoingMedia, PickerSticker,
+    StickerSource,
+};
 pub use message::{
     AlbumContent, ChatMessage, EventContent, ForwardedChannel, LinkPreview, PollContent,
     PollOptionVotes, Resend, ScheduledContent, SharedContact, StickerPackContent,
