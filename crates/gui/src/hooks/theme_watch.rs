@@ -8,17 +8,14 @@ use super::HooksRuntime;
 use crate::stores::{self, UiStore};
 use crate::theme;
 
-pub fn persist_preferences(cx: &mut App) {
-    let current = cx.global::<theme::ProductTheme>();
-    let mode = current.mode.id();
-    let language = current.language().code();
+pub fn persist_preference(edit: crate::platform::prefs::Preference, cx: &mut App) {
     // A slower first write must not replace the user's last selection.
     let previous = cx.global_mut::<HooksRuntime>().theme_write.take();
     let write = cx.spawn(async move |_| {
         if let Some(previous) = previous {
             previous.await;
         }
-        if let Err(error) = crate::platform::prefs::persist_preferences(mode, language).await {
+        if let Err(error) = crate::platform::prefs::persist_preference(edit).await {
             log::warn!("Cannot save appearance preference: {error}");
         }
     });

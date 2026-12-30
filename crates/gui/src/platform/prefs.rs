@@ -46,21 +46,49 @@ pub fn write(document: &str) -> Result<(), String> {
     imp::write(document)
 }
 
-fn with_preferences(document: Option<&str>, mode: &str, language: &str) -> Result<String, String> {
+#[derive(Clone, Copy)]
+pub enum Preference {
+    Mode(crate::theme::ThemeMode),
+    Language(crate::i18n::Language),
+}
+
+fn with_preference(document: Option<&str>, edit: Preference) -> Result<String, String> {
     let mut fields: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(document.unwrap_or("{}")).map_err(|e| e.to_string())?;
-    fields.insert("mode".into(), mode.into());
-    fields.insert("language".into(), language.into());
+    let (key, value) = match edit {
+        Preference::Mode(mode) => ("mode", mode.id()),
+        Preference::Language(language) => ("language", language.code()),
+    };
+    fields.insert(key.into(), value.into());
     let mut json = serde_json::to_string_pretty(&fields).map_err(|e| e.to_string())?;
     json.push('\n');
     Ok(json)
 }
 
-fn save_preferences(mode: &str, language: &str) -> Result<(), String> {
-    write(&with_preferences(read()?.as_deref(), mode, language)?)
+fn save_preference(edit: Preference) -> Result<(), String> {
+    write(&with_preference(read()?.as_deref(), edit)?)
 }
 
-pub use imp::persist_preferences;
+pub use imp::persist_preference;
+
+#[test]
+fn a_mode_edit_does_not_replace_an_external_language_edit() {
+    let document = with_preference(
+        Some(r#"{"language":"es"}"#),
+        Preference::Mode(crate::theme::ThemeMode::Dark),
+    )
+    .unwrap();
+    assert_eq!(crate::theme::config::parse(&document).language.code(), "es");
+    let updated = with_preference(
+        Some(r#"{"mode":"light"}"#),
+        Preference::Language(crate::i18n::Language::Spanish),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::theme::config::parse(&updated).mode,
+        crate::theme::ThemeMode::Light
+    );
+}
 
 #[test]
 fn saving_appearance_keeps_the_language_selected_before_the_watcher_runs() {
@@ -68,8 +96,8 @@ fn saving_appearance_keeps_the_language_selected_before_the_watcher_runs() {
     use crate::theme::{ThemeMode, config::parse_for_appearance};
     for language in [Language::Portuguese, Language::Spanish] {
         for original in [None, Some(r#"{"language":"en","font_size":18}"#)] {
-            let updated =
-                with_preferences(original, ThemeMode::Dark.id(), language.code()).unwrap();
+            let first = with_preference(original, Preference::Language(language)).unwrap();
+            let updated = with_preference(Some(&first), Preference::Mode(ThemeMode::Dark)).unwrap();
             let reloaded = parse_for_appearance(&updated, false);
             assert_eq!(reloaded.language, language);
             assert_eq!(reloaded.mode, ThemeMode::Dark);
@@ -81,7 +109,7 @@ fn saving_appearance_keeps_the_language_selected_before_the_watcher_runs() {
 fn changing_appearance_preserves_existing_preferences() {
     use crate::theme::{ThemeMode, config::parse_for_appearance};
     let legacy = r#"{"extends":"tokyo-night","language":"pt","font_size":18,"mode":"dark"}"#;
-    let updated = with_preferences(Some(legacy), ThemeMode::System.id(), "pt").unwrap();
+    let updated = with_preference(Some(legacy), Preference::Mode(ThemeMode::System)).unwrap();
     let raw: serde_json::Value = serde_json::from_str(&updated).unwrap();
     assert_eq!(raw["extends"], "tokyo-night");
     let light = parse_for_appearance(&updated, false);
@@ -93,7 +121,7 @@ fn changing_appearance_preserves_existing_preferences() {
         parse_for_appearance(legacy, true).palette,
         parse_for_appearance(legacy, false).palette
     );
-    assert!(with_preferences(Some("{"), ThemeMode::Light.id(), "es").is_err());
+    assert!(with_preference(Some("{"), Preference::Mode(ThemeMode::Light)).is_err());
 }
 
 /// What the document's current version is, for the poll that watches it.
@@ -106,11 +134,8 @@ pub fn revision() -> Option<Revision> {
 mod imp {
     use std::path::PathBuf;
 
-    pub async fn persist_preferences(
-        mode: &'static str,
-        language: &'static str,
-    ) -> Result<(), String> {
-        smol::unblock(move || super::save_preferences(mode, language)).await
+    pub async fn persist_preference(edit: super::Preference) -> Result<(), String> {
+        smol::unblock(move || super::save_preference(edit)).await
     }
 
     /// Where this platform keeps a per-user configuration file.
@@ -252,11 +277,8 @@ mod imp {
     use wasm_bindgen::JsCast as _;
     use wasm_bindgen::prelude::Closure;
 
-    pub async fn persist_preferences(
-        mode: &'static str,
-        language: &'static str,
-    ) -> Result<(), String> {
-        super::save_preferences(mode, language)
+    pub async fn persist_preference(edit: super::Preference) -> Result<(), String> {
+        super::save_preference(edit)
     }
 
     /// The key the document is kept under.

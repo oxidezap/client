@@ -5,6 +5,7 @@ use std::sync::Arc;
 use gpui::{App, Entity, IntoElement, RenderOnce, Window};
 
 use crate::i18n::Language;
+use crate::platform::prefs::Preference;
 use crate::stores;
 use crate::theme::{ActiveProductTheme as _, ThemeMode};
 use crate::widgets::{
@@ -76,7 +77,10 @@ impl RenderOnce for QuickPrefsBar {
                                 _ => Language::English,
                             };
                             ui_for_lang.update(cx, |ui, cx| ui.set_language(next, window, cx));
-                            crate::hooks::theme_watch::persist_preferences(cx);
+                            crate::hooks::theme_watch::persist_preference(
+                                Preference::Language(next),
+                                cx,
+                            );
                         }),
                     ),
             )
@@ -119,6 +123,6 @@ pub fn appearance_toggle(cx: &App, labels: bool) -> PillToggle<ThemeMode> {
         )
         .on_select(move |next, window, cx| {
             ui.update(cx, |ui, cx| ui.set_theme_mode(next, window, cx));
-            crate::hooks::theme_watch::persist_preferences(cx);
+            crate::hooks::theme_watch::persist_preference(Preference::Mode(next), cx);
         })
 }
