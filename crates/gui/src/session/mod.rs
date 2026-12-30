@@ -2739,10 +2739,19 @@ impl SessionHandle {
         &self,
         media: DownloadableMedia,
     ) -> oneshot::Receiver<Result<std::sync::Arc<Vec<u8>>, Failure>> {
+        self.download_after_cache_read(media, None)
+    }
+
+    pub(crate) fn download_after_cache_read(
+        &self,
+        media: DownloadableMedia,
+        rejected_cache_key: Option<String>,
+    ) -> oneshot::Receiver<Result<std::sync::Arc<Vec<u8>>, Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
             ClientRequest::Download(Download {
                 media: Box::new(media),
+                rejected_cache_key,
             }),
             Awaiting::Download(tx),
         );

@@ -344,7 +344,10 @@ use std::path::PathBuf;
 ///
 /// Version 55 carries shared media ownership independently of the sender label
 /// and the original group author on live reaction events.
-pub const PROTOCOL_VERSION: u32 = 55;
+///
+/// Version 56 lets a viewer reject a damaged download. An older daemon would
+/// ignore the rejected key and return the same bytes on retry.
+pub const PROTOCOL_VERSION: u32 = 56;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

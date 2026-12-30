@@ -106,7 +106,7 @@ fn with<T>(f: impl FnOnce(&mut Cache) -> T) -> T {
 /// Never, here. A map does not fail to be written to, and the signature is
 /// the desktop's, where a disk does.
 pub fn put(key: &str, bytes: &[u8]) -> Result<String> {
-    store(key, bytes.to_vec(), 1)
+    store(key, bytes.to_vec(), CacheWrite::Claim)
 }
 
 /// The same, for a caller that already owns the only copy.
@@ -117,11 +117,11 @@ pub fn put(key: &str, bytes: &[u8]) -> Result<String> {
 /// unavoidable; here both are the same linear memory, with a ceiling, and a
 /// large document can be a meaningful fraction of it.
 pub fn put_owned(key: &str, bytes: Vec<u8>) -> Result<String> {
-    store(key, bytes, 1)
+    store(key, bytes, CacheWrite::Claim)
 }
 
 pub fn put_owned_evictable(key: &str, bytes: Vec<u8>) -> Result<String> {
-    store(key, bytes, 0)
+    store(key, bytes, CacheWrite::FreshDownload)
 }
 
 /// Cache `bytes` under `key`, droppable from the moment they land.
@@ -130,25 +130,30 @@ pub fn put_owned_evictable(key: &str, bytes: Vec<u8>) -> Result<String> {
 /// on and which can be fetched again on demand. See [`super::put_since`],
 /// whose whole subject is that this write is the one allowed to lose.
 pub fn put_evictable(key: &str, bytes: &[u8]) -> Result<String> {
-    store(key, bytes.to_vec(), 0)
+    store(key, bytes.to_vec(), CacheWrite::Eager)
 }
 
-fn store(key: &str, bytes: Vec<u8>, claims: usize) -> Result<String> {
+#[derive(PartialEq, Eq)]
+enum CacheWrite {
+    Claim,
+    Eager,
+    FreshDownload,
+}
+
+fn store(key: &str, bytes: Vec<u8>, mode: CacheWrite) -> Result<String> {
     with(|cache| {
-        // Content-addressed: the same key is the same bytes, so an entry that
-        // is already there is already right — and re-storing it would be a
-        // second copy of a photo for as long as it took to replace the first.
-        if let Some(entry) = cache.entries.get_mut(key) {
-            cache.clock += 1;
-            entry.touched = cache.clock;
-            // Added, not replaced: a key first cached eagerly and then asked
-            // for gains a claim, and a second asker gains another. An eager
-            // write adds none, so it can never release bytes a reader is
-            // coming for.
-            entry.claims += claims;
-            return Ok(key.to_string());
-        }
         cache.clock += 1;
+        let mut claims = usize::from(mode == CacheWrite::Claim);
+        if let Some(entry) = cache.entries.get_mut(key) {
+            if mode != CacheWrite::FreshDownload {
+                entry.touched = cache.clock;
+                entry.claims += claims;
+                return Ok(key.to_string());
+            }
+            // A repaired payload still owes every pending reader a delivery.
+            claims = entry.claims;
+            cache.budget.remove(key, entry.bytes.len() as u64);
+        }
         let touched = cache.clock;
         cache.budget.insert(key, bytes.len() as u64);
         cache.entries.insert(
@@ -397,6 +402,20 @@ fn sweep(cache: &mut Cache, arriving: &str) {
 #[cfg(test)]
 mod owned_tests {
     use super::*;
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn fresh_download_replaces_stale_bytes_and_preserves_claims() {
+        let key = "a990012-d-stale";
+        put_owned(key, vec![1; 4]).unwrap();
+        put_owned_evictable(key, vec![2; 4]).unwrap();
+        assert_eq!(read(key).unwrap().as_slice(), &[2; 4]);
+        put_owned_evictable(key, vec![3; 9]).unwrap();
+        with(|cache| assert_eq!(cache.entries[key].claims, 1));
+        assert_budget_matches_entries();
+        assert_eq!(deliver(key).unwrap().as_slice(), &[3; 9]);
+        take(key);
+        assert_budget_matches_entries();
+    }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
     fn epoch_checked_download_transfers_allocation_without_a_claim() {

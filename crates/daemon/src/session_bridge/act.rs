@@ -3793,9 +3793,13 @@ impl Bridge {
             }
             Action::Download {
                 id,
-                request: oxidezap_ipc::Download { media },
+                request:
+                    oxidezap_ipc::Download {
+                        media,
+                        rejected_cache_key,
+                    },
                 answer_to,
-            } => self.download(client, id, *media, answer_to),
+            } => self.download(client, id, *media, rejected_cache_key.as_deref(), answer_to),
             Action::ReloadHistory => {
                 client.reload_history();
                 CommandOutcome::Accepted
@@ -3882,6 +3886,7 @@ impl Bridge {
         client: &WhatsAppClient,
         id: RequestId,
         media: oxidezap_core::DownloadableMedia,
+        rejected_key: Option<&str>,
         answer_to: Outbox,
     ) -> CommandOutcome {
         // No content to address by. Refused rather than filed under a key
@@ -3911,7 +3916,7 @@ impl Bridge {
         // an entry nothing is holding can be swept between this answer and
         // the front end reading it. See `media::claim`.
         let key = account_media.key(&local_key);
-        if account_media.claim(&key) {
+        if rejected_key != Some(key.as_str()) && account_media.claim(&key) {
             answer_now(&answer_to, downloaded(id, Ok(key)));
             return CommandOutcome::Accepted;
         }
@@ -4847,17 +4852,28 @@ mod tests {
         );
         let (outbox, mut answers) = tokio::sync::mpsc::channel(4);
         assert_eq!(
-            bridge.download(&client, 1, media.clone(), outbox.clone()),
+            bridge.download(&client, 1, media.clone(), Some("unrelated"), outbox.clone()),
             CommandOutcome::Accepted
         );
         assert!(matches!(
             serde_json::from_str::<DaemonMessage>(&answers.try_recv().unwrap()).unwrap(),
             DaemonMessage::Downloaded { id: 1, .. }
         ));
+        assert_eq!(
+            bridge.download(&client, 3, media.clone(), Some(&key), outbox.clone()),
+            CommandOutcome::Accepted
+        );
+        assert!(matches!(
+            serde_json::from_str::<DaemonMessage>(&answers.try_recv().unwrap()).unwrap(),
+            DaemonMessage::Error {
+                id: Some(3),
+                error: ProtocolError::NoSession { .. }
+            }
+        ));
         assert_eq!(crate::media::take(&key), Some(vec![1, 2, 3]));
         media.file_enc_sha256[31] ^= 1;
         assert_eq!(
-            bridge.download(&client, 2, media, outbox),
+            bridge.download(&client, 2, media, None, outbox),
             CommandOutcome::Accepted
         );
         assert!(matches!(

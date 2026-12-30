@@ -72,7 +72,13 @@ pub fn put_owned(key: &str, bytes: Vec<u8>) -> Result<String> {
 }
 
 pub fn put_owned_evictable(key: &str, bytes: Vec<u8>) -> Result<String> {
-    put_owned(key, bytes)
+    write_entry(key, &bytes, CacheWrite::FreshDownload)
+}
+
+#[derive(PartialEq, Eq)]
+enum CacheWrite {
+    Reuse,
+    FreshDownload,
 }
 
 /// Cache `bytes` under `key`, droppable from the moment they land.
@@ -90,6 +96,10 @@ pub fn put_evictable(key: &str, bytes: &[u8]) -> Result<String> {
 ///
 /// Returns the key, so a caller can hand it straight to the peer.
 pub fn put(key: &str, bytes: &[u8]) -> Result<String> {
+    write_entry(key, bytes, CacheWrite::Reuse)
+}
+
+fn write_entry(key: &str, bytes: &[u8], mode: CacheWrite) -> Result<String> {
     let path = oxidezap_ipc::media_path(key).context("no media cache to write into")?;
     let dir = path.parent().context("media path has no parent")?;
     // Before the hit below and not after it. `metadata` follows a symlink, and
@@ -100,10 +110,12 @@ pub fn put(key: &str, bytes: &[u8]) -> Result<String> {
     // remove it had run at all.
     prepare_dir(dir)?;
 
-    // Content-addressed: the same key is the same bytes, so a file that is
-    // already there is already right. Size-checked rather than trusted, so a
-    // write cut short by a crash is redone rather than served truncated.
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+    // A fresh download may be repairing a corrupt file of the same length.
+    let reusable = || {
+        mode == CacheWrite::Reuse
+            && std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64)
+    };
+    if reusable() {
         return Ok(key.to_string());
     }
 
@@ -129,12 +141,8 @@ pub fn put(key: &str, bytes: &[u8]) -> Result<String> {
     // there costs one refetch, since media the renderer does not have is
     // drawn as an offer to download. See `claim`.
     if let Err(e) = std::fs::rename(&temp, &path) {
-        // A competing writer may have already installed the same payload.
-        // A complete content-addressed winner is a cache hit; the bytes are
-        // content-addressed, so whatever is there is what this was going to
-        // put there.
         let _ = std::fs::remove_file(&temp);
-        if !std::fs::metadata(&path).is_ok_and(|meta| meta.len() == bytes.len() as u64) {
+        if !reusable() {
             return Err(e).with_context(|| format!("renaming into {}", path.display()));
         }
         return Ok(key.to_string());
