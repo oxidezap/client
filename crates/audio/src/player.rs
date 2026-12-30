@@ -403,6 +403,15 @@ mod cpal_output {
             self.start_output(move |config| prepared.into_output(config))
         }
 
+        pub fn play_looped(&mut self, prepared: PreparedAudio) -> Result<(), PlayerError> {
+            self.replace_stream();
+            self.start_output(move |config| {
+                let mut output = prepared.into_output(config)?;
+                output.looping = true;
+                Ok(output)
+            })
+        }
+
         /// Play PCM at its original rate, independent of the voice note speed.
         pub fn play_samples(
             &mut self,
@@ -578,6 +587,7 @@ mod cpal_output {
         taps: Vec<f32>,
         channels: usize,
         len: usize,
+        looping: bool,
         time_scale: f32,
     }
 
@@ -612,6 +622,7 @@ mod cpal_output {
                 taps,
                 channels,
                 len,
+                looping: false,
                 time_scale: rate as f32 / src_rate as f32,
             })
         }
@@ -643,11 +654,15 @@ mod cpal_output {
         track: &TrackState,
     ) {
         let pos = track.position.load(Ordering::Relaxed);
-        let count = data.len().min(audio.len.saturating_sub(pos));
+        let count = if audio.looping {
+            data.len()
+        } else {
+            data.len().min(audio.len.saturating_sub(pos))
+        };
         let (out, silence) = data.split_at_mut(count);
+        let mut cursor = pos;
         if count > 0 {
             track.started.samples(1);
-            let mut cursor = pos;
             let mut remaining = out;
             while !remaining.is_empty() {
                 let n = remaining
@@ -656,6 +671,9 @@ mod cpal_output {
                 let (frame, rest) = remaining.split_at_mut(n);
                 frame.fill(T::from_sample(audio.frame(cursor / audio.channels)));
                 cursor += n;
+                if audio.looping && cursor == audio.len {
+                    cursor = 0;
+                }
                 remaining = rest;
             }
         }
@@ -663,7 +681,7 @@ mod cpal_output {
         // A seek made during this callback owns the next buffer.
         if track
             .position
-            .compare_exchange(pos, pos + count, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(pos, cursor, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
             && !silence.is_empty()
         {
@@ -941,6 +959,25 @@ mod cpal_output {
                 assert_eq!(prepared.len, expected);
                 assert_eq!(prepared.len as f32 * prepared.time_scale, 4800.0);
             }
+        }
+
+        #[test]
+        fn sticker_loop_wraps_inside_a_buffer_and_across_stereo_boundaries() {
+            let config = StreamConfig {
+                channels: 2,
+                sample_rate: 48000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let mut audio = Output::new(Arc::from([0.25, -0.5]), 0, 48000, 1.0, config).unwrap();
+            audio.looping = true;
+            let track = TrackState::new(None);
+            let mut result = [0.0_f32; 12];
+            for block in result.chunks_mut(7) {
+                fill_output(block, &audio, &track);
+            }
+            assert_eq!(result.as_slice(), [0.25, 0.25, -0.5, -0.5].repeat(3));
+            assert_eq!(track.position.load(Ordering::Relaxed), 0);
+            assert!(!track.finished.load(Ordering::Relaxed));
         }
 
         #[test]

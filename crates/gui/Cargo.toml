@@ -36,6 +36,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true, features = ["std", "clock"] }
 # Unicode sequences, searchable names, shortcodes and skin-tone variants.
 emojis = "0.9.1"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 unicode-segmentation = "1.14.0"
 
 # GPUI backend.
@@ -203,7 +204,6 @@ gpui_util = "0.3.0"
 parking_lot = "0.12.5"
 unicode-script = "0.5.9"
 unicode-properties = "0.1.5"
-ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 gpui = { package = "gpui-fast", version = "0.1.25", features = ["test-support"] }
 gpui_wgpu = { package = "gpui-fast-wgpu", version = "0.1.25", features = ["test-support"] }
 # The same synthetic chats and messages every crate above core tests against.

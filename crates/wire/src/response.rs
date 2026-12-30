@@ -28,7 +28,7 @@ pub enum DaemonResponse {
         messages: Vec<MessageDto>,
         next_cursor: Option<PageCursor>,
     },
-    Message(MessageDto),
+    Message(Box<MessageDto>),
     MessageReceipts {
         receipts: Vec<MessageReceiptDto>,
         reactions: Vec<ReactionDto>,

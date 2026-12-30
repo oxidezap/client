@@ -1010,6 +1010,8 @@ mod tests {
             ephemeral_expiration: None,
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
+                participant: None,
+                kind: None,
                 id: None,
                 text: "t".into(),
                 from_me: false,
@@ -1034,6 +1036,8 @@ mod tests {
             ephemeral_expiration: None,
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
+                participant: None,
+                kind: None,
                 id: None,
                 text: "t".into(),
                 from_me: false,

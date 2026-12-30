@@ -21,6 +21,33 @@ use crate::video::VideoPlayerState;
 use crate::widgets::motion::{FAST_MS, ease_out_cubic};
 use crate::widgets::{Avatar, IconButton, IconName, Spinner};
 
+#[derive(Clone, Copy)]
+pub(crate) enum GalleryStep {
+    Previous,
+    Next,
+}
+
+impl GalleryStep {
+    pub(crate) fn from_key(key: &gpui::Keystroke) -> Option<Self> {
+        if key.modifiers != Default::default() {
+            return None;
+        }
+        match key.key.as_str() {
+            "left" => Some(Self::Previous),
+            "right" => Some(Self::Next),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn neighbor<T>(self, items: &[T], position: usize) -> Option<&T> {
+        let index = match self {
+            Self::Previous => position.checked_sub(1)?,
+            Self::Next => position.checked_add(1)?,
+        };
+        items.get(index)
+    }
+}
+
 pub struct MediaFilmstripItem {
     pub message_id: String,
     pub thumb: Option<ImageSource>,
@@ -30,6 +57,7 @@ pub struct MediaFilmstripItem {
 }
 
 pub struct MediaViewerProps {
+    pub view_once: bool,
     pub open_seq: u64,
     pub message_id: String,
     pub sender_name: String,
@@ -39,6 +67,7 @@ pub struct MediaViewerProps {
     pub caption: Option<String>,
     pub is_video: bool,
     pub is_sticker: bool,
+    pub sticker_sound: Option<gpui::AnyElement>,
     pub sticker_favorite: Option<bool>,
     pub sticker_pack_label: Option<String>,
     pub caption_expanded: bool,
@@ -55,6 +84,7 @@ pub struct MediaViewerProps {
     pub video_speed: f32,
     pub video_fullscreen: bool,
     pub video_pip: bool,
+    pub album_position: Option<(usize, usize)>,
     pub can_prev: bool,
     pub can_next: bool,
     pub filmstrip: Vec<MediaFilmstripItem>,
@@ -349,7 +379,23 @@ pub fn render_media_viewer(
                                 .justify_center()
                                 .gap(metrics.space_lg())
                                 .when_some(props.media_image, |el, src| {
-                                    el.child(img(src).size(st_sz).object_fit(ObjectFit::Contain))
+                                    el.child(
+                                        div()
+                                            .relative()
+                                            .size(st_sz)
+                                            .child(
+                                                img(src)
+                                                    .id(SharedString::from(format!(
+                                                        "viewer-sticker-{}",
+                                                        props.message_id
+                                                    )))
+                                                    .size_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                            .when_some(props.sticker_sound, |el, sound| {
+                                                el.child(sound)
+                                            }),
+                                    )
                                 })
                                 .when_some(props.sticker_pack_label, |el, label| {
                                     el.child(
@@ -436,47 +482,65 @@ pub fn render_media_viewer(
                             ),
                     ),
             )
+            .when_some(props.album_position, |el, (index, count)| {
+                el.child(
+                    div()
+                        .debug_selector(|| "album-position".into())
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme.inset)
+                        .px(metrics.space_md())
+                        .py(metrics.space_xs())
+                        .text_size(metrics.text_small())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .child(format!("{index} / {count}")),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(metrics.space_xs())
-                    .when_some(on_go_to_msg, |el, cb| {
-                        el.child(
-                            IconButton::new("mv-go-to-msg", IconName::MessageSquare)
+                    .when(props.view_once, |el| el.child(super::view_once::badge(cx)))
+                    .when(!props.view_once, |el| {
+                        el.when_some(on_go_to_msg, |el, cb| {
+                            el.child(
+                                IconButton::new("mv-go-to-msg", IconName::MessageSquare)
+                                    .circular()
+                                    .on_click(move |w, cx| cb(w, cx)),
+                            )
+                        })
+                        .child(
+                            IconButton::new("mv-reply", IconName::Reply)
                                 .circular()
-                                .on_click(move |w, cx| cb(w, cx)),
+                                .on_click(move |w, cx| on_reply(w, cx)),
+                        )
+                        .child(
+                            IconButton::new("mv-star", IconName::Star)
+                                .circular()
+                                .active(props.is_starred)
+                                .on_click(move |w, cx| on_star(w, cx)),
+                        )
+                        .when(!props.is_channel, |el| {
+                            el.child(
+                                IconButton::new("mv-pin", IconName::Pin)
+                                    .circular()
+                                    .on_click(move |w, cx| on_pin(w, cx)),
+                            )
+                        })
+                        .child(
+                            IconButton::new("mv-react", IconName::Smile)
+                                .circular()
+                                .on_click(move |w, cx| on_react(w, cx)),
+                        )
+                        .child(
+                            IconButton::new("mv-download", IconName::Download)
+                                .circular()
+                                .on_click(move |w, cx| on_dl(w, cx)),
                         )
                     })
-                    .child(
-                        IconButton::new("mv-reply", IconName::Reply)
-                            .circular()
-                            .on_click(move |w, cx| on_reply(w, cx)),
-                    )
-                    .child(
-                        IconButton::new("mv-star", IconName::Star)
-                            .circular()
-                            .active(props.is_starred)
-                            .on_click(move |w, cx| on_star(w, cx)),
-                    )
-                    .when(!props.is_channel, |el| {
-                        el.child(
-                            IconButton::new("mv-pin", IconName::Pin)
-                                .circular()
-                                .on_click(move |w, cx| on_pin(w, cx)),
-                        )
-                    })
-                    .child(
-                        IconButton::new("mv-react", IconName::Smile)
-                            .circular()
-                            .on_click(move |w, cx| on_react(w, cx)),
-                    )
-                    .child(
-                        IconButton::new("mv-download", IconName::Download)
-                            .circular()
-                            .on_click(move |w, cx| on_dl(w, cx)),
-                    )
                     .child(
                         IconButton::new("mv-close", IconName::X)
                             .circular()
@@ -683,29 +747,31 @@ pub fn render_media_viewer(
                             .text_color(theme.primary_foreground),
                     ),
             )
-            .child(
-                div()
-                    .id("mv-pip-toggle")
-                    .absolute()
-                    .top(metrics.space_sm())
-                    .right(metrics.space_sm())
-                    .size(metrics.icon_button())
-                    .rounded_full()
-                    .bg(theme.scrim)
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.85))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, w, cx| on_pip(w, cx))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        svg()
-                            .path(IconName::MinimizeCard.path())
-                            .size(icon_sm)
-                            .text_color(theme.primary_foreground),
-                    ),
-            )
+            .when(!props.view_once, |el| {
+                el.child(
+                    div()
+                        .id("mv-pip-toggle")
+                        .absolute()
+                        .top(metrics.space_sm())
+                        .right(metrics.space_sm())
+                        .size(metrics.icon_button())
+                        .rounded_full()
+                        .bg(theme.scrim)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.85))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, w, cx| on_pip(w, cx))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path(IconName::MinimizeCard.path())
+                                .size(icon_sm)
+                                .text_color(theme.primary_foreground),
+                        ),
+                )
+            })
         })
         .when(
             props.is_video && (is_loading || !is_playing || props.video_error.is_some()),
@@ -883,6 +949,7 @@ pub fn render_media_viewer(
         .when(props.can_prev && !props.video_fullscreen, |el| {
             el.child(
                 div()
+                    .debug_selector(|| "album-previous".into())
                     .id("mv-nav-prev")
                     .absolute()
                     .left(metrics.space_lg())
@@ -908,6 +975,7 @@ pub fn render_media_viewer(
         .when(props.can_next && !props.video_fullscreen, |el| {
             el.child(
                 div()
+                    .debug_selector(|| "album-next".into())
                     .id("mv-nav-next")
                     .absolute()
                     .right(metrics.space_lg())
@@ -1029,4 +1097,18 @@ pub fn render_media_viewer(
             ),
     )
     .with_priority(40)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GalleryStep;
+    #[test]
+    fn only_plain_horizontal_arrows_navigate_the_gallery() {
+        let step = |key| GalleryStep::from_key(&gpui::Keystroke::parse(key).unwrap());
+        assert!(matches!(step("left"), Some(GalleryStep::Previous)));
+        assert!(matches!(step("right"), Some(GalleryStep::Next)));
+        for key in ["up", "down", "shift-left", "ctrl-right"] {
+            assert!(step(key).is_none());
+        }
+    }
 }

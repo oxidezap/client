@@ -90,11 +90,14 @@ impl EmojiCategory {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum StickerTab {
     Recent,
+    Saved,
     #[default]
     Favorites,
 }
 
 pub struct PickerCallbacks {
+    pub reacting: bool,
+    pub on_send_pack_sticker: super::sticker_pack_modal::PackAction,
     pub on_select_tab: Rc<dyn Fn(PickerTab, &mut Window, &mut App)>,
     pub on_select_emoji_cat: Rc<dyn Fn(EmojiCategory, &mut Window, &mut App)>,
     pub on_insert_emoji: Rc<dyn Fn(String, &mut Window, &mut App)>,
@@ -292,11 +295,13 @@ pub fn render_picker_popover(
             let items = match sticker_tab {
                 StickerTab::Favorites => st.favorites(),
                 StickerTab::Recent => st.recent(),
+                StickerTab::Saved => &[],
             };
             let favorites = sticker_tab == StickerTab::Favorites;
             let state = st.state(favorites);
             let loading = state == LibraryState::Loading;
 
+            let on_saved = cb.on_select_sticker_tab.clone();
             let on_recent = cb.on_select_sticker_tab.clone();
             let on_fav = cb.on_select_sticker_tab.clone();
             let on_new = cb.on_new_sticker.clone();
@@ -352,31 +357,49 @@ pub fn render_picker_popover(
                             },
                         )),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
-                        .id("pk-st-new")
-                        .size(metrics.icon_button())
-                        .rounded_full()
+                        .id("pk-st-saved")
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_click(move |_, w, cx| on_new(w, cx))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(IconName::CirclePlus.path())
-                                .size(icon_md)
-                                .text_color(theme.muted_foreground),
-                        ),
-                );
+                        .text_size(metrics.text_small())
+                        .py(metrics.space_xs())
+                        .border_b_2()
+                        .border_color(if sticker_tab == StickerTab::Saved {
+                            theme.primary
+                        } else {
+                            theme.elevated
+                        })
+                        .on_click(move |_, w, cx| on_saved(StickerTab::Saved, w, cx))
+                        .child(crate::tr!(SavedStickerPacks)),
+                )
+                .child(div().flex_1())
+                .when(!cb.reacting, |bar| {
+                    bar.child(
+                        div()
+                            .id("pk-st-new")
+                            .size(metrics.icon_button())
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(move |_, w, cx| on_new(w, cx))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(IconName::CirclePlus.path())
+                                    .size(icon_md)
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    )
+                });
 
             let tile_sz = metrics.avatar_call() * 1.15;
             let on_send = cb.on_send_sticker.clone();
 
-            let content_el: gpui::AnyElement = if items.is_empty() && state == LibraryState::Failed
-            {
+            let content_el: gpui::AnyElement = if sticker_tab == StickerTab::Saved {
+                super::sticker_pack_modal::saved_picker(cb.on_send_pack_sticker, &query, cx)
+            } else if items.is_empty() && state == LibraryState::Failed {
                 div()
                     .size_full()
                     .flex()
@@ -400,6 +423,7 @@ pub fn render_picker_popover(
                     .text_size(metrics.text_secondary())
                     .text_color(theme.muted_foreground)
                     .child(match (loading, sticker_tab) {
+                        (_, StickerTab::Saved) => crate::tr!(NoSavedPacks),
                         (true, StickerTab::Favorites) => crate::tr!(SyncingStickerFavorites),
                         (true, StickerTab::Recent) => crate::tr!(LoadingRecentStickers),
                         (false, StickerTab::Favorites) => crate::tr!(NoStickerFavorites),
@@ -461,6 +485,7 @@ pub fn render_picker_popover(
                                         .justify_center()
                                         .child(if let Some(src) = preview {
                                             img(src)
+                                                .id(("picker-webp", ix))
                                                 .size_full()
                                                 .object_fit(ObjectFit::Contain)
                                                 .into_any_element()

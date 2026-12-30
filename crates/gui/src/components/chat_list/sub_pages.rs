@@ -744,7 +744,7 @@ pub fn render_starred_subpage(
                                 .border_1()
                                 .border_color(theme.border_subtle)
                                 .child(
-                                    Text::new(item.message.content)
+                                    Text::new(item.message.public_content())
                                         .scale(TextScale::Body)
                                         .relevancy(Relevancy::Primary),
                                 )

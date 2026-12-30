@@ -414,6 +414,8 @@ mod tests {
             ephemeral_expiration: None,
             channel_info: None,
             last_message: Some(MessagePreview {
+                participant: None,
+                kind: None,
                 id: Some(format!("{jid}-newest")),
                 text: "t".into(),
                 from_me: false,

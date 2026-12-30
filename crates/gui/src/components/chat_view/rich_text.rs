@@ -88,14 +88,21 @@ struct StyleBits {
     code: bool,
     link: bool,
     mention: bool,
+    emoji: bool,
 }
 
 impl StyleBits {
     fn is_plain(self) -> bool {
-        !self.bold && !self.italic && !self.strike && !self.code && !self.link && !self.mention
+        !self.bold
+            && !self.italic
+            && !self.strike
+            && !self.code
+            && !self.link
+            && !self.mention
+            && !self.emoji
     }
 
-    fn bits(self) -> [bool; 6] {
+    fn bits(self) -> [bool; 7] {
         [
             self.bold,
             self.italic,
@@ -103,10 +110,11 @@ impl StyleBits {
             self.code,
             self.link,
             self.mention,
+            self.emoji,
         ]
     }
 
-    fn from_bits([bold, italic, strike, code, link, mention]: [bool; 6]) -> Self {
+    fn from_bits([bold, italic, strike, code, link, mention, emoji]: [bool; 7]) -> Self {
         Self {
             bold,
             italic,
@@ -114,6 +122,7 @@ impl StyleBits {
             code,
             link,
             mention,
+            emoji,
         }
     }
 
@@ -178,7 +187,7 @@ fn merge_style_spans(
     // Closings before openings at the same offset.
     events.sort_unstable_by_key(|(at, closing, _)| (*at, std::cmp::Reverse(*closing)));
 
-    let mut depth = [0usize; 6];
+    let mut depth = [0usize; 7];
     let mut out: Vec<(Range<usize>, StyleBits)> = Vec::new();
     let mut i = 0;
     while i < events.len() {
@@ -210,7 +219,9 @@ fn merge_style_spans(
                     && last_bits.strike == combined.strike
                     && last_bits.code == combined.code
                     && last_bits.link == combined.link
-                    && last_bits.mention == combined.mention =>
+                    && last_bits.mention == combined.mention
+                    && !combined.emoji
+                    && !last_bits.emoji =>
             {
                 last_range.end = to;
             }
@@ -250,7 +261,7 @@ struct CachedParagraph {
 }
 
 enum CachedBlock {
-    Code(SharedString),
+    Code(CachedParagraph),
     Quote(CachedParagraph),
     Paragraph(CachedParagraph),
 }
@@ -291,6 +302,7 @@ fn parse_cached_paragraph(raw: &str) -> CachedParagraph {
                 code: emp.code,
                 link: false,
                 mention: false,
+                emoji: false,
             },
         ));
     }
@@ -315,6 +327,25 @@ fn parse_cached_paragraph(raw: &str) -> CachedParagraph {
         ));
     }
 
+    make_paragraph(text, spans, link_ranges, link_urls)
+}
+
+fn make_paragraph(
+    text: String,
+    mut spans: Vec<(Range<usize>, StyleBits)>,
+    link_ranges: Vec<Range<usize>>,
+    link_urls: Vec<String>,
+) -> CachedParagraph {
+    let emoji = crate::emoji::ranges(&text);
+    spans.extend(emoji.iter().cloned().map(|range| {
+        (
+            range,
+            StyleBits {
+                emoji: true,
+                ..Default::default()
+            },
+        )
+    }));
     let merged = merge_style_spans(text.len(), spans);
     let link_hash = if link_ranges.is_empty() {
         0
@@ -322,7 +353,7 @@ fn parse_cached_paragraph(raw: &str) -> CachedParagraph {
         hash_str_fnv1a(&text)
     };
     CachedParagraph {
-        emoji: crate::emoji::ranges(&text),
+        emoji,
         text: SharedString::from(text),
         spans: merged,
         link_ranges,
@@ -355,7 +386,9 @@ fn get_or_parse_doc(raw: &str) -> Arc<CachedRichDoc> {
         let blocks = split_blocks(&normalized)
             .into_iter()
             .map(|b| match b {
-                TextBlock::Code(code) => CachedBlock::Code(SharedString::from(code.to_string())),
+                TextBlock::Code(code) => {
+                    CachedBlock::Code(make_paragraph(code.to_owned(), vec![], vec![], vec![]))
+                }
                 TextBlock::Quote(q) => CachedBlock::Quote(parse_cached_paragraph(q)),
                 TextBlock::Paragraph(p) => CachedBlock::Paragraph(parse_cached_paragraph(p)),
             })
@@ -440,11 +473,94 @@ fn push_line_blocks<'a>(chunk: &'a str, out: &mut Vec<TextBlock<'a>>) {
     }
 }
 
-fn render_cached_paragraph(p: &CachedParagraph, fg: Hsla, cx: &App) -> gpui::AnyElement {
-    let theme = cx.theme();
-    let product = cx.product();
-    let metrics = product.metrics;
+// Keep the original UTF-8 offsets for wrapping, bidirectional text and link hit
+// testing. The shaper positions each cluster, even on systems without color glyphs.
+fn paint_emoji(
+    layout: &gpui::TextLayout,
+    text: &str,
+    ranges: &[Range<usize>],
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    use gpui::{Bounds, Corners, Pixels, TextAlign, point, size};
+    let bounds = layout.bounds();
+    let height = layout.line_height();
+    let align = window.text_style().text_align;
+    let mut start = 0;
+    let mut top = bounds.top();
+    for line in layout.line_layouts() {
+        let mut wraps = line.wrap_boundaries().iter().peekable();
+        let mut origin = Pixels::ZERO;
+        for (ri, run) in line.runs().iter().enumerate() {
+            for (gi, glyph) in run.glyphs.iter().enumerate() {
+                if wraps
+                    .peek()
+                    .is_some_and(|b| b.run_ix == ri && b.glyph_ix == gi)
+                {
+                    wraps.next();
+                    origin = glyph.position.x;
+                    top += height;
+                }
+                let Ok(index) = ranges.binary_search_by_key(&(start + glyph.index), |r| r.start)
+                else {
+                    continue;
+                };
+                let cluster = &text[ranges[index].clone()];
+                if crate::emoji::artwork_missing(cluster, cx) {
+                    continue;
+                }
+                let right = wraps.peek().map_or(line.unwrapped_layout.width, |b| {
+                    line.runs()[b.run_ix].glyphs[b.glyph_ix].position.x
+                });
+                let extra = bounds.size.width - (right - origin);
+                let left = bounds.left() + glyph.position.x - origin
+                    + match align {
+                        TextAlign::Center => extra * 0.5,
+                        TextAlign::Right => extra,
+                        TextAlign::Left => Pixels::ZERO,
+                    };
+                let side = line.font_size();
+                let target =
+                    Bounds::new(point(left, top + (height - side) * 0.5), size(side, side));
+                if !window.content_mask().bounds.intersects(&target) {
+                    continue;
+                }
+                let Some(image) = crate::emoji::image(cluster, window, cx) else {
+                    window.refresh();
+                    continue;
+                };
+                match image.use_data(false, window, cx) {
+                    Some(Ok(decoded)) => {
+                        let image_bounds =
+                            gpui::ObjectFit::Contain.get_bounds(target, decoded.size(0));
+                        let _ = window.paint_image(
+                            target,
+                            image_bounds,
+                            Corners::default(),
+                            decoded,
+                            0,
+                            false,
+                        );
+                    }
+                    Some(Err(_)) if crate::emoji::mark_artwork_missing(cluster, cx) => {
+                        window.refresh()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        start += line.len() + 1;
+        top += height;
+    }
+}
 
+fn render_cached_paragraph(
+    p: &CachedParagraph,
+    fg: Hsla,
+    text_size: gpui::Pixels,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
     let link_color = theme.ring;
     let mention_color = theme.primary;
     let code_bg = theme.inset;
@@ -459,14 +575,9 @@ fn render_cached_paragraph(p: &CachedParagraph, fg: Hsla, cx: &App) -> gpui::Any
             )
         })
         .collect();
-    let styled = crate::emoji::styled(
-        p.text.clone(),
-        highlights,
-        &p.emoji,
-        metrics.text_secondary(),
-        cx,
-    );
-
+    let (styled, artwork) =
+        crate::emoji::styled_message(p.text.clone(), highlights, &p.emoji, text_size, cx);
+    let layout = styled.layout().clone();
     let text_el = if p.link_ranges.is_empty() {
         styled.into_any_element()
     } else {
@@ -487,10 +598,27 @@ fn render_cached_paragraph(p: &CachedParagraph, fg: Hsla, cx: &App) -> gpui::Any
         .w_full()
         .min_w(gpui::Pixels::ZERO)
         .overflow_hidden()
-        .text_size(metrics.text_secondary())
-        .line_height(metrics.line_height_secondary())
+        .relative()
+        .text_size(text_size)
+        .line_height(if text_size == cx.product().metrics.text_secondary() {
+            cx.product().metrics.line_height_secondary()
+        } else {
+            text_size * 1.35
+        })
         .text_color(fg)
         .child(text_el)
+        .when(!artwork.is_empty(), |el| {
+            let text = p.text.clone();
+            el.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| paint_emoji(&layout, &text, &artwork, window, cx),
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+        })
         .into_any_element()
 }
 
@@ -498,7 +626,7 @@ fn render_cached_paragraph(p: &CachedParagraph, fg: Hsla, cx: &App) -> gpui::Any
 /// normalized `@mentions`, and native edge-to-edge line wrapping.
 pub fn render_rich_message_body(raw: &str, from_me: bool, fg: Hsla, cx: &App) -> gpui::AnyElement {
     let metrics = cx.product().metrics;
-    render_rich_message_body_sized(raw, from_me, fg, metrics.text_body(), false, cx)
+    render_rich_message_body_sized(raw, from_me, fg, metrics.text_secondary(), false, cx)
 }
 
 /// Render WhatsApp rich text at an explicit font size & optional horizontal centering
@@ -537,7 +665,7 @@ pub fn render_rich_message_body_sized(
             .min_w(gpui::Pixels::ZERO)
             .text_size(text_size)
             .when(centered, |el| el.text_center())
-            .child(render_cached_paragraph(p, fg, cx))
+            .child(render_cached_paragraph(p, fg, text_size, cx))
             .into_any_element();
     }
 
@@ -562,7 +690,7 @@ pub fn render_rich_message_body_sized(
                     .font_family(theme.mono_font_family.clone())
                     .text_size(metrics.text_small())
                     .text_color(fg)
-                    .child(code.clone())
+                    .child(render_cached_paragraph(code, fg, metrics.text_small(), cx))
                     .into_any_element(),
                 CachedBlock::Quote(q) => div()
                     .min_w(gpui::Pixels::ZERO)
@@ -570,10 +698,10 @@ pub fn render_rich_message_body_sized(
                     .border_l_2()
                     .border_color(theme.border_hover)
                     .when(!q.text.is_empty(), |el| {
-                        el.child(render_cached_paragraph(q, fg.opacity(0.85), cx))
+                        el.child(render_cached_paragraph(q, fg.opacity(0.85), text_size, cx))
                     })
                     .into_any_element(),
-                CachedBlock::Paragraph(p) => render_cached_paragraph(p, fg, cx),
+                CachedBlock::Paragraph(p) => render_cached_paragraph(p, fg, text_size, cx),
             }
         }))
         .into_any_element()
@@ -582,6 +710,20 @@ pub fn render_rich_message_body_sized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_emoji_keep_cluster_boundaries_and_link_offsets() {
+        let p = parse_cached_paragraph("*bold 👍* 👩🏽‍💻 https://example.org/ ❤️");
+        let glyphs: Vec<_> = p.emoji.iter().map(|r| &p.text[r.clone()]).collect();
+        assert_eq!(glyphs, ["👍", "👩🏽‍💻", "❤️"]);
+        assert!(
+            p.spans
+                .iter()
+                .any(|(range, bits)| bits.bold && bits.emoji && &p.text[range.clone()] == "👍")
+        );
+        assert_eq!(&p.text[p.link_ranges[0].clone()], "https://example.org/");
+        assert!(parse_cached_paragraph("hello").emoji.is_empty());
+    }
 
     #[test]
     fn normalizes_double_at_mentions() {

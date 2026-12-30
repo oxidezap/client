@@ -10,6 +10,12 @@ use crate::message_status::MessageStatus;
 use crate::quoted::QuotedMessage;
 use crate::system_notice::SystemNotice;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionSticker {
+    pub download: crate::DownloadableMedia,
+    pub thumbnail: Option<String>,
+}
+
 /// A chat message
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
@@ -37,6 +43,8 @@ pub struct ChatMessage {
     /// Reactions on this message (emoji -> list of sender JIDs)
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub reactions: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reaction_stickers: std::collections::BTreeMap<String, ReactionSticker>,
     /// How far an outgoing message got. Meaningless for an incoming one:
     /// read it through [`Self::delivery`], which returns `None` there rather
     /// than reporting our own send state for someone else's message.
@@ -65,7 +73,7 @@ pub struct ChatMessage {
     /// on. `None` on every other message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll: Option<PollContent>,
-    /// Display-only template, interactive card or business response.
+    /// Template, interactive card or business response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub business: Option<crate::BusinessContent>,
     /// Monotonic server id for posts in `@newsletter` channels.
@@ -89,6 +97,8 @@ pub struct ChatMessage {
     /// Parsed event metadata when this is an event message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<EventContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_once: Option<ViewOnceContent>,
     /// Metadata for a sealed scheduled message envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheduled: Option<ScheduledContent>,
@@ -157,6 +167,14 @@ pub struct AlbumContent {
 /// Sticker pack metadata parsed from `sticker_pack_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StickerPackContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tray_icon_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<crate::DownloadableMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<crate::DownloadableMedia>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stickers: Vec<StickerPackEntry>,
     pub pack_id: String,
     pub name: String,
     pub publisher: String,
@@ -166,6 +184,44 @@ pub struct StickerPackContent {
     pub caption: Option<String>,
     #[serde(default)]
     pub sticker_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StickerPackEntry {
+    pub file_name: String,
+    pub is_animated: bool,
+    pub emojis: Vec<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewOnceKind {
+    Text,
+    Image,
+    Video,
+    Audio,
+    Document,
+    Unknown,
+}
+impl ViewOnceKind {
+    pub fn preview(self) -> String {
+        format!("① {}", self.label())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Image => "Photo",
+            Self::Video => "Video",
+            Self::Audio => "Voice message",
+            Self::Document => "Document",
+            Self::Unknown => "View once",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewOnceContent {
+    pub kind: ViewOnceKind,
+    pub available: bool,
 }
 
 /// Structured contact card parsed from `contact_message` / `contacts_array_message`.
@@ -181,9 +237,32 @@ pub struct SharedContact {
     pub vcard: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventRsvpStatus {
+    Going,
+    NotGoing,
+    Maybe,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventRsvpEntry {
+    pub responder_jid: String,
+    pub status: EventRsvpStatus,
+    pub extra_guests: i32,
+    pub timestamp_ms: i64,
+}
+
 /// Structured metadata parsed from an `event_message`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rsvps: Vec<EventRsvpEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_rsvp: Option<EventRsvpStatus>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
@@ -243,7 +322,76 @@ pub struct PollContent {
     pub option_votes: Vec<PollOptionVotes>,
 }
 
+/// Metadata for the sidebar, which can receive a summary before the message page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewKind {
+    Poll { voters: u32 },
+    Event { responses: u32, canceled: bool },
+    Business(crate::BusinessKind),
+    ViewOnce(ViewOnceKind),
+    Reaction,
+    Edited,
+    Revoked,
+    ForwardedChannel,
+}
+
+impl PreviewKind {
+    pub fn poll(options: &[PollOptionVotes]) -> Self {
+        // Multiple selections from one voter count once. Channel aggregates
+        // can carry counts without identities.
+        let mut voters = std::collections::HashSet::new();
+        let mut anonymous = 0u32;
+        for option in options {
+            voters.extend(option.voters.iter().map(String::as_str));
+            anonymous =
+                anonymous.saturating_add(option.count.saturating_sub(option.voters.len() as u32));
+        }
+        Self::Poll {
+            voters: anonymous.saturating_add(voters.len() as u32),
+        }
+    }
+}
+
 impl ChatMessage {
+    pub fn preview_kind(&self) -> Option<PreviewKind> {
+        self.delivered_preview_kind(None)
+    }
+
+    /// A duplicate creation carries no replies. Only a tally update or a
+    /// hydrated snapshot can explicitly reset the count to zero.
+    pub fn delivered_preview_kind(&self, previous: Option<PreviewKind>) -> Option<PreviewKind> {
+        if self.revoked {
+            Some(PreviewKind::Revoked)
+        } else if let Some(once) = self.view_once {
+            Some(PreviewKind::ViewOnce(once.kind))
+        } else if let Some(poll) = &self.poll {
+            if poll.option_votes.is_empty() && matches!(previous, Some(PreviewKind::Poll { .. })) {
+                return previous;
+            }
+            Some(PreviewKind::poll(&poll.option_votes))
+        } else if let Some(event) = &self.event {
+            if !event.is_canceled
+                && event.rsvps.is_empty()
+                && matches!(previous, Some(PreviewKind::Event { .. }))
+            {
+                return previous;
+            }
+            Some(PreviewKind::Event {
+                responses: event.rsvps.len() as u32,
+                canceled: event.is_canceled,
+            })
+        } else if let Some(business) = &self.business {
+            Some(PreviewKind::Business(business.kind))
+        } else if self.edited {
+            Some(PreviewKind::Edited)
+        } else {
+            self.forwarded_channel
+                .as_ref()
+                .map(|_| PreviewKind::ForwardedChannel)
+        }
+    }
+
     /// What to draw for whoever wrote this: the name somebody has for them,
     /// or the number if nobody has one yet.
     ///
@@ -274,6 +422,7 @@ impl ChatMessage {
             is_read: false,
             media: None,
             reactions: HashMap::new(),
+            reaction_stickers: Default::default(),
             status: MessageStatus::Pending,
             quoted: None,
             revoked: false,
@@ -291,6 +440,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            view_once: None,
             link_preview: None,
             forwarded_channel: None,
             status_background_argb: None,
@@ -321,6 +471,7 @@ impl ChatMessage {
             is_read: false,
             media: None,
             reactions: HashMap::new(),
+            reaction_stickers: Default::default(),
             status: MessageStatus::default(),
             quoted: None,
             revoked: false,
@@ -338,6 +489,7 @@ impl ChatMessage {
             scheduled: None,
             album: None,
             sticker_pack: None,
+            view_once: None,
             link_preview: None,
             forwarded_channel: None,
             status_background_argb: None,
@@ -398,6 +550,15 @@ impl ChatMessage {
         self.quoted = None;
         self.poll = None;
         self.business = None;
+        self.event = None;
+        self.view_once = None;
+        self.contacts.clear();
+        self.link_preview = None;
+        self.sticker_pack = None;
+        self.reactions.clear();
+        self.reaction_stickers.clear();
+        self.scheduled = None;
+        self.is_text = false;
     }
 
     /// What sending this again would put on the wire, if anything.
@@ -409,7 +570,7 @@ impl ChatMessage {
     /// with nothing. Text and voice notes are what this client composes, and
     /// therefore what it can compose a second time.
     pub fn resend(&self) -> Option<Resend<'_>> {
-        if !self.is_failed() {
+        if self.view_once.is_some() || !self.is_failed() {
             return None;
         }
         // Text only where there is nothing else: a captioned photo carries
@@ -433,12 +594,20 @@ impl ChatMessage {
             .map(Resend::VoiceNote)
     }
 
+    pub fn public_content(&self) -> String {
+        self.view_once
+            .map_or_else(|| self.content.clone(), |once| once.kind.preview())
+    }
+
     /// Get the preview text for chat list display.
     ///
     /// Returns:
     /// - For text-only messages: the message content
     /// - For media messages: "[MediaType] caption" or just "[MediaType]"
     pub fn preview_text(&self) -> String {
+        if let Some(once) = self.view_once {
+            return once.kind.preview();
+        }
         if let Some(business) = &self.business {
             if !self.content.is_empty() {
                 return self.content.clone();
@@ -449,6 +618,16 @@ impl ChatMessage {
             return format!("\u{1f4ca} {}", poll.question);
         }
         if let Some(media) = &self.media {
+            if media.media_type == MediaType::Document
+                && media.caption.as_deref().is_none_or(|c| c.trim().is_empty())
+                && let Some(name) = media
+                    .file_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return format!("📄 {name}");
+            }
             let label = media.media_type.display_label();
             // Check caption first, then fall back to content
             let caption = media
@@ -545,6 +724,18 @@ mod tests {
 
         message.sender_name = Some("Ana".into());
         assert_eq!(message.author_label(), "Ana");
+    }
+
+    #[test]
+    fn documents_preview_the_file_name_but_never_the_private_name() {
+        let mut row = ChatMessage::new_outgoing("doc".into(), String::new());
+        row.media = Some(crate::fixtures::media(MediaType::Document));
+        assert!(row.preview_text().contains("fixture.pdf"));
+        row.view_once = Some(ViewOnceContent {
+            kind: ViewOnceKind::Document,
+            available: true,
+        });
+        assert_eq!(row.preview_text(), "① Document");
     }
 
     /// A poll reads as its question in the list, marked as a poll so it

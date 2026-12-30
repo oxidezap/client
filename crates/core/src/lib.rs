@@ -18,6 +18,7 @@ pub mod base64;
 /// asked for, so nothing an embedder links carries it.
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
+pub mod sticker_pack;
 pub mod time;
 
 mod account;
@@ -58,10 +59,12 @@ pub use call_devices::*;
 pub use calls::{ActiveCall, Admission, CallState, Ending, Stage, WaitingCall};
 pub use chat::{
     AlbumContent, ChannelInfo, ChannelRole, Chat, ChatInfo, ChatInfoGroup, ChatLabel, ChatMessage,
-    ComposerMediaRequest, DownloadableMedia, EventContent, ForwardedChannel, GroupHierarchy,
-    LinkPreview, MediaContent, MediaType, OutgoingMedia, PickerSticker, PinDuration, PinnedMessage,
-    PollContent, PollOptionVotes, ReleasedMedia, Resend, ScheduledContent, SharedContact,
-    SharedMediaItem, SharedMediaTab, StickerPackContent, StickerSource, SubgroupKind,
+    ComposerMediaRequest, DownloadableMedia, EventContent, EventRsvpEntry, EventRsvpStatus,
+    ForwardedChannel, GroupHierarchy, LinkPreview, MediaContent, MediaType, OutgoingMedia,
+    PickerSticker, PinDuration, PinnedMessage, PollContent, PollOptionVotes, PreviewKind,
+    ReactionSticker, ReleasedMedia, Resend, ScheduledContent, SharedContact, SharedMediaItem,
+    SharedMediaTab, StickerPackContent, StickerPackEntry, StickerSource, SubgroupKind,
+    ViewOnceContent, ViewOnceKind,
 };
 pub use chat::{META_AI_ALIASES, META_AI_CHAT, STATUS_BROADCAST_JID, conversation_address};
 pub use chat::{fallback_chat_name, fallback_sender_name};
@@ -75,6 +78,7 @@ pub use media_budget::{
 };
 pub use mentions::format_mentions;
 pub use message_status::MessageStatus;
+pub use oxidezap_wire::event::RevokeAuthor;
 pub use plugin::{PluginAction, PluginNode, PluginRoot, PluginSlot, PluginSurface, PluginWidget};
 pub use presence::{
     Availability, ChatTyping, ComposingKind, PresenceRegistry, TypingSummary, Typist,
@@ -94,4 +98,4 @@ pub use system_notice::{CallOutcome, CallRecord, SystemNotice, format_duration};
 pub use video::{CallVideo, CallVideoFrame, VideoStream};
 
 mod business;
-pub use business::{BusinessAction, BusinessButton, BusinessContent, BusinessKind};
+pub use business::*;

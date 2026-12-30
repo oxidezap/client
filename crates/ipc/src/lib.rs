@@ -66,8 +66,8 @@ pub use protocol::{
     MarkStatusWatched, MessagePreview, PageCursor, PairingCode, PinMessageRequest,
     PinnedMessagesResult, ProtocolError, PublishStatusMedia, Request, RequestId, RevokeMessage,
     SendAudio, SendMedia, SendReaction, SendText, SharedMediaResult, StarMessageRequest,
-    StarredMessage, StarredMessagesResult, StateSnapshot, StateVersion, Typing,
-    UnpinMessageRequest, VotePoll,
+    StarredMessage, StarredMessagesResult, StateSnapshot, StateVersion, StickerReactionPayload,
+    Typing, UnpinMessageRequest, VotePoll,
 };
 pub use transport::{
     ACCOUNT_STAGED_INFIX, DEFAULT_WEB_PORT, MAX_STAGED_BYTES, PROTOCOL_VERSION, STAGED_PREFIX,

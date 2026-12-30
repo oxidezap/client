@@ -379,10 +379,30 @@ mod tests {
             let requests = &cx.global::<Requests>().0;
             assert_eq!(requests.borrow_mut().claim(text), Some(EMOJI));
             assert_eq!(requests.borrow_mut().claim("❤️"), None);
+            let message = format!("hi {text} 👍");
+            let clusters = crate::emoji::ranges(&message);
+            let overlays = |cx: &gpui::App| {
+                crate::emoji::styled_message(
+                    message.clone().into(),
+                    clusters
+                        .iter()
+                        .cloned()
+                        .map(|r| (r, gpui::HighlightStyle::default()))
+                        .collect(),
+                    &clusters,
+                    gpui::px(24.),
+                    cx,
+                )
+                .1
+            };
+            assert!(overlays(cx).is_empty());
             let bytes = include_bytes!("../../../assets/fonts/noto-color-emoji/OxideZapEmoji.ttf");
             CATALOG[EMOJI].verify(bytes).unwrap();
             finish(EMOJI, Ok(bytes.to_vec()), cx);
             assert!(emoji_ready(cx));
+            assert_eq!(overlays(cx), clusters);
+            crate::emoji::mark_artwork_missing(text, cx);
+            assert_eq!(overlays(cx), clusters[1..]);
             let line = shape();
             let glyphs = line.runs.iter().flat_map(|r| &r.glyphs).collect::<Vec<_>>();
             assert_eq!(glyphs.len(), 1);

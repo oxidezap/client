@@ -379,6 +379,17 @@ pub enum UiEvent {
         chat_jid: String,
         label_ids: Vec<String>,
     },
+    MessageRevoked {
+        author: crate::RevokeAuthor,
+        chat_jid: String,
+        message_id: String,
+    },
+    EventResponsesUpdated {
+        chat_jid: String,
+        event_id: String,
+        rsvps: Vec<crate::EventRsvpEntry>,
+        my_rsvp: Option<crate::EventRsvpStatus>,
+    },
     /// Decrypted vote tallies for a poll updated after a ballot arrived or was cast.
     PollVotesUpdated {
         chat_jid: String,

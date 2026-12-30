@@ -685,6 +685,7 @@ fn delete_message_satellites(
         ("message_receipts", "msg_id", Some("ts_ms")),
         ("pin_in_chat_message", "target_msg_id", Some("pinned_at_ms")),
         ("poll_votes", "poll_msg_id", Some("sender_ts_ms")),
+        ("event_responses", "event_id", Some("sender_ts_ms")),
         ("channel_post_meta", "message_id", None),
     ];
     for (table, target, ts_col) in SATELLITES {

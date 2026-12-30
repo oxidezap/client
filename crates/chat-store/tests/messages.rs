@@ -632,3 +632,74 @@ async fn shared_media_all_before_excludes_status_channels_and_broadcasts() {
         vec!["LINK-GRP", "LINK-DM"]
     );
 }
+
+#[tokio::test]
+async fn view_once_is_hidden_from_shared_media_and_backfill_even_on_upgrade() {
+    use oxidezap_chat_store::SharedMediaFilter;
+
+    let (db, store) = test_store().await;
+    let mut image = wa::message::ImageMessage::default();
+    image.caption = Some("https://example.invalid/private".into());
+    image.view_once = Some(true);
+    let mut proto = wa::Message::default();
+    proto.image_message = MessageField::some(image);
+    feed(
+        &store,
+        [message_event(
+            proto.clone(),
+            incoming_info(PEER, PEER, "PRIVATE", 1_700_000_000),
+        )],
+    )
+    .await;
+    store
+        .record_outgoing(&jid(PEER), "OWN", &proto, ts(1_700_000_001))
+        .unwrap();
+    store.flush().await.unwrap();
+    for upgraded in [false, true] {
+        if upgraded {
+            db.shared().run(|conn| {
+                diesel::sql_query("UPDATE messages SET kind = 'image', text_content = 'https://example.invalid/private'").execute(conn).map_err(db_err)?;
+                diesel::sql_query("UPDATE chat_store_meta SET value = '2026-12-09-v3' WHERE key = 'message_kind_classifier'").execute(conn).map_err(db_err)?;
+                Ok(())
+            }).await.unwrap();
+            ChatStore::prepare(&db).await.unwrap();
+        }
+        for id in ["PRIVATE", "OWN"] {
+            let row = store.message(&jid(PEER), id).await.unwrap().unwrap();
+            assert_eq!(row.kind, MessageKind::ViewOnce);
+            assert_eq!(row.text.as_deref(), Some("① Photo"));
+            assert!(row.message.is_some());
+        }
+        assert!(
+            store
+                .pending_media_messages(None, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        for tab in [SharedMediaFilter::Media, SharedMediaFilter::Links] {
+            assert!(
+                store
+                    .shared_media_before(PEER, tab, None, 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                store
+                    .shared_media_all_before(tab, None, 10)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        #[cfg(feature = "search")]
+        assert!(
+            store
+                .search_messages("private", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

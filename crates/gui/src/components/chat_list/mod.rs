@@ -146,6 +146,11 @@ impl ChatListColumn {
             |_, _, _: &stores::timeline::PreviewChanged, cx| cx.notify(),
         )
         .detach();
+        cx.subscribe(
+            &stores::status(cx),
+            |_, _, _: &stores::status::FeedChanged, cx| cx.notify(),
+        )
+        .detach();
         let mut phone_page = chats.read(cx).sub_page_seq();
         cx.observe(&chats, move |this, chats, cx| {
             let page = chats.read(cx).sub_page_seq();
@@ -596,7 +601,7 @@ impl Render for ChatListColumn {
 
                             let status_ring =
                                 stores::StatusStore::author_for_chat(&status_feed, &chat, store)
-                                    .map(|author| (author.jid.clone(), author.unseen > 0));
+                                    .map(|author| author.unseen > 0);
 
                             render_chat_row(
                                 RowProps {

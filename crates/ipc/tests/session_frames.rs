@@ -180,7 +180,7 @@ fn an_omitted_field_comes_back_as_what_it_was() {
     // optional field is set at once — an animated image with a duration — so
     // that the round trip covers all of them rather than the ones some kind
     // of media happens to carry together.
-    full.media = Some(MediaContent {
+    full.media = Some(MediaContent {sticker_audio:None,
         media_type: MediaType::Image,
         data: Default::default(),
         cache_key: Some("f-3EB0".into()),
@@ -345,4 +345,24 @@ fn borrowed_frame_decoding_preserves_message_fields() {
         assert!(matches!(frame, Some(FrameResult::Line(Ok(actual))) if actual == expected));
         assert!(buf.is_empty());
     }
+}
+
+#[test]
+fn sticker_reaction_accepts_exactly_one_webp_source() {
+    use oxidezap_ipc::Request;
+    let base = serde_json::json!({
+        "id": 9, "request": "send_sticker_reaction",
+        "chat_jid": "1@s.whatsapp.net", "message_id": "A"
+    });
+    for (field, value) in [("webp_base64", "UklGRg=="), ("upload", "staged")] {
+        let mut frame = base.clone();
+        frame[field] = value.into();
+        let request: Request = serde_json::from_value(frame.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), frame);
+    }
+    assert!(serde_json::from_value::<Request>(base.clone()).is_err());
+    let mut both = base;
+    both["upload"] = "staged".into();
+    both["webp_base64"] = "UklGRg==".into();
+    assert!(serde_json::from_value::<Request>(both).is_err());
 }

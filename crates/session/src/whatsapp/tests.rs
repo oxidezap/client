@@ -1145,6 +1145,49 @@ async fn status_envelopes_never_emit_live_conversation_bubbles() {
 }
 
 #[tokio::test]
+async fn view_once_phone_only_fanout_arrives_live() {
+    use whatsapp_rust::wacore::types::events::{
+        DecryptFailMode, EventKind, UnavailableType, UndecryptableMessage,
+    };
+    assert!(super::DATA_EVENT_KINDS.contains(&EventKind::UndecryptableMessage));
+    let (store, client) = test_session("once-unavailable").await;
+    let (ui_tx, mut ui_rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let event = UndecryptableMessage::builder()
+        .info(Arc::new(live_info(
+            TEST_PEER,
+            TEST_PEER,
+            None,
+            "ONCE",
+            1_700_000_100,
+        )))
+        .is_unavailable(true)
+        .unavailable_type(UnavailableType::ViewOnce)
+        .decrypt_fail_mode(DecryptFailMode::Show)
+        .build();
+    WhatsAppClient::handle_event(
+        Arc::new(Event::UndecryptableMessage(event)),
+        client,
+        ui_tx,
+        CallRegistry::default(),
+        Arc::new(book_with(&store)),
+        None,
+        None,
+        None,
+        0,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::MessageReceived { message, .. }) = ui_rx.try_recv() else {
+        panic!("missing view-once card");
+    };
+    assert_eq!(message.id, "ONCE");
+    assert!(!message.view_once.unwrap().available);
+    assert!(message.media.is_none());
+}
+
+#[tokio::test]
 async fn live_message_carries_store_notification_decision() {
     let (chat_store, client) = test_session("notification-policy").await;
     let info = live_info(
@@ -2362,6 +2405,7 @@ fn history_fallbacks_do_not_expose_internal_lids() {
 #[test]
 fn alias_history_unread_deduplicates_only_matching_messages() {
     let message = |id: &str| ChatMessage {
+        view_once: None,
         id: id.to_string(),
         sender: "12025550143@s.whatsapp.net".to_string(),
         sender_name: None,
@@ -2371,6 +2415,7 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
         is_read: false,
         media: None,
         reactions: HashMap::new(),
+        reaction_stickers: Default::default(),
         status: MessageStatus::default(),
         quoted: None,
         revoked: false,
@@ -2421,6 +2466,7 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
 #[test]
 fn watched_updates_come_back_watched() {
     let update = |id: &str, from_me: bool| ChatMessage {
+        view_once: None,
         id: id.to_string(),
         sender: "12025550143@s.whatsapp.net".to_string(),
         sender_name: None,
@@ -2430,6 +2476,7 @@ fn watched_updates_come_back_watched() {
         is_read: false,
         media: None,
         reactions: HashMap::new(),
+        reaction_stickers: Default::default(),
         status: MessageStatus::default(),
         quoted: None,
         revoked: false,
@@ -5801,4 +5848,41 @@ fn rejected_references_and_transient_routes_are_distinct() {
         super::DownloadFailure::from(ClientDownloadError::NoHosts),
         super::DownloadFailure::Transient(_)
     ));
+}
+
+mod rich_hooks;
+
+#[tokio::test]
+async fn hydration_recovers_a_sticker_annotation_without_a_thumbnail() {
+    let (store, client) = test_session("hydrated-sticker").await;
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    let mut msg = wa::Message::default();
+    let sticker = msg.sticker_message.get_or_insert_default();
+    sticker.direct_path = Some("/sticker".into());
+    sticker.media_key = Some(vec![3; 32]);
+    sticker.file_enc_sha256 = Some(vec![7; 32]);
+    let assoc = msg
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("older".into());
+    feed(&store, incoming(wa::Message::text("target"), "older", 100)).await;
+    feed(&store, incoming(msg, "annotation", 101)).await;
+    let mut page = [ChatMessage::new_incoming(
+        "older".into(),
+        TEST_PEER.into(),
+        "target".into(),
+    )];
+    WhatsAppClient::hydrate_reactions(&store, &client, &book_with(&store), &chat, &mut page).await;
+    let row = &mut page[0];
+    let key = row.reactions.keys().next().unwrap();
+    assert_ne!(key, "[sticker]");
+    let reference = &row.reaction_stickers[key];
+    assert_eq!(reference.download.direct_path, "/sticker");
+    assert_eq!(reference.download.content_hash(), [7; 32]);
+    assert_eq!(row.reactions[key], [TEST_PEER]);
+    row.add_reaction(String::new(), TEST_PEER.into());
+    assert!(row.reaction_stickers.is_empty());
 }

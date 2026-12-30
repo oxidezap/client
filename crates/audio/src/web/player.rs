@@ -150,6 +150,7 @@ struct Playing {
     rate: f64,
     /// Only voice notes follow the independent voice speed control.
     follows_speed: bool,
+    looping: bool,
     /// The speed control's current setting, shared with a decode in flight.
     ///
     /// The same number as `Player::speed`, kept here because a decode is a
@@ -202,6 +203,7 @@ impl Default for Playing {
             offset: 0.0,
             rate: 1.0,
             follows_speed: true,
+            looping: false,
             chosen: 1.0,
             duration: 0.0,
             is_playing: false,
@@ -487,6 +489,10 @@ impl AudioPlayer {
     /// reported in the log and leaves the player idle, because by then the
     /// caller has already been told the play was accepted.
     pub fn play(&mut self, ogg_data: Vec<u8>) -> Result<(), PlayerError> {
+        self.play_ogg(ogg_data, false)
+    }
+
+    fn play_ogg(&mut self, ogg_data: Vec<u8>, looping: bool) -> Result<(), PlayerError> {
         if ogg_data.is_empty() {
             return Err(PlayerError::EmptyAudio);
         }
@@ -507,6 +513,7 @@ impl AudioPlayer {
             let mut state = self.state.borrow_mut();
             state.completion = completion;
             state.decoding = true;
+            state.looping = looping;
         }
 
         let state = Rc::clone(&self.state);
@@ -603,6 +610,10 @@ impl AudioPlayer {
         self.play(prepared.0)
     }
 
+    pub fn play_looped(&mut self, prepared: PreparedAudio) -> Result<(), PlayerError> {
+        self.play_ogg(prepared.0, true)
+    }
+
     /// Play PCM at its original rate, independent of the voice note speed.
     pub fn play_samples(
         &mut self,
@@ -696,6 +707,7 @@ impl AudioPlayer {
         // first: whatever the last clip was, the next one is a voice note
         // unless it says otherwise.
         state.follows_speed = true;
+        state.looping = false;
         state.rate = 1.0;
     }
 
@@ -824,6 +836,7 @@ fn start(
         }
     };
     node.set_buffer(Some(buffer));
+    node.set_loop(state.borrow().looping);
     node.playback_rate().set_value(speed);
     state.borrow_mut().rate = f64::from(speed);
     if let Err(e) = node.connect_with_audio_node(&context.destination()) {

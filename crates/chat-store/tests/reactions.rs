@@ -1665,3 +1665,69 @@ async fn clock_chat_merge_keeps_events_from_the_replaced_destination_row() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].emoji, "new");
 }
+
+#[tokio::test]
+async fn history_sticker_keeps_a_download_reference_until_replaced() {
+    let (db, store) = test_store().await;
+    let chat = jid(PEER);
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::RECENT;
+    let mut conversation = wa::Conversation::default();
+    conversation.id = PEER.to_string();
+    let mut sticker = wa::Message::default();
+    let media = sticker.sticker_message.get_or_insert_default();
+    media.direct_path = Some("/sticker".into());
+    media.media_key = Some(vec![3; 32]);
+    media.file_enc_sha256 = Some(vec![7; 32]);
+    let assoc = sticker
+        .message_context_info
+        .get_or_insert_default()
+        .message_association
+        .get_or_insert_default();
+    assoc.association_type = Some(wa::message_association::AssociationType::StickerAnnotation);
+    assoc.parent_message_key.get_or_insert_default().id = Some("target".into());
+    for (id, message, seconds) in [
+        ("target", wa::Message::text("hello"), 100),
+        ("annotation", sticker, 101),
+    ] {
+        let mut row = wa::HistorySyncMsg::default();
+        let info = row.message.get_or_insert_default();
+        let key = info.key.get_or_insert_default();
+        key.from_me = Some(id == "annotation");
+        key.id = Some(id.into());
+        key.remote_jid = Some(PEER.into());
+        info.message_timestamp = Some(seconds);
+        info.message = MessageField::some(message);
+        conversation.messages.push(row);
+    }
+    history.conversations.push(conversation);
+    let mut legacy = history.clone();
+    legacy.conversations[0].messages[1]
+        .message
+        .get_or_insert_default()
+        .message
+        .get_or_insert_default()
+        .sticker_message
+        .get_or_insert_default()
+        .media_key = None;
+    feed(&store, [history_sync_event(legacy)]).await;
+    let placeholder = store.reactions(&chat, "target").await.unwrap();
+    assert_eq!(placeholder[0].emoji, "[sticker]");
+    assert!(placeholder[0].sticker_proto.is_none());
+    feed(&store, [history_sync_event(history.clone())]).await;
+    store.close().await.unwrap();
+    let store = ChatStore::new_prepared(&db).await.unwrap();
+    let entries = store.reactions(&chat, "target").await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].emoji, "[sticker]");
+    assert!(entries[0].sticker_proto.is_some());
+    let mut key = wa::MessageKey::default();
+    key.id = Some("target".into());
+    key.from_me = Some(false);
+    store.record_reaction(&chat, &key, "👍", ts(102)).unwrap();
+    store.flush().await.unwrap();
+    feed(&store, [history_sync_event(history)]).await;
+    let entries = store.reactions(&chat, "target").await.unwrap();
+    assert_eq!(entries[0].emoji, "👍");
+    assert!(entries[0].sticker_proto.is_none());
+}

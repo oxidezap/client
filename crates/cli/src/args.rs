@@ -361,6 +361,18 @@ pub enum SendSubcommand {
     Voice(SendVoiceArgs),
     /// React to a message with an emoji
     React(SendReactArgs),
+    /// Send quick replies
+    Buttons(SendButtonsArgs),
+    /// Send a list grouped by section
+    List(SendListArgs),
+    /// Send native buttons or a carousel
+    Interactive(SendInteractiveArgs),
+    /// Send an OxideZap form
+    Form(SendFormArgs),
+    /// Ask a question
+    Question(SendQuestionArgs),
+    /// Answer a button, question or native interaction
+    Answer(SendAnswerArgs),
     /// Send a poll (or quiz with --correct)
     Poll(SendPollArgs),
     /// Send a WebP sticker reaction attached to a message
@@ -377,6 +389,8 @@ pub enum SendSubcommand {
     Status(SendStatusArgs),
     /// Send a WebP sticker
     Sticker(SendStickerArgs),
+    /// Forward a text post with its source channel
+    ChannelForward(SendChannelForwardArgs),
     /// Send a grouped media album (2+ photos/videos)
     Album(SendAlbumArgs),
     /// Send a bundled WebP sticker pack
@@ -386,8 +400,26 @@ pub enum SendSubcommand {
 }
 
 #[derive(Args)]
+pub struct SendChannelForwardArgs {
+    /// Recipient phone number, JID or chat name
+    #[usage(long)]
+    pub to: String,
+    /// Source channel JID ending in @newsletter
+    #[usage(long)]
+    pub channel: String,
+    /// Channel display name
+    #[usage(long)]
+    pub name: Option<String>,
+    /// Original channel post ID
+    #[usage(long)]
+    pub server_message_id: Option<i32>,
+    /// Text of the forwarded post
+    pub message: String,
+}
+
+#[derive(Args)]
 pub struct SendAlbumArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Optional caption attached to the first item
@@ -399,7 +431,7 @@ pub struct SendAlbumArgs {
 
 #[derive(Args)]
 pub struct SendStickerPackArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Pack display name
@@ -420,7 +452,7 @@ pub struct SendStickerPackArgs {
 
 #[derive(Args)]
 pub struct SendSelectArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Row id from the list message being answered
@@ -436,16 +468,22 @@ pub struct SendSelectArgs {
 
 #[derive(Args)]
 pub struct SendStickerArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
+    /// Path to an optional Ogg Opus soundtrack
+    #[usage(long)]
+    pub audio: Option<String>,
     /// Path to WebP sticker file
     pub file: String,
 }
 
 #[derive(Args)]
 pub struct SendTextArgs {
-    /// Recipient phone number or JID
+    /// Mark this message as view once
+    #[usage(long)]
+    pub view_once: bool,
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Message text content
@@ -463,7 +501,10 @@ pub struct SendTextArgs {
 
 #[derive(Args)]
 pub struct SendFileArgs {
-    /// Recipient phone number or JID
+    /// Mark this message as view once
+    #[usage(long)]
+    pub view_once: bool,
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Path to file on local filesystem
@@ -478,7 +519,10 @@ pub struct SendFileArgs {
 
 #[derive(Args)]
 pub struct SendVoiceArgs {
-    /// Recipient phone number or JID
+    /// Mark this message as view once
+    #[usage(long)]
+    pub view_once: bool,
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Path to audio file
@@ -498,8 +542,79 @@ pub struct SendReactArgs {
 }
 
 #[derive(Args)]
+pub struct SendButtonsArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    pub body: String,
+    /// Repeat once per reply label
+    #[usage(long = "button")]
+    pub buttons: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct SendListArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    pub body: String,
+    /// JSON array of sections with title and rows containing id, title and optional description
+    #[usage(long)]
+    pub sections: String,
+}
+
+#[derive(Args)]
+pub struct SendInteractiveArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    pub body: String,
+    /// JSON object with a buttons or carousel array
+    #[usage(long)]
+    pub content: String,
+}
+
+#[derive(Args)]
+pub struct SendFormArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    pub body: String,
+    /// JSON object with title and fields containing id, label, input and optional required
+    #[usage(long)]
+    pub form: String,
+}
+
+#[derive(Args)]
+pub struct SendQuestionArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    pub question: String,
+}
+
+#[derive(Args)]
+pub struct SendAnswerArgs {
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: String,
+    /// Original message ID
+    #[usage(long)]
+    pub reply_to: String,
+    /// Button or template reply ID
+    #[usage(long)]
+    pub button: Option<String>,
+    /// Answer to a question
+    #[usage(long)]
+    pub text: Option<String>,
+    /// Native reply JSON with quick_reply, selection or form
+    #[usage(long)]
+    pub response: Option<String>,
+}
+
+#[derive(Args)]
 pub struct SendPollArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Question title
@@ -527,7 +642,7 @@ pub struct SendStickerReactArgs {
 
 #[derive(Args)]
 pub struct SendLocationArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Latitude
@@ -974,7 +1089,7 @@ pub struct EventRsvpArgs {
 
 #[derive(Args)]
 pub struct SendContactArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     #[usage(long)]
     pub to: String,
     /// Contact display name
@@ -990,10 +1105,13 @@ pub struct SendContactArgs {
 
 #[derive(Args)]
 pub struct SendEventArgs {
-    /// Recipient phone number or JID
-    pub to: String,
-    /// Event title
-    pub name: String,
+    /// Recipient name, phone number or JID
+    #[usage(long)]
+    pub to: Option<String>,
+    /// Event title, or the recipient in the legacy positional form
+    pub title: String,
+    /// Event title when the recipient is positional
+    pub legacy_title: Option<String>,
     /// Event description
     #[usage(long)]
     pub description: Option<String>,
@@ -1013,7 +1131,7 @@ pub struct SendEventArgs {
 
 #[derive(Args)]
 pub struct SendScheduledArgs {
-    /// Recipient phone number or JID
+    /// Unique chat or contact name, phone number or JID
     pub to: String,
     /// Unix timestamp in seconds when the message should reveal
     #[usage(long)]

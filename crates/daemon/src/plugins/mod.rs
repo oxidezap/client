@@ -339,6 +339,7 @@ impl Commands for Bridge {
             return Outcome::NoSession;
         }
         self.ask(Action::SendText(oxidezap_ipc::SendText {
+            view_once: false,
             jid: jid.to_owned(),
             text: text.to_owned(),
             // The daemon invents one. A plugin has no bubble to rename, so a

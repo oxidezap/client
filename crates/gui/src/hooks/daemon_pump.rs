@@ -232,6 +232,7 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 } else if stores::status(cx).update(cx, |s, cx| s.finish_status_page(cx)) {
                     daemon_sync::reload_status_messages(cx);
                 }
+                crate::components::status_page::resume_chat_status(cx);
             }
             daemon_sync::sync_sender_avatars(senders, cx);
         }
@@ -360,6 +361,8 @@ pub fn dispatch_ui_event(event: UiEvent, cx: &mut App) {
         | UiEvent::SystemNotice { .. }
         | UiEvent::ChatPresence { .. }
         | UiEvent::PresenceUpdated { .. }
+        | UiEvent::MessageRevoked { .. }
+        | UiEvent::EventResponsesUpdated { .. }
         | UiEvent::PollVotesUpdated { .. }
         | UiEvent::FavoritesUpdated { .. }
         | UiEvent::LabelsUpdated { .. }
@@ -677,6 +680,28 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
                 c.apply_availability(jid, availability, cx);
             });
         }
+        UiEvent::MessageRevoked {
+            author,
+            chat_jid,
+            message_id,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_message_revoked(&chat_jid, &message_id, Some(&author), cx)
+            });
+            stores::chats(cx).update(cx, |t, cx| {
+                t.apply_message_revoked(&chat_jid, &message_id, &author, cx)
+            });
+        }
+        UiEvent::EventResponsesUpdated {
+            chat_jid,
+            event_id,
+            rsvps,
+            my_rsvp,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_event_responses(&chat_jid, &event_id, rsvps, my_rsvp, cx)
+            });
+        }
         UiEvent::PollVotesUpdated {
             chat_jid,
             poll_id,
@@ -943,6 +968,108 @@ mod tests {
     }
 
     #[gpui::test]
+    fn group_revoke_preserves_the_other_authors_with_the_same_id(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let jid = fixtures::GROUP;
+            let rows = vec![
+                fixtures::outgoing("same", "mine"),
+                fixtures::message("same", "234@lid", "first"),
+                fixtures::message("same", "567:4@s.whatsapp.net", "target"),
+            ];
+            let timeline = stores::timeline(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat_with(jid, 2, rows.clone())], cx);
+                c.apply_message_received(
+                    jid,
+                    &fixtures::message("same", "345@lid", "new tail"),
+                    None,
+                    false,
+                    cx,
+                );
+            });
+            timeline.update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+            dispatch_ui_event(
+                UiEvent::MessageRevoked {
+                    chat_jid: jid.into(),
+                    message_id: "same".into(),
+                    author: oxidezap_core::RevokeAuthor::Participant {
+                        jid: "678@lid".into(),
+                        alternate: Some("567@s.whatsapp.net".into()),
+                    },
+                },
+                cx,
+            );
+            let rows = timeline.read(cx).messages_for(jid);
+            assert!(!rows[0].revoked && !rows[1].revoked && rows[2].revoked);
+            let chat = chats.read(cx).chat_by_jid(jid).unwrap();
+            assert_eq!(chat.last_message.as_deref(), Some("new tail"));
+            assert!(
+                !chat.messages[0].revoked && !chat.messages[1].revoked && chat.messages[2].revoked
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn rsvp_hooks_preserve_the_event_and_stop_at_revoke(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{EventContent, EventRsvpEntry, EventRsvpStatus as Answer};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let timeline = stores::timeline(cx);
+            let mut row = fixtures::message("ev", fixtures::PEER, "Dinner");
+            row.event = Some(EventContent {
+                name: "Dinner".into(),
+                location_name: Some("Park".into()),
+                rsvps: vec![],
+                my_rsvp: None,
+                start_time: None,
+                end_time: None,
+                join_link: None,
+                description: None,
+                is_canceled: false,
+                extra_guests_allowed: false,
+            });
+            timeline.update(cx, |s, cx| {
+                s.apply_message_received(fixtures::PEER.into(), row.clone(), cx)
+            });
+            let response = UiEvent::EventResponsesUpdated {
+                chat_jid: fixtures::PEER.into(),
+                event_id: "ev".into(),
+                my_rsvp: Some(Answer::Going),
+                rsvps: vec![EventRsvpEntry {
+                    responder_jid: "1@lid".into(),
+                    status: Answer::Going,
+                    extra_guests: 0,
+                    timestamp_ms: 12345,
+                }],
+            };
+            dispatch_ui_event(response.clone(), cx);
+            timeline.update(cx, |s, cx| {
+                s.apply_message_received(fixtures::PEER.into(), row, cx)
+            });
+            let rows = timeline.read(cx).messages_for(fixtures::PEER);
+            let event = rows[0].event.as_ref().unwrap();
+            assert_eq!(event.location_name.as_deref(), Some("Park"));
+            assert_eq!(event.rsvps.len(), 1);
+            assert_eq!(event.my_rsvp, Some(Answer::Going));
+            dispatch_ui_event(
+                UiEvent::MessageRevoked {
+                    chat_jid: fixtures::PEER.into(),
+                    message_id: "ev".into(),
+                    author: oxidezap_core::RevokeAuthor::DirectPeer,
+                },
+                cx,
+            );
+            dispatch_ui_event(response, cx);
+            let rows = timeline.read(cx).messages_for(fixtures::PEER);
+            assert!(rows[0].revoked && rows[0].event.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn dispatch_ui_event_routes_lifecycle_and_messaging_events(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -1066,6 +1193,85 @@ mod tests {
                 oxidezap_core::time::now_utc(),
             );
             assert_eq!(feed.authors().len(), 1);
+        });
+    }
+}
+
+#[cfg(test)]
+mod avatar_status_tests {
+    use super::*;
+    use crate::components::status_page::open_chat_status;
+    use oxidezap_core::{STATUS_BROADCAST_JID as FEED, fixtures};
+
+    #[gpui::test]
+    fn pending_avatar_is_scoped_to_the_current_page_and_account(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            stores::status(cx).update(cx, |s, cx| s.mark_status_requested(None, cx));
+            open_chat_status(fixtures::PEER, cx);
+            assert!(stores::status(cx).read(cx).pending_avatar.is_some());
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Calls, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(stores::status(cx).read(cx).pending_avatar.is_none());
+            stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Chats, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            open_chat_status(fixtures::PEER, cx);
+            let status = stores::status(cx);
+            assert!(status.read(cx).pending_avatar.is_some());
+            status.update(cx, |s, cx| s.clear(cx));
+            assert!(status.read(cx).pending_avatar.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_count_only_avatar_opens_after_the_matching_page_and_does_not_steal_later_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let mut row = fixtures::chat(fixtures::PEER_LID, 0);
+            row.status_count = 1;
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![row], cx);
+                c.apply_phones_resolved(
+                    vec![(fixtures::PEER_LID.into(), fixtures::PEER.into())],
+                    cx,
+                );
+            });
+            let status = stores::status(cx);
+            let timeline = stores::timeline(cx);
+            let generation = timeline.update(cx, |t, _| t.request_page(FEED));
+            status.update(cx, |s, cx| s.mark_status_requested(None, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert!(status.read(cx).viewer().is_none());
+            let mut slide = fixtures::message("slide", fixtures::PEER, "hello");
+            slide.timestamp = oxidezap_core::time::now_utc();
+            handle_account_frame(
+                FromDaemon::Messages {
+                    jid: FEED.into(),
+                    messages: vec![slide],
+                    next: None,
+                    generation,
+                },
+                cx,
+            );
+            let viewer = status.read(cx).viewer().unwrap();
+            assert_eq!(viewer.message_id, "slide");
+            assert_eq!(viewer.author_jid, fixtures::PEER);
+            assert!(status.read(cx).is_watched("slide"));
+            status.update(cx, |s, cx| s.close_viewer(cx));
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(true, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert!(status.read(cx).viewer().is_none());
+            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
+            open_chat_status(fixtures::PEER_LID, cx);
+            assert_eq!(status.read(cx).viewer().unwrap().message_id, "slide");
         });
     }
 }

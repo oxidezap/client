@@ -1043,8 +1043,10 @@ fn execute_command(
         },
         Commands::Send(send) => match send.command {
             Some(args::SendSubcommand::Text(t)) => {
+                let to = resolve_recipient(client, t.to)?;
                 let resp = client.request(ClientRequest::SendText {
-                    to: recipient_jid(t.to),
+                    view_once: t.view_once,
+                    to,
                     message: t.message,
                     reply_to: t.reply_to,
                     mentions: t.mentions.into_iter().map(recipient_jid).collect(),
@@ -1066,8 +1068,10 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::File(f)) => {
+                let to = resolve_recipient(client, f.to)?;
                 let resp = client.request(ClientRequest::SendMedia {
-                    to: recipient_jid(f.to),
+                    view_once: f.view_once,
+                    to,
                     file_path: absolutize_path(f.file),
                     caption: f.caption,
                     mime_type: None,
@@ -1079,8 +1083,10 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Voice(v)) => {
+                let to = resolve_recipient(client, v.to)?;
                 let resp = client.request(ClientRequest::SendAudio {
-                    to: recipient_jid(v.to),
+                    view_once: v.view_once,
+                    to,
                     file_path: absolutize_path(v.file),
                     ptt: true,
                 })?;
@@ -1108,9 +1114,92 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::SendSubcommand::Buttons(args)) => {
+                let request = ClientRequest::SendButtons {
+                    to: resolve_recipient(client, args.to)?,
+                    body: args.body,
+                    buttons: args.buttons,
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
+            Some(args::SendSubcommand::List(args)) => {
+                let request = ClientRequest::SendList {
+                    to: resolve_recipient(client, args.to)?,
+                    body: args.body,
+                    sections: serde_json::from_str(&args.sections).map_err(|e| {
+                        oxidezap_wire::ApiError::invalid_argument(format!(
+                            "invalid --sections JSON ({e})"
+                        ))
+                    })?,
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
+            Some(args::SendSubcommand::Interactive(args)) => {
+                let request = ClientRequest::SendInteractive {
+                    to: resolve_recipient(client, args.to)?,
+                    body: args.body,
+                    content: serde_json::from_str(&args.content).map_err(|e| {
+                        oxidezap_wire::ApiError::invalid_argument(format!(
+                            "invalid --content JSON ({e})"
+                        ))
+                    })?,
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
+            Some(args::SendSubcommand::Form(args)) => {
+                let request = ClientRequest::SendForm {
+                    to: resolve_recipient(client, args.to)?,
+                    body: args.body,
+                    form: serde_json::from_str(&args.form).map_err(|e| {
+                        oxidezap_wire::ApiError::invalid_argument(format!(
+                            "invalid --form JSON ({e})"
+                        ))
+                    })?,
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
+            Some(args::SendSubcommand::Question(args)) => {
+                let request = ClientRequest::SendQuestion {
+                    to: resolve_recipient(client, args.to)?,
+                    question: args.question,
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
+            Some(args::SendSubcommand::Answer(args)) => {
+                let chat_jid = resolve_recipient(client, args.to)?;
+                let message_id = args.reply_to;
+                let request = match (args.button, args.text, args.response) {
+                    (Some(id), None, None) => ClientRequest::SendButtonReply {
+                        chat_jid,
+                        message_id,
+                        id,
+                    },
+                    (None, Some(text), None) => ClientRequest::SendQuestionResponse {
+                        chat_jid,
+                        message_id,
+                        text,
+                    },
+                    (None, None, Some(json)) => ClientRequest::SendInteractiveResponse {
+                        chat_jid,
+                        message_id,
+                        response: serde_json::from_str(&json).map_err(|e| {
+                            oxidezap_wire::ApiError::invalid_argument(format!(
+                                "invalid --response JSON ({e})"
+                            ))
+                        })?,
+                    },
+                    _ => {
+                        return Err(oxidezap_wire::ApiError::invalid_argument(
+                            "supply exactly one of --button, --text or --response",
+                        ));
+                    }
+                };
+                print_business_send(client.request(request)?, output_mode)
+            }
             Some(args::SendSubcommand::Poll(p)) => {
+                let to = resolve_recipient(client, p.to)?;
                 let resp = client.request(ClientRequest::SendPoll {
-                    to: recipient_jid(p.to),
+                    to,
                     question: p.question,
                     options: p.options,
                     selectable_count: p.selectable,
@@ -1137,8 +1226,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Location(loc)) => {
+                let to = resolve_recipient(client, loc.to)?;
                 let resp = client.request(ClientRequest::SendLocation {
-                    to: recipient_jid(loc.to),
+                    to,
                     latitude: loc.lat,
                     longitude: loc.lng,
                     name: loc.name,
@@ -1153,8 +1243,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Contact(c)) => {
+                let to = resolve_recipient(client, c.to)?;
                 let resp = client.request(ClientRequest::SendContact {
-                    to: recipient_jid(c.to),
+                    to,
                     name: c.name,
                     phone: c.phone,
                     org: c.org,
@@ -1165,9 +1256,19 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Event(e)) => {
+                let (recipient, name) = match (e.to, e.legacy_title) {
+                    (Some(to), None) => (to, e.title),
+                    (None, Some(name)) => (e.title, name),
+                    _ => {
+                        return Err(oxidezap_wire::ApiError::invalid_argument(
+                            "expected send event --to RECIPIENT TITLE",
+                        ));
+                    }
+                };
+                let to = resolve_recipient(client, recipient)?;
                 let resp = client.request(ClientRequest::SendEvent {
-                    to: recipient_jid(e.to),
-                    name: e.name,
+                    to,
+                    name,
                     description: e.description,
                     start_time: e.start_time,
                     end_time: e.end_time,
@@ -1180,8 +1281,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Scheduled(s)) => {
+                let to = resolve_recipient(client, s.to)?;
                 let resp = client.request(ClientRequest::ScheduleMessage {
-                    to: recipient_jid(s.to),
+                    to,
                     text: s.text,
                     send_at: s.at,
                 })?;
@@ -1229,8 +1331,10 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Sticker(s)) => {
+                let to = resolve_recipient(client, s.to)?;
                 let resp = client.request(ClientRequest::SendSticker {
-                    to: recipient_jid(s.to),
+                    audio_path: s.audio.map(absolutize_path),
+                    to,
                     file_path: absolutize_path(s.file),
                 })?;
                 if let DaemonResponse::MessageSent { id, .. } = resp {
@@ -1238,9 +1342,21 @@ fn execute_command(
                 }
                 Ok(())
             }
+            Some(args::SendSubcommand::ChannelForward(post)) => {
+                let to = resolve_recipient(client, post.to)?;
+                let resp = client.request(ClientRequest::SendChannelForward {
+                    to,
+                    channel_jid: post.channel,
+                    channel_name: post.name,
+                    server_message_id: post.server_message_id,
+                    message: post.message,
+                })?;
+                print_business_send(resp, output_mode)
+            }
             Some(args::SendSubcommand::Album(a)) => {
+                let to = resolve_recipient(client, a.to)?;
                 let resp = client.request(ClientRequest::SendAlbum {
-                    to: recipient_jid(a.to),
+                    to,
                     file_paths: a.files.into_iter().map(absolutize_path).collect(),
                     caption: a.caption,
                 })?;
@@ -1254,8 +1370,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::StickerPack(p)) => {
+                let to = resolve_recipient(client, p.to)?;
                 let resp = client.request(ClientRequest::SendStickerPack {
-                    to: recipient_jid(p.to),
+                    to,
                     name: p.name,
                     publisher: p.publisher,
                     files: p.files.into_iter().map(absolutize_path).collect(),
@@ -1272,8 +1389,9 @@ fn execute_command(
                 Ok(())
             }
             Some(args::SendSubcommand::Select(s)) => {
+                let to = resolve_recipient(client, s.to)?;
                 let resp = client.request(ClientRequest::SendListResponse {
-                    to: recipient_jid(s.to),
+                    to,
                     title: s.title,
                     row_id: s.row_id,
                     reply_to: s.reply_to,
@@ -2831,6 +2949,97 @@ fn execute_command(
     }
 }
 
+fn matching_recipient<'a>(
+    name: &str,
+    candidates: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<String, oxidezap_wire::ApiError> {
+    use oxidezap_wire::ApiError;
+    let name = name.trim().to_lowercase();
+    let mut found = None;
+    for (jid, label) in candidates {
+        if name.is_empty() || label.trim().to_lowercase() != name {
+            continue;
+        }
+        if found.is_some_and(|other| other != jid) {
+            return Err(ApiError::invalid_argument(
+                "ambiguous recipient name, specify a JID",
+            ));
+        }
+        found = Some(jid);
+    }
+    found
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::invalid_argument("no chat or contact with that name"))
+}
+
+fn print_business_send(
+    response: DaemonResponse,
+    mode: OutputMode,
+) -> Result<(), oxidezap_wire::ApiError> {
+    let DaemonResponse::MessageSent { id, .. } = response else {
+        return Err(oxidezap_wire::ApiError::internal(
+            "expected a sent message ID",
+        ));
+    };
+    print_result(mode, &serde_json::json!({ "id": id }), |_| {
+        println!("Sent {id}")
+    });
+    Ok(())
+}
+
+fn resolve_recipient(
+    client: &mut IpcClient,
+    raw: String,
+) -> Result<String, oxidezap_wire::ApiError> {
+    use oxidezap_wire::ApiError;
+    let name = recipient_jid(raw.trim().to_owned());
+    if name.contains('@') {
+        return Ok(name);
+    }
+    if name.is_empty() {
+        return Err(ApiError::invalid_argument("empty recipient"));
+    }
+    const LIMIT: usize = 200;
+    let mut chats = Vec::new();
+    for archived in [false, true] {
+        let page = fetch_chats(client, LIMIT, Some(name.clone()), archived)?;
+        if page.len() == LIMIT {
+            return Err(ApiError::invalid_argument(
+                "too many matching chats, specify a JID",
+            ));
+        }
+        chats.extend(page);
+    }
+    let DaemonResponse::Contacts { contacts } = client.request(ClientRequest::ListContacts {
+        query: Some(name.clone()),
+        limit: LIMIT,
+    })?
+    else {
+        return Err(ApiError::internal("contact lookup failed"));
+    };
+    if contacts.len() == LIMIT {
+        return Err(ApiError::invalid_argument(
+            "too many matching contacts, specify a JID",
+        ));
+    }
+    matching_recipient(
+        &name,
+        chats
+            .iter()
+            .map(|chat| (chat.jid.as_str(), chat.name.as_str()))
+            .chain(contacts.iter().flat_map(|c| {
+                [
+                    c.alias.as_deref(),
+                    c.name.as_deref(),
+                    c.push_name.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(move |label| (c.canonical_jid.as_deref().unwrap_or(&c.jid), label))
+            })),
+    )
+}
+
 /// A recipient as the daemon's protocol spells it. The send commands
 /// promise a phone number or a JID; a bare number (with the punctuation
 /// people type) becomes the user JID here, and anything already carrying
@@ -2938,10 +3147,8 @@ fn merge_chat_page(
 }
 
 /// Chats up to `limit`, following the daemon's cursor. A page is read
-/// before channels and the status broadcast are filtered out of it, so
-/// one page can come back short — or empty — while regular chats sit
-/// behind it; the cursor is the only honest end of the list. A cursor
-/// that repeats ends the walk rather than looping on it.
+/// before the daemon filters it, so even an empty page may have a
+/// successor. A partial directory cannot prove a recipient is unique.
 fn fetch_chats(
     client: &mut IpcClient,
     limit: usize,
@@ -2950,7 +3157,7 @@ fn fetch_chats(
 ) -> Result<Vec<oxidezap_wire::dto::ChatDto>, oxidezap_wire::ApiError> {
     let mut collected = Vec::new();
     let mut offset: Option<String> = None;
-    let mut seen_cursors: Vec<String> = Vec::new();
+    let mut seen_cursors = std::collections::HashSet::new();
     while collected.len() < limit {
         let page_limit = (limit - collected.len()).clamp(50, 100);
         let resp = client.request(ClientRequest::ListChats {
@@ -2960,16 +3167,16 @@ fn fetch_chats(
             archived,
         })?;
         let DaemonResponse::Chats { chats, next_cursor } = resp else {
-            break;
+            return Err(oxidezap_wire::ApiError::internal("expected a chat page"));
         };
         merge_chat_page(&mut collected, chats, limit);
-        match next_cursor {
-            Some(cursor) if !seen_cursors.contains(&cursor.0) => {
-                seen_cursors.push(cursor.0.clone());
-                offset = Some(cursor.0);
-            }
-            _ => break,
+        let Some(cursor) = next_cursor else { break };
+        if !seen_cursors.insert(cursor.0.clone()) {
+            return Err(oxidezap_wire::ApiError::internal(
+                "chat directory cursor repeated",
+            ));
         }
+        offset = Some(cursor.0);
     }
     Ok(collected)
 }
@@ -3001,7 +3208,17 @@ fn message_line(m: &oxidezap_wire::dto::MessageDto) -> String {
         format!("[{}] {prefix}[contact] {}", m.id, names.join("; "))
     } else if let Some(ev) = &m.event {
         let canceled = if ev.is_canceled { " [canceled]" } else { "" };
-        format!("[{}] {prefix}[event{canceled}] {}", m.id, ev.name)
+        let location = ev
+            .location_name
+            .as_deref()
+            .map(|l| format!(" · {l}"))
+            .unwrap_or_default();
+        format!(
+            "[{}] {prefix}[event{canceled}] {}{location} · {} responses",
+            m.id,
+            ev.name,
+            ev.rsvps.len()
+        )
     } else if let Some(sched) = &m.scheduled {
         let key = sched.reveal_key_id.as_deref().unwrap_or("unknown");
         format!("[{}] {prefix}[scheduled key={key}]", m.id)
@@ -3054,6 +3271,19 @@ fn print_contact(contact: &oxidezap_wire::dto::ContactDto) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipient_names_must_match_exactly_one_address() {
+        let a = "test-a@example.invalid";
+        let b = "test-b@example.invalid";
+        assert_eq!(
+            matching_recipient(" João ", [(a, "joão"), (a, "JOÃO"), (b, "João Paulo")]).unwrap(),
+            a
+        );
+        assert!(matching_recipient("name", [(a, "name"), (b, "name")]).is_err());
+        assert!(matching_recipient("name", [(a, "not name")]).is_err());
+        assert!(matching_recipient("", [(a, "")]).is_err());
+    }
 
     #[test]
     fn bare_phone_numbers_become_user_jids() {
