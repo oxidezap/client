@@ -37,7 +37,8 @@ use gpui::{
     Window, anchored, deferred, div, point, prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::{
-    Availability, ChannelRole, MediaType, MessageStatus, QuotedKind, QuotedMessage,
+    AccountId, Availability, ChannelRole, MediaType, MessageStatus, QuotedKind, QuotedMessage,
+    VisibleMessage,
 };
 
 use self::bubble::{
@@ -264,11 +265,13 @@ pub struct ChatView {
     pinned_to_bottom: bool,
     last_max_scroll_y: f32,
     last_chat_jid: Option<String>,
+    last_chat_account: AccountId,
     history_start: Option<history_scroll::HistoryStart>,
     resume_reading: bool,
     resume_requested_from: Option<oxidezap_ipc::PageCursor>,
     viewport_read_task: Option<Task<()>>,
     viewport_read_retries: u8,
+    gallery_reads: Vec<VisibleMessage>,
 
     last_msg_count: usize,
     last_tail_len: usize,
@@ -542,11 +545,13 @@ impl ChatView {
             pinned_to_bottom: true,
             last_max_scroll_y: 0.0,
             last_chat_jid: None,
+            last_chat_account: session.read(cx).active_account(),
             history_start: None,
             resume_reading: true,
             resume_requested_from: None,
             viewport_read_task: None,
             viewport_read_retries: 0,
+            gallery_reads: Vec::new(),
 
             last_msg_count: 0,
             last_tail_len: 0,
@@ -1623,9 +1628,37 @@ impl ChatView {
         visible_tiles: album::VisibleAlbumReads,
         cx: &mut Context<Self>,
     ) {
+        if !crate::hooks::attention::timeline_visible(&jid, cx) {
+            return;
+        }
+        let visible =
+            history_scroll::visible_items(&self.scroll, candidates.iter().map(|(index, _)| *index));
+        let mut messages: Vec<VisibleMessage> = candidates
+            .iter()
+            .filter(|(index, _)| visible.contains(index))
+            .map(|(_, row)| VisibleMessage {
+                id: row.id.clone(),
+                sender: row.sender.clone(),
+            })
+            .collect();
+        let remaining = oxidezap_core::MAX_VISIBLE_READ.saturating_sub(messages.len());
+        messages.extend(visible_tiles.take().into_iter().take(remaining));
+        let manually_unread = stores::chats(cx)
+            .read(cx)
+            .chat_by_jid(&jid)
+            .is_some_and(|chat| chat.manually_unread);
+        self.submit_visible_reads(jid, messages, manually_unread, cx);
+    }
+
+    fn submit_visible_reads(
+        &mut self,
+        jid: String,
+        timeline: Vec<VisibleMessage>,
+        manually_unread: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.viewport_read_task.is_some()
-            || !crate::hooks::attention::timeline_visible(&jid, cx)
-            || stores::ui(cx).read(cx).is_app_locked()
+            || !crate::hooks::attention::chat_visible(&jid, cx)
             || self.business_dialog.is_some()
             || self.document.is_some()
             || self.event_responses_id.is_some()
@@ -1634,33 +1667,27 @@ impl ChatView {
             return;
         }
         let session = stores::session(cx);
-        let Some(client) = session.read(cx).client_arc() else {
-            return;
-        };
         if !matches!(
             session.read(cx).app_state(),
             oxidezap_core::AppState::Connected
         ) {
             return;
         }
-        let visible =
-            history_scroll::visible_items(&self.scroll, candidates.iter().map(|(index, _)| *index));
-        let mut messages: Vec<_> = candidates
+        let Some(client) = session.read(cx).client_arc() else {
+            return;
+        };
+        let messages: Vec<_> = self
+            .gallery_reads
             .iter()
-            .filter(|(index, _)| visible.contains(index))
-            .map(|(_, row)| oxidezap_core::VisibleMessage {
-                id: row.id.clone(),
-                sender: row.sender.clone(),
-            })
+            .cloned()
+            .chain(
+                timeline
+                    .into_iter()
+                    .filter(|key| !self.gallery_reads.contains(key)),
+            )
+            .take(oxidezap_core::MAX_VISIBLE_READ)
             .collect();
-        let remaining = oxidezap_core::MAX_VISIBLE_READ.saturating_sub(messages.len());
-        messages.extend(visible_tiles.take().into_iter().take(remaining));
-        if messages.is_empty()
-            && !stores::chats(cx)
-                .read(cx)
-                .chat_by_jid(&jid)
-                .is_some_and(|chat| chat.manually_unread)
-        {
+        if messages.is_empty() && !manually_unread {
             return;
         }
         let rx = client.mark_visible_read(jid.clone(), messages.clone());
@@ -1682,10 +1709,14 @@ impl ChatView {
                 }
                 if matches!(result, Ok(Ok(()))) {
                     v.viewport_read_retries = 0;
+                    v.gallery_reads.retain(|key| !messages.contains(key));
                     stores::timeline(cx).update(cx, |tl, cx| {
                         tl.acknowledge_visible_read(&jid, &messages, cx)
                     });
-                } else if retry && crate::hooks::attention::timeline_visible(&jid, cx) {
+                    if !v.gallery_reads.is_empty() {
+                        cx.notify();
+                    }
+                } else if retry && crate::hooks::attention::chat_visible(&jid, cx) {
                     v.viewport_read_retries = retries + 1;
                     cx.notify();
                 }
@@ -2051,7 +2082,9 @@ impl Render for ChatView {
         let show_scroll_bottom = max_y_before > f32::from(metrics.space_xxl())
             && dist_from_bottom > f32::from(metrics.chat_row_height());
 
-        let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str());
+        let account = stores::session(cx).read(cx).active_account();
+        let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str())
+            || self.last_chat_account != account;
         let first = messages.iter().find(|m| !album::is_grouped(m));
         // The first bubble follows its day divider and, when present, the load button.
         let first_index = 1 + usize::from(has_older);
@@ -2078,9 +2111,11 @@ impl Render for ChatView {
             self.resume_requested_from = None;
             self.viewport_read_task = None;
             self.viewport_read_retries = 0;
+            self.gallery_reads.clear();
             self.sync_composer(cx);
             self.scroll = ScrollHandle::new();
             self.last_chat_jid = Some(jid.clone());
+            self.last_chat_account = account;
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
             self.pinned_to_bottom = true;
@@ -2959,14 +2994,16 @@ impl Render for ChatView {
             }
         }
         if (!self.resume_reading || (!is_loading && messages.is_empty()))
-            && (!unread_items.is_empty() || unread_album || chat.manually_unread)
+            && (!unread_items.is_empty()
+                || unread_album
+                || chat.manually_unread
+                || !self.gallery_reads.is_empty())
             && self.viewport_read_task.is_none()
             && crate::hooks::attention::timeline_visible(&jid, cx)
             && !(is_narrow && (self.contact_info_jid.is_some() || self.search_open))
         {
             let target = this.downgrade();
             let jid = jid.clone();
-            let account = stores::session(cx).read(cx).active_account();
             window.on_next_frame(move |_, cx| {
                 let _ = target.update(cx, |view, cx| {
                     if stores::session(cx).read(cx).active_account() == account {
@@ -5786,6 +5823,7 @@ impl Render for ChatView {
         let wallpaper_el =
             wallpaper::render_chat_wallpaper(stores::ui(cx).read(cx).chat_wallpaper_photo(), cx);
 
+        let mut displayed_album_child = None;
         let media_viewer_overlay = self.media_viewer_msg_id.clone().and_then(|active_id| {
             if let Some(modal) = self.render_reveal_modal(window, cx) {
                 return Some(modal);
@@ -5846,6 +5884,14 @@ impl Render for ChatView {
             } else {
                 poster
             };
+            displayed_album_child = (display_media.is_some()
+                && album::is_grouped(&active_msg)
+                && active_msg.is_unread_incoming())
+            .then(|| VisibleMessage {
+                id: active_msg.id.clone(),
+                sender: active_msg.sender.clone(),
+            })
+            .filter(|key| !self.gallery_reads.contains(key));
 
             let caption = active_media
                 .caption
@@ -6941,6 +6987,29 @@ impl Render for ChatView {
             .when_some(toast_overlay, |el, ov| el.child(ov))
             .when_some(media_viewer_overlay, |el, ov| el.child(ov))
             .into_any_element();
+        if (displayed_album_child.is_some()
+            || (self.media_viewer_msg_id.is_some()
+                && self.viewport_read_task.is_none()
+                && !self.gallery_reads.is_empty()))
+            && crate::hooks::attention::chat_visible(&jid, cx)
+        {
+            let target = this.downgrade();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |view, cx| {
+                    if stores::session(cx).read(cx).active_account() != account
+                        || !crate::hooks::attention::chat_visible(&jid, cx)
+                    {
+                        return;
+                    }
+                    if let Some(key) = displayed_album_child
+                        && !view.gallery_reads.contains(&key)
+                    {
+                        view.gallery_reads.push(key);
+                    }
+                    view.submit_visible_reads(jid, Vec::new(), false, cx);
+                });
+            });
+        }
         let t_end = wacore::time::Instant::now();
         let total_ms = t_end
             .saturating_duration_since(t_render_start)
@@ -6963,6 +7032,112 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn album_gallery_reads_only_the_displayed_child(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        use oxidezap_ipc::{ClientRequest, Request};
+        use std::io::{BufRead as _, BufReader};
+
+        let path = std::env::temp_dir().join(format!("oxi-album-read-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = oxidezap_ipc::Endpoint::connect_at(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let (_, writer) = endpoint.split().unwrap();
+        let jid = fixtures::PEER;
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_client(Some(
+                    crate::session::Session::with_test_writer(writer).into(),
+                ));
+                s.set_app_state(oxidezap_core::AppState::Connected, cx);
+            });
+            stores::chats(cx).update(cx, |s, cx| {
+                s.set_test_chats(vec![fixtures::chat(jid, 6)], cx);
+                s.select_chat(Some(jid.into()), cx);
+            });
+            let mut header = fixtures::message("album", jid, "");
+            header.is_read = true;
+            header.album = Some(oxidezap_core::AlbumContent {
+                parent_album_id: None,
+                expected_image_count: 6,
+                expected_video_count: 0,
+            });
+            let rows = ["one", "two", "three", "four", "five", "six"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let mut row = fixtures::message(id, jid, "");
+                    row.timestamp = fixtures::at(index as i64 + 1);
+                    let bytes = stores::generate_qr_png(id).unwrap();
+                    crate::utils::predecode_photo_buffer_sync(&bytes);
+                    row.media = Some(fixtures::image(bytes));
+                    row.album = Some(oxidezap_core::AlbumContent {
+                        parent_album_id: Some("album".into()),
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                    });
+                    row
+                })
+                .collect::<Vec<_>>();
+            let rows = std::iter::once(header).chain(rows).collect();
+            stores::timeline(cx).update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+        });
+        let window = cx.open_window(size(px(717.), px(786.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                cx.global_mut::<crate::hooks::HooksRuntime>().focused = true;
+                v.open_media_viewer("five".into(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("displayed album read");
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            request.request,
+            ClientRequest::MarkVisibleRead {
+                jid: jid.into(),
+                messages: vec![oxidezap_core::VisibleMessage {
+                    id: "five".into(),
+                    sender: jid.into(),
+                }],
+            }
+        );
+        window
+            .update(cx, |v, _, cx| {
+                assert!(v.step_gallery(media_viewer::GalleryStep::Next, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, _| {
+                assert!(v.viewport_read_task.is_some());
+                assert_eq!(
+                    v.gallery_reads
+                        .iter()
+                        .map(|key| key.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["five", "six"]
+                );
+            })
+            .unwrap();
+        line.clear();
+        assert_eq!(
+            reader.read_line(&mut line).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[gpui::test]
     fn chat_gallery_arrows_skip_revoked_rows_and_stop_at_album_edges(
