@@ -113,8 +113,13 @@ impl IntroScreen {
             let search_ph = crate::tr!(SearchCountry);
             let phone_ph = crate::tr!(PhoneNumberPlaceholder);
             let lang_search = crate::tr!(Search);
-            this.language_dropdown
-                .update(cx, |d, cx| d.set_search_placeholder(lang_search, cx));
+            this.language_dropdown.update(cx, |d, cx| {
+                let code = Language::current().code();
+                if d.selected_key().as_ref() != code {
+                    d.select(code, cx);
+                }
+                d.set_search_placeholder(lang_search, cx);
+            });
             this.country_dropdown
                 .update(cx, |d, cx| d.set_search_placeholder(search_ph, cx));
             this.phone_input

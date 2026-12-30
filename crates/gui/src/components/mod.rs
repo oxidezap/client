@@ -13,6 +13,7 @@ pub mod nav_rail;
 pub mod pairing_card;
 pub mod quick_prefs;
 pub mod recovery_card;
+pub mod settings;
 pub mod startup_progress;
 pub mod status_page;
 

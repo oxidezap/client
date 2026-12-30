@@ -15,13 +15,14 @@ pub struct CustomIcons;
 /// Keeping this helper in `assets.rs` also ensures `RustEmbed` re-scans
 /// `assets/icons/**/*.svg` whenever nav icons are added or updated.
 pub fn log_nav_icon_diagnostics() {
-    const NAV_PATHS: [&str; 7] = [
+    const NAV_PATHS: [&str; 8] = [
         "icons/nav-chats.svg",
         "icons/nav-calls.svg",
         "icons/nav-status.svg",
         "icons/nav-channels.svg",
         "icons/nav-communities.svg",
         "icons/nav-media.svg",
+        "icons/nav-settings.svg",
         "icons/nav-archived.svg",
     ];
     for path in NAV_PATHS {

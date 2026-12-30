@@ -50,7 +50,7 @@ pub struct ThemeFile {
     /// are present, `preset` wins.
     #[serde(default, skip_serializing)]
     pub extends: Option<String>,
-    /// Brightness mode (`"system"`, `"light"`, or `"dark"`). Omitted means `"system"`.
+    /// Defaults to the legacy preset’s brightness when specified, otherwise `"system"`.
     pub mode: Option<String>,
     /// `compact` or `comfortable`.
     pub density: Option<String>,
@@ -109,6 +109,14 @@ impl Default for ThemeSettings {
     }
 }
 
+pub(crate) fn legacy_mode(name: Option<&str>) -> Option<ThemeMode> {
+    match name {
+        Some("tokyo-night" | "tokyo-night-storm") => Some(ThemeMode::Dark),
+        Some("tokyo-night-light") => Some(ThemeMode::Light),
+        _ => None,
+    }
+}
+
 impl ThemeSettings {
     /// Resolve a parsed file assuming a dark window ground.
     #[allow(
@@ -124,7 +132,10 @@ impl ThemeSettings {
     pub fn resolve_with_appearance(file: &ThemeFile, system_is_dark: bool) -> Self {
         let mut problems = Vec::new();
 
-        let preset = match file.preset.as_deref().or(file.extends.as_deref()) {
+        // Before brightness was independent, the extends value encoded it.
+        let legacy = file.extends.as_deref().filter(|_| file.preset.is_none());
+        let preset = match file.preset.as_deref().or(legacy) {
+            Some("tokyo-night-light") if legacy.is_some() => Preset::TokyoNight,
             None => Preset::default(),
             Some(name) => match name.parse::<Preset>() {
                 Ok(preset) => preset,
@@ -136,7 +147,7 @@ impl ThemeSettings {
         };
 
         let mode = match file.mode.as_deref() {
-            None => ThemeMode::default(),
+            None => legacy_mode(legacy).unwrap_or_default(),
             Some(name) => match name.parse::<ThemeMode>() {
                 Ok(mode) => mode,
                 Err(err) => {
@@ -451,6 +462,49 @@ mod tests {
         assert_eq!(settings.font_size, 18.0);
         let saved = serde_json::to_string(&settings.to_file()).unwrap();
         assert_eq!(parse(&saved).language, Language::Portuguese);
+    }
+
+    #[test]
+    fn legacy_tokyo_night_keeps_the_selected_colors_and_language() {
+        let settings = parse_for_appearance(
+            r##"{
+            "extends":"tokyo-night",
+            "colors":{"background":"#1d1f1f","sidebar":"#161717"},
+            "brand":{"message_sent":"#144d37"},
+            "density":"compact","font_size":18.0,"language":"pt"
+        }"##,
+            false,
+        );
+        assert!(settings.problems.is_empty(), "{:?}", settings.problems);
+        assert_eq!(settings.palette.background, Rgb(0x1d1f1f));
+        assert_eq!(settings.palette.sidebar, Rgb(0x161717));
+        assert_eq!(settings.palette.message_sent, Rgb(0x144d37));
+        assert_eq!(settings.language.code(), "pt");
+        assert_eq!(settings.font_size, 18.);
+        assert_eq!(settings.density, Density::Compact);
+        assert!(settings.mode.resolves_dark(false));
+    }
+
+    #[test]
+    fn old_theme_names_preserve_brightness_unless_overridden() {
+        for (name, preset, mode) in [
+            ("tokyo-night", Preset::TokyoNight, ThemeMode::Dark),
+            (
+                "tokyo-night-storm",
+                Preset::TokyoNightStorm,
+                ThemeMode::Dark,
+            ),
+            ("tokyo-night-light", Preset::TokyoNight, ThemeMode::Light),
+        ] {
+            let raw = serde_json::json!({"extends": name}).to_string();
+            let settings = resolve(&raw);
+            assert!(settings.problems.is_empty());
+            assert_eq!((settings.preset, settings.mode), (preset, mode));
+            let saved = serde_json::to_string(&settings.to_file()).unwrap();
+            assert_eq!(resolve(&saved).palette, settings.palette);
+            let explicit = serde_json::json!({"extends": name, "mode":"system"}).to_string();
+            assert_eq!(resolve(&explicit).mode, ThemeMode::System);
+        }
     }
 
     #[test]

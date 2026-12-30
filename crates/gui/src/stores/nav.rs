@@ -16,6 +16,7 @@ pub enum NavPage {
     Channels,
     Communities,
     Archived,
+    Settings,
     Profile,
 }
 

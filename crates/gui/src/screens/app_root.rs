@@ -203,7 +203,7 @@ mod tests {
             visual.run_until_parked();
         }
 
-        // 3b. Render WorkspaceScreen with fixed NavRail, all 7 full pages,
+        // 3b. Render WorkspaceScreen with fixed NavRail, all full pages,
         // definite (99+) & indefinite badges, photo buffer avatar, Media modal,
         // ChatListColumn sub-pages, filters, and LID-free rendering.
         visual.update(|_, cx| {
@@ -348,12 +348,17 @@ mod tests {
             stores::NavPage::Channels,
             stores::NavPage::Communities,
             stores::NavPage::Archived,
+            stores::NavPage::Settings,
             stores::NavPage::Profile,
         ] {
             visual.update(|_, cx| {
                 stores::nav(cx).update(cx, |n, cx| n.open_page(page, cx));
             });
             visual.run_until_parked();
+            if cfg!(debug_assertions) && page == stores::NavPage::Settings {
+                assert!(visual.debug_bounds("settings-appearance").is_some());
+                assert!(visual.debug_bounds("settings-presets").is_some());
+            }
             if cfg!(debug_assertions) && page == stores::NavPage::Profile {
                 assert!(visual.debug_bounds("profile-appearance").is_some());
             }

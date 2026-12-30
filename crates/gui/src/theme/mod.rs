@@ -91,6 +91,10 @@ impl ProductTheme {
         }
     }
 
+    pub fn base_font_size(&self) -> f32 {
+        self.base_font_size
+    }
+
     /// Live OS/browser dark polarity observed by the window.
     pub fn system_is_dark(&self) -> bool {
         self.system_is_dark

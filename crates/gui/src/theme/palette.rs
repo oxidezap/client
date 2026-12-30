@@ -366,11 +366,13 @@ pub enum Preset {
     AmberSand,
     BlackTouch,
     MidnightOled,
+    TokyoNight,
+    TokyoNightStorm,
 }
 
 impl Preset {
     /// Every preset, in the order Settings offers them.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Geist,
         Self::Emerald,
         Self::MicaSlate,
@@ -381,6 +383,8 @@ impl Preset {
         Self::AmberSand,
         Self::BlackTouch,
         Self::MidnightOled,
+        Self::TokyoNight,
+        Self::TokyoNightStorm,
     ];
 
     /// The value written to `theme.json`'s `preset` field.
@@ -396,6 +400,8 @@ impl Preset {
             Self::AmberSand => "amber-sand",
             Self::BlackTouch => "black-touch",
             Self::MidnightOled => "midnight-oled",
+            Self::TokyoNight => "tokyo-night",
+            Self::TokyoNightStorm => "tokyo-night-storm",
         }
     }
 
@@ -411,6 +417,8 @@ impl Preset {
             Self::AmberSand => "Amber Sand",
             Self::BlackTouch => "Black Touch",
             Self::MidnightOled => "Midnight OLED",
+            Self::TokyoNight => "Tokyo Night",
+            Self::TokyoNightStorm => "Tokyo Night Storm",
         }
     }
 
@@ -648,6 +656,113 @@ pub const EMERALD_LIGHT: Palette = Palette {
     speakers: LIGHT_SPEAKERS,
 };
 
+const TOKYO_NIGHT: Palette = Palette {
+    background: rgb(0x16161e),
+    sidebar: rgb(0x1a1b26),
+    secondary: rgb(0x1f2335),
+    elevated: rgb(0x24283b),
+
+    foreground: rgb(0xc0caf5),
+    muted_foreground: rgb(0xa0a6c1),
+    subtle_foreground: rgb(0x868eb3),
+    faint_foreground: rgb(0x656f9f),
+
+    border: rgb(0x2f334d),
+    list_hover: rgb(0x232741),
+    list_active: rgb(0x292e42),
+
+    primary: rgb(0x73daca),
+    ring: rgb(0x7aa2f7),
+    danger: rgb(0xf7768e),
+    warning: rgb(0xff9e64),
+    success: rgb(0x9ece6a),
+    info: rgb(0x7dcfff),
+
+    scrim: rgb(0x0b0d16),
+    on_scrim: rgb(0xf2f4fb),
+    message_sent: rgb(0x2b4d4a),
+    message_received: rgb(0x24283b),
+
+    rail: rgb(0x16161e),
+    input: rgb(0x1f2335),
+    border_subtle: rgb(0x292e42),
+    primary_strong: rgb(0x73daca),
+    on_primary: rgb(0x16161e),
+    unread_badge: rgb(0x73daca),
+    on_unread_badge: rgb(0x16161e),
+    online: rgb(0x9ece6a),
+    read_tick: rgb(0x7aa2f7),
+    ..GEIST_DARK
+};
+const TOKYO_NIGHT_STORM: Palette = Palette {
+    background: rgb(0x1f2335),
+    sidebar: rgb(0x24283b),
+    secondary: rgb(0x292e42),
+    elevated: rgb(0x2f344d),
+
+    foreground: rgb(0xc0caf5),
+    muted_foreground: rgb(0xafb5ce),
+    subtle_foreground: rgb(0x959cc0),
+    faint_foreground: rgb(0x727ca9),
+
+    border: rgb(0x3b4261),
+    list_hover: rgb(0x2c3149),
+    list_active: rgb(0x343a54),
+
+    rail: rgb(0x1f2335),
+    input: rgb(0x292e42),
+    border_subtle: rgb(0x343a54),
+    ..TOKYO_NIGHT
+};
+const TOKYO_NIGHT_LIGHT: Palette = Palette {
+    background: rgb(0xe1e2e7),
+    sidebar: rgb(0xd0d5e3),
+    secondary: rgb(0xe9e9ec),
+    elevated: rgb(0xf2f3f7),
+
+    foreground: rgb(0x1e3669),
+    muted_foreground: rgb(0x3b4877),
+    subtle_foreground: rgb(0x525a88),
+    faint_foreground: rgb(0x6e75a5),
+
+    border: rgb(0xc4c8da),
+    list_hover: rgb(0xd6dae6),
+    list_active: rgb(0xc8cddd),
+
+    primary: rgb(0x0d6957),
+    ring: rgb(0x2e7de9),
+    danger: rgb(0xa73333),
+    warning: rgb(0x735833),
+    success: rgb(0x4c6431),
+    info: rgb(0x056677),
+
+    scrim: rgb(0x0b0d16),
+    on_scrim: rgb(0xf2f4fb),
+    message_sent: rgb(0xbfe6dc),
+    on_message_sent: rgb(0x0b1834),
+    message_received: rgb(0xf2f3f7),
+
+    rail: rgb(0xe1e2e7),
+    input: rgb(0xe9e9ec),
+    border_subtle: rgb(0xc4c8da),
+    primary_strong: rgb(0x0d6957),
+    on_primary: rgb(0xffffff),
+    unread_badge: rgb(0x0d6957),
+    on_unread_badge: rgb(0xffffff),
+    online: rgb(0x4c6431),
+    read_tick: rgb(0x1d5fd1),
+    speakers: [
+        rgb(0x194fb3),
+        rgb(0x6c2ed2),
+        rgb(0x095971),
+        rgb(0x285e20),
+        rgb(0x874100),
+        rgb(0xa71034),
+        rgb(0x005c4c),
+    ],
+    ..GEIST_LIGHT
+};
+
 fn palette_for(preset: Preset, is_dark: bool) -> Palette {
     if preset == Preset::Geist {
         return if is_dark { GEIST_DARK } else { GEIST_LIGHT };
@@ -687,6 +802,20 @@ fn palette_for(preset: Preset, is_dark: bool) -> Palette {
     let mut p = match preset {
         Preset::Geist => {
             return if is_dark { GEIST_DARK } else { GEIST_LIGHT };
+        }
+        Preset::TokyoNight => {
+            return if is_dark {
+                TOKYO_NIGHT
+            } else {
+                TOKYO_NIGHT_LIGHT
+            };
+        }
+        Preset::TokyoNightStorm => {
+            return if is_dark {
+                TOKYO_NIGHT_STORM
+            } else {
+                TOKYO_NIGHT_LIGHT
+            };
         }
         Preset::Emerald => p,
         Preset::MicaSlate => {
@@ -1197,7 +1326,7 @@ mod tests {
     }
 
     #[test]
-    fn every_ink_and_bubble_role_is_legible_across_all_18_palettes() {
+    fn every_ink_and_bubble_role_is_legible_across_all_palettes() {
         for preset in Preset::ALL {
             for is_dark in [true, false] {
                 let mode_tag = if is_dark { "dark" } else { "light" };
