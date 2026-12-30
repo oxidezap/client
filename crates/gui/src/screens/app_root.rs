@@ -90,12 +90,7 @@ impl Render for AppRoot {
 
         let mut root = div().size_full().text_color(fg).child(shell);
         root.text_style().font_family = Some(font_family);
-        root.text_style().font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
-            "Geist".into(),
-            "IBM Plex Sans".into(),
-            "Lilex".into(),
-            crate::emoji::FAMILY.into(),
-        ]));
+        root.text_style().font_fallbacks = Some(crate::emoji::fallbacks());
 
         #[cfg(not(target_family = "wasm"))]
         {

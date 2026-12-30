@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, FontWeight, HighlightStyle, Hsla, InteractiveText, IntoElement, ParentElement as _,
-    SharedString, StrikethroughStyle, Styled as _, StyledText, UnderlineStyle, div,
+    SharedString, StrikethroughStyle, Styled as _, UnderlineStyle, div,
     prelude::FluentBuilder as _,
 };
 use indexmap::IndexMap;
@@ -241,6 +241,7 @@ fn merge_highlights(
 }
 
 struct CachedParagraph {
+    emoji: Vec<Range<usize>>,
     text: SharedString,
     spans: Vec<(Range<usize>, StyleBits)>,
     link_ranges: Vec<Range<usize>>,
@@ -321,6 +322,7 @@ fn parse_cached_paragraph(raw: &str) -> CachedParagraph {
         hash_str_fnv1a(&text)
     };
     CachedParagraph {
+        emoji: crate::emoji::ranges(&text),
         text: SharedString::from(text),
         spans: merged,
         link_ranges,
@@ -447,21 +449,23 @@ fn render_cached_paragraph(p: &CachedParagraph, fg: Hsla, cx: &App) -> gpui::Any
     let mention_color = theme.primary;
     let code_bg = theme.inset;
 
-    let styled = if p.spans.is_empty() {
-        StyledText::new(p.text.clone())
-    } else {
-        let highlights: Vec<(Range<usize>, HighlightStyle)> = p
-            .spans
-            .iter()
-            .map(|(r, bits)| {
-                (
-                    r.clone(),
-                    bits.to_highlight(link_color, mention_color, code_bg, fg),
-                )
-            })
-            .collect();
-        StyledText::new(p.text.clone()).with_highlights(highlights)
-    };
+    let highlights = p
+        .spans
+        .iter()
+        .map(|(r, bits)| {
+            (
+                r.clone(),
+                bits.to_highlight(link_color, mention_color, code_bg, fg),
+            )
+        })
+        .collect();
+    let styled = crate::emoji::styled(
+        p.text.clone(),
+        highlights,
+        &p.emoji,
+        metrics.text_secondary(),
+        cx,
+    );
 
     let text_el = if p.link_ranges.is_empty() {
         styled.into_any_element()

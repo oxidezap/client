@@ -56,7 +56,7 @@ pub use activity::application_is_active;
 pub use capabilities::{calls_belong_to_another_tab, calls_unavailable, video_decode_unavailable};
 #[allow(unused_imports)]
 pub use clock::{sleep, with_timeout};
-pub use fonts::{fonts, with_downloaded_fonts};
+pub use fonts::fonts;
 pub use identity::front_end_id;
 pub use launch::run;
 #[allow(unused_imports)]
