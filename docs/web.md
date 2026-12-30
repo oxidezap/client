@@ -407,11 +407,13 @@ font was requested but receives no message text or individual glyph IDs.
 
 A verified font is installed through `add_fonts`, then `refresh_windows` wakes
 visible rows. A per-asset state coalesces concurrent missing-glyph reports.
-Requests have a 15-second overall deadline and at most the catalog's exact byte
-length; size and SHA-256 are checked before parsing or persistence. Network,
-HTTP, invalid-byte and installation failures leave the existing fallback text
-visible. Reports after failure do not automatically retry. One later browser
-`online` event permits a second attempt; further recovery requires reloading.
+The browser waits up to 15 seconds for headers, then up to 15 seconds for
+each nonempty chunk. Empty chunks do not reset the timer. The loader rejects
+responses larger than the catalog entry and checks the exact size and SHA-256
+before parsing or saving a font. If the download, verification or installation
+fails, the existing fallback text stays visible. Further reports do not retry
+the request. A later browser `online` event allows one more attempt per font.
+After that, retrying requires a page reload.
 
 Cache Storage is best effort, with two-second storage deadlines. Reads validate
 the bytes again; invalid entries are removed, and retired font versions are

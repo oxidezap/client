@@ -6,7 +6,7 @@ use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 
 const CACHE: &str = "oxidezap-script-fonts-v1";
-const DEADLINE: Duration = Duration::from_secs(15);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const STORAGE_DEADLINE: Duration = Duration::from_secs(2);
 
 pub(super) fn accepts(_: usize) -> bool {
@@ -36,9 +36,7 @@ pub(super) fn listen(cx: &mut gpui::App) {
 }
 
 pub(super) async fn read(asset: &'static Asset) -> Result<Vec<u8>, String> {
-    oxidezap_platform::with_timeout(load(&BrowserStore, asset), DEADLINE)
-        .await
-        .ok_or_else(|| "font load timed out".to_string())?
+    load(&BrowserStore, asset).await
 }
 
 struct BrowserStore;
@@ -125,8 +123,10 @@ impl Store for BrowserStore {
         init.set_redirect(web_sys::RequestRedirect::Error);
         init.set_signal(Some(&controller.signal()));
         let request = web_sys::Request::new_with_str_and_init(&url(asset)?, &init).map_err(js)?;
-        let response = JsFuture::from(window()?.fetch_with_request(&request))
+        let headers = JsFuture::from(window()?.fetch_with_request(&request));
+        let response = oxidezap_platform::with_timeout(headers, IDLE_TIMEOUT)
             .await
+            .ok_or_else(|| "font response headers timed out".to_string())?
             .map_err(js)?;
         read_response(response.dyn_into().map_err(js)?, asset).await
     }
@@ -177,17 +177,10 @@ async fn read_response(response: web_sys::Response, asset: &Asset) -> Result<Vec
         .map_err(js)?;
     let reader = CancelOnDrop(reader);
     let mut bytes = Vec::with_capacity(asset.size);
-    loop {
-        let next = JsFuture::from(reader.0.read()).await.map_err(js)?;
-        if js_sys::Reflect::get(&next, &JsValue::from_str("done"))
-            .map_err(js)?
-            .as_bool()
-            == Some(true)
-        {
-            break;
-        }
-        let chunk = js_sys::Reflect::get(&next, &JsValue::from_str("value")).map_err(js)?;
-        let chunk = chunk.dyn_into::<js_sys::Uint8Array>().map_err(js)?;
+    while let Some(chunk) = oxidezap_platform::with_timeout(next_chunk(&reader.0), IDLE_TIMEOUT)
+        .await
+        .ok_or_else(|| "font response stalled".to_string())??
+    {
         let len = chunk.length() as usize;
         if len > asset.size - bytes.len() {
             return Err("font response exceeds catalog size".into());
@@ -197,6 +190,27 @@ async fn read_response(response: web_sys::Response, asset: &Asset) -> Result<Vec
         chunk.copy_to(&mut bytes[offset..]);
     }
     Ok(bytes)
+}
+
+async fn next_chunk(
+    reader: &web_sys::ReadableStreamDefaultReader,
+) -> Result<Option<js_sys::Uint8Array>, String> {
+    loop {
+        let next = JsFuture::from(reader.read()).await.map_err(js)?;
+        if js_sys::Reflect::get(&next, &JsValue::from_str("done"))
+            .map_err(js)?
+            .as_bool()
+            == Some(true)
+        {
+            return Ok(None);
+        }
+        let chunk = js_sys::Reflect::get(&next, &JsValue::from_str("value")).map_err(js)?;
+        let chunk = chunk.dyn_into::<js_sys::Uint8Array>().map_err(js)?;
+        // An empty chunk must not restart the idle timer.
+        if chunk.length() != 0 {
+            return Ok(Some(chunk));
+        }
+    }
 }
 
 fn js<T>(_error: T) -> String {
