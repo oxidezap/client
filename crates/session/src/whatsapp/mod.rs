@@ -3161,7 +3161,11 @@ impl WhatsAppClient {
             use oxidezap_chat_store::types::MessagePublication;
             match store.message_publication(info).await {
                 Ok(MessagePublication::Revoked) => return,
-                Ok(MessagePublication::Visible(Some(metadata))) => {
+                Ok(MessagePublication::Visible {
+                    metadata: Some(metadata),
+                    viewport_read,
+                }) => {
+                    chat_message.is_read |= viewport_read;
                     notification_archived = Some(metadata.archived);
                     chat_muted_until_ms = metadata.muted_until_ms;
                     notification_allowed = eager
@@ -3184,13 +3188,22 @@ impl WhatsAppClient {
                         None
                     };
                 }
-                Ok(MessagePublication::Visible(None)) | Err(_) => {
+                Ok(MessagePublication::Visible {
+                    metadata: None,
+                    viewport_read,
+                }) => {
+                    chat_message.is_read |= viewport_read;
+                    notification_allowed = false;
+                    notification_title = None;
+                }
+                Err(_) => {
                     notification_allowed = false;
                     notification_title = None;
                 }
             }
         }
-        let notification_allowed = notification_allowed && already_read == Some(false);
+        let notification_allowed =
+            notification_allowed && already_read == Some(false) && !chat_message.is_read;
 
         let _ = ui_tx.send(UiEvent::MessageReceived {
             chat_jid,

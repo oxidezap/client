@@ -44,6 +44,28 @@ async fn visible_read_is_durable_and_preserves_same_id_siblings_and_unseen_posts
                 .unwrap()
                 .is_empty()
         );
+        let publication = store
+            .message_publication(&incoming_info(chat, sender, "same", 1_700_000_002))
+            .await
+            .unwrap();
+        assert!(matches!(
+            publication,
+            oxidezap_chat_store::types::MessagePublication::Visible {
+                viewport_read: true,
+                ..
+            }
+        ));
+        let publication = store
+            .message_publication(&incoming_info(chat, other, unseen_id, 1_700_000_002))
+            .await
+            .unwrap();
+        assert!(matches!(
+            publication,
+            oxidezap_chat_store::types::MessagePublication::Visible {
+                viewport_read: false,
+                ..
+            }
+        ));
         drop(store);
         let store = ChatStore::new_prepared(&db).await.unwrap();
         let (page, unread) = store.page_with_unread(&jid(chat), None, 10).await.unwrap();
@@ -103,4 +125,11 @@ async fn a_channel_refresh_counts_new_posts_without_rereading_backfill() {
         1
     );
     assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, 1);
+    let mut revoked = post(5);
+    revoked.revoked = true;
+    store
+        .store_channel_messages(chat.to_string(), vec![revoked])
+        .unwrap();
+    store.flush().await.unwrap();
+    assert_eq!(store.chat(&chat).await.unwrap().unwrap().unread_count, 0);
 }

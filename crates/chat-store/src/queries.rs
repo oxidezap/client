@@ -1205,7 +1205,7 @@ impl ChatStore {
         jid: &Jid,
     ) -> Result<Option<ChatNotificationMetadata>> {
         match self.notification_snapshot(jid, None).await? {
-            MessagePublication::Visible(metadata) => Ok(metadata),
+            MessagePublication::Visible { metadata, .. } => Ok(metadata),
             MessagePublication::Revoked => unreachable!("no message key supplied"),
         }
     }
@@ -1241,19 +1241,20 @@ impl ChatStore {
             .read(move |conn| {
                 let keys =
                     crate::lid::chat_key_candidates(conn, device_id, &jid).map_err(db_err)?;
+                let mut viewport_read = false;
                 if let Some((id, own, sender)) = key {
-                    // A group stanza id can belong to several authors. Resolve aliases
-                    // only for the rare replay that actually hits a tombstone.
+                    // Only check author aliases for rows carrying a local verdict.
+                    // A group stanza ID by itself does not identify the row.
                     let authors = m::table
                         .filter(m::device_id.eq(device_id))
                         .filter(m::chat_jid.eq_any(&keys))
                         .filter(m::msg_id.eq(id.as_str()))
                         .filter(m::from_me.eq(own))
-                        .filter(m::revoked.eq(true))
-                        .select(m::sender_jid)
-                        .load::<String>(conn)
+                        .filter(m::revoked.eq(true).or(m::viewport_read.eq(true)))
+                        .select((m::sender_jid, m::revoked, m::viewport_read))
+                        .load::<(String, bool, bool)>(conn)
                         .map_err(db_err)?;
-                    for author in authors {
+                    for (author, revoked, read) in authors {
                         if crate::store::message_identity::authors_match(
                             conn,
                             device_id,
@@ -1264,7 +1265,10 @@ impl ChatStore {
                         )
                         .map_err(db_err)?
                         {
-                            return Ok(None);
+                            if revoked {
+                                return Ok(None);
+                            }
+                            viewport_read |= read;
                         }
                     }
                 }
@@ -1273,15 +1277,18 @@ impl ChatStore {
                     .order((dsl::last_message_ts.desc(), dsl::jid.desc()))
                     .select((dsl::muted_until, dsl::archived, dsl::name))
                     .load::<(Option<i64>, bool, Option<String>)>(conn)
-                    .map(Some)
+                    .map(|rows| Some((rows, viewport_read)))
                     .map_err(db_err)
             })
             .await?;
-        let Some(rows) = rows else {
+        let Some((rows, viewport_read)) = rows else {
             return Ok(MessagePublication::Revoked);
         };
         if rows.is_empty() {
-            return Ok(MessagePublication::Visible(None));
+            return Ok(MessagePublication::Visible {
+                metadata: None,
+                viewport_read,
+            });
         }
         let muted_until_ms = rows.iter().filter_map(|(mute, _, _)| *mute).max();
         let muted = muted_until_ms.is_some_and(|until| until > now_ms);
@@ -1294,15 +1301,16 @@ impl ChatStore {
                 !(name.is_empty()
                     || is_group && matches!(name, "Unnamed group" | "Group name unavailable"))
             });
-        Ok(MessagePublication::Visible(Some(
-            ChatNotificationMetadata {
+        Ok(MessagePublication::Visible {
+            viewport_read,
+            metadata: Some(ChatNotificationMetadata {
                 muted,
                 muted_until_ms,
                 archived,
                 allowed: !muted && !archived,
                 name,
-            },
-        )))
+            }),
+        })
     }
 
     /// Snapshot channel mute state before awaiting server metadata.

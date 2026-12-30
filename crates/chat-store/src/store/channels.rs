@@ -382,6 +382,14 @@ pub(super) fn store_channel_messages(
         // refreshing text/proto/kind on a newer edit and marking `changed_any`
         // whenever an older post actually changes.
         if post.revoked {
+            use schema::messages as m;
+            let rows = super::message_rows::message_row(device_id, chat_jid, &post.message_id)
+                .filter(super::read_state::unread_candidate())
+                .select(m::id)
+                .load::<i64>(conn)?;
+            for row in rows {
+                super::read_state::remove_row_badge(conn, device_id, chat_jid, row)?;
+            }
             let updated = diesel::update(
                 schema::messages::table.filter(
                     schema::messages::device_id
