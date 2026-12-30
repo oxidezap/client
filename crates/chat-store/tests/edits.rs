@@ -1755,6 +1755,7 @@ async fn snapshot_completed_call_cannot_own_a_message_badge() {
             snapshot(Some(1), 101, vec![("A", 100, wa::Message::text("real"))]),
             Event::CallLogHistory(
                 wacore::types::events::CallLogHistory::builder()
+                    .from_me(false)
                     .record(Box::new(call))
                     .build(),
             ),
