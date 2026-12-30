@@ -64,8 +64,8 @@ fn with_preference(document: Option<&str>, edit: Preference) -> Result<String, S
         Preference::Density(density) => ("density", density.id().into()),
         Preference::FontSize(size) => ("font_size", size.into()),
         Preference::Preset(preset) => {
-            if !fields.contains_key("preset")
-                && !fields.contains_key("mode")
+            if fields.get("preset").is_none_or(serde_json::Value::is_null)
+                && fields.get("mode").is_none_or(serde_json::Value::is_null)
                 && let Some(mode) = crate::theme::config::legacy_mode(
                     fields.get("extends").and_then(|v| v.as_str()),
                 )
@@ -108,6 +108,28 @@ fn settings_changes_preserve_custom_roles_and_legacy_brightness() {
     assert_eq!(settings.density, Density::Compact);
     assert_eq!(settings.palette.sidebar.0, 0x161717);
     assert_eq!(settings.language.code(), "pt");
+}
+
+#[test]
+fn preset_edits_preserve_resolved_brightness_with_nullable_fields() {
+    use crate::theme::{Preset, config::parse_for_appearance};
+    for document in [
+        r#"{"extends":"tokyo-night","mode":null}"#,
+        r#"{"extends":"tokyo-night-storm","preset":null}"#,
+        r#"{"extends":"tokyo-night-light","preset":null,"mode":null}"#,
+        r#"{"extends":"tokyo-night","preset":null,"mode":"light"}"#,
+        r#"{"extends":"tokyo-night","preset":"geist","mode":null}"#,
+        r#"{"extends":"tokyo-night","mode":"system"}"#,
+    ] {
+        let saved = with_preference(Some(document), Preference::Preset(Preset::Emerald)).unwrap();
+        for dark in [false, true] {
+            let previous = parse_for_appearance(document, dark);
+            let reloaded = parse_for_appearance(&saved, dark);
+            assert!(reloaded.problems.is_empty());
+            assert_eq!(reloaded.preset, Preset::Emerald);
+            assert_eq!(reloaded.mode, previous.mode, "{document}");
+        }
+    }
 }
 
 #[test]
