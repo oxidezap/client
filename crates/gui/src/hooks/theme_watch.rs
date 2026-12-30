@@ -8,6 +8,20 @@ use super::HooksRuntime;
 use crate::stores::{self, UiStore};
 use crate::theme;
 
+pub fn persist_mode(mode: theme::ThemeMode, cx: &mut App) {
+    // A slower first write must not replace the user's last selection.
+    let previous = cx.global_mut::<HooksRuntime>().theme_write.take();
+    let write = cx.spawn(async move |_| {
+        if let Some(previous) = previous {
+            previous.await;
+        }
+        if let Err(error) = crate::platform::prefs::persist_mode(mode.id()).await {
+            log::warn!("Cannot save appearance preference: {error}");
+        }
+    });
+    cx.global_mut::<HooksRuntime>().theme_write = Some(write);
+}
+
 /// Start watching `theme.json` if the active configuration tracks a file.
 pub fn start(cx: &mut App) {
     if !theme::watches_a_file(cx) {

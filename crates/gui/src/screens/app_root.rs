@@ -354,6 +354,9 @@ mod tests {
                 stores::nav(cx).update(cx, |n, cx| n.open_page(page, cx));
             });
             visual.run_until_parked();
+            if cfg!(debug_assertions) && page == stores::NavPage::Profile {
+                assert!(visual.debug_bounds("profile-appearance").is_some());
+            }
         }
 
         // Select the group chat and populate a rich timeline (roster, pin, quote, reaction, notice).

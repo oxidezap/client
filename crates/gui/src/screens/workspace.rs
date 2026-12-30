@@ -738,7 +738,37 @@ impl Render for WorkspaceScreen {
                                 ),
                         )
                     })
-                    .child(div().flex_1().min_h(Pixels::ZERO).w_full().child(page_body)),
+                    .child(div().flex_1().min_h(Pixels::ZERO).w_full().child(page_body))
+                    .when(active_page == NavPage::Profile, |page| {
+                        page.child(
+                            div()
+                                .debug_selector(|| "profile-appearance".into())
+                                .flex_shrink_0()
+                                .border_t_1()
+                                .border_color(theme.border_subtle)
+                                .p(metrics.space_md())
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .max_w(metrics.sidebar_width())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(metrics.space_sm())
+                                        .child(
+                                            Text::new(crate::tr!(AppearanceLabel))
+                                                .scale(TextScale::Meta),
+                                        )
+                                        .child(
+                                            crate::components::quick_prefs::appearance_toggle(
+                                                cx, true,
+                                            )
+                                            .full_width(),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .when(media_open, |el| el.child(self.media_modal.clone()))
             .child(self.status_overlay.clone())

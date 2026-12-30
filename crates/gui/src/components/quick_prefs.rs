@@ -35,22 +35,7 @@ impl SubElement for QuickPrefsBar {}
 
 impl RenderOnce for QuickPrefsBar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let mode = cx.product().mode;
-        let ui_store = stores::ui(cx);
-        let (mode_seq, prev_mode_ix, mode_active) = {
-            let u = ui_store.read(cx);
-            (u.mode_seq(), u.prev_mode_index(), u.mode_switch_active())
-        };
-
-        let mode_options = [
-            PillOption::icon(ThemeMode::System, "intro-theme-system", IconName::Monitor),
-            PillOption::icon(ThemeMode::Light, "intro-theme-light", IconName::Sun),
-            PillOption::icon(ThemeMode::Dark, "intro-theme-dark", IconName::Moon),
-        ];
-
-        let ui_for_mode = ui_store.clone();
-        let ui_for_lang = ui_store;
-
+        let ui_for_lang = stores::ui(cx);
         Stack::new()
             .rhythm(Rhythm::Relaxed)
             .child(
@@ -65,14 +50,7 @@ impl RenderOnce for QuickPrefsBar {
                                 .medium(),
                         ),
                     )
-                    .child(
-                        PillToggle::new(mode, mode_options)
-                            .transition(mode_seq, prev_mode_ix, mode_active)
-                            .on_select(move |next, window, cx| {
-                                ui_for_mode
-                                    .update(cx, |ui, cx| ui.set_theme_mode(next, window, cx));
-                            }),
-                    ),
+                    .child(appearance_toggle(cx, false)),
             )
             .child(
                 ContentBox::column()
@@ -102,4 +80,44 @@ impl RenderOnce for QuickPrefsBar {
                     ),
             )
     }
+}
+
+pub fn appearance_toggle(cx: &App, labels: bool) -> PillToggle<ThemeMode> {
+    let ui = stores::ui(cx);
+    let state = ui.read(cx);
+    let options = if labels {
+        [
+            PillOption::label(
+                ThemeMode::System,
+                "profile-theme-system",
+                crate::tr!(ThemeModeSystem),
+            ),
+            PillOption::label(
+                ThemeMode::Light,
+                "profile-theme-light",
+                crate::tr!(ThemeModeLight),
+            ),
+            PillOption::label(
+                ThemeMode::Dark,
+                "profile-theme-dark",
+                crate::tr!(ThemeModeDark),
+            ),
+        ]
+    } else {
+        [
+            PillOption::icon(ThemeMode::System, "intro-theme-system", IconName::Monitor),
+            PillOption::icon(ThemeMode::Light, "intro-theme-light", IconName::Sun),
+            PillOption::icon(ThemeMode::Dark, "intro-theme-dark", IconName::Moon),
+        ]
+    };
+    PillToggle::new(cx.product().mode, options)
+        .transition(
+            state.mode_seq(),
+            state.prev_mode_index(),
+            state.mode_switch_active(),
+        )
+        .on_select(move |next, window, cx| {
+            ui.update(cx, |ui, cx| ui.set_theme_mode(next, window, cx));
+            crate::hooks::theme_watch::persist_mode(next, cx);
+        })
 }

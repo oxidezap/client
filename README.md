@@ -214,6 +214,25 @@ do not trust. See `endpoint_url` in `crates/ipc/src/endpoint/web.rs`.
   conversation are not offered there. Attached to an `oxidezapd`, the call
   rings in the daemon, so it keeps running with every window closed.
 
+## Appearance
+
+Open **Profile → Appearance** to follow the system or choose Light or Dark.
+System follows the desktop or browser's light and dark preference. OxideZap
+uses its own palette, so the colors can differ from a GTK theme.
+
+On Linux, edit `$XDG_CONFIG_HOME/oxidezap/theme.json` (usually
+`~/.config/oxidezap/theme.json`). On Windows, use
+`%LOCALAPPDATA%\oxidezap\theme.json`. The desktop app reloads edits while
+it runs. This example uses the neutral Geist palette in both modes.
+
+```json
+{
+  "preset": "geist",
+  "mode": "system",
+  "colors": { "primary": "#008675" }
+}
+```
+
 ## Data
 
 State lives in one SQLite file under the platform data directory
