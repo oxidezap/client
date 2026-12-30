@@ -572,6 +572,32 @@ impl ChatView {
         }
     }
 
+    fn install_voice(
+        &mut self,
+        prepared: oxidezap_audio::PreparedAudio,
+        cx: &mut Context<Self>,
+    ) -> Result<(), oxidezap_audio::PlayerError> {
+        let completion = self.audio_player.on_complete();
+        self.audio_player.play_prepared(prepared)?;
+        let seq = self.voice_load_seq;
+        // Pausing stops repaint ticks. The stream can still fail while paused.
+        cx.spawn(async move |this, cx| {
+            if completion.await.is_ok() {
+                let _ = this.update(cx, |view, cx| {
+                    if view.voice_load_seq == seq
+                        && view.voice_msg_id.is_some()
+                        && let Some(error) = view.audio_player.playback_error()
+                    {
+                        view.voice_failed(error, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+        self.spawn_voice_tick(cx);
+        Ok(())
+    }
+
     fn spawn_voice_tick(&mut self, cx: &mut Context<Self>) {
         if self.voice_tick_task.is_some() {
             return;
@@ -721,9 +747,8 @@ impl ChatView {
                 }
                 v.voice_downloading_id = None;
                 v.audio_player.set_speed(speed);
-                match prepared.and_then(|p| v.audio_player.play_prepared(p)) {
-                    Ok(()) => v.spawn_voice_tick(cx),
-                    Err(error) => return v.voice_failed(error.to_string(), cx),
+                if let Err(error) = prepared.and_then(|p| v.install_voice(p, cx)) {
+                    return v.voice_failed(error.to_string(), cx);
                 }
                 cx.notify();
             });
@@ -744,12 +769,10 @@ impl ChatView {
         self.audio_player.set_speed(next);
 
         if self.voice_msg_id.as_deref() == Some(msg_id.as_str())
+            && self.audio_player.voice_rate_requires_restart()
             && self.audio_player.is_active()
             && let Some(bytes) = stores::timeline(cx).read(cx).downloaded_audio_for(&msg_id)
         {
-            let frac = self.audio_player.progress();
-            let was_playing = self.audio_player.is_active();
-            self.voice_load_seq = self.voice_load_seq.wrapping_add(1);
             let seq = self.voice_load_seq;
             cx.spawn(async move |this, cx| {
                 let prepared = cx
@@ -758,17 +781,23 @@ impl ChatView {
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
-                    if v.voice_load_seq != seq {
+                    if v.voice_load_seq != seq
+                        || v.voice_speed != next
+                        || v.audio_player.is_finished()
+                        || v.voice_msg_id.is_none()
+                    {
                         return;
                     }
-                    if let Err(error) = prepared.and_then(|p| v.audio_player.play_prepared(p)) {
+                    let frac = v.audio_player.progress();
+                    let was_playing = v.audio_player.is_active();
+                    v.voice_load_seq = v.voice_load_seq.wrapping_add(1);
+                    if let Err(error) = prepared.and_then(|p| v.install_voice(p, cx)) {
                         return v.voice_failed(error.to_string(), cx);
                     }
                     let _ = v.audio_player.seek(frac);
                     if !was_playing {
                         v.audio_player.pause();
                     }
-                    v.spawn_voice_tick(cx);
                     cx.notify();
                 });
             })

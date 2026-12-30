@@ -286,6 +286,10 @@ impl AudioPlayer {
     }
 
     #[must_use]
+    pub fn voice_rate_requires_restart(&self) -> bool {
+        false
+    }
+
     pub fn speed(&self) -> f32 {
         self.speed
     }
@@ -538,13 +542,10 @@ impl AudioPlayer {
                         let state = state.borrow();
                         state.chosen
                     };
-                    start(&context, &buffer, &state, speed, offset);
                     if stay_paused {
-                        // Started and stopped rather than never started: the
-                        // node is what carries the position, and a pause is
-                        // "here, not playing" rather than "nowhere".
-                        stop_node(&state);
                         state.borrow_mut().offset = offset;
+                    } else {
+                        start(&context, &buffer, &state, speed, offset);
                     }
                 }
                 Err(e) => {

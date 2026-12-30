@@ -204,6 +204,13 @@ mod cpal_output {
     }
 
     #[test]
+    fn opus_trims_across_multiple_packets_on_the_final_page() {
+        let packets = vec![vec![0xf8, 0xff, 0xfe]; 3];
+        let ogg = crate::ogg_opus::package(packets, 500).unwrap();
+        assert_eq!(decode_ogg(&ogg).unwrap().len(), 1500);
+    }
+
+    #[test]
     fn muted_voice_offsets_follow_decoded_time() {
         let voice = VoiceClip(vec![0.0; 96000].into());
         assert_eq!(voice.duration().as_millis(), 2000);
@@ -240,6 +247,10 @@ mod cpal_output {
             } else {
                 1.0
             };
+        }
+
+        pub fn voice_rate_requires_restart(&self) -> bool {
+            true
         }
 
         pub fn speed(&self) -> f32 {
@@ -696,12 +707,16 @@ mod cpal_output {
         let mut channel_count = 1usize;
         let mut pre_skip = 0usize;
         let mut stream = None;
+        let mut page_start = 0;
 
         while let Some(packet) = packet_reader
             .read_packet()
             .map_err(|e| PlayerError::DecodeError(format!("OGG read error: {}", e)))?
         {
             packet_count += 1;
+            if packet.first_in_page() {
+                page_start = all_samples.len();
+            }
 
             // Header packets are identified by signature, not by ordinal
             // position. Skipping packets 1 and 2 unconditionally would eat the
@@ -759,17 +774,16 @@ mod cpal_output {
                     };
                     let skip = pre_skip.min(mono.len());
                     pre_skip -= skip;
-                    let before = all_samples.len();
                     all_samples.extend_from_slice(&mono[skip..]);
                     // Opus end granules include the initial decoder delay but
-                    // exclude padding in the final packet of each stream.
+                    // can trim multiple packets on the final page.
                     if packet.last_in_stream()
                         && let Some((serial, base, delay)) = stream
                         && serial == packet.stream_serial()
                         && let Ok(granule) = usize::try_from(packet.absgp_page())
                         && let Some(end) =
                             granule.checked_sub(delay).and_then(|n| base.checked_add(n))
-                        && end >= before
+                        && end >= page_start
                     {
                         all_samples.truncate(end);
                     }
@@ -993,6 +1007,19 @@ mod cpal_output {
             // Nothing has been prepared, so nothing has been re-timed.
             assert_eq!(player.total_secs(), 0.0);
             assert_eq!(player.elapsed_secs(), 0.0);
+        }
+
+        #[test]
+        fn a_paused_output_error_wakes_the_completion_observer() {
+            let (tx, mut rx) = oneshot::channel();
+            let track = TrackState::new(Some(tx));
+            assert!(!track.is_playing.load(Ordering::Acquire));
+            track.fail("device removed".into());
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(
+                track.failure.get().map(String::as_str),
+                Some("device removed")
+            );
         }
 
         #[test]

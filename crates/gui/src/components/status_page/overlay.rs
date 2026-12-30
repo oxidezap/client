@@ -56,30 +56,35 @@ enum SlideDecoder {
     Voice(oxidezap_audio::VoiceDecoder),
 }
 
+enum SourceMiss {
+    Corrupt,
+    Unsupported,
+}
+
 fn voice_result(
     result: Result<oxidezap_audio::VoiceClip, oxidezap_audio::PlayerError>,
-) -> Option<SlideAsset> {
+) -> Result<SlideAsset, SourceMiss> {
     use oxidezap_audio::PlayerError;
     match result {
-        Ok(clip) => Some(SlideAsset::Voice(clip)),
-        Err(PlayerError::EmptyAudio | PlayerError::DecodeError(_)) => None,
-        Err(_) => Some(SlideAsset::Failed),
+        Ok(clip) => Ok(SlideAsset::Voice(clip)),
+        Err(PlayerError::EmptyAudio | PlayerError::DecodeError(_)) => Err(SourceMiss::Corrupt),
+        Err(PlayerError::NoSupportedConfig) => Err(SourceMiss::Unsupported),
+        Err(_) => Ok(SlideAsset::Failed),
     }
 }
 
 impl SlideDecoder {
-    // None authorizes trying another copy. A device failure ends this request
-    // without invalidating the bytes or requesting the same audio again.
     async fn prepare(
         &self,
         cx: &mut gpui::AsyncApp,
         bytes: std::sync::Arc<Vec<u8>>,
-    ) -> Option<SlideAsset> {
+    ) -> Result<SlideAsset, SourceMiss> {
         match self {
             Self::Photo => cx
                 .background_spawn(async move { crate::utils::status_photo(&bytes) })
                 .await
-                .map(SlideAsset::Photo),
+                .map(SlideAsset::Photo)
+                .ok_or(SourceMiss::Corrupt),
             Self::Voice(decoder) => {
                 let prepared = cx
                     .background_spawn(async move { oxidezap_audio::VoiceDecoder::prepare(bytes) })
@@ -700,15 +705,17 @@ impl StatusOverlay {
                 let inline =
                     (!media.data_is_preview && !media.data.is_empty()).then(|| media.data.clone());
                 self.media_task = Some(cx.spawn(async move |this, cx| {
-                    let mut asset = None;
+                    let mut asset = Err(SourceMiss::Corrupt);
+                    let mut unsupported = false;
                     for bytes in downloaded.into_iter().chain(inline) {
                         asset = decoder.prepare(cx, bytes).await;
-                        if asset.is_some() {
+                        unsupported |= matches!(asset, Err(SourceMiss::Unsupported));
+                        if asset.is_ok() {
                             break;
                         }
                     }
                     let mut rejected = None;
-                    if asset.is_none()
+                    if asset.is_err()
                         && let (Some(client), Some(key)) = (&client, key)
                         && let Ok(Ok(bytes)) = client
                             .media_cache()
@@ -716,11 +723,13 @@ impl StatusOverlay {
                             .await
                     {
                         asset = decoder.prepare(cx, bytes).await;
-                        if asset.is_none() {
-                            rejected = Some(key);
+                        match asset {
+                            Err(SourceMiss::Corrupt) => rejected = Some(key),
+                            Err(SourceMiss::Unsupported) => unsupported = true,
+                            Ok(_) => {}
                         }
                     }
-                    if asset.is_none()
+                    if asset.is_err()
                         && let Some(dl) = dl
                     {
                         let hash = dl.content_hash().to_vec();
@@ -730,14 +739,16 @@ impl StatusOverlay {
                         {
                             asset = decoder.prepare(cx, std::sync::Arc::new(bytes)).await;
                         }
-                        if asset.is_none()
+                        if asset.is_err()
+                            && (rejected.is_some()
+                                || (!unsupported && !matches!(asset, Err(SourceMiss::Unsupported))))
                             && cx.update(|cx| current(cx))
                             && let Some(client) = client
                             && let Ok(Ok(bytes)) =
                                 client.download_after_cache_read(dl, rejected).await
                         {
                             asset = decoder.prepare(cx, bytes.clone()).await;
-                            if matches!(asset, Some(SlideAsset::Photo(_) | SlideAsset::Voice(_)))
+                            if matches!(asset, Ok(SlideAsset::Photo(_) | SlideAsset::Voice(_)))
                                 && !hash.is_empty()
                                 && cx.update(|cx| current(cx))
                             {
@@ -747,7 +758,7 @@ impl StatusOverlay {
                     }
                     let _ = this.update(cx, |overlay, cx| {
                         if current(cx) {
-                            if let Some(SlideAsset::Voice(clip)) = &asset {
+                            if let Ok(SlideAsset::Voice(clip)) = &asset {
                                 let duration_ms = (clip.duration().as_millis() as u64).max(1);
                                 stores::status(cx).update(cx, |st, cx| {
                                     st.update_viewer(|v| v.duration_ms = duration_ms, cx);
@@ -914,21 +925,28 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_voice_keeps_other_sources_eligible() {
+        assert!(matches!(
+            voice_result(Err(oxidezap_audio::PlayerError::NoSupportedConfig)),
+            Err(SourceMiss::Unsupported)
+        ));
+    }
+
+    #[test]
     fn only_unreadable_voice_data_allows_cache_replacement() {
         use oxidezap_audio::PlayerError;
         for error in [
             PlayerError::EmptyAudio,
             PlayerError::DecodeError("corrupt".into()),
         ] {
-            assert!(voice_result(Err(error)).is_none());
+            assert!(matches!(voice_result(Err(error)), Err(SourceMiss::Corrupt)));
         }
         for error in [
             PlayerError::NoOutputDevice,
-            PlayerError::NoSupportedConfig,
             PlayerError::DeviceError("offline".into()),
             PlayerError::StreamError("stream".into()),
         ] {
-            assert!(matches!(voice_result(Err(error)), Some(SlideAsset::Failed)));
+            assert!(matches!(voice_result(Err(error)), Ok(SlideAsset::Failed)));
         }
     }
 
