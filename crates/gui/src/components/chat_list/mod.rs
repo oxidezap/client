@@ -40,6 +40,7 @@ use crate::widgets::{
 pub struct ChatListColumn {
     search_input: Entity<TextInputState>,
     phone_input: Entity<TextInputState>,
+    dial_input: Entity<TextInputState>,
     new_list_input: Entity<TextInputState>,
     group_subject_input: Entity<TextInputState>,
     contact_first_input: Entity<TextInputState>,
@@ -75,21 +76,33 @@ impl ChatListColumn {
 
         let phone_input =
             cx.new(|cx| TextInputState::new(crate::tr!(PhoneNumberTitle), cx).max_len(18));
-        cx.subscribe(&phone_input, |_, _, event: &InputEvent, cx| match event {
-            InputEvent::Submit(val) => {
-                let session = stores::session(cx);
-                let dial = infer_dial_code_from_jid(
-                    session.read(cx).account().and_then(|a| a.jid.as_deref()),
-                    Language::current(),
-                );
-                let digits = crate::data::countries::format_phone_number(val, dial)
-                    .map(|(digits, _)| digits)
-                    .unwrap_or_default();
-                crate::hooks::check_and_open_phone(digits, cx);
-            }
-            InputEvent::Change(_) => crate::hooks::daemon_sync::cancel_phone_lookup(cx),
-        })
-        .detach();
+        let dial_input =
+            cx.new(|cx| TextInputState::new(crate::tr!(PhoneNumberTitle), cx).max_len(18));
+        for (page, field) in [
+            (ChatListSubPage::PhoneNumber, &phone_input),
+            (ChatListSubPage::DialNumber, &dial_input),
+        ] {
+            cx.subscribe(field, move |_, _, event: &InputEvent, cx| {
+                if stores::chats(cx).read(cx).sub_page() != page {
+                    return;
+                }
+                match event {
+                    InputEvent::Submit(val) => {
+                        let session = stores::session(cx);
+                        let dial = infer_dial_code_from_jid(
+                            session.read(cx).account().and_then(|a| a.jid.as_deref()),
+                            Language::current(),
+                        );
+                        let digits = crate::data::countries::format_phone_number(val, dial)
+                            .map(|(digits, _)| digits)
+                            .unwrap_or_default();
+                        crate::hooks::check_and_open_phone(digits, cx);
+                    }
+                    InputEvent::Change(_) => crate::hooks::daemon_sync::cancel_phone_lookup(cx),
+                }
+            })
+            .detach();
+        }
 
         let new_list_input =
             cx.new(|cx| TextInputState::new(crate::tr!(ListNamePlaceholder), cx).max_len(32));
@@ -128,12 +141,29 @@ impl ChatListColumn {
         let chats = stores::chats(cx);
         let session = stores::session(cx);
         let ui = stores::ui(cx);
+        cx.subscribe(
+            &stores::timeline(cx),
+            |_, _, _: &stores::timeline::PreviewChanged, cx| cx.notify(),
+        )
+        .detach();
         let mut phone_page = chats.read(cx).sub_page_seq();
         cx.observe(&chats, move |this, chats, cx| {
             let page = chats.read(cx).sub_page_seq();
             if page != phone_page {
                 phone_page = page;
-                this.phone_input.update(cx, |input, cx| input.clear(cx));
+                let chats = chats.read(cx);
+                if chats.sub_page() == ChatListSubPage::Main {
+                    this.phone_input.update(cx, |input, cx| input.clear(cx));
+                    this.dial_input.update(cx, |input, cx| input.clear(cx));
+                } else if chats.sub_page_forward()
+                    && matches!(
+                        chats.sub_page(),
+                        ChatListSubPage::PhoneNumber | ChatListSubPage::DialNumber
+                    )
+                {
+                    this.phone_field(chats.sub_page())
+                        .update(cx, |i, cx| i.clear(cx));
+                }
             }
             cx.notify();
         })
@@ -144,6 +174,7 @@ impl ChatListColumn {
         Self {
             search_input,
             phone_input,
+            dial_input,
             new_list_input,
             group_subject_input,
             contact_first_input,
@@ -165,6 +196,14 @@ impl ChatListColumn {
             icon_menu_anchor: None,
             context_menu: None,
             menu_seq: 1,
+        }
+    }
+
+    fn phone_field(&self, page: ChatListSubPage) -> &Entity<TextInputState> {
+        if page == ChatListSubPage::DialNumber {
+            &self.dial_input
+        } else {
+            &self.phone_input
         }
     }
 
@@ -587,13 +626,7 @@ impl Render for ChatListColumn {
 
                             let status_ring =
                                 stores::StatusStore::author_for_chat(&status_feed, &chat, store)
-                                    .map(|author| {
-                                        let first_unseen = status_feed
-                                            .updates_of(author)
-                                            .position(|m| !m.is_read)
-                                            .unwrap_or(0);
-                                        (author.jid.clone(), first_unseen, author.unseen)
-                                    });
+                                    .map(|author| (author.jid.clone(), author.unseen > 0));
 
                             render_chat_row(
                                 RowProps {
@@ -841,7 +874,7 @@ impl Render for ChatListColumn {
             }
             ChatListSubPage::PhoneNumber | ChatListSubPage::DialNumber => {
                 render_phone_number_subpage(
-                    self.phone_input.clone(),
+                    self.phone_field(sub_page).clone(),
                     default_dial,
                     phone_status,
                     cx,
@@ -1146,6 +1179,57 @@ mod phone_tests {
     use super::*;
 
     #[gpui::test]
+    fn back_from_the_dialer_restores_the_lookup_number(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let list = cx.new(ChatListColumn::new);
+        for (page, number) in [
+            (ChatListSubPage::PhoneNumber, "10000000001"),
+            (ChatListSubPage::DialNumber, "10000000002"),
+        ] {
+            cx.update(|cx| stores::chats(cx).update(cx, |s, cx| s.push_sub_page(page, cx)));
+            list.update(cx, |v, cx| {
+                v.phone_field(page)
+                    .update(cx, |input, cx| input.set_value(number, cx))
+            });
+        }
+        cx.update(|cx| stores::chats(cx).update(cx, |s, cx| s.pop_sub_page(cx)));
+        list.read_with(cx, |v, cx| {
+            assert_eq!(
+                v.phone_field(ChatListSubPage::PhoneNumber).read(cx).value(),
+                "10000000001"
+            )
+        });
+    }
+
+    #[gpui::test]
+    fn back_from_new_contact_restores_the_same_phone_form(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let list = cx.new(ChatListColumn::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |s, cx| {
+                s.push_sub_page(ChatListSubPage::PhoneNumber, cx)
+            })
+        });
+        list.update(cx, |v, cx| {
+            v.phone_input
+                .update(cx, |input, cx| input.set_value("10000000001", cx))
+        });
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |s, cx| s.push_sub_page(ChatListSubPage::NewContact, cx))
+        });
+        cx.update(|cx| stores::chats(cx).update(cx, |s, cx| s.pop_sub_page(cx)));
+        list.read_with(cx, |v, cx| {
+            assert_eq!(v.phone_input.read(cx).value(), "10000000001")
+        });
+    }
+
+    #[gpui::test]
     fn a_new_dial_pad_does_not_inherit_chat_input(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -1167,6 +1251,6 @@ mod phone_tests {
                 s.push_sub_page(ChatListSubPage::DialNumber, cx);
             })
         });
-        list.read_with(cx, |v, cx| assert_eq!(v.phone_input.read(cx).value(), ""));
+        list.read_with(cx, |v, cx| assert_eq!(v.dial_input.read(cx).value(), ""));
     }
 }

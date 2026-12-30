@@ -533,6 +533,26 @@ pub fn decoded_image_cache_stats() -> DecodedCacheStats {
     }
 }
 
+/// Inspect an existing thumbnail without scheduling a decode or changing LRU order.
+pub(crate) fn cached_photo_buffer(bytes: &[u8]) -> Option<gpui::ImageSource> {
+    let key = hash_image_bytes(bytes);
+    DECODED_IMAGE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(&key)
+        .map(|entry| entry.source.to_gpui())
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) fn photo_decode_started(bytes: &[u8]) -> bool {
+    PENDING_PHOTO_DECODES
+        .lock()
+        .unwrap()
+        .contains(&hash_image_bytes(bytes))
+        || cached_photo_buffer(bytes).is_some()
+}
+
 /// Evict oldest LRU entries until the decoded image cache is at or below `target_bytes`.
 pub fn trim_decoded_image_cache(target_bytes: u64) -> usize {
     let mut cache = DECODED_IMAGE_CACHE
@@ -716,6 +736,10 @@ fn decode_photo_sync(
         }
         _ => None,
     }
+}
+
+pub(crate) fn decodable_preview(bytes: &[u8]) -> bool {
+    decode_static_photo(bytes, MAX_STATIC_PHOTO_EDGE).is_some()
 }
 
 fn insert_decoded_photo(key: u64, source: CachedImageSource, cost_bytes: u64) -> gpui::ImageSource {

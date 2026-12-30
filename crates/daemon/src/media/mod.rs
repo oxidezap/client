@@ -555,6 +555,17 @@ mod tests {
         AccountId::new(900_000 + offset).expect("a positive test account id")
     }
 
+    #[test]
+    fn fresh_download_repairs_same_length_cache_entry() {
+        let _alone = alone();
+        let cache = AccountMedia::new(test_account(45));
+        let key = cache.put_owned("d-rejected", vec![1; 16]).unwrap();
+        cache
+            .put_owned_since(cache.epoch(), "d-rejected", vec![2; 16])
+            .unwrap();
+        assert_eq!(take(&key), Some(vec![2; 16]));
+    }
+
     /// A publisher's queue outlives the tap that cleared the cache, so the
     /// write it is still holding has to be refused rather than repopulating a
     /// directory the user was just told was empty.

@@ -29,6 +29,27 @@ fn annexb(nals: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Vec<u8> {
 }
 
 #[wasm_bindgen_test]
+async fn a_single_keyframe_reaches_the_viewer_without_a_second_sample() {
+    let chunks = js_sys::Array::from(&encode().await.unwrap());
+    let idr = js_sys::Uint8Array::new(&chunks.get(0)).to_vec();
+    let mut decoder = None;
+    let ready = js_sys::Promise::new(&mut |resolve, _| {
+        decoder = Some(
+            oxidezap_webcodecs_tests::decoder(Some(std::rc::Rc::new(move |_| {
+                resolve.call0(&JsValue::UNDEFINED).unwrap();
+            })))
+            .unwrap(),
+        );
+    });
+    let decoder = decoder.unwrap();
+    decoder.decode(&idr, 42, true);
+    decoder.drain_end_of_input();
+    wasm_bindgen_futures::JsFuture::from(ready).await.unwrap();
+    assert_eq!(decoder.failure(), None);
+    assert_eq!(decoder.newest().unwrap().timestamp_micros, 42);
+}
+
+#[wasm_bindgen_test]
 async fn generated_idr_and_delta_decode_before_and_after_reset() {
     let chunks = js_sys::Array::from(&encode().await.expect("browser H.264 encoder"));
     let idr = js_sys::Uint8Array::new(&chunks.get(0)).to_vec();

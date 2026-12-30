@@ -15,7 +15,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, anchored, canvas, deferred, div, point,
     prelude::FluentBuilder as _, svg,
 };
-use oxidezap_core::{ChatMessage, STATUS_BROADCAST_JID, StatusAuthor};
+use oxidezap_core::{STATUS_BROADCAST_JID, StatusAuthor, StatusFeed};
 
 pub use overlay::StatusOverlay;
 
@@ -219,21 +219,22 @@ impl StatusPage {
     }
 }
 
-/// Open the global Status Viewer for any author (or own status when `viewing_mine` is true).
-/// Shared by `StatusPage` and `ChatListColumn` avatar clicks.
-pub fn open_author_in_viewer(author_jid: String, index: usize, viewing_mine: bool, cx: &mut App) {
+fn current_feed(cx: &App, now: DateTime<Utc>) -> StatusFeed {
     let (own_jid, own_lid) = own_identity(cx);
     let msgs = stores::timeline(cx)
         .read(cx)
         .messages_for(STATUS_BROADCAST_JID);
-    let now = oxidezap_core::time::now_utc();
-    let feed = stores::status(cx).read(cx).build_feed(
+    stores::status(cx).read(cx).build_feed(
         &msgs,
         stores::chats(cx).read(cx),
         own_jid.as_deref(),
         own_lid.as_deref(),
         now,
-    );
+    )
+}
+
+pub fn open_author_in_viewer(author_jid: String, viewing_mine: bool, cx: &mut App) {
+    let feed = current_feed(cx, oxidezap_core::time::now_utc());
     let Some(author) = (if viewing_mine {
         feed.mine()
     } else {
@@ -241,7 +242,11 @@ pub fn open_author_in_viewer(author_jid: String, index: usize, viewing_mine: boo
     }) else {
         return;
     };
-    let Some(msg) = feed.updates_of(author).nth(index) else {
+    let Some(msg) = feed
+        .updates_of(author)
+        .find(|m| viewing_mine || !m.is_read)
+        .or_else(|| feed.updates_of(author).next())
+    else {
         return;
     };
     let msg_id = msg.id.clone();
@@ -249,7 +254,7 @@ pub fn open_author_in_viewer(author_jid: String, index: usize, viewing_mine: boo
     let is_unseen = !msg.is_read;
 
     stores::status(cx).update(cx, |st, cx| {
-        st.open_viewer(author_jid, index, duration_ms, viewing_mine, cx);
+        st.open_viewer(author_jid, msg_id.clone(), duration_ms, viewing_mine, cx);
     });
     if !viewing_mine && is_unseen {
         crate::hooks::mark_status_watched(vec![msg_id], cx);
@@ -286,75 +291,30 @@ impl Render for StatusPage {
                 .effective_sidebar_width(viewport_w, metrics)
         };
 
-        let (own_jid, own_lid, account_photo) = {
-            let s = stores::session(cx);
-            let store = s.read(cx);
-            (
-                store.account().and_then(|a| a.jid.clone()),
-                store.account().and_then(|a| a.lid.clone()),
-                store.account_avatar_source(),
-            )
-        };
-
+        let account_photo = stores::session(cx).read(cx).account_avatar_source();
         let now = oxidezap_core::time::now_utc();
-        let status_msgs = stores::timeline(cx)
-            .read(cx)
-            .messages_for(STATUS_BROADCAST_JID);
         let sub_page = stores::status(cx).read(cx).sub_page();
-
-        let (feed_mine, feed_authors, admin_channels) = {
-            let chats_entity = stores::chats(cx);
-            let chats = chats_entity.read(cx);
-            let feed = stores::status(cx).read(cx).build_feed(
-                &status_msgs,
-                chats,
-                own_jid.as_deref(),
-                own_lid.as_deref(),
-                now,
-            );
-            let mine: Vec<ChatMessage> = feed
-                .mine()
-                .map(|m| feed.updates_of(m).cloned().collect())
-                .unwrap_or_default();
-            let authors: Vec<(StatusAuthor, Vec<ChatMessage>)> = feed
-                .authors()
-                .iter()
-                .cloned()
-                .map(|a| {
-                    let updates = feed.updates_of(&a).cloned().collect();
-                    (a, updates)
-                })
-                .collect();
-            let ch = chats.owned_or_admin_channels();
-            (mine, authors, ch)
-        };
-
-        let recent: Vec<(StatusAuthor, Vec<ChatMessage>)> = feed_authors
-            .iter()
-            .filter(|(a, _)| a.unseen > 0)
-            .cloned()
-            .collect();
-        let viewed: Vec<(StatusAuthor, Vec<ChatMessage>)> = feed_authors
-            .iter()
-            .filter(|(a, _)| a.unseen == 0)
-            .cloned()
-            .collect();
-
-        let my_status_subtitle = feed_mine
-            .last()
-            .map(|m| format_status_time(m.timestamp, now))
+        let feed = current_feed(cx, now);
+        let admin_channels = stores::chats(cx).read(cx).owned_or_admin_channels();
+        let my_status_subtitle = feed
+            .mine()
+            .map(|author| format_status_time(author.latest, now))
             .unwrap_or_else(|| crate::tr!(ClickToAddStatusUpdate).to_string());
-        let my_status_count = feed_mine.len();
-        let has_any = !recent.is_empty() || !viewed.is_empty();
+        let my_status_count = feed.mine().map_or(0, |a| a.updates.len());
+        let has_any = !feed.authors().is_empty();
+        let failed = stores::status(cx).read(cx).failed_page().is_some();
+        let loading = stores::status(cx).read(cx).loading_page();
+        let can_retry = stores::session(cx).read(cx).client_arc().is_some();
 
-        let recent_rows: Vec<gpui::AnyElement> = recent
-            .into_iter()
-            .map(|(author, updates)| self.render_author_row("st-rec", author, updates, now, cx))
-            .collect();
-        let viewed_rows: Vec<gpui::AnyElement> = viewed
-            .into_iter()
-            .map(|(author, updates)| self.render_author_row("st-view", author, updates, now, cx))
-            .collect();
+        let mut recent_rows = Vec::new();
+        let mut viewed_rows = Vec::new();
+        for author in feed.authors() {
+            if author.unseen > 0 {
+                recent_rows.push(self.render_author_row("st-rec", author, now, cx));
+            } else {
+                viewed_rows.push(self.render_author_row("st-view", author, now, cx));
+            }
+        }
 
         let sidebar_content = if sub_page == StatusSubPage::Privacy {
             privacy::render_privacy_subpage(cx)
@@ -363,8 +323,7 @@ impl Render for StatusPage {
             let this_add = cx.entity();
             let this_mine = cx.entity();
             let this_ch = cx.entity();
-            let mine_has_updates = !feed_mine.is_empty();
-            let my_author_jid = own_jid.clone().unwrap_or_else(|| "me".to_string());
+            let mine_has_updates = feed.mine().is_some();
 
             div()
                 .size_full()
@@ -463,11 +422,10 @@ impl Render for StatusPage {
                                         .hover(move |s| s.bg(hover_bg))
                                         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
                                             let pos = ev.position;
-                                            let jid = my_author_jid.clone();
                                             this_mine.update(cx, |p, cx| {
                                                 if mine_has_updates {
                                                     p.header_menu = None;
-                                                    open_author_in_viewer(jid, 0, true, cx);
+                                                    open_author_in_viewer(String::new(), true, cx);
                                                 } else {
                                                     p.header_menu =
                                                         Some((StatusHeaderMenu::MyStatusAdd, pos));
@@ -665,7 +623,34 @@ impl Render for StatusPage {
                                     )
                                     .children(viewed_rows)
                                 })
-                                .when(!has_any, |el| {
+                                .when(failed, |el| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .flex_shrink_0()
+                                            .py(metrics.space_lg())
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(metrics.space_sm())
+                                            .child(
+                                                Text::new(crate::tr!(StatusFeedLoadFailed))
+                                                    .scale(TextScale::Meta),
+                                            )
+                                            .child(
+                                                crate::widgets::Button::new(
+                                                    "retry-status-feed",
+                                                    crate::tr!(TryAgain),
+                                                )
+                                                .secondary()
+                                                .disabled(!can_retry)
+                                                .on_click(|_, cx| {
+                                                    crate::hooks::daemon_sync::retry_status_page(cx)
+                                                }),
+                                            ),
+                                    )
+                                })
+                                .when(!has_any && !failed, |el| {
                                     el.child(
                                         div()
                                             .px(metrics.space_md())
@@ -673,9 +658,13 @@ impl Render for StatusPage {
                                             .flex()
                                             .justify_center()
                                             .child(
-                                                Text::new(crate::tr!(NoStatusUpdates))
-                                                    .scale(TextScale::Meta)
-                                                    .relevancy(Relevancy::Muted),
+                                                Text::new(if loading {
+                                                    crate::tr!(Loading)
+                                                } else {
+                                                    crate::tr!(NoStatusUpdates)
+                                                })
+                                                .scale(TextScale::Meta)
+                                                .relevancy(Relevancy::Muted),
                                             ),
                                     )
                                 }),
@@ -711,8 +700,7 @@ impl StatusPage {
     fn render_author_row(
         &self,
         id_prefix: &'static str,
-        author: StatusAuthor,
-        updates: Vec<ChatMessage>,
+        author: &StatusAuthor,
         now: DateTime<Utc>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -729,7 +717,6 @@ impl StatusPage {
             Avatar::from_name(&author.name)
         };
         let ts = format_status_time(author.latest, now);
-        let first_unseen = updates.iter().position(|m| !m.is_read).unwrap_or(0);
         let author_jid = author.jid.clone();
         let total = author.updates.len().max(1);
         let unseen = author.unseen;
@@ -744,7 +731,7 @@ impl StatusPage {
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(cx.listener(move |_, _, _, cx| {
-                open_author_in_viewer(author_jid.clone(), first_unseen, false, cx);
+                open_author_in_viewer(author_jid.clone(), false, cx);
             }))
             .flex()
             .items_center()
@@ -774,7 +761,7 @@ impl StatusPage {
                             .text_size(metrics.text_strong())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
-                            .child(author.name),
+                            .child(author.name.clone()),
                     )
                     .child(
                         div()

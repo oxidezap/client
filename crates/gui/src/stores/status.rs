@@ -8,7 +8,7 @@ use gpui::Context;
 use oxidezap_core::{
     Chat, ChatMessage, MediaType, OutgoingMedia, STATUS_BROADCAST_JID, StatusFeed,
 };
-use oxidezap_ipc::StatusPrivacyDto;
+use oxidezap_ipc::{PageCursor, StatusPrivacyDto};
 
 use super::chats::ChatsStore;
 
@@ -45,12 +45,13 @@ impl StatusPrivacyOption {
     }
 
     /// Parse a daemon `StatusPrivacyDto.mode` string.
-    pub fn from_daemon_mode(mode: &str) -> Self {
+    pub fn from_daemon_mode(mode: &str) -> Option<Self> {
         match mode {
-            "blacklist" => Self::MyContactsExcept,
-            "allowlist" => Self::OnlyShareWith,
-            "close_friends" => Self::CloseFriends,
-            _ => Self::MyContacts,
+            "blacklist" => Some(Self::MyContactsExcept),
+            "allowlist" => Some(Self::OnlyShareWith),
+            "close_friends" => Some(Self::CloseFriends),
+            "contacts" => Some(Self::MyContacts),
+            _ => None,
         }
     }
 }
@@ -176,7 +177,7 @@ pub enum StatusComposerState {
 #[derive(Clone, Debug)]
 pub struct StatusViewerState {
     pub author_jid: String,
-    pub index: usize,
+    pub message_id: String,
     pub paused: bool,
     pub muted: bool,
     pub caption_expanded: bool,
@@ -192,15 +193,42 @@ pub struct StatusViewerState {
     pub slide_forward: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrivacyState {
+    Unloaded,
+    Loading,
+    Ready,
+    Saving,
+    SaveFailed,
+}
+
+enum FeedPage {
+    Latest,
+    Older(PageCursor),
+    RefreshAfterLoss(PageCursor),
+}
+
+#[derive(Default)]
+enum FeedRequest {
+    #[default]
+    Idle,
+    Loading {
+        page: FeedPage,
+        refresh_pending: bool,
+    },
+    Ready,
+    Failed(FeedPage),
+}
+
 /// Pure headless GPUI entity holding all Status-page state.
 pub struct StatusStore {
     sub_page: StatusSubPage,
-    privacy_mode: StatusPrivacyOption,
+    privacy_mode: Option<StatusPrivacyOption>,
     excluded_jids: Vec<String>,
     included_jids: Vec<String>,
     close_friends_jids: Vec<String>,
-    privacy_loaded: bool,
-    privacy_requested: bool,
+    account_generation: u64,
+    privacy_state: PrivacyState,
     mutes_requested: bool,
     muted_authors: HashSet<String>,
     watched_ids: HashSet<String>,
@@ -211,23 +239,24 @@ pub struct StatusStore {
     viewer_slide_seq: u64,
     media_pick_seq: u64,
     drafts_suspended: bool,
+    parked_privacy: Option<(StatusPrivacyOption, Vec<String>)>,
     composer: Option<StatusComposerState>,
     privacy_picker_mode: Option<StatusPrivacyOption>,
     privacy_picker_draft: Vec<String>,
     status_loaded: bool,
-    status_requested: bool,
+    feed_request: FeedRequest,
 }
 
 impl StatusStore {
     pub fn new() -> Self {
         Self {
             sub_page: StatusSubPage::Main,
-            privacy_mode: StatusPrivacyOption::MyContacts,
+            privacy_mode: None,
             excluded_jids: Vec::new(),
             included_jids: Vec::new(),
             close_friends_jids: Vec::new(),
-            privacy_loaded: false,
-            privacy_requested: false,
+            account_generation: 0,
+            privacy_state: PrivacyState::Unloaded,
             mutes_requested: false,
             muted_authors: HashSet::new(),
             watched_ids: HashSet::new(),
@@ -238,11 +267,12 @@ impl StatusStore {
             viewer_slide_seq: 0,
             media_pick_seq: 0,
             drafts_suspended: false,
+            parked_privacy: None,
             composer: None,
             privacy_picker_mode: None,
             privacy_picker_draft: Vec::new(),
             status_loaded: false,
-            status_requested: false,
+            feed_request: FeedRequest::Idle,
         }
     }
 
@@ -271,12 +301,13 @@ impl StatusStore {
 
     pub fn set_sub_page(&mut self, page: StatusSubPage, cx: &mut Context<Self>) {
         if self.sub_page != page {
+            self.begin_media_pick();
             self.sub_page = page;
             cx.notify();
         }
     }
 
-    pub fn privacy_mode(&self) -> StatusPrivacyOption {
+    pub fn privacy_mode(&self) -> Option<StatusPrivacyOption> {
         self.privacy_mode
     }
 
@@ -292,16 +323,76 @@ impl StatusStore {
         &self.close_friends_jids
     }
 
+    pub fn account_generation(&self) -> u64 {
+        self.account_generation
+    }
+
+    pub fn privacy_state(&self) -> PrivacyState {
+        self.privacy_state
+    }
+
     pub fn privacy_loaded(&self) -> bool {
-        self.privacy_loaded
+        matches!(
+            self.privacy_state,
+            PrivacyState::Ready | PrivacyState::SaveFailed
+        )
     }
 
-    pub fn privacy_requested(&self) -> bool {
-        self.privacy_requested
+    pub fn can_retry_privacy(&self) -> bool {
+        self.privacy_state == PrivacyState::Unloaded
+            || (self.privacy_state == PrivacyState::Ready
+                && self.privacy_mode.is_none()
+                && self.privacy_picker_mode.is_none()
+                && self.parked_privacy.is_none())
     }
 
-    pub fn mark_privacy_requested(&mut self) {
-        self.privacy_requested = true;
+    pub fn mark_privacy_requested(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.privacy_state = PrivacyState::Loading;
+        cx.notify();
+        self.account_generation
+    }
+
+    pub fn finish_privacy_load(
+        &mut self,
+        generation: u64,
+        dto: Option<StatusPrivacyDto>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.account_generation || self.privacy_state != PrivacyState::Loading {
+            return;
+        }
+        if let Some(dto) = dto {
+            self.apply_privacy_dto(dto, cx);
+        } else {
+            self.privacy_state = PrivacyState::Unloaded;
+            cx.notify();
+        }
+    }
+
+    pub fn begin_privacy_save(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        if !self.privacy_loaded() {
+            return None;
+        }
+        self.privacy_state = PrivacyState::Saving;
+        cx.notify();
+        Some(self.account_generation)
+    }
+
+    pub fn finish_privacy_save(
+        &mut self,
+        generation: u64,
+        selection: Option<(StatusPrivacyOption, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.account_generation || self.privacy_state != PrivacyState::Saving {
+            return;
+        }
+        if let Some((option, user_jids)) = selection {
+            self.set_privacy_selection(option, user_jids, cx);
+        } else {
+            self.privacy_state = PrivacyState::SaveFailed;
+            cx.notify();
+        }
     }
 
     pub fn mutes_requested(&self) -> bool {
@@ -351,15 +442,93 @@ impl StatusStore {
     }
 
     pub fn status_requested(&self) -> bool {
-        self.status_requested
+        matches!(
+            self.feed_request,
+            FeedRequest::Loading { .. } | FeedRequest::Ready
+        )
     }
 
     pub fn status_loaded(&self) -> bool {
         self.status_loaded
     }
 
-    pub fn mark_status_requested(&mut self) {
-        self.status_requested = true;
+    pub fn loading_page(&self) -> bool {
+        matches!(self.feed_request, FeedRequest::Loading { .. })
+    }
+
+    pub fn failed_page(&self) -> Option<Option<&PageCursor>> {
+        match &self.feed_request {
+            FeedRequest::Failed(FeedPage::Latest) => Some(None),
+            FeedRequest::Failed(FeedPage::Older(cursor) | FeedPage::RefreshAfterLoss(cursor)) => {
+                Some(Some(cursor))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn mark_status_requested(&mut self, before: Option<PageCursor>, cx: &mut Context<Self>) {
+        // A refresh can fail too. Retry the older page first in that case,
+        // then fetch the latest statuses once after the retry finishes.
+        let (page, refresh_pending) = match (before, std::mem::take(&mut self.feed_request)) {
+            (
+                None,
+                FeedRequest::Failed(FeedPage::Older(cursor) | FeedPage::RefreshAfterLoss(cursor)),
+            ) => (FeedPage::RefreshAfterLoss(cursor), false),
+            (None, _) => (FeedPage::Latest, false),
+            (Some(cursor), previous) => {
+                let refresh = matches!(
+                    previous,
+                    FeedRequest::Loading {
+                        refresh_pending: true,
+                        ..
+                    } | FeedRequest::Failed(FeedPage::RefreshAfterLoss(_))
+                );
+                (FeedPage::Older(cursor), refresh)
+            }
+        };
+        self.feed_request = FeedRequest::Loading {
+            page,
+            refresh_pending,
+        };
+        cx.notify();
+    }
+
+    pub fn defer_status_refresh(&mut self) -> bool {
+        let FeedRequest::Loading {
+            refresh_pending, ..
+        } = &mut self.feed_request
+        else {
+            return false;
+        };
+        *refresh_pending = true;
+        true
+    }
+
+    pub fn finish_status_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let previous = std::mem::replace(&mut self.feed_request, FeedRequest::Ready);
+        self.status_loaded = true;
+        cx.notify();
+        matches!(
+            previous,
+            FeedRequest::Loading {
+                refresh_pending: true,
+                ..
+            }
+        )
+    }
+
+    pub fn lose_status_page(&mut self, cx: &mut Context<Self>) -> bool {
+        let FeedRequest::Loading {
+            page,
+            refresh_pending,
+        } = &mut self.feed_request
+        else {
+            return false;
+        };
+        let refresh = *refresh_pending;
+        self.feed_request = FeedRequest::Failed(std::mem::replace(page, FeedPage::Latest));
+        cx.notify();
+        refresh
     }
 
     pub fn mark_status_loaded(&mut self, cx: &mut Context<Self>) {
@@ -375,10 +544,20 @@ impl StatusStore {
 
     pub fn composer(&self) -> Option<&StatusComposerState> {
         if self.drafts_suspended {
-            None
-        } else {
-            self.composer.as_ref()
+            return None;
         }
+        let composer = self.composer.as_ref()?;
+        let personal = matches!(
+            composer,
+            StatusComposerState::Text {
+                for_channel: false,
+                ..
+            } | StatusComposerState::Media {
+                for_channel: false,
+                ..
+            }
+        );
+        (!personal || self.sub_page != StatusSubPage::Privacy).then_some(composer)
     }
 
     pub fn is_liked(&self, msg_id: &str) -> bool {
@@ -411,17 +590,38 @@ impl StatusStore {
         self.muted_authors.contains(&bare)
     }
 
+    /// The session cannot resolve a custom list for an implicit publish.
+    pub fn can_publish_personal(&self) -> bool {
+        self.privacy_state == PrivacyState::Ready
+            && match self.privacy_mode {
+                Some(StatusPrivacyOption::MyContacts | StatusPrivacyOption::MyContactsExcept) => {
+                    true
+                }
+                Some(StatusPrivacyOption::OnlyShareWith) => !self.included_jids.is_empty(),
+                Some(StatusPrivacyOption::CloseFriends) | None => false,
+            }
+    }
+
     /// Short privacy pill label shown in the Status Composers.
     pub fn privacy_pill_label(&self) -> String {
+        match self.privacy_state {
+            PrivacyState::Loading => return crate::tr!(Loading).into(),
+            PrivacyState::Unloaded => return crate::tr!(StatusPrivacyLoadFailed).into(),
+            PrivacyState::Saving => return crate::tr!(Saving).into(),
+            PrivacyState::SaveFailed => return crate::tr!(StatusPrivacySaveFailed).into(),
+            PrivacyState::Ready => {}
+        }
         match self.privacy_mode {
-            StatusPrivacyOption::MyContacts => crate::tr!(StatusPrivacyMyContactsPill).to_string(),
-            StatusPrivacyOption::MyContactsExcept => {
+            Some(StatusPrivacyOption::MyContacts) => {
+                crate::tr!(StatusPrivacyMyContactsPill).to_string()
+            }
+            Some(StatusPrivacyOption::MyContactsExcept) => {
                 crate::tr!(status_privacy_excluded_pill, self.excluded_jids.len())
             }
-            StatusPrivacyOption::OnlyShareWith => {
+            Some(StatusPrivacyOption::OnlyShareWith) if !self.included_jids.is_empty() => {
                 crate::tr!(status_privacy_included_pill, self.included_jids.len())
             }
-            StatusPrivacyOption::CloseFriends => crate::tr!(CloseFriends).to_string(),
+            _ => crate::tr!(ChooseAudienceToPost).into(),
         }
     }
 
@@ -472,27 +672,23 @@ impl StatusStore {
             .any(|a| a.unseen > 0)
     }
 
-    pub fn apply_privacy_dto(&mut self, dto: StatusPrivacyDto, cx: &mut Context<Self>) {
-        if let Some(cf) = dto
+    fn apply_privacy_dto(&mut self, dto: StatusPrivacyDto, cx: &mut Context<Self>) {
+        self.privacy_mode = StatusPrivacyOption::from_daemon_mode(&dto.mode);
+        if let Some(list) = dto
             .custom_lists
-            .iter()
+            .into_iter()
             .find(|l| l.list_id.as_deref() == Some("close_friends"))
         {
-            self.close_friends_jids = cf.user_jids.clone();
+            self.close_friends_jids = list.user_jids;
+        } else if self.privacy_mode == Some(StatusPrivacyOption::CloseFriends) {
+            self.close_friends_jids = dto.user_jids.clone();
         }
-        let option = StatusPrivacyOption::from_daemon_mode(&dto.mode);
-        self.privacy_mode = option;
-        match option {
-            StatusPrivacyOption::MyContactsExcept => self.excluded_jids = dto.user_jids,
-            StatusPrivacyOption::OnlyShareWith => self.included_jids = dto.user_jids,
-            StatusPrivacyOption::CloseFriends => {
-                if !dto.user_jids.is_empty() {
-                    self.close_friends_jids = dto.user_jids;
-                }
-            }
-            StatusPrivacyOption::MyContacts => {}
+        match self.privacy_mode {
+            Some(StatusPrivacyOption::MyContactsExcept) => self.excluded_jids = dto.user_jids,
+            Some(StatusPrivacyOption::OnlyShareWith) => self.included_jids = dto.user_jids,
+            _ => {}
         }
-        self.privacy_loaded = true;
+        self.privacy_state = PrivacyState::Ready;
         cx.notify();
     }
 
@@ -502,20 +698,28 @@ impl StatusStore {
         user_jids: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.privacy_mode = option;
+        self.parked_privacy = None;
+        self.privacy_mode = Some(option);
         match option {
             StatusPrivacyOption::MyContactsExcept => self.excluded_jids = user_jids,
             StatusPrivacyOption::OnlyShareWith => self.included_jids = user_jids,
             StatusPrivacyOption::CloseFriends => self.close_friends_jids = user_jids,
             StatusPrivacyOption::MyContacts => {}
         }
-        self.privacy_loaded = true;
+        self.privacy_state = PrivacyState::Ready;
+        if self.composer.is_some() {
+            self.sub_page = StatusSubPage::Main;
+        }
         self.privacy_picker_mode = None;
         self.privacy_picker_draft.clear();
         cx.notify();
     }
 
     pub fn open_privacy_picker(&mut self, option: StatusPrivacyOption, cx: &mut Context<Self>) {
+        if self.privacy_state == PrivacyState::Saving {
+            return;
+        }
+        self.parked_privacy = None;
         let seed = match option {
             StatusPrivacyOption::MyContactsExcept => self.excluded_jids.clone(),
             StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
@@ -537,6 +741,9 @@ impl StatusStore {
     }
 
     pub fn toggle_privacy_draft_jid(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if self.privacy_state == PrivacyState::Saving {
+            return;
+        }
         let bare = super::chats::bare_jid(jid);
         if let Some(pos) = self
             .privacy_picker_draft
@@ -550,23 +757,45 @@ impl StatusStore {
         cx.notify();
     }
 
-    pub fn clear_privacy_draft(&mut self, cx: &mut Context<Self>) {
-        if !self.privacy_picker_draft.is_empty() {
-            self.privacy_picker_draft.clear();
-            cx.notify();
+    pub fn toggle_visible_privacy_contacts(&mut self, visible: &[String], cx: &mut Context<Self>) {
+        if self.privacy_state == PrivacyState::Saving || visible.is_empty() {
+            return;
         }
-    }
-
-    pub fn set_privacy_draft_all(&mut self, jids: Vec<String>, cx: &mut Context<Self>) {
-        self.privacy_picker_draft = jids;
+        let mut selected: HashSet<_> = self
+            .privacy_picker_draft
+            .iter()
+            .map(|j| super::chats::bare_jid(j))
+            .collect();
+        if visible.iter().all(|j| selected.contains(j)) {
+            let filtered: HashSet<_> = visible.iter().map(String::as_str).collect();
+            self.privacy_picker_draft
+                .retain(|j| !filtered.contains(super::chats::bare_jid(j).as_str()));
+        } else {
+            self.privacy_picker_draft.extend(
+                visible
+                    .iter()
+                    .filter(|j| selected.insert((*j).clone()))
+                    .cloned(),
+            );
+        }
         cx.notify();
     }
 
-    pub fn apply_mutes(&mut self, mutes: Vec<String>, cx: &mut Context<Self>) {
-        self.muted_authors = mutes
-            .into_iter()
-            .map(|j| super::chats::bare_jid(&j))
-            .collect();
+    pub fn finish_mutes_load(
+        &mut self,
+        generation: u64,
+        mutes: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.account_generation {
+            return;
+        }
+        let Some(mutes) = mutes else {
+            self.mutes_requested = false;
+            return;
+        };
+        self.muted_authors
+            .extend(mutes.into_iter().map(|j| super::chats::bare_jid(&j)));
         cx.notify();
     }
 
@@ -610,19 +839,27 @@ impl StatusStore {
     pub fn open_viewer(
         &mut self,
         author_jid: String,
-        index: usize,
+        message_id: String,
         duration_ms: u64,
         viewing_mine: bool,
         cx: &mut Context<Self>,
     ) {
-        self.step_or_open_viewer(author_jid, index, duration_ms, viewing_mine, true, true, cx);
+        self.step_or_open_viewer(
+            author_jid,
+            message_id,
+            duration_ms,
+            viewing_mine,
+            true,
+            true,
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn step_or_open_viewer(
         &mut self,
         author_jid: String,
-        index: usize,
+        message_id: String,
         duration_ms: u64,
         viewing_mine: bool,
         is_new_open: bool,
@@ -637,7 +874,7 @@ impl StatusStore {
         let prev_muted = self.viewer.as_ref().is_some_and(|v| v.muted);
         self.viewer = Some(StatusViewerState {
             author_jid,
-            index,
+            message_id,
             paused: false,
             muted: prev_muted,
             caption_expanded: false,
@@ -674,17 +911,46 @@ impl StatusStore {
 
     pub fn suspend_drafts(&mut self, cx: &mut Context<Self>) {
         self.begin_media_pick();
-        if self.composer.is_some() || self.privacy_picker_mode.is_some() {
+        if self.composer.is_none()
+            && let Some(mode) = self.privacy_picker_mode.take()
+        {
+            self.parked_privacy = Some((mode, std::mem::take(&mut self.privacy_picker_draft)));
+            cx.notify();
+        } else if self.composer.is_some() {
             self.drafts_suspended = true;
             cx.notify();
         }
     }
 
+    pub fn can_resume_privacy(&self) -> bool {
+        self.parked_privacy.is_some()
+            && self.composer.is_none()
+            && self.viewer.is_none()
+            && self.privacy_picker_mode.is_none()
+    }
+
     pub fn resume_drafts(&mut self, cx: &mut Context<Self>) {
         if self.drafts_suspended {
-            self.drafts_suspended = false;
+            self.resume_post(cx);
+        } else if self.can_resume_privacy()
+            && let Some((mode, draft)) = self.parked_privacy.take()
+        {
+            self.privacy_picker_mode = Some(mode);
+            self.privacy_picker_draft = draft;
             cx.notify();
         }
+    }
+
+    pub fn resume_post(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.composer.is_none() || self.composer().is_some() {
+            return false;
+        }
+        self.drafts_suspended = false;
+        if self.privacy_picker_mode.is_none() {
+            self.sub_page = StatusSubPage::Main;
+        }
+        cx.notify();
+        true
     }
 
     pub fn begin_media_pick(&mut self) -> u64 {
@@ -700,9 +966,12 @@ impl StatusStore {
         true
     }
 
-    pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) {
+    pub fn open_text_composer(&mut self, for_channel: bool, cx: &mut Context<Self>) -> bool {
+        if self.resume_post(cx) || self.composer.is_some() {
+            return false;
+        }
         self.begin_media_pick();
-        self.drafts_suspended = false;
+        self.sub_page = StatusSubPage::Main;
         self.composer = Some(StatusComposerState::Text {
             for_channel,
             selected_channel_jid: None,
@@ -712,6 +981,7 @@ impl StatusStore {
             emoji_open: false,
         });
         cx.notify();
+        true
     }
 
     pub fn open_media_composer(
@@ -720,10 +990,10 @@ impl StatusStore {
         items: Vec<PickedStatusMedia>,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
+        if items.is_empty() || self.resume_post(cx) {
             return;
         }
-        self.drafts_suspended = false;
+        self.sub_page = StatusSubPage::Main;
         if let Some(StatusComposerState::Media {
             for_channel: current_mode,
             items: existing,
@@ -735,7 +1005,7 @@ impl StatusStore {
             let next_ix = existing.len();
             existing.extend(items);
             *active_index = next_ix;
-        } else {
+        } else if self.composer.is_none() {
             self.composer = Some(StatusComposerState::Media {
                 for_channel,
                 selected_channel_jid: None,
@@ -763,6 +1033,7 @@ impl StatusStore {
 
     pub fn close_composer(&mut self, cx: &mut Context<Self>) {
         self.begin_media_pick();
+        self.drafts_suspended = false;
         if self.composer.take().is_some() {
             cx.notify();
         }
@@ -780,8 +1051,9 @@ impl StatusStore {
             .map(|c| c.jid.clone())
             .collect();
         match self.privacy_mode {
-            StatusPrivacyOption::MyContacts => all_contacts,
-            StatusPrivacyOption::MyContactsExcept => {
+            None => Vec::new(),
+            Some(StatusPrivacyOption::MyContacts) => all_contacts,
+            Some(StatusPrivacyOption::MyContactsExcept) => {
                 let excluded: HashSet<String> = self
                     .excluded_jids
                     .iter()
@@ -792,14 +1064,17 @@ impl StatusStore {
                     .filter(|j| !excluded.contains(&super::chats::bare_jid(j)))
                     .collect()
             }
-            StatusPrivacyOption::OnlyShareWith => self.included_jids.clone(),
-            StatusPrivacyOption::CloseFriends => self.close_friends_jids.clone(),
+            Some(StatusPrivacyOption::OnlyShareWith) => self.included_jids.clone(),
+            Some(StatusPrivacyOption::CloseFriends) => self.close_friends_jids.clone(),
         }
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let media_pick_seq = self.begin_media_pick();
         *self = Self {
+            account_generation: self.account_generation.wrapping_add(1),
+            viewer_open_seq: self.viewer_open_seq,
+            viewer_slide_seq: self.viewer_slide_seq,
             media_pick_seq,
             ..Self::new()
         };
@@ -818,6 +1093,184 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::{MediaContent, fixtures};
+
+    #[gpui::test]
+    fn selecting_filtered_contacts_keeps_hidden_privacy_choices(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            let visible = vec!["10042@s.whatsapp.net".to_owned()];
+            s.toggle_visible_privacy_contacts(&visible, cx);
+            assert!(
+                s.privacy_picker_draft()
+                    .iter()
+                    .any(|id| id == fixtures::PEER)
+            );
+            assert!(s.privacy_picker_draft().contains(&visible[0]));
+            s.toggle_visible_privacy_contacts(&visible, cx);
+            assert_eq!(s.privacy_picker_draft(), &[fixtures::PEER.to_string()]);
+        });
+    }
+
+    #[gpui::test]
+    fn audience_edit_keeps_the_post_and_waits_for_confirmation(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            s.set_privacy_selection(StatusPrivacyOption::MyContacts, vec![], cx);
+            s.open_text_composer(false, cx);
+            s.set_sub_page(StatusSubPage::Privacy, cx);
+            assert!(s.composer().is_none());
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            let ticket = s.begin_privacy_save(cx).unwrap();
+            assert!(s.begin_privacy_save(cx).is_none());
+            s.toggle_visible_privacy_contacts(&[fixtures::PEER.into()], cx);
+            assert_eq!(s.privacy_picker_draft().len(), 1);
+            s.finish_privacy_save(
+                ticket,
+                Some((
+                    StatusPrivacyOption::OnlyShareWith,
+                    vec![fixtures::PEER.into()],
+                )),
+                cx,
+            );
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::OnlyShareWith));
+            assert!(s.composer().is_some());
+            assert_eq!(s.sub_page(), StatusSubPage::Main);
+        });
+    }
+
+    #[gpui::test]
+    fn account_reset_rejects_old_audience_and_mute_replies(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let old = s.mark_privacy_requested(cx);
+            s.clear(cx);
+            let new = s.mark_privacy_requested(cx);
+            s.finish_privacy_load(
+                old,
+                Some(StatusPrivacyDto {
+                    mode: "allowlist".into(),
+                    user_jids: vec![fixtures::PEER.into()],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            s.finish_mutes_load(old, Some(vec![fixtures::PEER.into()]), cx);
+            assert!(s.included_jids().is_empty());
+            assert!(!s.is_author_muted(fixtures::PEER));
+            assert!(s.privacy_state() == PrivacyState::Loading);
+            s.finish_privacy_load(new, None, cx);
+            assert!(s.privacy_state() == PrivacyState::Unloaded);
+        });
+    }
+
+    #[gpui::test]
+    fn late_privacy_fetch_cannot_replace_a_newer_selection(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            let generation = s.mark_privacy_requested(cx);
+            s.set_privacy_selection(
+                StatusPrivacyOption::OnlyShareWith,
+                vec![fixtures::PEER.to_owned()],
+                cx,
+            );
+            s.finish_privacy_load(
+                generation,
+                Some(StatusPrivacyDto {
+                    mode: "contacts".into(),
+                    user_jids: vec![],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::OnlyShareWith));
+        });
+    }
+
+    #[gpui::test]
+    fn lost_refresh_preserves_the_failed_older_page_for_retry(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let older = PageCursor::new("older");
+            s.mark_status_requested(Some(older.clone()), cx);
+            assert!(s.defer_status_refresh());
+            assert!(s.lose_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.lose_status_page(cx));
+            assert_eq!(s.failed_page(), Some(Some(&older)));
+            s.mark_status_requested(Some(older), cx);
+            assert!(s.finish_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.finish_status_page(cx));
+            assert!(s.failed_page().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn refresh_survives_continuations_and_is_consumed_once_on_failure(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            s.mark_status_requested(None, cx);
+            assert!(s.defer_status_refresh());
+            s.mark_status_requested(Some(PageCursor::new("second")), cx);
+            let third = PageCursor::new("third");
+            s.mark_status_requested(Some(third.clone()), cx);
+            assert!(s.lose_status_page(cx));
+            assert_eq!(s.failed_page(), Some(Some(&third)));
+            assert!(!s.lose_status_page(cx));
+            s.mark_status_requested(None, cx);
+            assert!(!s.finish_status_page(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn a_new_privacy_choice_retires_the_parked_draft(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            s.open_text_composer(true, cx);
+            s.suspend_drafts(cx);
+            s.resume_drafts(cx);
+            s.close_composer(cx);
+            s.set_privacy_selection(StatusPrivacyOption::MyContacts, Vec::new(), cx);
+            s.resume_drafts(cx);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::MyContacts));
+            assert!(s.privacy_picker_mode().is_none());
+            assert!(s.privacy_picker_draft().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn standalone_privacy_draft_does_not_block_a_channel_post(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            s.suspend_drafts(cx);
+            assert!(s.open_text_composer(true, cx));
+            assert!(matches!(
+                s.composer(),
+                Some(StatusComposerState::Text {
+                    for_channel: true,
+                    ..
+                })
+            ));
+            assert!(s.privacy_picker_mode().is_none());
+            s.close_composer(cx);
+            s.resume_drafts(cx);
+            assert_eq!(s.privacy_picker_draft(), [fixtures::PEER]);
+            assert_eq!(
+                s.privacy_picker_mode(),
+                Some(StatusPrivacyOption::OnlyShareWith)
+            );
+        });
+    }
 
     #[test]
     fn channel_mode_never_falls_back_to_personal_status() {
@@ -880,20 +1333,63 @@ mod tests {
         assert!(StatusStore::is_audible_media(&audio));
     }
 
+    fn edited_photo() -> PickedStatusMedia {
+        PickedStatusMedia {
+            file_name: "photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            kind: OutgoingMedia::Image,
+            bytes: Arc::new(vec![1, 2, 3]),
+            filter: StatusMediaFilter::None,
+            rotation_quarters: 1,
+            text_overlay: "caption".into(),
+            hd: true,
+        }
+    }
+
+    #[gpui::test]
+    fn channel_actions_resume_the_personal_post_hidden_by_privacy(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StatusStore::new());
+        store.update(cx, |s, cx| {
+            let photo = edited_photo();
+            s.open_media_composer(false, vec![photo.clone()], cx);
+            for text in [true, false] {
+                s.set_sub_page(StatusSubPage::Privacy, cx);
+                s.resume_drafts(cx);
+                assert!(s.composer().is_none());
+                if text {
+                    assert!(!s.open_text_composer(true, cx));
+                } else {
+                    s.open_media_composer(true, vec![photo.clone()], cx);
+                }
+                let Some(StatusComposerState::Media {
+                    for_channel: false,
+                    items,
+                    ..
+                }) = s.composer()
+                else {
+                    panic!("lost personal post")
+                };
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].text_overlay, "caption");
+                assert!(Arc::ptr_eq(&items[0].bytes, &photo.bytes));
+                assert!(!s.open_text_composer(true, cx));
+                s.open_media_composer(true, vec![photo.clone()], cx);
+                assert!(matches!(
+                    s.composer(),
+                    Some(StatusComposerState::Media {
+                        for_channel: false,
+                        ..
+                    })
+                ));
+            }
+        });
+    }
+
     #[gpui::test]
     fn suspended_post_keeps_edited_media_and_audience(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| StatusStore::new());
         store.update(cx, |s, cx| {
-            let photo = PickedStatusMedia {
-                file_name: "photo.jpg".into(),
-                mime_type: "image/jpeg".into(),
-                kind: OutgoingMedia::Image,
-                bytes: Arc::new(vec![1, 2, 3]),
-                filter: StatusMediaFilter::None,
-                rotation_quarters: 1,
-                text_overlay: "caption".into(),
-                hd: true,
-            };
+            let photo = edited_photo();
             s.open_media_composer(true, vec![photo], cx);
             s.update_composer(
                 |state| {
@@ -909,7 +1405,7 @@ mod tests {
             );
             s.suspend_drafts(cx);
             assert!(s.composer().is_none());
-            s.resume_drafts(cx);
+            s.open_text_composer(true, cx);
             let Some(StatusComposerState::Media {
                 selected_channel_jid,
                 items,
@@ -1017,6 +1513,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_unknown_audience_is_not_advertised_as_all_contacts(cx: &mut gpui::TestAppContext) {
+        let status = cx.new(|_| StatusStore::new());
+        status.update(cx, |s, cx| {
+            let generation = s.mark_privacy_requested(cx);
+            s.finish_privacy_load(
+                generation,
+                Some(StatusPrivacyDto {
+                    mode: "unknown".into(),
+                    user_jids: vec![],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            assert!(!s.can_publish_personal());
+            assert_ne!(
+                s.privacy_pill_label(),
+                crate::tr!(StatusPrivacyMyContactsPill)
+            );
+            assert!(s.can_retry_privacy());
+            s.open_privacy_picker(StatusPrivacyOption::OnlyShareWith, cx);
+            assert!(!s.can_retry_privacy());
+            s.close_privacy_picker(cx);
+            assert!(s.can_retry_privacy());
+            let generation = s.mark_privacy_requested(cx);
+            assert!(!s.can_retry_privacy());
+            s.finish_privacy_load(
+                generation,
+                Some(StatusPrivacyDto {
+                    mode: "contacts".into(),
+                    user_jids: vec![],
+                    custom_lists: vec![],
+                }),
+                cx,
+            );
+            assert!(s.can_publish_personal());
+            assert!(!s.can_retry_privacy());
+        });
+    }
+
+    #[gpui::test]
     fn close_friends_mode_round_trips_and_loads_custom_lists(cx: &mut gpui::TestAppContext) {
         assert_eq!(
             StatusPrivacyOption::CloseFriends.daemon_mode(),
@@ -1024,22 +1560,22 @@ mod tests {
         );
         assert_eq!(
             StatusPrivacyOption::from_daemon_mode("close_friends"),
-            StatusPrivacyOption::CloseFriends
+            Some(StatusPrivacyOption::CloseFriends)
         );
 
         let status = cx.new(|_| StatusStore::new());
         status.update(cx, |s, cx| {
-            assert!(!s.privacy_requested());
+            assert!(s.privacy_state() == PrivacyState::Unloaded);
             assert!(!s.mutes_requested());
-            s.mark_privacy_requested();
+            s.mark_privacy_requested(cx);
             s.mark_mutes_requested();
-            assert!(s.privacy_requested());
+            assert!(s.privacy_state() == PrivacyState::Loading);
             assert!(s.mutes_requested());
 
             s.apply_privacy_dto(
                 StatusPrivacyDto {
                     mode: "close_friends".into(),
-                    user_jids: Vec::new(),
+                    user_jids: vec!["10042@s.whatsapp.net".into()],
                     custom_lists: vec![oxidezap_ipc::StatusPrivacyCustomListDto {
                         list_id: Some("close_friends".into()),
                         name: Some("Close friends".into()),
@@ -1053,7 +1589,7 @@ mod tests {
         });
 
         status.read_with(cx, |s, _| {
-            assert_eq!(s.privacy_mode(), StatusPrivacyOption::CloseFriends);
+            assert_eq!(s.privacy_mode(), Some(StatusPrivacyOption::CloseFriends));
             assert_eq!(s.close_friends_jids(), &[fixtures::PEER.to_string()]);
         });
     }

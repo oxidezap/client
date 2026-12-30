@@ -321,6 +321,8 @@ pub fn format_phone_number(raw: &str, default_dial_code: &str) -> Option<(String
         } else {
             return Some((digits.clone(), format!("+{digits}")));
         }
+    } else if oxidezap_core::valid_national_number(default_cc, &digits) {
+        (default_cc, digits)
     } else if digits.starts_with('0') {
         let stripped: String = digits.chars().skip_while(|c| *c == '0').collect();
         if stripped.is_empty() {
@@ -347,6 +349,22 @@ pub fn format_phone_number(raw: &str, default_dial_code: &str) -> Option<(String
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn bare_national_numbers_take_precedence_over_foreign_prefixes() {
+        assert_eq!(
+            format_phone_number("91234567", "+47").unwrap().0,
+            "4791234567"
+        );
+        assert_eq!(
+            format_phone_number("+91234567", "+47").unwrap().0,
+            "91234567"
+        );
+        assert_eq!(
+            format_phone_number("2025550123", "+1").unwrap().0,
+            "12025550123"
+        );
+    }
 
     #[test]
     fn short_international_numbers_keep_their_country_code() {

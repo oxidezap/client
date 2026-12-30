@@ -328,55 +328,42 @@ mod cpal_output {
             } = prepared;
 
             self.replace_stream();
-            self.start_resampled(samples, config, sample_format, time_scale)
+            self.start_output(Output::Prepared(samples), config, sample_format, time_scale)
         }
 
-        /// Play raw f32 PCM samples at the specified sample rate.
-        ///
-        /// Always at 1×. This is a video's audio track, and the chosen speed
-        /// belongs to voice notes: the frames play at normal speed either way, so
-        /// a 2× left over from a voice note made the sound race the picture and
-        /// finish early. Enforced here rather than remembered at each call site,
-        /// which is what it was.
-        ///
-        /// Borrowed, not owned: this is resampled into a buffer of its own
-        /// before anything plays, so taking the caller's `Vec` bought a copy
-        /// of the whole track and then dropped it. Three minutes of mono at
-        /// 44.1 kHz is 31 MB.
+        /// Play PCM at its original rate, independent of the voice note speed.
         pub fn play_samples(
             &mut self,
             samples: &[f32],
             src_sample_rate: u32,
         ) -> Result<(), PlayerError> {
-            self.play_at(samples, src_sample_rate, 1.0)
+            self.play_video_samples(samples, src_sample_rate, 1.0)
         }
 
-        fn play_at(
+        pub fn play_video_samples(
             &mut self,
             samples: &[f32],
             src_sample_rate: u32,
             speed: f32,
         ) -> Result<(), PlayerError> {
-            self.replace_stream();
+            self.play_video_track(Arc::from(samples), 0, src_sample_rate, speed)
+        }
 
-            if samples.is_empty() {
+        pub fn play_video_track(
+            &mut self,
+            samples: Arc<[f32]>,
+            offset: usize,
+            src_sample_rate: u32,
+            speed: f32,
+        ) -> Result<(), PlayerError> {
+            self.replace_stream();
+            if offset >= samples.len() || src_sample_rate == 0 {
                 return Err(PlayerError::EmptyAudio);
             }
-
-            info!(
-                "Playing {} samples at {} Hz",
-                samples.len(),
-                src_sample_rate
-            );
-
             let (config, sample_format) = output_config()?;
-            let prepared = prepare_samples(samples, src_sample_rate, speed, config, sample_format);
-            self.start_resampled(
-                prepared.samples,
-                prepared.config,
-                prepared.sample_format,
-                prepared.time_scale,
-            )
+            let video = VideoPcm::new(samples, offset, src_sample_rate, speed, config)?;
+            let scale = video.time_scale;
+            self.start_output(Output::Video(video), config, sample_format, scale)
         }
 
         fn replace_stream(&mut self) {
@@ -387,9 +374,9 @@ mod cpal_output {
             self.completion_tx = saved_completion_tx;
         }
 
-        fn start_resampled(
+        fn start_output(
             &mut self,
-            resampled: Vec<f32>,
+            audio_data: Output,
             config: StreamConfig,
             sample_format: SampleFormat,
             time_scale: f32,
@@ -398,7 +385,7 @@ mod cpal_output {
             let output_channels = config.channels as usize;
             self.channels = output_channels.max(1);
             self.time_scale = time_scale;
-            self.total_samples = resampled.len() as u64;
+            self.total_samples = audio_data.len() as u64;
 
             info!(
                 "Output config: {} Hz, {} channels, {:?}",
@@ -409,7 +396,6 @@ mod cpal_output {
             // keeps writing its own, never this one's.
             self.track = TrackState::new(self.completion_tx.take());
             let track = self.track.clone();
-            let audio_data = Arc::new(resampled);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), PlayerError>>(1);
             let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<StreamCmd>();
 
@@ -532,31 +518,129 @@ mod cpal_output {
         }
     }
 
-    /// Fill one output buffer from `audio`, advancing only this track's
-    /// state. Separated from the stream so the isolation is testable
-    /// without a sound card.
+    enum Output {
+        Prepared(Vec<f32>),
+        Video(VideoPcm),
+    }
+
+    impl Output {
+        fn len(&self) -> usize {
+            match self {
+                Self::Prepared(samples) => samples.len(),
+                Self::Video(video) => video.len,
+            }
+        }
+    }
+
+    /// The cursor is absolute so a seek and a callback boundary use the
+    /// same filter neighbourhood as one pass over the entire PCM slice.
+    struct VideoPcm {
+        samples: Arc<[f32]>,
+        offset: usize,
+        step: f64,
+        taps: Vec<f32>,
+        channels: usize,
+        len: usize,
+        time_scale: f32,
+    }
+
+    impl VideoPcm {
+        fn new(
+            samples: Arc<[f32]>,
+            offset: usize,
+            src_rate: u32,
+            speed: f32,
+            config: StreamConfig,
+        ) -> Result<Self, PlayerError> {
+            let rate = (f64::from(src_rate) * f64::from(super::video_speed(speed))).round() as u32;
+            let channels = usize::from(config.channels);
+            if rate == 0 || config.sample_rate == 0 || channels == 0 {
+                return Err(PlayerError::NoSupportedConfig);
+            }
+            let step = f64::from(rate) / f64::from(config.sample_rate);
+            let frames = (samples.len().saturating_sub(offset) as f64 / step).floor() as usize;
+            let len = frames
+                .checked_mul(channels)
+                .filter(|n| *n > 0)
+                .ok_or(PlayerError::EmptyAudio)?;
+            let taps = if rate > config.sample_rate {
+                crate::resample::lowpass_taps(0.45 * config.sample_rate as f32 / rate as f32)
+            } else {
+                Vec::new()
+            };
+            Ok(Self {
+                samples,
+                offset,
+                step,
+                taps,
+                channels,
+                len,
+                time_scale: rate as f32 / src_rate as f32,
+            })
+        }
+
+        fn frame(&self, frame: usize) -> f32 {
+            let samples = &self.samples[self.offset..];
+            let at = frame as f64 * self.step;
+            let i = at as usize;
+            let frac = (at - i as f64) as f32;
+            let sample = |index| {
+                if self.taps.is_empty() {
+                    samples[index]
+                } else {
+                    crate::resample::filtered_at(samples, &self.taps, index)
+                }
+            };
+            let a = sample(i);
+            if frac == 0.0 || i + 1 == samples.len() {
+                a
+            } else {
+                a + (sample(i + 1) - a) * frac
+            }
+        }
+    }
+
     fn fill_output<T: SizedSample + FromSample<f32>>(
         data: &mut [T],
-        audio: &[f32],
+        audio: &Output,
         track: &TrackState,
     ) {
-        let mut pos = track.position.load(Ordering::Relaxed);
-        let before = pos;
-        for sample in data.iter_mut() {
-            let s = if pos < audio.len() {
-                let s = audio[pos];
-                if pos == before {
-                    track.started.samples(1);
+        let pos = track.position.load(Ordering::Relaxed);
+        let count = data.len().min(audio.len().saturating_sub(pos));
+        let (out, silence) = data.split_at_mut(count);
+        if count > 0 {
+            track.started.samples(1);
+            match audio {
+                Output::Prepared(samples) => {
+                    for (dst, &src) in out.iter_mut().zip(&samples[pos..]) {
+                        *dst = T::from_sample(src);
+                    }
                 }
-                pos += 1;
-                s
-            } else {
-                track.finish();
-                0.0
-            };
-            *sample = T::from_sample(s);
+                Output::Video(video) => {
+                    let mut cursor = pos;
+                    let mut remaining = out;
+                    while !remaining.is_empty() {
+                        let n = remaining
+                            .len()
+                            .min(video.channels - cursor % video.channels);
+                        let (frame, rest) = remaining.split_at_mut(n);
+                        frame.fill(T::from_sample(video.frame(cursor / video.channels)));
+                        cursor += n;
+                        remaining = rest;
+                    }
+                }
+            }
         }
-        track.position.store(pos, Ordering::Relaxed);
+        silence.fill(T::from_sample(0.0));
+        // A seek made during this callback owns the next buffer.
+        if track
+            .position
+            .compare_exchange(pos, pos + count, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+            && !silence.is_empty()
+        {
+            track.finish();
+        }
     }
 
     fn pick_output_device() -> Option<cpal::Device> {
@@ -592,7 +676,7 @@ mod cpal_output {
     fn build_stream<T: SizedSample + FromSample<f32>>(
         device: &cpal::Device,
         config: StreamConfig,
-        audio: Arc<Vec<f32>>,
+        audio: Output,
         track: Arc<TrackState>,
     ) -> Result<Stream, PlayerError> {
         let err_track = track.clone();
@@ -727,7 +811,6 @@ mod cpal_output {
         output
     }
 
-    /// Resample and retime once, for both voice notes and the video's 1× track.
     fn prepare_samples(
         samples: &[f32],
         src_sample_rate: u32,
@@ -818,10 +901,76 @@ mod cpal_output {
     #[cfg(test)]
     mod tests {
 
-        /// The clocks read the samples that are queued, so they have to be scaled
-        /// by what the re-timing achieved rather than by what was asked for. A
-        /// clip too short to stretch comes back unchanged, and a video's audio is
-        /// never stretched at all — both were being counted as if they had been.
+        #[test]
+        fn video_rate_changes_playout_duration_but_preserves_clip_time() {
+            let config = StreamConfig {
+                channels: 1,
+                sample_rate: 48000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            for (speed, expected) in [(0.5, 9600), (1.0, 4800), (1.5, 3200), (2.0, 2400)] {
+                let prepared =
+                    VideoPcm::new(vec![0.0; 4800].into(), 0, 48000, speed, config).unwrap();
+                assert_eq!(prepared.len, expected);
+                assert_eq!(prepared.len as f32 * prepared.time_scale, 4800.0);
+            }
+        }
+
+        #[test]
+        fn video_callbacks_match_whole_track_resampling_across_seeks() {
+            let samples: Arc<[f32]> = (0..4099).map(|i| (i % 97) as f32 / 97.0).collect();
+            let offset = 19;
+            for (rate, speed, channels) in [
+                (48000, 1.0, 2),
+                (48000, 2.0, 1),
+                (44100, 1.5, 2),
+                (44100, 0.5, 2),
+                (48000, 1.5, 6),
+            ] {
+                let config = StreamConfig {
+                    channels,
+                    sample_rate: 48000,
+                    buffer_size: cpal::BufferSize::Default,
+                };
+                let expected = resample_audio(
+                    &samples[offset..],
+                    (rate as f32 * speed) as u32,
+                    config.sample_rate,
+                    usize::from(channels),
+                );
+                let pcm = VideoPcm::new(samples.clone(), offset, rate, speed, config).unwrap();
+                assert!(Arc::ptr_eq(&samples, &pcm.samples));
+                let audio = Output::Video(pcm);
+                assert_eq!(audio.len(), expected.len());
+                let track = TrackState::new(None);
+                for start in [0, expected.len() / 2, 7, expected.len() - 1] {
+                    track.position.store(start, Ordering::Relaxed);
+                    track.is_playing.store(true, Ordering::Relaxed);
+                    track.finished.store(false, Ordering::Relaxed);
+                    let mut result = vec![f32::NAN; expected.len() - start + 9];
+                    for block in result.chunks_mut(127) {
+                        fill_output(block, &audio, &track);
+                    }
+                    let (played, padding) = result.split_at(expected.len() - start);
+                    assert_eq!(played, &expected[start..]);
+                    assert_eq!(padding, &[0.0; 9]);
+                    assert!(track.finished.load(Ordering::Relaxed));
+                }
+            }
+        }
+
+        #[test]
+        fn empty_or_invalid_video_tracks_do_not_reach_the_callback() {
+            let config = StreamConfig {
+                channels: 2,
+                sample_rate: 48000,
+                buffer_size: cpal::BufferSize::Default,
+            };
+            for (offset, rate) in [(9, 48000), (usize::MAX, 48000), (0, 0)] {
+                assert!(VideoPcm::new(Arc::from([0.0; 9]), offset, rate, 1.5, config).is_err());
+            }
+        }
+
         #[test]
         fn the_clock_follows_the_samples_that_were_queued() {
             let mut player = AudioPlayer::default();
@@ -845,7 +994,7 @@ mod cpal_output {
             player.track.is_playing.store(true, Ordering::Relaxed);
 
             let mut buffer = [0.0f32; 8];
-            fill_output(&mut buffer, &[1.0, 2.0], &old);
+            fill_output(&mut buffer, &Output::Prepared(vec![1.0, 2.0]), &old);
             assert!(old.finished.load(Ordering::Relaxed));
             assert_eq!(player.track.position.load(Ordering::Relaxed), 0);
             assert!(player.is_playing());
@@ -966,6 +1115,14 @@ mod cpal_output {
 
 #[cfg(not(target_family = "wasm"))]
 pub use cpal_output::{AudioPlayer, PreparedAudio};
+
+pub(crate) fn video_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 4.0)
+    } else {
+        1.0
+    }
+}
 
 #[derive(Debug)]
 pub enum PlayerError {

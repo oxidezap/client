@@ -14,11 +14,8 @@
 //! this one. What that costs is a frame of latency at the start of a play or
 //! after a scrub; what it saves is `VideoPlayer` and every bubble above it.
 //!
-//! Frames still arrive in decode order and are held one at a time, so this is
-//! *not* a general seek: entering the stream anywhere but a keyframe produces
-//! nothing until the next IDR. That is why a backward seek resets and replays
-//! from the keyframe before the target, which is what the native decoder does
-//! for the same reason.
+//! A backward seek resets the decoder and replays from the preceding
+//! keyframe. Pictures decoded ahead of the clock share the readback limit.
 //!
 //! # When it does not work
 //!
@@ -164,6 +161,9 @@ impl StreamingVideoDecoder {
     /// goes, so a conversation full of clips does not hold one each.
     pub fn release(&mut self) {
         self.decoder = None;
+        // VideoPlayer keeps the displayed picture. Only output from the
+        // replacement session can complete a seek, even to the same rank.
+        self.current_frame = None;
         // A release is not a failure, and the next play is entitled to try.
         self.rebuild_failed = None;
         self.last_fed_index = -1;
@@ -181,8 +181,10 @@ impl StreamingVideoDecoder {
         self.track.duration
     }
 
-    pub fn seek(&mut self, time: Duration) {
-        self.seek_to_frame(self.track.index_at(time));
+    pub fn seek(&mut self, time: Duration) -> usize {
+        let rank = self.track.index_at(time);
+        self.seek_to_frame(rank);
+        rank
     }
 
     /// Feed the decoder the samples the picture at `target_rank` depends on,
@@ -201,74 +203,29 @@ impl StreamingVideoDecoder {
         if target_rank >= self.track.samples.len() {
             return;
         }
-        if self
-            .current_frame
-            .as_ref()
-            .is_some_and(|frame| frame.index == target_rank)
-        {
-            self.collect();
+        let Some(decoder) = self.decoder() else {
             return;
-        }
-
-        // The session may have been given up when playback last stopped, in
-        // which case this rebuilds it and resets the walk, so the equality
-        // check below is against a fresh `last_fed_index` rather than a
-        // remembered one.
-        if self.decoder().is_none() {
-            return;
-        }
-
-        // A picture dropped for want of a copy slot is one this walk already
-        // counted as fed. Left alone, the equality branch below then answers
-        // "already asked for" on every later poll while the answer is never
-        // coming, so a paused scrub stops short of the frame somebody
-        // selected. Replaying is what makes it come, and by then the copies
-        // that crowded it out have drained.
-        let refused = self
-            .decoder
-            .as_ref()
-            .is_some_and(webcodecs::Decoder::take_refusal);
-
-        // Where the feed has to reach for this picture to have been produced,
-        // which is not the sample the picture *is*: a decoder that reorders
-        // has to have been given everything shown before it too. Compared
-        // against the cursor rather than the rank, because the cursor is a
-        // decode index and a B-frame stream is exactly the case where the two
-        // disagree — and it is a running maximum, so playing forward walks
-        // forward instead of reading every third frame as a backward seek.
-        let target_decode = self.track.decode_through(target_rank);
-
-        // Already fed, and its picture is on the way: the browser decodes on
-        // its own schedule, so "asked for and not arrived" is the ordinary
-        // state a moment after a seek. Resetting here threw away the very
-        // work that was about to answer, and then replayed the whole group of
-        // pictures to ask for it again.
-        if !refused
-            && i64::try_from(target_decode).unwrap_or(i64::MAX) == i64::from(self.last_fed_index)
-        {
-            self.collect();
-            return;
-        }
-
-        // A refusal takes the replay path whatever the target is, because
-        // what has to be redone is a picture and not a position: the decoder
-        // is re-entered at the keyframe before the target and walked to it,
-        // which is exactly what a backward seek already does.
-        let start = if !refused && target_decode as i32 > self.last_fed_index {
-            (self.last_fed_index + 1) as usize
-        } else {
-            // Backwards: the decoder's reference chain only runs forwards, so
-            // the stream is re-entered at the keyframe at or before the
-            // target and replayed to it.
-            if let Some(decoder) = self.decoder.as_ref() {
-                decoder.reset();
-            }
+        };
+        if decoder.request_rank(stamp_of(target_rank)) {
             self.last_fed_index = -1;
             self.needs_parameter_sets = true;
             self.shown_stamp = None;
-            self.track.keyframe_for(target_rank)
-        };
+            self.current_frame = None;
+        }
 
+        // Preroll may already have fed the requested rank. Only the
+        // presentation clock decides when its picture becomes visible.
+        let target_decode = self.track.decode_through(target_rank);
+        let start = if self.last_fed_index < 0 {
+            self.track.keyframe_for(target_rank)
+        } else {
+            (self.last_fed_index + 1) as usize
+        };
+        self.feed_through(start, target_decode);
+        self.collect();
+    }
+
+    fn feed_through(&mut self, start: usize, target_decode: usize) {
         for index in start..=target_decode {
             // The browser's decode queue is the browser's, and the only back
             // pressure this side has is to stop handing it units. A backward
@@ -281,7 +238,7 @@ impl StreamingVideoDecoder {
             if self
                 .decoder
                 .as_ref()
-                .is_none_or(|decoder| decoder.queued() >= MAX_QUEUED_UNITS)
+                .is_none_or(|decoder| decoder.copies_full() || decoder.queued() >= MAX_QUEUED_UNITS)
             {
                 break;
             }
@@ -309,11 +266,50 @@ impl StreamingVideoDecoder {
                 );
             }
             self.last_fed_index = index as i32;
+            if index + 1 == self.track.samples.len()
+                && let Some(decoder) = &self.decoder
+            {
+                decoder.drain_end_of_input();
+            }
         }
-        self.collect();
     }
 
-    /// Take whatever the decoder has produced since the last look.
+    /// Hold the presentation rank at zero until the browser finishes the
+    /// pixel copy. A later seek would otherwise make that copy obsolete.
+    pub(super) async fn prepare_opening(&mut self) -> Result<()> {
+        self.seek_to_frame(0);
+        let opening = async {
+            while self.current_frame.is_none() {
+                crate::platform::sleep(Duration::from_millis(16)).await;
+                self.poll_frame(0).map_err(anyhow::Error::msg)?;
+            }
+            Ok(())
+        };
+        crate::platform::with_timeout(opening, Duration::from_secs(10))
+            .await
+            .ok_or_else(|| anyhow!("timed out decoding the opening video frame"))?
+    }
+
+    pub fn poll_frame(&mut self, rank: usize) -> Result<(), String> {
+        self.seek_to_frame(rank);
+        // Reordered pictures can require more input while the clock is paused.
+        let next = (self.last_fed_index + 1) as usize;
+        if self
+            .current_frame
+            .as_ref()
+            .is_none_or(|frame| frame.index != rank)
+            && next < self.track.samples.len()
+            && self.decoder.as_ref().is_some_and(|d| d.needs_input())
+        {
+            self.feed_through(next, next);
+        }
+        match self.failure() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Keep future pictures out of the current presentation interval.
     ///
     /// The rank comes back out of the stamp the sample was fed under, which
     /// is what makes a picture identify itself: a seek feeds several samples
@@ -324,7 +320,7 @@ impl StreamingVideoDecoder {
             return;
         };
         let stamp = i32::try_from(picture.timestamp_micros).unwrap_or(i32::MAX);
-        if self.shown_stamp == Some(stamp) {
+        if self.shown_stamp.is_some_and(|shown| stamp <= shown) {
             return;
         }
         self.shown_stamp = Some(stamp);

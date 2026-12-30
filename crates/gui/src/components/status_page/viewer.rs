@@ -13,9 +13,9 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, anchored, deferred,
     div, img, point, prelude::FluentBuilder as _, relative, svg,
 };
-use oxidezap_core::{ChatMessage, MediaType, StatusAuthor};
+use oxidezap_core::{ChatMessage, MediaType};
 
-use super::overlay::StatusOverlay;
+use super::overlay::{ActiveSlide, StatusOverlay};
 use super::{format_relative_age, own_identity};
 use crate::components::chat_view::rich_text::{
     render_rich_message_body, render_rich_message_body_sized,
@@ -32,8 +32,7 @@ const QUICK_REACTIONS: [&str; 3] = ["😍", "😂", "😮"];
 pub(super) fn render_status_viewer(
     overlay: &mut StatusOverlay,
     viewer: &StatusViewerState,
-    feed_mine: &[ChatMessage],
-    feed_authors: &[(StatusAuthor, Vec<ChatMessage>)],
+    slide: ActiveSlide<'_>,
     now: DateTime<Utc>,
     window: &Window,
     cx: &mut Context<StatusOverlay>,
@@ -45,35 +44,21 @@ pub(super) fn render_status_viewer(
     let vw = viewport.width;
     let vh = viewport.height;
 
-    let (author_name, author_avatar_key, updates): (String, Option<String>, Vec<ChatMessage>) =
-        if viewer.viewing_mine {
-            let (own_jid, _) = own_identity(cx);
-            let avatar_key = own_jid
-                .as_deref()
-                .and_then(|j| stores::chats(cx).read(cx).avatar_key_for_sender(j));
-            (
-                crate::tr!(MyStatus).to_string(),
-                avatar_key,
-                feed_mine.to_vec(),
-            )
-        } else if let Some((author, list)) = feed_authors
-            .iter()
-            .find(|(a, _)| a.jid == viewer.author_jid)
-        {
-            let avatar_key = stores::chats(cx)
-                .read(cx)
-                .avatar_key_for_sender(&author.jid);
-            (author.name.clone(), avatar_key, list.clone())
-        } else {
-            return div().into_any_element();
-        };
-
-    let Some(msg) = updates.get(viewer.index).cloned() else {
-        return div().into_any_element();
+    let (author_name, author_avatar_key) = if viewer.viewing_mine {
+        let (own_jid, _) = own_identity(cx);
+        let avatar_key = own_jid
+            .as_deref()
+            .and_then(|j| stores::chats(cx).read(cx).avatar_key_for_sender(j));
+        (crate::tr!(MyStatus).to_string(), avatar_key)
+    } else {
+        let avatar_key = stores::chats(cx)
+            .read(cx)
+            .avatar_key_for_sender(&slide.author.jid);
+        (slide.author.name.clone(), avatar_key)
     };
-
-    let total_slides = updates.len().max(1);
-    let active_idx = viewer.index;
+    let msg = slide.message.clone();
+    let total_slides = slide.author.updates.len();
+    let active_idx = slide.index;
     let fraction = (viewer.progress_ms as f32 / viewer.duration_ms.max(1) as f32).clamp(0.0, 1.0);
     let age_label = format_relative_age(msg.timestamp, now);
     let is_audible = StatusStore::is_audible_media(&msg);

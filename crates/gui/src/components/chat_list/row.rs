@@ -27,8 +27,7 @@ pub struct RowProps<'a> {
     pub parent_avatar_key: Option<String>,
     pub presence: Option<ComposingKind>,
     pub preview_sticker: Option<ImageSource>,
-    /// Active 24h status author for this row: `(author_jid, first_unseen_index, unseen_count)`.
-    pub status_ring: Option<(String, usize, usize)>,
+    pub status_ring: Option<(String, bool)>,
     pub selected: bool,
     pub multi_select: bool,
     pub checked: bool,
@@ -258,7 +257,7 @@ fn render_profile_element(
     display_name: &str,
     photo: Option<ImageSource>,
     parent_photo: Option<ImageSource>,
-    status_ring: Option<(String, usize, usize)>,
+    status_ring: Option<(String, bool)>,
     cx: &App,
 ) -> gpui::AnyElement {
     let theme = cx.theme();
@@ -266,9 +265,7 @@ fn render_profile_element(
     let micro_size = Pixels::from(f32::from(metrics.icon_micro()).round());
     let small_size = Pixels::from(f32::from(metrics.icon_small()).round());
     let has_status = status_ring.is_some() || chat.status_count > 0;
-    let has_unseen_status = status_ring
-        .as_ref()
-        .is_some_and(|(_, _, unseen)| *unseen > 0)
+    let has_unseen_status = status_ring.as_ref().is_some_and(|(_, unseen)| *unseen)
         || (status_ring.is_none() && chat.status_count > 0);
     let has_disappearing = chat.ephemeral_expiration.is_some_and(|s| s > 0);
     let is_subgroup = matches!(chat.group_hierarchy, Some(GroupHierarchy::Subgroup { .. }));
@@ -371,13 +368,12 @@ fn render_profile_element(
             .rounded_full()
             .border_2()
             .border_color(ring_color)
-            .when_some(status_ring, |el, (author_jid, idx, _)| {
+            .when_some(status_ring, |el, (author_jid, _)| {
                 el.cursor_pointer()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         crate::components::status_page::open_author_in_viewer(
                             author_jid.clone(),
-                            idx,
                             false,
                             cx,
                         );

@@ -45,6 +45,8 @@ mod platform;
 
 // Memory-efficient streaming decoder (on-demand decoding, ~3MB vs ~48MB)
 pub use platform::StreamingVideoDecoder;
+#[cfg(all(test, not(target_family = "wasm")))]
+pub(crate) use platform::tests::synthetic_video;
 
 // A live call's two directions, decoded off the IPC thread.
 #[allow(unused_imports)]
@@ -55,7 +57,7 @@ pub use recovery::RecoverySink;
 pub use player::{VideoPlayer, VideoPlayerState};
 pub use texture::video_image;
 
-/// Build a decoder wherever this platform can build one.
+/// Return a decoder with the opening picture ready for playback and poster caching.
 ///
 /// The desktop's is plain Rust and belongs on the background executor:
 /// parsing a container and walking its samples is real work and holds up a
@@ -70,8 +72,13 @@ pub async fn build_decoder(
     data: std::sync::Arc<Vec<u8>>,
 ) -> anyhow::Result<StreamingVideoDecoder> {
     use gpui::AppContext as _;
-    cx.background_spawn(async move { StreamingVideoDecoder::new(&data) })
-        .await
+    cx.background_spawn(async move {
+        let mut decoder = StreamingVideoDecoder::new(&data)?;
+        decoder.seek_to_frame(0);
+        decoder.poll_frame(0).map_err(anyhow::Error::msg)?;
+        Ok(decoder)
+    })
+    .await
 }
 
 /// The same, with only the half that has to be here left here.
@@ -90,5 +97,7 @@ pub async fn build_decoder(
     let track = cx
         .background_spawn(async move { demux::Track::read(&data) })
         .await?;
-    StreamingVideoDecoder::attach(track)
+    let mut decoder = StreamingVideoDecoder::attach(track)?;
+    decoder.prepare_opening().await?;
+    Ok(decoder)
 }

@@ -29,10 +29,10 @@ pub fn connect_session(cx: &mut App) {
         return;
     }
 
-    session_entity.update(cx, |s, cx| {
-        s.set_connecting(true);
+    let attempt = session_entity.update(cx, |s, cx| {
         s.set_retry_in(None, cx);
         s.set_app_state(AppState::Loading, cx);
+        s.begin_attach()
     });
     cx.global_mut::<HooksRuntime>().retry_task = None;
     crate::session::avatar::set_active_account(Some(account));
@@ -47,7 +47,9 @@ pub fn connect_session(cx: &mut App) {
 
         cx.update(|cx| {
             let sess = stores::session(cx);
-            sess.update(cx, |s, _| s.set_connecting(false));
+            if !sess.update(cx, |s, _| s.finish_attach(attempt)) {
+                return;
+            }
 
             if let Some(Ok((ctrl, ctrl_rx))) = control {
                 #[allow(clippy::arc_with_non_send_sync)]
@@ -64,6 +66,7 @@ pub fn connect_session(cx: &mut App) {
                         s.set_client(Some(client));
                         cx.notify();
                     });
+                    stores::timeline(cx).update(cx, |tl, cx| tl.retry_deferred_downloads(cx));
                     daemon_pump::start_account_pump(events, cx);
                     sync_account_avatar_if_needed(cx);
                 }
@@ -93,7 +96,7 @@ pub fn connect_session(cx: &mut App) {
 
 /// Cancel active streams/timers and open a fresh connection to the daemon.
 pub fn retry_connection(cx: &mut App) {
-    cancel_phone_lookup(cx);
+    reset_phone_request(cx);
     {
         let rt = cx.global_mut::<HooksRuntime>();
         rt.link_lookup = None;
@@ -121,6 +124,7 @@ pub fn switch_account(next_account: AccountId, cx: &mut App) {
         rt.message_prefetch_task = None;
         rt.media_worker_task = None;
         rt.media_queue.clear();
+        rt.posters = Default::default();
         rt.alerts.clear();
         crate::platform::clear_notifications();
         rt.account_pump = None;
@@ -703,6 +707,9 @@ pub(super) fn request_messages(
     cursor: Option<oxidezap_ipc::PageCursor>,
     cx: &mut App,
 ) {
+    if jid == oxidezap_core::STATUS_BROADCAST_JID {
+        stores::status(cx).update(cx, |s, cx| s.mark_status_requested(cursor.clone(), cx));
+    }
     let generation = stores::timeline(cx).update(cx, |t, _| t.request_page(&jid));
     client.load_messages(jid, cursor, generation);
 }
@@ -1110,8 +1117,6 @@ struct PhoneRequest {
 
 impl PhoneRequest {
     fn current(cx: &App) -> Option<Self> {
-        let chats = stores::chats(cx);
-        let chats = chats.read(cx);
         let nav = stores::nav(cx);
         if nav.read(cx).active_page() != stores::NavPage::Chats
             || nav.read(cx).is_media_modal_open()
@@ -1119,6 +1124,12 @@ impl PhoneRequest {
         {
             return None;
         }
+        Self::owner(cx)
+    }
+
+    fn owner(cx: &App) -> Option<Self> {
+        let chats = stores::chats(cx);
+        let chats = chats.read(cx);
         let dial = match chats.sub_page() {
             stores::ChatListSubPage::PhoneNumber => false,
             stores::ChatListSubPage::DialNumber => true,
@@ -1149,6 +1160,7 @@ impl PhoneRequest {
     fn await_call(self, placeholder: String, jid: String, cx: &mut App) {
         cx.global_mut::<HooksRuntime>().pending_dial = Some(PendingDial {
             request: self,
+            phase: DialPhase::Placing,
             placeholder,
             jid,
         });
@@ -1156,10 +1168,66 @@ impl PhoneRequest {
     }
 }
 
+enum DialPhase {
+    Placing,
+    Renamed(String),
+    // CallsChanged can retire the placeholder before the session sends
+    // its error. Release the controls but still accept the matching detail.
+    Retired,
+}
+
 pub(super) struct PendingDial {
+    phase: DialPhase,
     request: PhoneRequest,
     placeholder: String,
     jid: String,
+}
+
+impl PendingDial {
+    fn active_id(&self) -> Option<&str> {
+        match &self.phase {
+            DialPhase::Placing => Some(&self.placeholder),
+            DialPhase::Renamed(id) => Some(id),
+            DialPhase::Retired => None,
+        }
+    }
+}
+
+pub fn dial_in_progress(cx: &App) -> bool {
+    cx.global::<HooksRuntime>()
+        .pending_dial
+        .as_ref()
+        .is_some_and(|d| d.active_id().is_some() && Some(d.request) == PhoneRequest::owner(cx))
+}
+
+pub(super) fn reconcile_dial(
+    previous: &oxidezap_core::CallState,
+    next: &oxidezap_core::CallState,
+    cx: &mut App,
+) {
+    let Some(dial) = cx.global_mut::<HooksRuntime>().pending_dial.as_mut() else {
+        return;
+    };
+    let Some(id) = dial.active_id() else {
+        return;
+    };
+    if !previous.holds(id) || next.holds(id) {
+        return;
+    }
+    // Renaming preserves the start time. A redial to the same peer does not.
+    if let (Some(old), Some(new)) = (previous.outgoing(), next.outgoing())
+        && old.call_id == id
+        && old.recipient_jid == new.recipient_jid
+        && old.initiated_at == new.initiated_at
+    {
+        dial.phase = DialPhase::Renamed(new.call_id.clone());
+        return;
+    }
+    dial.phase = DialPhase::Retired;
+    let request = dial.request;
+    if Some(request) == PhoneRequest::owner(cx) {
+        stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
+    }
 }
 
 pub fn cancel_dial(id: &str, cx: &mut App) {
@@ -1167,9 +1235,9 @@ pub fn cancel_dial(id: &str, cx: &mut App) {
         .global::<HooksRuntime>()
         .pending_dial
         .as_ref()
-        .is_some_and(|d| d.placeholder == id)
+        .is_some_and(|d| d.placeholder == id || d.active_id() == Some(id))
     {
-        cancel_phone_lookup(cx);
+        reset_phone_request(cx);
     }
 }
 
@@ -1178,7 +1246,14 @@ pub(super) fn complete_dial(placeholder: &str, outcome: Result<(), &str>, cx: &m
     let Some(dial) = pending.take_if(|dial| dial.placeholder == placeholder) else {
         return;
     };
-    if Some(dial.request) != PhoneRequest::current(cx) {
+    if Some(dial.request) != PhoneRequest::owner(cx) {
+        return;
+    }
+    if dial.active_id().is_none() && outcome.is_ok() {
+        return;
+    }
+    if outcome.is_ok() && Some(dial.request) != PhoneRequest::current(cx) {
+        stores::chats(cx).update(cx, |s, cx| s.set_phone_check_status(None, cx));
         return;
     }
     if let Err(detail) = outcome {
@@ -1214,6 +1289,12 @@ fn phone_status(text: &str, cx: &mut App) {
 }
 
 pub fn cancel_phone_lookup(cx: &mut App) {
+    if !dial_in_progress(cx) {
+        reset_phone_request(cx);
+    }
+}
+
+pub(super) fn reset_phone_request(cx: &mut App) {
     cx.global_mut::<HooksRuntime>().phone_lookup = None;
     cx.global_mut::<HooksRuntime>().pending_dial = None;
     stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
@@ -1223,15 +1304,10 @@ pub fn check_and_open_phone(digits: String, cx: &mut App) {
     let Some(request) = PhoneRequest::current(cx) else {
         return;
     };
-    if cx
-        .global::<HooksRuntime>()
-        .pending_dial
-        .as_ref()
-        .is_some_and(|d| d.request == request)
-    {
+    if dial_in_progress(cx) {
         return;
     }
-    cancel_phone_lookup(cx);
+    reset_phone_request(cx);
     if !(7..=15).contains(&digits.len())
         || !digits.bytes().all(|b| b.is_ascii_digit())
         || digits.starts_with('0')
@@ -1250,6 +1326,9 @@ pub fn check_and_open_phone(digits: String, cx: &mut App) {
         cx.update(|cx| {
             cx.global_mut::<HooksRuntime>().phone_lookup = None;
             if PhoneRequest::current(cx) != Some(request) {
+                if PhoneRequest::owner(cx) == Some(request) {
+                    stores::chats(cx).update(cx, |c, cx| c.set_phone_check_status(None, cx));
+                }
                 return;
             }
             let Ok(Ok(checked)) = result else {
@@ -1330,35 +1409,43 @@ pub fn logout_session(cx: &mut App) {
     });
 }
 
+/// An initial sync already requests the first page. Issuing a second
+/// request would invalidate the first response before it can arrive.
+pub fn refresh_status_data(cx: &mut App) {
+    if !sync_status_data(cx) {
+        reload_status_messages(cx);
+    }
+}
+
 /// Load `status@broadcast` messages, status privacy settings, and muted status authors.
-pub fn sync_status_data(cx: &mut App) {
+/// Returns whether this sync requested the message page.
+pub fn sync_status_data(cx: &mut App) -> bool {
     let (connected, client) = {
         let sess = stores::session(cx);
         let s = sess.read(cx);
         (matches!(s.app_state(), AppState::Connected), s.client_arc())
     };
     if !connected {
-        return;
+        return false;
     }
     let Some(client) = client else {
-        return;
+        return false;
     };
 
-    let (need_messages, need_privacy, need_mutes) = stores::status(cx).update(cx, |st, _| {
-        let nm = !st.status_requested();
-        if nm {
-            st.mark_status_requested();
-        }
-        let np = !st.privacy_requested() && !st.privacy_loaded();
-        if np {
-            st.mark_privacy_requested();
-        }
-        let nmu = !st.mutes_requested();
-        if nmu {
-            st.mark_mutes_requested();
-        }
-        (nm, np, nmu)
-    });
+    let (need_messages, need_privacy, need_mutes, generation) =
+        stores::status(cx).update(cx, |st, cx| {
+            let nm = !st.status_requested();
+
+            let np = st.can_retry_privacy();
+            if np {
+                st.mark_privacy_requested(cx);
+            }
+            let nmu = !st.mutes_requested();
+            if nmu {
+                st.mark_mutes_requested();
+            }
+            (nm, np, nmu, st.account_generation())
+        });
 
     if need_messages {
         request_messages(
@@ -1372,11 +1459,10 @@ pub fn sync_status_data(cx: &mut App) {
     if need_privacy {
         let rx_privacy = client.get_status_privacy();
         cx.spawn(async move |cx| {
-            if let Ok(Ok(dto)) = rx_privacy.await {
-                cx.update(|cx| {
-                    stores::status(cx).update(cx, |st, cx| st.apply_privacy_dto(dto, cx));
-                });
-            }
+            let dto = rx_privacy.await.ok().and_then(Result::ok);
+            cx.update(|cx| {
+                stores::status(cx).update(cx, |st, cx| st.finish_privacy_load(generation, dto, cx))
+            });
         })
         .detach();
     }
@@ -1384,14 +1470,14 @@ pub fn sync_status_data(cx: &mut App) {
     if need_mutes {
         let rx_mutes = client.status_mutes();
         cx.spawn(async move |cx| {
-            if let Ok(Ok(mutes)) = rx_mutes.await {
-                cx.update(|cx| {
-                    stores::status(cx).update(cx, |st, cx| st.apply_mutes(mutes, cx));
-                });
-            }
+            let mutes = rx_mutes.await.ok().and_then(Result::ok);
+            cx.update(|cx| {
+                stores::status(cx).update(cx, |st, cx| st.finish_mutes_load(generation, mutes, cx))
+            });
         })
         .detach();
     }
+    need_messages
 }
 
 /// Reply to a status update (or send a quick reaction) safely as a DM quoting
@@ -1435,9 +1521,29 @@ pub fn reply_to_status(
     send_text(author_jid, trimmed.to_string(), Some(quoted), cx);
 }
 
-/// Force-reload the `status@broadcast` feed (e.g. after publishing a new status).
-pub fn reload_status_messages(cx: &mut App) {
+pub fn retry_status_page(cx: &mut App) {
+    let Some(before) = stores::status(cx)
+        .read(cx)
+        .failed_page()
+        .map(|page| page.cloned())
+    else {
+        return;
+    };
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
+        request_messages(
+            &client,
+            oxidezap_core::STATUS_BROADCAST_JID.into(),
+            before,
+            cx,
+        );
+    }
+}
+
+/// Request the latest statuses once any current sequence of pages has settled.
+pub fn reload_status_messages(cx: &mut App) {
+    if let Some(client) = stores::session(cx).read(cx).client_arc()
+        && !stores::status(cx).update(cx, |s, _| s.defer_status_refresh())
+    {
         request_messages(
             &client,
             oxidezap_core::STATUS_BROADCAST_JID.to_string(),
@@ -1464,17 +1570,24 @@ pub fn save_status_privacy(
     user_jids: Vec<String>,
     cx: &mut App,
 ) {
-    let mode = option.daemon_mode().to_string();
-    stores::status(cx).update(cx, |st, cx| {
-        st.set_privacy_selection(option, user_jids.clone(), cx);
-    });
-    if let Some(client) = stores::session(cx).read(cx).client_arc() {
-        let rx = client.set_status_privacy(mode, user_jids);
-        cx.spawn(async move |_| {
-            let _ = rx.await;
-        })
-        .detach();
-    }
+    let status = stores::status(cx);
+    let Some(generation) = status.update(cx, |st, cx| st.begin_privacy_save(cx)) else {
+        return;
+    };
+    let Some(client) = stores::session(cx).read(cx).client_arc() else {
+        status.update(cx, |st, cx| st.finish_privacy_save(generation, None, cx));
+        return;
+    };
+    let rx = client.set_status_privacy(option.daemon_mode().to_string(), user_jids.clone());
+    cx.spawn(async move |cx| {
+        let confirmed = matches!(rx.await, Ok(Ok(()))).then_some((option, user_jids));
+        cx.update(|cx| {
+            status.update(cx, |st, cx| {
+                st.finish_privacy_save(generation, confirmed, cx)
+            })
+        });
+    })
+    .detach();
 }
 
 /// Publish a text status (or send as a post into a selected owned/admin channel).
@@ -1498,10 +1611,15 @@ pub fn publish_text_status(
     };
     // Pass empty explicit recipients so the session resolves WhatsApp's synced
     // `status_privacy` audience cleanly — matching `oxidezap-cli send status`.
+    let generation = stores::status(cx).read(cx).account_generation();
     let rx = client.publish_status(trimmed, Vec::new(), background_argb, font);
     cx.spawn(async move |cx| {
         if let Ok(Ok(())) = rx.await {
-            cx.update(reload_status_messages);
+            cx.update(|cx| {
+                if stores::status(cx).read(cx).account_generation() == generation {
+                    reload_status_messages(cx);
+                }
+            });
         }
     })
     .detach();
@@ -1512,16 +1630,28 @@ pub fn reshare_status(status_id: String, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
+    let status = stores::status(cx);
+    let generation = status.read(cx).account_generation();
+    let slide = status
+        .read(cx)
+        .viewer()
+        .filter(|v| v.message_id == status_id)
+        .map(|v| v.slide_seq);
     let rx = client.reshare_status(oxidezap_core::STATUS_BROADCAST_JID.to_string(), status_id);
     cx.spawn(async move |cx| {
         if let Ok(Ok(())) = rx.await {
             cx.update(|cx| {
-                stores::status(cx).update(cx, |st, cx| {
-                    st.update_viewer(
-                        |v| v.reply_toast = Some(crate::tr!(StatusReshared).to_string()),
-                        cx,
-                    );
-                });
+                if status.read(cx).account_generation() != generation {
+                    return;
+                }
+                if slide.is_some() && status.read(cx).viewer().map(|v| v.slide_seq) == slide {
+                    status.update(cx, |st, cx| {
+                        st.update_viewer(
+                            |v| v.reply_toast = Some(crate::tr!(StatusReshared).to_string()),
+                            cx,
+                        );
+                    });
+                }
                 reload_status_messages(cx);
             });
         }
@@ -1534,6 +1664,7 @@ pub fn load_status_viewers(status_id: String, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
+    let generation = stores::status(cx).read(cx).account_generation();
     let msg_id = status_id.clone();
     let rx =
         client.get_message_receipts(oxidezap_core::STATUS_BROADCAST_JID.to_string(), status_id);
@@ -1548,7 +1679,9 @@ pub fn load_status_viewers(status_id: String, cx: &mut App) {
                 .collect();
             cx.update(|cx| {
                 stores::status(cx).update(cx, |st, cx| {
-                    st.apply_status_viewers(msg_id, viewers, cx);
+                    if st.account_generation() == generation {
+                        st.apply_status_viewers(msg_id, viewers, cx);
+                    }
                 });
             });
         }
@@ -1589,6 +1722,7 @@ pub fn publish_media_status(
     }
     // Pass empty explicit recipients so the session uses WhatsApp's synced
     // `status_privacy` audience cleanly — matching `oxidezap-cli send status`.
+    let generation = stores::status(cx).read(cx).account_generation();
     let mut rxs = Vec::with_capacity(items.len());
     for (idx, item) in items.into_iter().enumerate() {
         let file = crate::session::Attachment {
@@ -1608,7 +1742,11 @@ pub fn publish_media_status(
             }
         }
         if any_ok {
-            cx.update(reload_status_messages);
+            cx.update(|cx| {
+                if stores::status(cx).read(cx).account_generation() == generation {
+                    reload_status_messages(cx);
+                }
+            });
         }
     })
     .detach();
@@ -1617,7 +1755,15 @@ pub fn publish_media_status(
 /// Open the native/browser media picker for photos & videos and launch the Status Media Composer.
 pub fn pick_status_media_and_open_composer(for_channel: bool, cx: &mut App) {
     let account = stores::session(cx).read(cx).active_account();
-    let ticket = stores::status(cx).update(cx, |st, _| st.begin_media_pick());
+    let Some(ticket) = stores::status(cx).update(cx, |st, cx| {
+        if st.resume_post(cx) {
+            None
+        } else {
+            Some(st.begin_media_pick())
+        }
+    }) else {
+        return;
+    };
     let pick_fut = crate::platform::picker::choose_category(
         cx,
         crate::platform::picker::AttachmentCategory::PhotosVideos,
@@ -1965,6 +2111,148 @@ mod phone_tests {
     use super::*;
     use oxidezap_core::fixtures;
     use stores::ChatListSubPage::{DialNumber, PhoneNumber};
+
+    #[gpui::test]
+    fn a_disconnected_privacy_save_preserves_the_confirmed_audience(cx: &mut gpui::TestAppContext) {
+        use stores::StatusPrivacyOption::{MyContacts, OnlyShareWith};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let status = stores::status(cx);
+            status.update(cx, |s, cx| {
+                s.set_privacy_selection(MyContacts, Vec::new(), cx);
+                s.open_privacy_picker(OnlyShareWith, cx);
+                s.toggle_privacy_draft_jid(fixtures::PEER, cx);
+            });
+            save_status_privacy(OnlyShareWith, vec![fixtures::PEER.into()], cx);
+            assert_eq!(status.read(cx).privacy_mode(), Some(MyContacts));
+            assert_eq!(status.read(cx).privacy_picker_mode(), Some(OnlyShareWith));
+            assert_eq!(
+                status.read(cx).privacy_picker_draft(),
+                &[fixtures::PEER.to_string()]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn locked_remote_cancel_clears_progress_without_navigating(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            let mut state = oxidezap_core::CallState::default();
+            state.set_outgoing(oxidezap_core::OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            stores::ui(cx).update(cx, |ui, cx| {
+                ui.enable_app_lock("test".into(), cx);
+                ui.lock_app(cx);
+            });
+            reconcile_dial(&state, &Default::default(), cx);
+            assert!(chats.read(cx).phone_check_status().is_none());
+            assert_eq!(chats.read(cx).sub_page(), DialNumber);
+        });
+    }
+
+    #[gpui::test]
+    fn editing_does_not_forget_a_submitted_dial(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            cancel_phone_lookup(cx);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(Calling))
+            );
+            complete_dial("dial", Ok(()), cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).active_page(),
+                stores::NavPage::Calls
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn remote_cancel_releases_a_matching_dial_but_rename_does_not(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{CallState, OutgoingCall};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            let mut state = CallState::default();
+            state.set_outgoing(OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            request.await_call("dial".into(), fixtures::PEER.into(), cx);
+            let mut renamed = state.clone();
+            renamed.update_outgoing_call_id("dial", "server".into(), false);
+            reconcile_dial(&state, &renamed, cx);
+            assert!(dial_in_progress(cx));
+            reconcile_dial(&renamed, &CallState::default(), cx);
+            assert!(!dial_in_progress(cx));
+            assert_ne!(
+                chats.read(cx).phone_check_status(),
+                Some(crate::tr!(Calling))
+            );
+            dial_failed(Some("dial"), fixtures::PEER, "device unavailable", cx);
+            assert_eq!(
+                chats.read(cx).phone_check_status(),
+                Some("device unavailable")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_late_start_cannot_navigate_after_renamed_dial_cancellation(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{CallState, OutgoingCall};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| s.push_sub_page(DialNumber, cx));
+            let request = PhoneRequest::current(cx).unwrap();
+            let mut initial = CallState::default();
+            initial.set_outgoing(OutgoingCall::new(
+                "dial",
+                fixtures::PEER.into(),
+                "test".into(),
+                false,
+            ));
+            let mut renamed = initial.clone();
+            renamed.update_outgoing_call_id("dial", "server".into(), false);
+            for local in [false, true] {
+                request.await_call("dial".into(), fixtures::PEER.into(), cx);
+                reconcile_dial(&initial, &renamed, cx);
+                if local {
+                    cancel_dial("server", cx);
+                } else {
+                    reconcile_dial(&renamed, &CallState::default(), cx);
+                }
+                complete_dial("dial", Ok(()), cx);
+                assert_eq!(chats.read(cx).sub_page(), DialNumber);
+                assert_eq!(
+                    stores::nav(cx).read(cx).active_page(),
+                    stores::NavPage::Chats
+                );
+                assert!(!dial_in_progress(cx));
+            }
+        });
+    }
 
     #[gpui::test]
     fn dial_waits_for_its_own_confirmation_and_can_retry(cx: &mut gpui::TestAppContext) {

@@ -85,19 +85,18 @@ pub fn resample(samples: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
 /// `samples` through `taps`, with the edges clamped rather than zero-padded:
 /// replicating the boundary sample beats fading the clip's ends.
 pub(crate) fn filtered(samples: &[f32], taps: &[f32]) -> Vec<f32> {
-    let center = (taps.len() - 1) / 2;
-    let last = samples.len().saturating_sub(1) as isize;
     (0..samples.len())
-        .map(|i| {
-            taps.iter()
-                .enumerate()
-                .map(|(k, &tap)| {
-                    let at = (i as isize + k as isize - center as isize).clamp(0, last);
-                    tap * samples[at as usize]
-                })
-                .sum()
-        })
+        .map(|i| filtered_at(samples, taps, i))
         .collect()
+}
+
+pub(crate) fn filtered_at(samples: &[f32], taps: &[f32], i: usize) -> f32 {
+    let center = (taps.len() - 1) / 2;
+    let last = samples.len() - 1;
+    taps.iter()
+        .enumerate()
+        .map(|(k, &tap)| tap * samples[(i + k).saturating_sub(center).min(last)])
+        .sum()
 }
 
 /// A resampler for a stream that arrives in blocks.

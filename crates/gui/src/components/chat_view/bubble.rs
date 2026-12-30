@@ -20,10 +20,40 @@ use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{Avatar, Divider, IconName, Spinner};
 
 pub struct AlbumChildRender {
+    pub can_open: bool,
     pub message_id: String,
     pub image: Option<ImageSource>,
     pub downloadable: Option<DownloadableMedia>,
     pub caption: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AlbumAction {
+    Open,
+    Download,
+}
+
+fn album_action(can_open: bool, downloadable: bool, selecting: bool) -> Option<AlbumAction> {
+    if selecting {
+        None
+    } else if can_open {
+        Some(AlbumAction::Open)
+    } else {
+        downloadable.then_some(AlbumAction::Download)
+    }
+}
+
+#[test]
+fn album_previews_open_the_child_and_selection_stays_on_the_parent() {
+    assert_eq!(album_action(true, true, false), Some(AlbumAction::Open));
+    assert_eq!(album_action(true, false, false), Some(AlbumAction::Open));
+    assert_eq!(
+        album_action(false, true, false),
+        Some(AlbumAction::Download)
+    );
+    assert_eq!(album_action(false, false, false), None);
+    assert_eq!(album_action(true, true, true), None);
+    assert_eq!(album_action(false, true, true), None);
 }
 
 pub struct VoicePlaybackState {
@@ -648,13 +678,14 @@ fn render_album_tile(
     item: &AlbumChildRender,
     overflow_more: usize,
     tile_h: Pixels,
-    on_download: Rc<dyn Fn(String, DownloadableMedia, &mut Window, &mut App)>,
+    cb: &BubbleCallbacks,
+    selecting: bool,
     cx: &App,
 ) -> gpui::AnyElement {
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let mid = item.message_id.clone();
-    let dl = item.downloadable.clone();
+    let action = album_action(item.can_open, item.downloadable.is_some(), selecting);
 
     div()
         .id(SharedString::from(format!("album-tile-{mid}")))
@@ -667,12 +698,22 @@ fn render_album_tile(
         .bg(theme.inset)
         .border_1()
         .border_color(theme.border_subtle)
-        .when(item.image.is_none() && dl.is_some(), |el| {
-            el.cursor_pointer().on_click(move |_, w, cx| {
-                if let Some(d) = dl.clone() {
-                    on_download(mid.clone(), d, w, cx);
+        .when_some(action, |el, action| {
+            let el = el
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            match action {
+                AlbumAction::Open => {
+                    let open = cb.on_open_media.clone();
+                    el.on_click(move |_, w, cx| open(mid.clone(), w, cx))
                 }
-            })
+                AlbumAction::Download => {
+                    let download = cb.on_download_media.clone();
+                    el.when_some(item.downloadable.clone(), |el, dl| {
+                        el.on_click(move |_, w, cx| download(mid.clone(), dl.clone(), w, cx))
+                    })
+                }
+            }
         })
         .flex()
         .items_center()
@@ -1099,7 +1140,8 @@ pub fn render_message_bubble(
                     &props.album_items[0],
                     0,
                     tile_h,
-                    cb.on_download_media.clone(),
+                    &cb,
+                    props.select_mode,
                     cx,
                 ));
             } else if count == 2 {
@@ -1108,14 +1150,16 @@ pub fn render_message_bubble(
                         &props.album_items[0],
                         0,
                         tile_h,
-                        cb.on_download_media.clone(),
+                        &cb,
+                        props.select_mode,
                         cx,
                     ))
                     .child(render_album_tile(
                         &props.album_items[1],
                         0,
                         tile_h,
-                        cb.on_download_media.clone(),
+                        &cb,
+                        props.select_mode,
                         cx,
                     ));
             } else {
@@ -1131,14 +1175,16 @@ pub fn render_message_bubble(
                                 &props.album_items[0],
                                 0,
                                 metrics.thumb_preview() + metrics.space_lg(),
-                                cb.on_download_media.clone(),
+                                &cb,
+                                props.select_mode,
                                 cx,
                             ))
                             .child(render_album_tile(
                                 &props.album_items[1],
                                 0,
                                 metrics.thumb_preview() + metrics.space_lg(),
-                                cb.on_download_media.clone(),
+                                &cb,
+                                props.select_mode,
                                 cx,
                             )),
                     )
@@ -1152,7 +1198,8 @@ pub fn render_message_bubble(
                                 &props.album_items[2],
                                 0,
                                 metrics.thumb_preview() + metrics.space_lg(),
-                                cb.on_download_media.clone(),
+                                &cb,
+                                props.select_mode,
                                 cx,
                             ))
                             .when_some(props.album_items.get(3), |row, fourth| {
@@ -1160,7 +1207,8 @@ pub fn render_message_bubble(
                                     fourth,
                                     extra,
                                     metrics.thumb_preview() + metrics.space_lg(),
-                                    cb.on_download_media.clone(),
+                                    &cb,
+                                    props.select_mode,
                                     cx,
                                 ))
                             }),

@@ -87,22 +87,28 @@ fn fail_link(issue: LinkIssue, cx: &mut App) {
     {
         rt.failed_links.push_back(link);
     }
-    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(Some(issue), cx));
+    stores::nav(cx).update(cx, |nav, cx| nav.report_link_issue(issue, cx));
 }
 
 pub fn resume_links(cx: &mut App) {
     let rt = cx.global_mut::<HooksRuntime>();
     rt.pending_links.append(&mut rt.failed_links);
-    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(None, cx));
+    stores::nav(cx).update(cx, |nav, cx| nav.clear_link_issue(LinkIssue::Retry, cx));
     retry_link(cx);
 }
 
 pub fn dismiss_issue(cx: &mut App) {
-    if stores::nav(cx).read(cx).link_issue() == Some(LinkIssue::Retry) {
-        cx.global_mut::<HooksRuntime>().failed_links.pop_front();
+    let Some(issue) = stores::nav(cx).read(cx).link_issue() else {
+        return;
+    };
+    if issue == LinkIssue::Retry {
+        let rt = cx.global_mut::<HooksRuntime>();
+        rt.failed_links.pop_front();
+        if !rt.failed_links.is_empty() {
+            return;
+        }
     }
-    let issue = (!cx.global::<HooksRuntime>().failed_links.is_empty()).then_some(LinkIssue::Retry);
-    stores::nav(cx).update(cx, |nav, cx| nav.set_link_issue(issue, cx));
+    stores::nav(cx).update(cx, |nav, cx| nav.clear_link_issue(issue, cx));
 }
 
 pub fn retry_link(cx: &mut App) {
@@ -238,6 +244,98 @@ mod tests {
     use oxidezap_core::fixtures;
 
     #[gpui::test]
+    fn each_terminal_link_failure_gets_its_own_notice(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            for (phone, issue) in [
+                ("10000000001", LinkIssue::Retry),
+                ("10000000002", LinkIssue::Unregistered),
+                ("10000000003", LinkIssue::Failed),
+            ] {
+                queue_link(
+                    SendIntent {
+                        phone: phone.into(),
+                        text: None,
+                    },
+                    cx,
+                );
+                fail_link(issue, cx);
+            }
+            resume_links(cx);
+            fail_link(LinkIssue::Unregistered, cx);
+            for expected in [
+                LinkIssue::Unregistered,
+                LinkIssue::Failed,
+                LinkIssue::Unregistered,
+            ] {
+                assert_eq!(stores::nav(cx).read(cx).link_issue(), Some(expected));
+                dismiss_issue(cx);
+            }
+            assert!(stores::nav(cx).read(cx).link_issue().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn failed_retry_waits_behind_the_undismissed_notice(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            for (phone, issue) in [
+                ("10000000001", LinkIssue::Retry),
+                ("10000000002", LinkIssue::Unregistered),
+            ] {
+                queue_link(
+                    SendIntent {
+                        phone: phone.into(),
+                        text: None,
+                    },
+                    cx,
+                );
+                fail_link(issue, cx);
+            }
+            resume_links(cx);
+            fail_link(LinkIssue::Failed, cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Unregistered)
+            );
+            dismiss_issue(cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Failed)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn reconnect_keeps_an_unrelated_permanent_notice(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            for (phone, issue) in [
+                ("10000000001", LinkIssue::Retry),
+                ("10000000002", LinkIssue::Unregistered),
+            ] {
+                queue_link(
+                    SendIntent {
+                        phone: phone.into(),
+                        text: None,
+                    },
+                    cx,
+                );
+                fail_link(issue, cx);
+            }
+            resume_links(cx);
+            assert_eq!(
+                stores::nav(cx).read(cx).link_issue(),
+                Some(LinkIssue::Unregistered)
+            );
+            assert_eq!(cx.global::<HooksRuntime>().pending_links.len(), 1);
+        });
+    }
+
+    #[gpui::test]
     fn a_failed_lookup_does_not_block_a_known_recipient(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -348,7 +446,7 @@ mod tests {
             super::super::init(cx);
             stores::status(cx).update(cx, |s, cx| {
                 s.open_text_composer(false, cx);
-                s.open_viewer(fixtures::PEER.into(), 0, 1000, false, cx);
+                s.open_viewer(fixtures::PEER.into(), "status".into(), 1000, false, cx);
                 s.open_privacy_picker(stores::StatusPrivacyOption::OnlyShareWith, cx);
                 s.toggle_privacy_draft_jid(fixtures::PEER, cx);
             });

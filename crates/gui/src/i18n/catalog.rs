@@ -190,6 +190,10 @@ catalog! {
     Message => ("Message", "Mensagem", "Mensaje");
     StartingANewConversationIsNotAvailableYet => ("Starting a new conversation is not available yet", "Iniciar uma nova conversa ainda não está disponível", "Aún no se pueden iniciar conversaciones nuevas");
     Settings => ("Settings", "Configurações", "Ajustes");
+    VideoSeekTimedOut => ("The video took too long to seek.", "O vídeo demorou demais para ir até esse ponto.", "El vídeo tardó demasiado en llegar a ese punto.");
+    ChooseAudienceToPost => ("Choose an audience to post", "Escolha o público para publicar", "Elige el público para publicar");
+    CloseFriendsPublishUnavailable => ("This app cannot post to Close Friends yet. Choose another audience to post.", "Este aplicativo ainda não publica para Amigos próximos. Escolha outro público para publicar.", "Esta aplicación aún no permite publicar para Mejores amigos. Elige otro público para publicar.");
+    StatusPrivacySaveFailed => ("Could not save status privacy. Try again.", "Não foi possível salvar a privacidade do status. Tente novamente.", "No se pudo guardar la privacidad del estado. Inténtalo de nuevo.");
     StatusPrivacyLoadFailed => ("Could not load status privacy. Try again.", "Não foi possível carregar a privacidade do status. Tente novamente.", "No se pudo cargar la privacidad del estado. Inténtalo de nuevo.");
     Loading => ("Loading...", "Carregando...", "Cargando...");
     FetchingMoreConversations => ("Fetching more conversations.", "Buscando mais conversas.", "Obteniendo más conversaciones.");
@@ -223,6 +227,7 @@ catalog! {
     AddPhotoOrVideo => ("Add a photo or video", "Adicionar foto ou vídeo", "Añadir foto o video");
     RemoveStatusMedia => ("Remove", "Remover", "Quitar");
     StatusCaption => ("Add a caption", "Adicione uma legenda", "Añade un comentario");
+    StatusFeedLoadFailed => ("Could not load status updates.", "Não foi possível carregar os status.", "No se pudieron cargar los estados.");
     NoStatusUpdates => ("No status updates", "Nenhuma atualização de status", "No hay estados");
     UpdatesFromYourContactsShowUpHereFor24Hours => ("Updates from your contacts show up here for 24 hours.", "As atualizações dos seus contatos ficam disponíveis aqui por 24 horas.", "Las actualizaciones de tus contactos aparecen aquí durante 24 horas.");
     Plugins => ("PLUGINS", "PLUGINS", "PLUGINS");

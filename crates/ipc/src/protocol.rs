@@ -1017,6 +1017,10 @@ pub struct Typing {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Download {
     pub media: Box<DownloadableMedia>,
+    /// A copy the viewer could not decode. The daemon only compares this
+    /// with its own account-scoped key and never opens a client-supplied path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_cache_key: Option<String>,
 }
 
 /// How far a chat has been read. See [`ClientRequest::MarkRead`].
@@ -2842,7 +2846,15 @@ mod tests {
             ),
             (
                 ClientRequest::Download(Download {
+                    media: Box::new(media.clone()),
+                    rejected_cache_key: Some("a1-d-rejected".into()),
+                }),
+                format!(r#"{{"request":"download","media":{media_json},"rejected_cache_key":"a1-d-rejected"}}"#),
+            ),
+            (
+                ClientRequest::Download(Download {
                     media: Box::new(media),
+                    rejected_cache_key: None,
                 }),
                 format!(r#"{{"request":"download","media":{media_json}}}"#),
             ),

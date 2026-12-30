@@ -45,7 +45,7 @@ mod status_key;
 pub use status_key::StatusPostKey;
 mod system_notice;
 pub use group_membership::{
-    GroupMembership, MembershipAction, NoticeParticipant, format_phone_jid,
+    GroupMembership, MembershipAction, NoticeParticipant, format_phone_jid, valid_national_number,
 };
 mod video;
 

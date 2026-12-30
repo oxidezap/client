@@ -3793,9 +3793,13 @@ impl Bridge {
             }
             Action::Download {
                 id,
-                request: oxidezap_ipc::Download { media },
+                request:
+                    oxidezap_ipc::Download {
+                        media,
+                        rejected_cache_key,
+                    },
                 answer_to,
-            } => self.download(client, id, *media, answer_to),
+            } => self.download(client, id, *media, rejected_cache_key.as_deref(), answer_to),
             Action::ReloadHistory => {
                 client.reload_history();
                 CommandOutcome::Accepted
@@ -3882,6 +3886,7 @@ impl Bridge {
         client: &WhatsAppClient,
         id: RequestId,
         media: oxidezap_core::DownloadableMedia,
+        rejected_key: Option<&str>,
         answer_to: Outbox,
     ) -> CommandOutcome {
         // No content to address by. Refused rather than filed under a key
@@ -3911,7 +3916,7 @@ impl Bridge {
         // an entry nothing is holding can be swept between this answer and
         // the front end reading it. See `media::claim`.
         let key = account_media.key(&local_key);
-        if account_media.claim(&key) {
+        if rejected_key != Some(key.as_str()) && account_media.claim(&key) {
             answer_now(&answer_to, downloaded(id, Ok(key)));
             return CommandOutcome::Accepted;
         }
@@ -4146,7 +4151,10 @@ fn answer_now(answer_to: &Outbox, frame: String) {
 /// cannot be provoked from a test — a disk with nothing left on it — is still
 /// the failure this classifies.
 fn finish_download(
-    fetched: Result<Result<Vec<u8>, String>, tokio::sync::oneshot::error::RecvError>,
+    fetched: Result<
+        Result<Vec<u8>, oxidezap_session::DownloadFailure>,
+        tokio::sync::oneshot::error::RecvError,
+    >,
     store: impl FnOnce(Vec<u8>) -> anyhow::Result<String>,
 ) -> Result<String, ProtocolError> {
     match fetched {
@@ -4161,14 +4169,18 @@ fn finish_download(
             detail: format!("the download could not be cached: {e:#}"),
             retryable: false,
         }),
-        // The network, or the server, or the media having expired on it. The
-        // first two are worth another go and the third is not, but nothing
-        // this side holds can tell them apart, and a download that is offered
-        // again costs one tap.
-        Ok(Err(detail)) => Err(ProtocolError::Failed {
-            detail,
-            retryable: true,
-        }),
+        Ok(Err(oxidezap_session::DownloadFailure::Permanent(detail))) => {
+            Err(ProtocolError::Failed {
+                detail,
+                retryable: false,
+            })
+        }
+        Ok(Err(oxidezap_session::DownloadFailure::Transient(detail))) => {
+            Err(ProtocolError::Failed {
+                detail,
+                retryable: true,
+            })
+        }
         // The session went away mid-download: its sender was dropped with it.
         Err(_) => Err(ProtocolError::NoSession {
             detail: "the session stopped before the download finished".to_string(),
@@ -4840,17 +4852,28 @@ mod tests {
         );
         let (outbox, mut answers) = tokio::sync::mpsc::channel(4);
         assert_eq!(
-            bridge.download(&client, 1, media.clone(), outbox.clone()),
+            bridge.download(&client, 1, media.clone(), Some("unrelated"), outbox.clone()),
             CommandOutcome::Accepted
         );
         assert!(matches!(
             serde_json::from_str::<DaemonMessage>(&answers.try_recv().unwrap()).unwrap(),
             DaemonMessage::Downloaded { id: 1, .. }
         ));
+        assert_eq!(
+            bridge.download(&client, 3, media.clone(), Some(&key), outbox.clone()),
+            CommandOutcome::Accepted
+        );
+        assert!(matches!(
+            serde_json::from_str::<DaemonMessage>(&answers.try_recv().unwrap()).unwrap(),
+            DaemonMessage::Error {
+                id: Some(3),
+                error: ProtocolError::NoSession { .. }
+            }
+        ));
         assert_eq!(crate::media::take(&key), Some(vec![1, 2, 3]));
         media.file_enc_sha256[31] ^= 1;
         assert_eq!(
-            bridge.download(&client, 2, media, outbox),
+            bridge.download(&client, 2, media, None, outbox),
             CommandOutcome::Accepted
         );
         assert!(matches!(
@@ -5288,13 +5311,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn expired_media_is_not_a_reconnect_retry() {
+        let answer = finish_download(
+            Ok(Err(oxidezap_session::DownloadFailure::Permanent(
+                "expired".into(),
+            ))),
+            |_| panic!("no bytes"),
+        );
+        assert!(matches!(
+            answer,
+            Err(ProtocolError::Failed {
+                retryable: false,
+                ..
+            })
+        ));
+    }
+
     /// The network, on the other hand, is worth another go — and this is the
     /// distinction the front end had no way to make.
     #[test]
     fn a_download_that_failed_on_the_network_is_worth_asking_again() {
-        let answer = finish_download(Ok(Err("connection reset by peer".to_string())), |_| {
-            panic!("nothing was downloaded, so nothing is written")
-        });
+        let answer = finish_download(
+            Ok(Err(oxidezap_session::DownloadFailure::Transient(
+                "connection reset by peer".to_string(),
+            ))),
+            |_| panic!("nothing was downloaded, so nothing is written"),
+        );
         assert_eq!(
             answer,
             Err(ProtocolError::Failed {
@@ -5308,7 +5351,8 @@ mod tests {
     /// account is back, which is what `NoSession` says everywhere else.
     #[test]
     fn a_session_that_went_away_mid_download_is_no_session() {
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
+        let (tx, rx) =
+            tokio::sync::oneshot::channel::<Result<Vec<u8>, oxidezap_session::DownloadFailure>>();
         drop(tx);
         let answer = finish_download(rx.blocking_recv(), |_| panic!("nothing to write"));
         assert!(

@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use wacore::time::Instant;
 
 use super::audio::VideoAudio;
+use super::demux::StreamingFrame;
 use super::platform::StreamingVideoDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,15 +46,19 @@ pub struct VideoPlayer {
     playback_start: Option<Instant>,
     playback_origin: Duration,
     paused_at: Option<Duration>,
+    paused_seek: Option<(usize, Instant)>,
     speed: f32,
     error: Option<String>,
-    current_frame: Option<Arc<RenderImage>>,
-    current_timestamp: Duration,
+    current_frame: Option<StreamingFrame>,
     completed: bool,
     audio: Option<Arc<VideoAudio>>,
-    needs_audio_start: bool,
     completion_tx: Option<oneshot::Sender<()>>,
     preparation: Arc<()>,
+}
+
+// A seek before the start of the loaded PCM slice needs a fresh buffer.
+fn seek_in_loaded_audio(loaded: f32, remaining: f32) -> Option<f32> {
+    (loaded >= remaining && loaded > 0.0).then(|| 1.0 - remaining / loaded)
 }
 
 impl Default for VideoPlayer {
@@ -70,13 +75,12 @@ impl VideoPlayer {
             playback_start: None,
             playback_origin: Duration::ZERO,
             paused_at: None,
+            paused_seek: None,
             speed: 1.0,
             error: None,
             current_frame: None,
-            current_timestamp: Duration::ZERO,
             completed: false,
             audio: None,
-            needs_audio_start: false,
             completion_tx: None,
             preparation: Arc::new(()),
         }
@@ -127,36 +131,54 @@ impl VideoPlayer {
     }
 
     pub fn set_error(&mut self, error: String) {
+        self.pause();
+        self.paused_seek = None;
         self.state = VideoPlayerState::Error;
         self.error = Some(error);
     }
 
-    /// Start or resume playback. Returns true if audio needs to be started.
-    pub fn play(&mut self) -> bool {
-        let Some(_) = self.decoder.as_ref() else {
-            return false;
-        };
+    pub fn play(&mut self) {
+        if self.decoder.is_none() || self.state.is_error() {
+            return;
+        }
 
         self.completed = false;
         self.playback_origin = self.paused_at.unwrap_or(Duration::ZERO);
         self.playback_start = Some(Instant::now());
         self.paused_at = None;
+        self.paused_seek = None;
         self.state = VideoPlayerState::Playing;
-
-        if self.needs_audio_start {
-            self.needs_audio_start = false;
-            return self.audio.is_some();
-        }
-        false
     }
 
     pub fn set_audio(&mut self, audio: VideoAudio) {
         self.audio = Some(Arc::new(audio));
-        self.needs_audio_start = true;
     }
 
-    pub fn get_audio(&self) -> Option<&VideoAudio> {
-        self.audio.as_deref()
+    fn remaining_audio(&self) -> Option<(&VideoAudio, usize)> {
+        let audio = self.audio.as_ref()?;
+        // The mono track and the picture can have different durations.
+        let offset = (self.current_time().as_secs_f64() * f64::from(audio.sample_rate)) as usize;
+        (offset < audio.samples.len() && audio.sample_rate > 0).then_some((audio, offset))
+    }
+
+    pub fn start_audio(&self, output: &mut oxidezap_audio::AudioPlayer) {
+        if let Some((audio, offset)) = self.remaining_audio() {
+            let remaining = (audio.samples.len() - offset) as f32 / audio.sample_rate as f32;
+            if output.is_active()
+                && let Some(fraction) = seek_in_loaded_audio(output.total_secs(), remaining)
+                && output.seek(fraction)
+            {
+                return;
+            }
+            let _ = output.play_video_track(
+                Arc::clone(&audio.samples),
+                offset,
+                audio.sample_rate,
+                self.speed,
+            );
+        } else if output.is_active() {
+            output.stop();
+        }
     }
 
     pub fn pause(&mut self) {
@@ -170,6 +192,7 @@ impl VideoPlayer {
     }
 
     pub fn stop(&mut self) {
+        self.paused_seek = None;
         self.completed = false;
         self.playback_start = None;
         self.playback_origin = Duration::ZERO;
@@ -179,8 +202,16 @@ impl VideoPlayer {
             decoder.reset();
         }
         self.update_current_frame();
-        self.needs_audio_start = true;
         self.completion_tx = None;
+    }
+
+    pub fn unload(&mut self) {
+        if self.state != VideoPlayerState::Idle {
+            *self = Self {
+                speed: self.speed,
+                ..Self::new()
+            };
+        }
     }
 
     /// Stop a hidden viewer and release temporary decode resources.
@@ -248,7 +279,21 @@ impl VideoPlayer {
             .unwrap_or(Duration::ZERO);
         self.completed = false;
         if let Some(decoder) = &mut self.decoder {
-            decoder.seek(target);
+            let recovering = self.state.is_error();
+            if recovering {
+                // A WebCodecs error can close the session permanently.
+                decoder.release();
+            }
+            let rank = decoder.seek(target);
+            if recovering && decoder.failure().is_none() {
+                self.error = None;
+                self.state = VideoPlayerState::Paused;
+            }
+            self.paused_seek = (self.state.is_paused()
+                && decoder
+                    .current_frame()
+                    .is_none_or(|frame| frame.index != rank))
+            .then(|| (rank, Instant::now()));
         }
         self.playback_origin = target;
         if self.state == VideoPlayerState::Playing {
@@ -259,6 +304,24 @@ impl VideoPlayer {
         }
         self.update_current_frame();
         target
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(crate) fn withhold_first_frame(&mut self) {
+        self.stop();
+        self.current_frame = None;
+    }
+
+    pub fn needs_frame(&self) -> bool {
+        self.paused_seek.is_some() || !self.has_frame()
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.current_frame.is_some()
     }
 
     pub fn progress(&self) -> f32 {
@@ -280,12 +343,20 @@ impl VideoPlayer {
         let Some(decoder) = &self.decoder else {
             return false;
         };
+        if self.state.is_error() {
+            return false;
+        }
         if self.state != VideoPlayerState::Playing {
-            // A picture asked for is not a picture in hand. On a push decoder
-            // `seek` and `reset` return having *asked*, and the answer lands
-            // on a later poll, so a stop that only polled once went on
-            // showing the last frame where the desktop, whose decode is
-            // inline, shows the first.
+            // Keep the old image visible until the paused seek lands.
+            if self.needs_frame()
+                && let Some(decoder) = self.decoder.as_mut()
+            {
+                let rank = self.paused_seek.map_or(0, |(rank, _)| rank);
+                if let Err(error) = decoder.poll_frame(rank) {
+                    self.set_error(error);
+                    return false;
+                }
+            }
             return self.update_current_frame();
         }
 
@@ -318,35 +389,130 @@ impl VideoPlayer {
             self.set_error(reason);
             return false;
         }
-        let Some(decoder) = &self.decoder else {
-            return false;
-        };
-        let Some(frame) = decoder.current_frame() else {
+        let frame = self.decoder.as_ref().and_then(|d| d.current_frame());
+        if let Some((rank, started)) = self.paused_seek {
+            if frame.is_none_or(|frame| frame.index != rank) {
+                if started.elapsed() >= Duration::from_secs(10) {
+                    self.set_error(crate::tr!(VideoSeekTimedOut).into());
+                }
+                return false;
+            }
+            self.paused_seek = None;
+        }
+        let Some(frame) = frame else {
             return false;
         };
 
-        let changed = self.current_timestamp != frame.timestamp;
-        if changed {
-            log::debug!(
-                "VideoPlayer: frame {} -> {} ({})",
-                self.current_timestamp.as_millis(),
-                frame.timestamp.as_millis(),
-                frame.index
-            );
+        if self.current_frame.as_ref().is_some_and(|current| {
+            current.index == frame.index && Arc::ptr_eq(&current.image, &frame.image)
+        }) {
+            return false;
         }
-        self.current_frame = Some(Arc::clone(&frame.image));
-        self.current_timestamp = frame.timestamp;
-        changed
+        log::debug!(
+            "VideoPlayer: frame {} at {} ms",
+            frame.index,
+            frame.timestamp.as_millis()
+        );
+        self.current_frame = Some(frame.clone());
+        true
     }
 
     pub fn current_frame(&self) -> Option<Arc<RenderImage>> {
-        self.current_frame.clone()
+        self.current_frame
+            .as_ref()
+            .map(|frame| Arc::clone(&frame.image))
+    }
+
+    pub fn poster(&self) -> Option<gpui::ImageSource> {
+        self.current_frame.as_ref()?.poster()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn only_the_opening_rank_can_be_a_poster_even_with_equal_timestamps() {
+        let mut player = VideoPlayer::new();
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        assert!(player.poster().is_some());
+        player.current_frame.as_mut().unwrap().index = 1;
+        assert!(player.poster().is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn resume_uses_elapsed_time_even_when_the_audio_ends_first() {
+        let mut player = VideoPlayer::new();
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        let sample_rate = 1000;
+        let len = player.duration().as_millis() as usize * 3 / 4;
+        player.set_audio(VideoAudio {
+            samples: (0..len).map(|n| n as f32).collect(),
+            sample_rate,
+        });
+        let elapsed = player.seek_fraction(0.5);
+        let (audio, offset) = player.remaining_audio().unwrap();
+        assert_eq!(audio.sample_rate, sample_rate);
+        assert_eq!(audio.samples[offset], elapsed.as_millis() as f32);
+        player.seek_fraction(0.75);
+        assert!(player.remaining_audio().is_none());
+        player.seek_fraction(0.95);
+        assert!(player.remaining_audio().is_none());
+    }
+
+    #[test]
+    fn seeking_reuses_only_the_loaded_part_of_a_track() {
+        // An eight-second track resumed at second two has six seconds loaded.
+        assert_eq!(seek_in_loaded_audio(6.0, 3.0), Some(0.5));
+        assert_eq!(seek_in_loaded_audio(6.0, 6.0), Some(0.0));
+        assert_eq!(seek_in_loaded_audio(6.0, 7.0), None);
+        assert_eq!(seek_in_loaded_audio(0.0, 1.0), None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn paused_seek_keeps_polling_while_the_old_picture_is_visible() {
+        let data = super::super::platform::tests::synthetic_video();
+        let mut player = VideoPlayer::new();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        let first = player.current_frame().unwrap();
+        player.paused_seek = Some((3, Instant::now()));
+        assert!(player.needs_frame());
+        player.decoder.as_mut().unwrap().seek_to_frame(2);
+        assert!(!player.update_current_frame());
+        assert!(Arc::ptr_eq(&first, &player.current_frame().unwrap()));
+        player.decoder.as_mut().unwrap().seek_to_frame(3);
+        assert!(player.update());
+        assert!(player.state().is_paused());
+        assert!(!player.needs_frame());
+        assert!(!Arc::ptr_eq(&first, &player.current_frame().unwrap()));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn successful_backward_seek_clears_the_decoder_error() {
+        let mut player = VideoPlayer::new();
+        player.set_error("no download".into());
+        player.seek_fraction(0.0);
+        assert!(player.state().is_error());
+        let data = super::super::platform::tests::synthetic_video();
+        player.load(StreamingVideoDecoder::new(&data).unwrap());
+        player.seek_fraction(0.75);
+        player.set_error("decode failed".into());
+        player.play();
+        assert!(player.state().is_error());
+        let target = player.seek_fraction(0.25);
+        assert!(player.state().is_paused());
+        assert_eq!(player.error(), None);
+        assert_eq!(player.current_time(), target);
+        player.play();
+        assert!(player.state().is_playing());
+    }
 
     #[test]
     fn hidden_preparation_cannot_replace_a_reopened_player() {
@@ -390,8 +556,12 @@ mod tests {
         assert!(completion.blocking_recv().is_err());
         assert!(player.current_frame().is_some());
         assert_eq!(player.current_time(), Duration::ZERO);
-        assert!(Arc::ptr_eq(&player.get_audio().unwrap().samples, &samples));
-        assert!(player.play());
+        assert!(Arc::ptr_eq(
+            &player.audio.as_ref().unwrap().samples,
+            &samples
+        ));
+        player.play();
+        assert!(player.state().is_playing());
         player.update();
         assert!(player.current_frame().is_some());
     }

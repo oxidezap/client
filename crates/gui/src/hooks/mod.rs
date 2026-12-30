@@ -54,6 +54,7 @@ pub struct HooksRuntime {
     pub(crate) retry_task: Option<Task<()>>,
     pub(crate) pairing_tick_task: Option<Task<()>>,
     pub(crate) theme_watch_task: Option<Task<()>>,
+    posters: media_queue::PosterQueue,
     pub(crate) media_queue: VecDeque<media_queue::QueuedDownload>,
     pub(crate) media_worker_task: Option<Task<()>>,
     pub(crate) message_prefetch_task: Option<Task<()>>,
@@ -66,6 +67,15 @@ impl Global for HooksRuntime {}
 /// Install the [`HooksRuntime`] global once during app or test initialization.
 pub fn init(cx: &mut App) {
     cx.set_global(HooksRuntime::default());
+    let chats = crate::stores::chats(cx);
+    let mut selected = chats.read(cx).selected_jid().map(str::to_owned);
+    cx.observe(&chats, move |chats, cx| {
+        if chats.read(cx).selected_jid() != selected.as_deref() {
+            selected = chats.read(cx).selected_jid().map(str::to_owned);
+            media_queue::retain_visible_posters(selected.as_deref(), cx);
+        }
+    })
+    .detach();
 }
 
 /// Start all top-level continuous hooks after the main window is created.

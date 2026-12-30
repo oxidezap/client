@@ -82,6 +82,18 @@ impl NoticeParticipant {
     }
 }
 
+/// Check the entire candidate so a parser stripping a second country code
+/// cannot turn an international number into a valid local one.
+pub fn valid_national_number(dial_code: &str, digits: &str) -> bool {
+    if !(7..=15).contains(&(dial_code.len() + digits.len())) {
+        return false;
+    }
+    let candidate = format!("+{dial_code}{digits}");
+    phonenumber::parse(None, &candidate).is_ok_and(|number| {
+        number.is_valid() && number.format().mode(phonenumber::Mode::E164).to_string() == candidate
+    })
+}
+
 /// Only PN addresses carry a telephone number. No region is inferred.
 pub fn format_phone_jid(raw: &str) -> Option<String> {
     let jid = raw.parse::<Jid>().ok()?.to_non_ad();

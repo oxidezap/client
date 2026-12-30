@@ -47,12 +47,13 @@ use super::geometry::{
 /// on the browser's own callback rather than on any call this side makes.
 #[derive(Default)]
 struct Slot {
-    /// The newest picture, overwriting whatever it found.
-    ///
-    /// A slot rather than a queue for the reason `LatestFrames` is one: a
-    /// picture that could not be drawn when it arrived is worth nothing once
-    /// the next has come, and a queue of them is a tab's memory spent on
-    /// video nobody saw.
+    // Calls publish immediately. For attachments, frames before this range
+    // are codec references only. Copying them can starve every seek retry.
+    // Frames after the range wait for the playback clock.
+    requested: Option<std::ops::RangeInclusive<i32>>,
+    ahead: Vec<(u64, Picture)>,
+    // Keep the earlier pictures playable until the clock reaches the gap.
+    refused_rank: Option<i64>,
     newest: Option<Picture>,
     /// Set once the decoder has refused something. Sticky: a decoder that has
     /// errored produces nothing further, so the first reason is the useful
@@ -97,16 +98,7 @@ pub struct Decoder {
     /// How many frames have been handed to a copy, which is the order they
     /// were decoded in. See [`Slot::accepted`].
     submitted: Rc<Cell<u64>>,
-    /// Set when a picture was dropped because too many copies were in
-    /// flight.
-    ///
-    /// The drop is right for a call, where a frame nobody could read is a
-    /// frame worth losing. It is wrong for an attachment, where the feed has
-    /// already advanced past the target it asked for and would otherwise sit
-    /// on an older picture for ever, waiting for one that was thrown away.
-    /// So the fact is reported rather than only acted on, and the caller that
-    /// cares asks.
-    refused: Rc<Cell<bool>>,
+    in_flight: Rc<Cell<usize>>,
     /// Live calls keep one active readback and replace only the pending output.
     pending: Rc<RefCell<Option<PendingFrame>>>,
     /// The turn to apply to the next unit fed.
@@ -178,7 +170,6 @@ impl Decoder {
         let generation = Rc::new(Cell::new(0u64));
         let submitted = Rc::new(Cell::new(0u64));
         let in_flight = Rc::new(Cell::new(0usize));
-        let refused = Rc::new(Cell::new(false));
         let pending = Rc::new(RefCell::new(None::<PendingFrame>));
         let readback = Rc::new(Readback::default());
         let turns: Rc<RefCell<TurnLog>> = Rc::new(RefCell::new(TurnLog::default()));
@@ -190,7 +181,6 @@ impl Decoder {
             let generation = Rc::clone(&generation);
             let submitted = Rc::clone(&submitted);
             let in_flight = Rc::clone(&in_flight);
-            let refused = Rc::clone(&refused);
             let pending = Rc::clone(&pending);
             let readback = Rc::clone(&readback);
             Closure::<dyn FnMut(web_sys::VideoFrame)>::new(move |frame: web_sys::VideoFrame| {
@@ -226,20 +216,29 @@ impl Decoder {
                     });
                     readback.report(false);
                 }
+                let timestamp = frame.timestamp() as i32;
                 let turn = turns
                     .borrow_mut()
-                    .take(frame.timestamp() as i32)
+                    .take(timestamp)
                     .unwrap_or_else(|| rotation.get());
-                // Dropped rather than queued, which is what every queue on
-                // this path does: the slot holds one picture, so a frame
-                // arriving while that many copies are still outstanding is
-                // one nobody was going to see. Closing it is not optional
-                // either, since an unclosed `VideoFrame` pins a decoder
-                // buffer and a decoder that runs out stops producing.
-                if sink.is_none() && in_flight.get() >= MAX_COPIES_IN_FLIGHT {
-                    readback.count(|s| s.dropped_pending = s.dropped_pending.saturating_add(1));
+                if slot
+                    .borrow()
+                    .requested
+                    .as_ref()
+                    .is_some_and(|range| timestamp < *range.start())
+                {
+                    readback.count(|s| s.dropped_obsolete = s.dropped_obsolete.saturating_add(1));
                     frame.close();
-                    refused.set(true);
+                    return;
+                }
+                if sink.is_none()
+                    && in_flight.get() + slot.borrow().ahead.len() >= MAX_COPIES_IN_FLIGHT
+                {
+                    readback.count(|s| s.dropped_pending = s.dropped_pending.saturating_add(1));
+                    slot.borrow_mut()
+                        .refused_rank
+                        .get_or_insert(frame.timestamp() as i64);
+                    frame.close();
                     return;
                 }
                 let seq = submitted.get().wrapping_add(1);
@@ -266,7 +265,7 @@ impl Decoder {
                 let readback = Rc::clone(&readback);
                 let slot = Rc::clone(&slot);
                 let sink = sink.clone();
-                wasm_bindgen_futures::spawn_local(async move {
+                oxidezap_platform::spawn(async move {
                     let _outstanding = outstanding;
                     let mut work = Some(work);
                     while let Some(frame) = work {
@@ -301,8 +300,8 @@ impl Decoder {
             codec,
             generation,
             submitted,
+            in_flight,
             pending,
-            refused,
             rotation,
             turns,
             max_pixels,
@@ -368,6 +367,76 @@ impl Decoder {
         }
     }
 
+    /// Only flush at end of input. A flush requires a keyframe on the next decode.
+    pub fn drain_end_of_input(&self) {
+        if self.slot.borrow().failed.is_some() {
+            return;
+        }
+        let generation = Rc::clone(&self.generation);
+        let born = generation.get();
+        let submitted = Rc::clone(&self.submitted);
+        let slot = Rc::clone(&self.slot);
+        let flush = self.inner.flush();
+        oxidezap_platform::spawn(async move {
+            let result = wasm_bindgen_futures::JsFuture::from(flush).await;
+            if generation.get() == born && (result.is_err() || submitted.get() == 0) {
+                slot.borrow_mut()
+                    .failed
+                    .get_or_insert_with(|| match result {
+                        Err(e) => format!("video decoder flush failed: {e:?}"),
+                        Ok(_) => "no decodable video frame".into(),
+                    });
+            }
+        });
+    }
+
+    /// A backwards seek invalidates the decoder even when its target
+    /// happens to match the picture still on screen. Return whether the
+    /// caller must feed a fresh keyframe.
+    #[must_use]
+    pub fn request_rank(&self, rank: i32) -> bool {
+        let restart = {
+            let slot = self.slot.borrow();
+            slot.requested
+                .as_ref()
+                .is_some_and(|range| rank < *range.end())
+                || slot
+                    .refused_rank
+                    .is_some_and(|missing| missing <= i64::from(rank))
+        };
+        if restart {
+            self.reset();
+        }
+        let mut slot = self.slot.borrow_mut();
+        let first = slot.requested.as_ref().map_or(rank, |range| *range.start());
+        slot.requested = Some(first..=rank);
+        let Slot {
+            ahead,
+            newest,
+            accepted,
+            ..
+        } = &mut *slot;
+        ahead.retain(|(seq, picture)| {
+            if picture.timestamp_micros > i64::from(rank) {
+                return true;
+            }
+            if *seq > *accepted {
+                *accepted = *seq;
+                *newest = Some(picture.clone());
+            }
+            false
+        });
+        restart
+    }
+
+    pub fn needs_input(&self) -> bool {
+        self.in_flight.get() == 0 && self.queued() == 0
+    }
+
+    pub fn copies_full(&self) -> bool {
+        self.in_flight.get() >= MAX_COPIES_IN_FLIGHT
+    }
+
     /// The newest picture, if one has arrived.
     ///
     /// Cloned rather than taken: a caller drawing every frame would otherwise
@@ -396,14 +465,8 @@ impl Decoder {
         self.readback.stats.get()
     }
 
-    /// Whether a picture was dropped for want of a copy slot since this was
-    /// last asked, and clear the fact.
-    ///
-    /// A caller that walks to a target has to know: the unit was fed, so its
-    /// index has advanced, and the picture that would have answered is gone.
-    /// Without asking, the walk waits for something that is never coming.
-    pub fn take_refusal(&self) -> bool {
-        self.refused.replace(false)
+    pub fn refused_rank(&self) -> Option<i64> {
+        self.slot.borrow().refused_rank
     }
 
     /// Forget everything decoded so far and start again at a keyframe.
@@ -420,12 +483,14 @@ impl Decoder {
                 .count(|s| s.dropped_obsolete = s.dropped_obsolete.saturating_add(1));
         }
         self.submitted.set(0);
-        self.refused.set(false);
 
         let _ = self.inner.reset();
         self.turns.borrow_mut().clear();
         {
             let mut slot = self.slot.borrow_mut();
+            slot.requested = None;
+            slot.refused_rank = None;
+            slot.ahead.clear();
             slot.newest = None;
             slot.accepted = 0;
         }
@@ -493,7 +558,7 @@ impl Drop for Decoder {
     }
 }
 
-/// Attachments retain concurrent copies and report overflow for seek replay.
+/// Shared bound for attachment copies in flight and pictures waiting for the clock.
 const MAX_COPIES_IN_FLIGHT: usize = 8;
 
 /// One outstanding pixel copy, counted while it lives.
@@ -876,8 +941,16 @@ async fn read_frame(
             readback.count(|s| s.dropped_obsolete = s.dropped_obsolete.saturating_add(1));
             return;
         }
-        slot.accepted = stamp.seq;
-        slot.newest = Some(picture.clone());
+        if slot
+            .requested
+            .as_ref()
+            .is_some_and(|range| timestamp_micros > i64::from(*range.end()))
+        {
+            slot.ahead.push((stamp.seq, picture.clone()));
+        } else {
+            slot.accepted = stamp.seq;
+            slot.newest = Some(picture.clone());
+        }
     }
     readback.count(|s| {
         s.materialized = s.materialized.saturating_add(1);

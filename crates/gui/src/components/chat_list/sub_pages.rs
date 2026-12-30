@@ -496,6 +496,7 @@ pub fn render_phone_number_subpage(
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let dialing = stores::chats(cx).read(cx).sub_page() == ChatListSubPage::DialNumber;
+    let placing = dialing && crate::hooks::daemon_sync::dial_in_progress(cx);
     let raw_val = phone_input.read(cx).value().to_string();
     let formatted = format_phone_number(&raw_val, default_dial_code);
 
@@ -529,6 +530,9 @@ pub fn render_phone_number_subpage(
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.list_hover))
                         .on_click(move |_, _, cx| {
+                            if crate::hooks::daemon_sync::dial_in_progress(cx) {
+                                return;
+                            }
                             input.update(cx, |state, cx| {
                                 let mut next = state.value().to_string();
                                 if is_bksp {
@@ -650,7 +654,11 @@ pub fn render_phone_number_subpage(
                 .flex()
                 .flex_col()
                 .gap(metrics.space_lg())
-                .child(TextInput::new("pn-phone-input", phone_input).pill())
+                .child(
+                    TextInput::new("pn-phone-input", phone_input)
+                        .pill()
+                        .disabled(placing),
+                )
                 .when_some(preview_row, |el, row| el.child(row))
                 .when_some(status, |el, msg| {
                     el.child(
@@ -668,7 +676,7 @@ pub fn render_phone_number_subpage(
                             .centered(),
                     )
                 })
-                .child(keypad),
+                .child(keypad.when(placing, |el| el.opacity(0.5))),
         )
 }
 

@@ -237,6 +237,33 @@ pub struct ChatView {
     last_tail_len: usize,
 }
 
+async fn decode_gallery_video(
+    cx: &mut gpui::AsyncApp,
+    local: impl IntoIterator<Item = std::sync::Arc<Vec<u8>>>,
+    refill: impl AsyncFnOnce(&mut gpui::AsyncApp) -> Option<(String, std::sync::Arc<Vec<u8>>)>,
+    download: impl AsyncFnOnce(
+        &mut gpui::AsyncApp,
+        Option<String>,
+    ) -> anyhow::Result<std::sync::Arc<Vec<u8>>>,
+) -> anyhow::Result<(crate::video::StreamingVideoDecoder, std::sync::Arc<Vec<u8>>)> {
+    for bytes in local {
+        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
+            return Ok((decoder, bytes));
+        }
+    }
+    let rejected = if let Some((key, bytes)) = refill(cx).await {
+        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
+            return Ok((decoder, bytes));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let bytes = download(cx, rejected).await?;
+    let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
+    Ok((decoder, bytes))
+}
+
 impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let composer_input = cx.new(|cx| {
@@ -771,142 +798,168 @@ impl ChatView {
         }
     }
 
-    pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
-        self.dismiss_popovers(cx);
-        self.stop_voice_playback();
+    fn switch_media_item(&mut self, next: Option<String>, cx: &mut Context<Self>) {
         self.audio_player.stop();
-        self.video_player.stop_hidden();
+        self.rec_preview_playing = false;
         self.video_tick_task = None;
         self.video_load_seq = self.video_load_seq.wrapping_add(1);
-        self.media_viewer_seq = self.media_viewer_seq.wrapping_add(1);
+        self.video_player.unload();
         self.video_fullscreen = false;
         self.video_pip = false;
         self.caption_expanded = false;
-        self.media_viewer_msg_id = Some(msg_id.clone());
-        stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(true, cx));
+        let previous = std::mem::replace(&mut self.media_viewer_msg_id, next);
+        if let Some(id) = previous
+            && self.media_viewer_msg_id.as_ref() != Some(&id)
+        {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.evict_video(&id, cx);
+                tl.retry_video_posters(cx);
+            });
+        }
+        stores::nav(cx).update(cx, |n, cx| {
+            n.set_viewer_open(self.media_viewer_msg_id.is_some(), cx)
+        });
+    }
 
-        let is_video = stores::chats(cx)
-            .read(cx)
-            .selected_jid()
-            .map(|jid| {
-                stores::timeline(cx)
-                    .read(cx)
-                    .messages_for(jid)
-                    .into_iter()
-                    .find(|m| m.id == msg_id)
-                    .and_then(|m| m.media.as_ref().map(|md| md.media_type == MediaType::Video))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if is_video {
-            self.start_video_for_message(msg_id, cx);
+    pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some(row) = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
+            stores::timeline(cx)
+                .read(cx)
+                .media_message(jid, &msg_id)
+                .cloned()
+        }) else {
+            return;
+        };
+        self.dismiss_popovers(cx);
+        self.stop_voice_playback();
+        self.media_viewer_seq = self.media_viewer_seq.wrapping_add(1);
+        self.switch_media_item(Some(msg_id.clone()), cx);
+
+        if let Some(media) = row
+            .media
+            .as_ref()
+            .filter(|media| media.media_type == MediaType::Video)
+        {
+            self.start_video_for_message(msg_id, media, cx);
         }
         cx.notify();
     }
 
     pub fn close_media_viewer(&mut self, cx: &mut Context<Self>) {
-        self.audio_player.stop();
-        self.video_player.stop_hidden();
-        self.video_tick_task = None;
-        self.video_load_seq = self.video_load_seq.wrapping_add(1);
-        self.video_fullscreen = false;
-        self.video_pip = false;
-        self.caption_expanded = false;
-        if self.media_viewer_msg_id.take().is_some() {
-            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
-            stores::timeline(cx).update(cx, |tl, cx| tl.evict_all_videos(cx));
-            cx.notify();
-        }
+        self.switch_media_item(None, cx);
+        cx.notify();
     }
 
-    fn start_video_for_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
+    fn start_video_for_message(
+        &mut self,
+        msg_id: String,
+        media: &oxidezap_core::MediaContent,
+        cx: &mut Context<Self>,
+    ) {
         let seq = self.video_load_seq.wrapping_add(1);
         self.video_load_seq = seq;
 
-        let cached_bytes = stores::timeline(cx).read(cx).downloaded_video_for(&msg_id);
-        let dl_meta = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
-            stores::timeline(cx)
-                .read(cx)
-                .messages_for(jid)
-                .into_iter()
-                .find(|m| m.id == msg_id)
-                .and_then(|m| m.media.as_ref()?.downloadable.clone())
+        let cached_bytes = stores::timeline(cx).update(cx, |tl, _| {
+            tl.note_video_opened(&msg_id);
+            tl.video_sources(&msg_id, media)
+                .collect::<smallvec::SmallVec<[_; 3]>>()
         });
-
+        let dl_meta = media.downloadable.clone();
         let prep = self.video_player.set_downloading();
+        let account = stores::session(cx).read(cx).active_account();
         let client = stores::session(cx).read(cx).client_arc();
 
+        let key = media.cache_key.clone();
+        let request =
+            stores::timeline(cx).update(cx, |tl, _| tl.mark_video_poster_requested(&msg_id));
         cx.spawn(async move |this, cx| {
-            let bytes = if let Some(b) = cached_bytes {
-                b
-            } else {
-                let (Some(client), Some(dl)) = (client, dl_meta) else {
-                    let _ = this.update(cx, |v, cx| {
-                        if v.video_load_seq == seq {
-                            v.video_player.set_error("Video unavailable".to_string());
-                            cx.notify();
-                        }
-                    });
-                    return;
-                };
-                match client.download_downloadable_media(dl).await {
-                    Ok(Ok(b)) => {
-                        let b_store = b.clone();
-                        let mid_store = msg_id.clone();
-                        cx.update(|cx| {
-                            stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_video_downloaded(mid_store, b_store, cx);
-                            });
-                        });
-                        b
-                    }
-                    _ => {
-                        let _ = this.update(cx, |v, cx| {
-                            if v.video_load_seq == seq {
-                                v.video_player
-                                    .set_error("Could not download video".to_string());
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                }
+            let current = |v: &Self, cx: &App| {
+                v.video_load_seq == seq
+                    && v.video_player.owns_preparation(&prep)
+                    && stores::session(cx).read(cx).active_account() == account
+                    && stores::timeline(cx)
+                        .read(cx)
+                        .poster_is_current(&msg_id, request)
             };
-
-            let ok = this
-                .update(cx, |v, cx| {
-                    if v.video_load_seq == seq && v.video_player.owns_preparation(&prep) {
+            let active =
+                |cx: &mut gpui::AsyncApp| this.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
+            if !cached_bytes.is_empty() {
+                let _ = this.update(cx, |v, cx| {
+                    if current(v, cx) {
                         v.video_player.set_decoding();
                         cx.notify();
-                        true
-                    } else {
-                        false
                     }
-                })
-                .unwrap_or(false);
-            if !ok {
+                });
+            }
+            let result = decode_gallery_video(
+                cx,
+                cached_bytes,
+                async |cx| {
+                    let key = key?;
+                    let client = client.as_ref()?;
+                    if !active(cx) {
+                        return None;
+                    }
+                    let bytes = client
+                        .media_cache()
+                        .read_deferred(&key, crate::hooks::media_queue::MAX_VIDEO_BYTES)
+                        .await
+                        .ok()?
+                        .ok()?;
+                    active(cx).then_some((key, bytes))
+                },
+                async |cx, rejected| {
+                    anyhow::ensure!(active(cx), "Video unavailable");
+                    let (Some(client), Some(dl)) = (&client, dl_meta) else {
+                        anyhow::bail!("Video unavailable");
+                    };
+                    let bytes = client
+                        .download_after_cache_read(dl, rejected)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .ok_or_else(|| anyhow::anyhow!("Could not download video"))?;
+                    anyhow::ensure!(active(cx), "Video unavailable");
+                    Ok(bytes)
+                },
+            )
+            .await;
+            let visible = active(cx);
+            // Closing the gallery releases the payload but a successful decode
+            // still belongs to the timeline until its request is invalidated.
+            cx.update(|cx| {
+                stores::timeline(cx).update(cx, |tl, cx| {
+                    if !tl.poster_is_current(&msg_id, request) {
+                        return;
+                    }
+                    let poster = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|(d, _)| d.current_frame())
+                        .and_then(|f| f.poster());
+                    tl.finish_video_poster(msg_id.clone(), request, poster, cx);
+                    if visible && let Ok((_, bytes)) = &result {
+                        tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx);
+                    }
+                });
+            });
+            if !visible {
                 return;
             }
-
-            let decoded = crate::video::build_decoder(cx, bytes).await;
             let _ = this.update(cx, |v, cx| {
-                if v.video_load_seq != seq || !v.video_player.owns_preparation(&prep) {
+                if v.video_load_seq != seq
+                    || !v.video_player.owns_preparation(&prep)
+                    || stores::session(cx).read(cx).active_account() != account
+                {
                     return;
                 }
-                match decoded {
-                    Ok(mut decoder) => {
+                match result {
+                    Ok((mut decoder, _)) => {
                         if let Some(audio) = decoder.take_audio() {
                             v.video_player.set_audio(audio);
                         }
                         v.video_player.load(decoder);
-                        if let Some(frame) = v.video_player.current_frame() {
-                            let poster = crate::video::video_image(frame);
-                            let mid_p = msg_id.clone();
-                            stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_video_poster(mid_p, poster, cx);
-                            });
-                        }
-                        v.toggle_video_playback(cx);
+                        v.video_loaded(cx);
                     }
                     Err(e) => {
                         v.video_player.set_error(e.to_string());
@@ -918,88 +971,109 @@ impl ChatView {
         .detach();
     }
 
-    fn spawn_video_tick(&mut self, cx: &mut Context<Self>) {
+    fn cache_video_poster(&self, cx: &mut Context<Self>) {
+        if let Some(id) = &self.media_viewer_msg_id
+            && stores::timeline(cx).read(cx).video_poster_for(id).is_none()
+            && let Some(poster) = self.video_player.poster()
+        {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.apply_video_poster(id.clone(), poster, cx);
+            });
+        }
+    }
+
+    fn video_loaded(&mut self, cx: &mut Context<Self>) {
+        self.cache_video_poster(cx);
+        if !self.rec_preview_playing || self.audio_player.is_finished() {
+            self.toggle_video_playback(cx);
+        } else {
+            self.sync_video_tick(cx);
+        }
+    }
+
+    fn needs_video_tick(&self) -> bool {
+        let state = self.video_player.state();
+        state.is_playing() || (state.is_paused() && self.video_player.needs_frame())
+    }
+
+    fn tick_video(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_playing = self.video_player.state().is_playing();
+        let had_frame = self.video_player.has_frame();
+        let changed = self.video_player.update();
+        let first_frame = !had_frame && self.video_player.has_frame();
+        if first_frame {
+            self.cache_video_poster(cx);
+        }
+        if was_playing && !self.video_player.state().is_playing() {
+            self.audio_player.stop();
+        }
+        let keep = self.needs_video_tick();
+        if !keep {
+            self.video_tick_task = None;
+        }
+        if first_frame || changed || !keep {
+            cx.notify();
+        }
+        keep
+    }
+
+    fn sync_video_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.needs_video_tick() {
+            self.video_tick_task = None;
+            return;
+        }
         if self.video_tick_task.is_some() {
             return;
         }
-        let task = cx.spawn(async move |this, cx| {
+        self.video_tick_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 crate::platform::sleep(Duration::from_millis(33)).await;
-                let keep = this
-                    .update(cx, |v, cx| {
-                        let changed = v.video_player.update();
-                        let playing = v.video_player.state().is_playing();
-                        if !playing {
-                            v.audio_player.stop();
-                            v.video_tick_task = None;
-                            cx.notify();
-                            false
-                        } else {
-                            if changed {
-                                cx.notify();
-                            }
-                            true
-                        }
-                    })
-                    .unwrap_or(false);
-                if !keep {
+                if !this.update(cx, |v, cx| v.tick_video(cx)).unwrap_or(false) {
                     break;
                 }
             }
-        });
-        self.video_tick_task = Some(task);
+        }));
+    }
+
+    fn sync_video_audio(&mut self) {
+        let state = self.video_player.state();
+        if state.is_playing() {
+            self.stop_voice_preview();
+            if !self.video_muted {
+                self.video_player.start_audio(&mut self.audio_player);
+            }
+        } else if state.is_error() && !self.rec_preview_playing && self.voice_msg_id.is_none() {
+            // A rejected seek cancels the tick before it can stop the soundtrack.
+            self.audio_player.stop();
+        }
     }
 
     pub fn toggle_video_playback(&mut self, cx: &mut Context<Self>) {
         if self.video_player.state().is_playing() {
             self.video_player.pause();
             self.audio_player.pause();
-            self.video_tick_task = None;
         } else {
-            let needs_audio_start = self.video_player.play();
-            if self.video_player.state().is_playing() {
-                if !self.video_muted {
-                    if needs_audio_start {
-                        if let Some(audio) = self.video_player.get_audio() {
-                            let _ = self
-                                .audio_player
-                                .play_samples(&audio.samples, audio.sample_rate);
-                        }
-                    } else if self.audio_player.is_active() {
-                        self.audio_player.resume();
-                    } else if let Some(audio) = self.video_player.get_audio() {
-                        let _ = self
-                            .audio_player
-                            .play_samples(&audio.samples, audio.sample_rate);
-                        let _ = self.audio_player.seek(self.video_player.progress());
-                    }
-                }
-                self.spawn_video_tick(cx);
-            }
+            self.video_player.play();
+            self.sync_video_audio();
         }
+        self.sync_video_tick(cx);
         cx.notify();
     }
 
     pub fn toggle_video_mute(&mut self, cx: &mut Context<Self>) {
         self.video_muted = !self.video_muted;
-        if self.video_muted {
+        if self.video_muted && !self.rec_preview_playing {
             self.audio_player.stop();
-        } else if self.video_player.state().is_playing()
-            && let Some(audio) = self.video_player.get_audio()
-        {
-            let _ = self
-                .audio_player
-                .play_samples(&audio.samples, audio.sample_rate);
-            let _ = self.audio_player.seek(self.video_player.progress());
+        } else {
+            self.sync_video_audio();
         }
         cx.notify();
     }
 
     pub fn seek_video(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let _ = self.video_player.seek_fraction(fraction);
-        if self.audio_player.is_active() {
-            let _ = self.audio_player.seek(fraction);
-        }
+        self.sync_video_tick(cx);
+        self.sync_video_audio();
         cx.notify();
     }
 
@@ -1015,15 +1089,15 @@ impl ChatView {
             1.0
         };
         self.video_player.set_speed(next);
-        self.audio_player.set_speed(next);
-        if self.video_player.state().is_playing()
-            && !self.video_muted
-            && let Some(audio) = self.video_player.get_audio()
+        let state = self.video_player.state();
+        if !self.video_muted
+            && (state.is_playing()
+                || (state.is_paused() && !self.rec_preview_playing && self.voice_msg_id.is_none()))
         {
-            let _ = self
-                .audio_player
-                .play_samples(&audio.samples, audio.sample_rate);
-            let _ = self.audio_player.seek(self.video_player.progress());
+            self.audio_player.stop();
+            if state.is_playing() {
+                self.sync_video_audio();
+            }
         }
         cx.notify();
     }
@@ -1083,7 +1157,7 @@ impl ChatView {
         self.stop_voice_playback();
         self.attach_menu_open = false;
         self.picker_open = false;
-        self.rec_preview_playing = false;
+        self.stop_voice_preview();
         if !resume {
             self.rec_prior_samples.clear();
             self.rec_bars.clear();
@@ -1190,9 +1264,7 @@ impl ChatView {
         if self.rec_mode == VoiceRecordMode::Recording {
             self.recorder.cancel();
         }
-        if self.rec_preview_playing {
-            self.audio_player.stop();
-        }
+        self.stop_voice_preview();
         self.rec_encode_task = None;
         self.rec_mode = VoiceRecordMode::Idle;
         self.rec_prior_samples.clear();
@@ -1202,24 +1274,33 @@ impl ChatView {
         self.rec_elapsed_secs = 0;
         self.rec_view_once = false;
         self.rec_encoded = None;
-        self.rec_preview_playing = false;
         cx.notify();
+    }
+
+    fn stop_voice_preview(&mut self) {
+        if std::mem::take(&mut self.rec_preview_playing) {
+            self.audio_player.stop();
+        }
     }
 
     fn toggle_voice_preview_play(&mut self, cx: &mut Context<Self>) {
         if self.rec_preview_playing {
-            self.audio_player.stop();
-            self.rec_preview_playing = false;
+            self.stop_voice_preview();
             cx.notify();
             return;
         }
         let Some(note) = self.rec_encoded.clone() else {
             return;
         };
+        self.stop_voice_playback();
+        self.video_player.pause();
+        self.sync_video_tick(cx);
+        self.audio_player.stop();
+        self.audio_player.set_speed(1.0);
         if self.audio_player.play(note.bytes.clone()).is_ok() {
             self.rec_preview_playing = true;
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn send_recorded_voice(&mut self, jid: String, cx: &mut Context<Self>) {
@@ -1787,14 +1868,7 @@ impl Render for ChatView {
             self.react_menu = None;
             self.msg_menu = None;
             self.bg_menu = None;
-            self.audio_player.stop();
-            self.video_player.stop_hidden();
-            self.video_tick_task = None;
-            self.video_load_seq = self.video_load_seq.wrapping_add(1);
-            self.video_fullscreen = false;
-            self.video_pip = false;
-            self.media_viewer_msg_id = None;
-            stores::nav(cx).update(cx, |n, cx| n.set_viewer_open(false, cx));
+            self.switch_media_item(None, cx);
             self.stop_voice_playback();
             self.chat_enter_seq = self.chat_enter_seq.wrapping_add(1);
             self.info_msg_id = None;
@@ -2177,7 +2251,9 @@ impl Render for ChatView {
         let mut album_children: HashMap<String, Vec<std::sync::Arc<oxidezap_core::ChatMessage>>> =
             HashMap::new();
         for msg in &messages {
-            if let Some(album) = &msg.album
+            if !msg.revoked
+                && msg.media.is_some()
+                && let Some(album) = &msg.album
                 && let Some(parent_id) = &album.parent_album_id
             {
                 album_children
@@ -2187,8 +2263,7 @@ impl Render for ChatView {
             }
         }
         let mut auto_downloads: Vec<(String, oxidezap_core::DownloadableMedia)> = Vec::new();
-        let mut poster_extractions: Vec<(String, Option<String>, Option<std::sync::Arc<Vec<u8>>>)> =
-            Vec::new();
+        let mut poster_candidates = Vec::new();
         let self_avatar_src = {
             let s = stores::session(cx);
             let store = s.read(cx);
@@ -2223,13 +2298,45 @@ impl Render for ChatView {
             });
             let mut sender_memo: HashMap<String, (String, Option<String>, Option<ImageSource>)> =
                 HashMap::new();
-            let auto_dl_start = messages.len().saturating_sub(18);
+            let auto_dl_start = messages
+                .len()
+                .saturating_sub(stores::timeline::AUTO_DOWNLOAD_WINDOW);
             for (msg_idx, msg) in messages.iter().enumerate() {
-                if msg
+                let album_child = msg
                     .album
                     .as_ref()
-                    .is_some_and(|a| a.parent_album_id.is_some())
-                {
+                    .is_some_and(|a| a.parent_album_id.is_some());
+                let last_viewed = tl.last_viewed_video() == Some(msg.id.as_str());
+                if album_child && !last_viewed {
+                    continue;
+                }
+                let recent = msg_idx >= auto_dl_start;
+                let video = msg
+                    .media
+                    .as_ref()
+                    .filter(|m| m.media_type == MediaType::Video);
+                let video_image = video.and_then(|media| {
+                    let poster = tl.video_poster_for(&msg.id);
+                    let has_poster = poster.is_some();
+                    let image = poster.or_else(|| {
+                        tl.video_preview(msg, |key| media_cache.as_ref()?.image_source(key))
+                    });
+                    if last_viewed || (recent && !album_child) {
+                        if has_poster || tl.video_poster_pending(&msg.id) {
+                            poster_candidates.push((msg.as_ref(), None));
+                        } else if image.is_none() && tl.needs_video_poster(&msg.id) {
+                            let bytes = tl.video_sources(&msg.id, media).next();
+                            if bytes.is_some()
+                                || (media.cache_key.is_some() && media_cache.is_some())
+                            {
+                                poster_candidates
+                                    .push((msg.as_ref(), Some((&media.cache_key, bytes))));
+                            }
+                        }
+                    }
+                    image
+                });
+                if album_child {
                     continue;
                 }
                 // Never filter out timeline messages when SearchMessages drawer is open;
@@ -2283,39 +2390,8 @@ impl Render for ChatView {
                 };
 
                 let downloaded_bytes = tl.downloaded_media_for(&msg.id);
-                let is_video_msg = msg
-                    .media
-                    .as_ref()
-                    .is_some_and(|m| m.media_type == MediaType::Video);
-                let media_image: Option<ImageSource> = if is_video_msg {
-                    tl.video_poster_for(&msg.id)
-                        .or_else(|| {
-                            downloaded_bytes
-                                .as_deref()
-                                .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            (!media.data.is_empty())
-                                .then_some(media.data.as_slice())
-                                .and_then(crate::utils::decode_photo_buffer)
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            media
-                                .preview_cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
-                        .or_else(|| {
-                            let media = msg.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            media
-                                .cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
+                let media_image: Option<ImageSource> = if video.is_some() {
+                    video_image
                 } else {
                     downloaded_bytes
                         .as_deref()
@@ -2343,7 +2419,7 @@ impl Render for ChatView {
                                 .and_then(|k| cache.image_source(k))
                         })
                 };
-                if msg_idx >= auto_dl_start
+                if recent
                     && let Some(media) = msg.media.as_ref()
                     && downloaded_bytes.is_none()
                 {
@@ -2367,14 +2443,6 @@ impl Render for ChatView {
                                 .flatten()
                         }
                         MediaType::Video if media_image.is_none() => {
-                            let cached_v = tl.downloaded_video_for(&msg.id);
-                            if media.cache_key.is_some() || cached_v.is_some() {
-                                poster_extractions.push((
-                                    msg.id.clone(),
-                                    media.cache_key.clone(),
-                                    cached_v,
-                                ));
-                            }
                             media.preview_downloadable.clone()
                         }
                         _ => None,
@@ -2391,23 +2459,35 @@ impl Render for ChatView {
                             .iter()
                             .map(|child| {
                                 let child_downloaded = tl.downloaded_media_for(&child.id);
-                                let img_src = child_downloaded
-                                    .as_deref()
-                                    .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                                    .or_else(|| {
-                                        let m = child.media.as_ref()?;
-                                        (!m.data.is_empty())
-                                            .then_some(m.data.as_slice())
-                                            .and_then(crate::utils::decode_photo_buffer)
+                                let img_src = if child
+                                    .media
+                                    .as_ref()
+                                    .is_some_and(|m| m.media_type == MediaType::Video)
+                                {
+                                    tl.video_poster_for(&child.id).or_else(|| {
+                                        tl.video_preview(child, |key| {
+                                            media_cache.as_ref()?.image_source(key)
+                                        })
                                     })
-                                    .or_else(|| {
-                                        let m = child.media.as_ref()?;
-                                        let cache = media_cache.as_ref()?;
-                                        m.cache_key
-                                            .as_deref()
-                                            .or(m.preview_cache_key.as_deref())
-                                            .and_then(|k| cache.image_source(k))
-                                    });
+                                } else {
+                                    child_downloaded
+                                        .as_deref()
+                                        .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
+                                        .or_else(|| {
+                                            let m = child.media.as_ref()?;
+                                            (!m.data.is_empty())
+                                                .then_some(m.data.as_slice())
+                                                .and_then(crate::utils::decode_photo_buffer)
+                                        })
+                                        .or_else(|| {
+                                            let m = child.media.as_ref()?;
+                                            let cache = media_cache.as_ref()?;
+                                            m.cache_key
+                                                .as_deref()
+                                                .or(m.preview_cache_key.as_deref())
+                                                .and_then(|k| cache.image_source(k))
+                                        })
+                                };
                                 let dl = child.media.as_ref().and_then(|m| {
                                     m.downloadable
                                         .clone()
@@ -2430,7 +2510,18 @@ impl Render for ChatView {
                                         (!child.content.trim().is_empty())
                                             .then(|| child.content.clone())
                                     });
+                                let can_open = child.media.as_ref().is_some_and(|media| {
+                                    let local_video = media.media_type == MediaType::Video
+                                        && (tl.video_sources(&child.id, media).next().is_some()
+                                            || media.cache_key.is_some());
+                                    let needs_download = is_channel
+                                        && child_downloaded.is_none()
+                                        && media.cache_key.is_none()
+                                        && dl.is_some();
+                                    local_video || (img_src.is_some() && !needs_download)
+                                });
                                 AlbumChildRender {
+                                    can_open,
                                     message_id: child.id.clone(),
                                     image: img_src,
                                     downloadable: dl,
@@ -2577,8 +2668,22 @@ impl Render for ChatView {
         for (mid, dl) in auto_downloads {
             crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
         }
-        for (mid, key, bytes) in poster_extractions {
-            crate::hooks::ensure_video_poster(mid, key, bytes, cx);
+        // Use the same priorities for admission and eviction. Only inspect
+        // fallback images when a missing poster would exceed the budget.
+        if poster_candidates.len() > stores::timeline::MAX_VIDEO_POSTERS
+            && poster_candidates.iter().any(|(_, job)| job.is_some())
+        {
+            let tl = stores::timeline(cx);
+            let tl = tl.read(cx);
+            poster_candidates.sort_by_cached_key(|(row, _)| tl.poster_priority(row));
+        }
+        for (row, (key, bytes)) in poster_candidates
+            .into_iter()
+            .rev()
+            .take(stores::timeline::MAX_VIDEO_POSTERS)
+            .filter_map(|(row, job)| job.map(|job| (row, job)))
+        {
+            crate::hooks::ensure_video_poster(&jid, row.id.clone(), key.clone(), bytes, cx);
         }
 
         let theme = cx.theme();
@@ -4557,7 +4662,9 @@ impl Render for ChatView {
                                     });
                                     let target = ch_for_text.clone();
                                     stores::status(cx).update(cx, |st, cx| {
-                                        st.open_text_composer(true, cx);
+                                        if !st.open_text_composer(true, cx) {
+                                            return;
+                                        }
                                         st.update_composer(
                                             |c| {
                                                 if let stores::StatusComposerState::Text {
@@ -5493,7 +5600,10 @@ impl Render for ChatView {
             wallpaper::render_chat_wallpaper(stores::ui(cx).read(cx).chat_wallpaper_photo(), cx);
 
         let media_viewer_overlay = self.media_viewer_msg_id.clone().and_then(|active_id| {
-            let active_msg = messages.iter().find(|m| m.id == active_id)?.clone();
+            let active_msg = messages
+                .iter()
+                .find(|m| m.id == active_id && !m.revoked && m.media.is_some())?
+                .clone();
             let active_media = active_msg.media.as_ref()?;
             let is_video = active_media.media_type == MediaType::Video;
             let is_sticker = active_media.media_type == MediaType::Sticker;
@@ -5549,30 +5659,9 @@ impl Render for ChatView {
                     .as_ref()
                     .is_some_and(|md| md.media_type == MediaType::Video);
                 if is_vid {
-                    tl.video_poster_for(&m.id)
-                        .or_else(|| {
-                            tl.downloaded_media_for(&m.id)
-                                .as_deref()
-                                .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            (!md.data.is_empty())
-                                .then_some(md.data.as_slice())
-                                .and_then(crate::utils::decode_photo_buffer)
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.preview_cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.cache_key.as_deref().and_then(|k| cache.image_source(k))
-                        })
+                    tl.video_poster_for(&m.id).or_else(|| {
+                        tl.video_preview(m, |key| media_cache.as_ref()?.image_source(key))
+                    })
                 } else {
                     tl.downloaded_media_for(&m.id)
                         .as_deref()
@@ -6676,6 +6765,740 @@ mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
 
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn seek_error_stops_the_soundtrack_but_not_a_voice_preview(cx: &mut gpui::TestAppContext) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            v.sync_video_tick(cx);
+            // A pending completion lets the test observe stop() without a sound card.
+            let mut soundtrack = v.audio_player.on_complete();
+            v.video_player.set_error("seek rejected".into());
+            v.sync_video_tick(cx);
+            v.sync_video_audio();
+            assert!(v.video_tick_task.is_none());
+            assert_eq!(soundtrack.try_recv(), Err(TryRecvError::Closed));
+
+            v.rec_preview_playing = true;
+            let mut preview = v.audio_player.on_complete();
+            v.sync_video_tick(cx);
+            v.sync_video_audio();
+            assert_eq!(preview.try_recv(), Err(TryRecvError::Empty));
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn repaint_keeps_the_newest_posters_when_the_window_exceeds_capacity(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        let count = stores::timeline::MAX_VIDEO_POSTERS;
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let rows = (0..=count)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    media.cache_key = Some(i.to_string());
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                for i in (1..=count).rev() {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("cached"), cx);
+                }
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).video_poster_for(&count.to_string()).is_some());
+            assert!(tl.read(cx).needs_video_poster("0"));
+            tl.update(cx, |tl, cx| {
+                tl.apply_message_revoked(fixtures::PEER, "1", cx);
+                let mut msg = fixtures::message("next", fixtures::PEER, "");
+                let mut media = fixtures::media(MediaType::Video);
+                media.cache_key = Some("next".into());
+                msg.media = Some(media);
+                tl.apply_message_received(fixtures::PEER.into(), msg, cx);
+                let token = tl.mark_video_poster_requested("next");
+                tl.finish_video_poster("next".into(), token, None, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn gallery_outside_the_window_reserves_a_slot_before_extraction(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        use stores::timeline::{AUTO_DOWNLOAD_WINDOW, MAX_VIDEO_POSTERS};
+        let first = AUTO_DOWNLOAD_WINDOW + 1 - MAX_VIDEO_POSTERS;
+        let missing = first.to_string();
+        let before = cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                let rows = (0..=AUTO_DOWNLOAD_WINDOW)
+                    .map(|i| {
+                        let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                        if i == 0 || i >= first {
+                            msg.media = Some(fixtures::media(MediaType::Video));
+                        }
+                        msg
+                    })
+                    .collect();
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.note_video_opened("0");
+                tl.apply_video_poster("0".into(), gpui::ImageSource::from("gallery"), cx);
+                for i in first + 1..=AUTO_DOWNLOAD_WINDOW {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("ready"), cx);
+                }
+                tl.apply_video_downloaded(
+                    missing.clone(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                tl.retry_video_posters(cx);
+                tl.request_sequence()
+            })
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = stores::timeline(cx);
+            assert_eq!(store.read(cx).request_sequence(), before);
+            assert!(
+                store.read(cx).needs_video_poster(&missing),
+                "decoded and immediately evicted"
+            );
+            store.update(cx, |tl, cx| {
+                tl.apply_message_revoked(fixtures::PEER, "0", cx)
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for(&missing)
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn older_gallery_video_recovers_after_losing_its_downloaded_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        verify_gallery_refill(cx, false);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn gallery_album_video_recovers_after_losing_its_preview(cx: &mut gpui::TestAppContext) {
+        verify_gallery_refill(cx, true);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn verify_gallery_refill(cx: &mut gpui::TestAppContext, album_child: bool) {
+        use gpui::{px, size};
+        let preview =
+            std::sync::Arc::new(stores::generate_qr_png("older downloaded preview").unwrap());
+        crate::utils::predecode_photo_buffer_sync(&preview);
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                let mut rows: Vec<_> = (0..=stores::timeline::AUTO_DOWNLOAD_WINDOW)
+                    .map(|i| fixtures::message(&i.to_string(), fixtures::PEER, ""))
+                    .collect();
+                rows[0].media = Some(fixtures::media(MediaType::Video));
+                if album_child {
+                    rows[0].album = Some(oxidezap_core::AlbumContent {
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                        parent_album_id: Some("1".into()),
+                    });
+                }
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.note_video_opened("0");
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                tl.apply_media_downloaded("0".into(), preview, cx);
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                assert!(tl.video_poster_for("0").is_none());
+                for i in 0..40 {
+                    tl.apply_media_downloaded(
+                        format!("photo-{i}"),
+                        std::sync::Arc::new(vec![1]),
+                        cx,
+                    );
+                }
+                assert!(tl.downloaded_media_for("0").is_none());
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn redundant_cached_posters_leave_room_for_a_video_without_a_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        let count = stores::timeline::MAX_VIDEO_POSTERS;
+        let preview = std::sync::Arc::new(stores::generate_qr_png("actual-preview").unwrap());
+        crate::utils::predecode_photo_buffer_sync(&preview);
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let rows = (0..=count)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    if i > 0 {
+                        media.data = preview.clone();
+                        media.data_is_preview = true;
+                    }
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                for i in (1..=count).rev() {
+                    tl.apply_video_poster(i.to_string(), gpui::ImageSource::from("cached"), cx);
+                }
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let tl = stores::timeline(cx);
+            assert!(tl.read(cx).video_poster_for("0").is_some());
+            assert_eq!(tl.read(cx).memory_stats().video_posters, count);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn album_children_and_existing_previews_do_not_consume_poster_slots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            let preview = std::sync::Arc::new(stores::generate_qr_png("preview").unwrap());
+            let rows = (0..16)
+                .map(|i| {
+                    let mut msg = fixtures::message(&i.to_string(), fixtures::PEER, "");
+                    let mut media = fixtures::media(MediaType::Video);
+                    if i > 7 {
+                        msg.album = Some(oxidezap_core::AlbumContent {
+                            expected_image_count: 0,
+                            expected_video_count: 0,
+                            parent_album_id: Some("album".into()),
+                        });
+                    } else if i > 0 {
+                        media.data = preview.clone();
+                        media.data_is_preview = true;
+                    }
+                    msg.media = Some(media);
+                    msg
+                })
+                .collect();
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(fixtures::PEER, rows, cx);
+                tl.apply_video_downloaded(
+                    "0".into(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+            });
+        });
+        let _window = cx.open_window(size(px(800.), px(600.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("0")
+                    .is_some()
+            )
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn damaged_local_video_retries_the_download_once(cx: &mut gpui::TestAppContext) {
+        let valid = std::sync::Arc::new(crate::video::synthetic_video());
+        let broken = std::sync::Arc::new(valid[..20].to_vec());
+        assert_eq!(&broken[4..8], b"ftyp");
+        for eager in [false, true] {
+            let mut downloads = 0;
+            let (decoder, bytes) = super::decode_gallery_video(
+                &mut cx.to_async(),
+                eager.then(|| broken.clone()),
+                async |_| Some(("damaged".into(), broken.clone())),
+                async |_, rejected| {
+                    assert_eq!(rejected.as_deref(), Some("damaged"));
+                    downloads += 1;
+                    Ok(valid.clone())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(downloads, 1);
+            assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
+            assert_eq!(decoder.current_frame().unwrap().index, 0);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn valid_local_sources_never_download_and_a_miss_rejects_no_key(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let valid = std::sync::Arc::new(crate::video::synthetic_video());
+        for eager in [false, true] {
+            let (_, bytes) = super::decode_gallery_video(
+                &mut cx.to_async(),
+                eager.then(|| valid.clone()),
+                async |_| {
+                    assert!(!eager);
+                    Some(("valid".into(), valid.clone()))
+                },
+                async |_, _| panic!("downloaded a playable local video"),
+            )
+            .await
+            .unwrap();
+            assert!(std::sync::Arc::ptr_eq(&valid, &bytes));
+        }
+        let broken = std::sync::Arc::new(valid[..20].to_vec());
+        let (_, bytes) = super::decode_gallery_video(
+            &mut cx.to_async(),
+            [broken, valid.clone()],
+            async |_| panic!("refilled before checking the inline copy"),
+            async |_, _| panic!("downloaded despite a playable inline copy"),
+        )
+        .await
+        .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
+        let failure = super::decode_gallery_video(
+            &mut cx.to_async(),
+            None,
+            async |_| None,
+            async |_, rejected| {
+                assert!(rejected.is_none());
+                Ok(std::sync::Arc::new(vec![0; 20]))
+            },
+        )
+        .await;
+        assert!(failure.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn opening_an_album_video_reuses_the_downloaded_file(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            let mut video = fixtures::message("clip", fixtures::PEER, "");
+            video.album = Some(oxidezap_core::AlbumContent {
+                expected_image_count: 0,
+                expected_video_count: 0,
+                parent_album_id: Some("album".into()),
+            });
+            video.media = Some(fixtures::media(MediaType::Video));
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(fixtures::PEER, vec![video], cx);
+                let mut clip = crate::video::synthetic_video();
+                clip[8..12].copy_from_slice(b"iso8");
+                tl.apply_media_downloaded("clip".into(), std::sync::Arc::new(clip), cx);
+                let row = tl.media_message(fixtures::PEER, "clip").unwrap();
+                assert!(
+                    tl.video_sources("clip", row.media.as_ref().unwrap())
+                        .next()
+                        .is_some()
+                );
+            });
+        });
+        view.update(cx, |v, cx| {
+            v.open_media_viewer("clip".into(), cx);
+            v.rec_preview_playing = true;
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let v = view.read(cx);
+            assert_eq!(v.media_viewer_msg_id.as_deref(), Some("clip"));
+            assert!(
+                v.video_player.has_frame(),
+                "{:?} {:?}",
+                v.video_player.state(),
+                v.video_player.error()
+            );
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn closing_during_decode_keeps_only_the_poster(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        let bytes = std::sync::Arc::new(crate::video::synthetic_video());
+        let weak = std::sync::Arc::downgrade(&bytes);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.open_chat(fixtures::PEER.into(), cx);
+                let mut rows = Vec::new();
+                for i in 0..=stores::timeline::MAX_VIDEO_POSTERS {
+                    let id = if i == 0 { "clip".into() } else { i.to_string() };
+                    let mut video = fixtures::message(&id, fixtures::PEER, "");
+                    video.media = Some(fixtures::media(MediaType::Video));
+                    rows.push(video);
+                    if i > 0 {
+                        t.apply_video_poster(id, gpui::ImageSource::from("cached"), cx);
+                    }
+                }
+                t.set_test_messages(fixtures::PEER, rows, cx);
+                t.apply_video_downloaded("clip".into(), bytes, cx);
+            });
+            let observed = closed.clone();
+            cx.observe(&view, move |view, cx| {
+                if view.read(cx).video_player.state() == crate::video::VideoPlayerState::Decoding {
+                    observed.set(true);
+                    view.update(cx, |v, cx| v.close_media_viewer(cx));
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |v, cx| v.open_media_viewer("clip".into(), cx));
+        cx.run_until_parked();
+        assert!(closed.get());
+        cx.update(|cx| {
+            assert!(view.read(cx).media_viewer_msg_id.is_none());
+            assert!(weak.upgrade().is_none());
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            );
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn gallery_gets_the_poster_before_playback_can_advance(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        let bytes = std::sync::Arc::new(crate::video::synthetic_video());
+        let decoder = crate::video::build_decoder(&mut cx.to_async(), bytes)
+            .await
+            .unwrap();
+        assert_eq!(decoder.current_frame().map(|f| f.index), Some(0));
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("clip".into());
+            v.video_player.load(decoder);
+            v.video_loaded(cx);
+            assert!(v.video_player.state().is_playing());
+            v.seek_video(0.75, cx);
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            );
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_later_picture_cannot_replace_the_gallery_poster(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("clip".into());
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.cache_video_poster(cx);
+            let timeline = stores::timeline(cx);
+            let Some(gpui::ImageSource::Custom(opening)) =
+                timeline.read(cx).video_poster_for("clip")
+            else {
+                panic!("missing opening poster");
+            };
+            v.video_player.seek_fraction(0.5);
+            v.cache_video_poster(cx);
+            let Some(gpui::ImageSource::Custom(after_seek)) =
+                timeline.read(cx).video_poster_for("clip")
+            else {
+                panic!("poster was removed");
+            };
+            assert!(std::sync::Arc::ptr_eq(&opening, &after_seek));
+            v.media_viewer_msg_id = Some("empty".into());
+            v.cache_video_poster(cx);
+            assert!(timeline.read(cx).video_poster_for("empty").is_none());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn paused_pip_collects_the_poster_without_interrupting_the_preview(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.media_viewer_msg_id = Some("pip".into());
+            v.video_pip = true;
+            v.rec_preview_playing = true;
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.withhold_first_frame();
+            v.video_loaded(cx);
+            assert!(v.video_player.state().is_paused());
+            assert!(v.video_tick_task.is_some());
+            assert!(!v.tick_video(cx));
+            assert!(v.video_tick_task.is_none());
+            assert!(v.video_player.has_frame());
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("pip")
+                    .is_some()
+            );
+            assert!(v.video_player.state().is_paused());
+            assert!(v.rec_preview_playing);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn changing_video_speed_retires_the_old_soundtrack(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            let mut old = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert_eq!(v.video_player.speed(), 1.5);
+            assert_eq!(
+                old.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            v.video_player.pause();
+            let mut paused = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert!(v.video_player.state().is_paused());
+            assert_eq!(
+                paused.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+            v.rec_preview_playing = true;
+            let mut voice = v.audio_player.on_complete();
+            v.cycle_video_speed(cx);
+            assert_eq!(
+                voice.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            );
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn video_controls_retire_a_composer_preview_before_reusing_audio(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_player.play();
+            v.rec_preview_playing = true;
+            v.cycle_video_speed(cx);
+            assert!(!v.rec_preview_playing);
+            v.rec_preview_playing = true;
+            v.seek_video(0.25, cx);
+            assert!(!v.rec_preview_playing);
+            v.rec_preview_playing = true;
+            v.video_muted = true;
+            v.toggle_video_mute(cx);
+            assert!(!v.rec_preview_playing);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn resuming_a_muted_video_retires_the_preview_but_keeps_the_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let clip = crate::video::synthetic_video();
+            v.video_player
+                .load(crate::video::StreamingVideoDecoder::new(&clip).unwrap());
+            v.video_muted = true;
+            v.rec_mode = VoiceRecordMode::Paused;
+            v.rec_preview_playing = true;
+            v.toggle_video_playback(cx);
+            assert!(v.video_player.state().is_playing());
+            assert!(!v.rec_preview_playing);
+            assert!(v.rec_mode == VoiceRecordMode::Paused);
+        });
+    }
+
+    #[gpui::test]
+    fn moving_to_a_photo_releases_the_previous_video(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        cx.update(|cx| {
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+            let mut photo = fixtures::message("photo", fixtures::PEER, "");
+            photo.media = Some(fixtures::media(MediaType::Image));
+            let mut video = fixtures::message("video", fixtures::PEER, "");
+            video.media = Some(fixtures::media(MediaType::Video));
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.set_test_messages(fixtures::PEER, vec![video, photo], cx)
+            });
+        });
+        view.update(cx, |v, cx| {
+            let timeline = stores::timeline(cx);
+            v.open_media_viewer("video".into(), cx);
+            v.video_player.set_speed(1.5);
+            timeline.update(cx, |t, cx| {
+                t.apply_video_downloaded("video".into(), std::sync::Arc::new(vec![1]), cx)
+            });
+            v.open_media_viewer("photo".into(), cx);
+            v.close_media_viewer(cx);
+            assert!(timeline.read(cx).downloaded_video_for("video").is_none());
+            assert_eq!(v.video_player.speed(), 1.5);
+        });
+    }
+
     #[gpui::test]
     fn page_keys_follow_the_visible_timeline_and_respect_dialogs(cx: &mut gpui::TestAppContext) {
         let jid = "123@newsletter";
@@ -6762,6 +7585,11 @@ mod composer_tests {
                 .update(cx, |s, cx| s.set_test_messages(fixtures::PEER, vec![], cx));
         });
         view.read_with(cx, |v, cx| {
+            assert!(v.media_viewer_msg_id.is_none());
+            assert!(!stores::nav(cx).read(cx).viewer_open());
+        });
+        view.update(cx, |v, cx| {
+            v.open_media_viewer("photo".into(), cx);
             assert!(v.media_viewer_msg_id.is_none());
             assert!(!stores::nav(cx).read(cx).viewer_open());
         });
