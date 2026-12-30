@@ -4288,6 +4288,126 @@ impl ChatStore {
         self.shared_media_before(chat_jid, tab, before, limit).await
     }
 
+    /// Cross-chat shared media, docs, or links across all 1:1 and group chats
+    /// (including archived chats), strictly excluding Status (`status@broadcast`),
+    /// Channels (`@newsletter`), and Broadcast lists (`@broadcast`).
+    pub async fn shared_media_all_before(
+        &self,
+        tab: SharedMediaFilter,
+        before: Option<MessageCursor>,
+        limit: i64,
+    ) -> Result<Vec<StoredMessage>> {
+        use schema::messages::dsl;
+        let device_id = self.device_id();
+        let limit = limit.max(0);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<StoredMessage> = self
+            .db()
+            .read(move |conn| {
+                let selected: Vec<MessageRow> = match tab {
+                    SharedMediaFilter::Media | SharedMediaFilter::Docs => {
+                        let kinds: &[&str] = match tab {
+                            SharedMediaFilter::Media => &["image", "video", "ptv"],
+                            _ => &["document"],
+                        };
+                        let q = dsl::messages
+                            .filter(dsl::rendition_parent_id.is_null())
+                            .filter(dsl::revoked.eq(false))
+                            .filter(dsl::device_id.eq(device_id))
+                            .filter(
+                                dsl::chat_jid
+                                    .like("%@s.whatsapp.net")
+                                    .or(dsl::chat_jid.like("%@lid"))
+                                    .or(dsl::chat_jid.like("%@g.us")),
+                            )
+                            .filter(dsl::kind.eq_any(kinds))
+                            .into_boxed();
+                        let q = match before {
+                            Some(cursor) => q.filter(
+                                dsl::timestamp_ms
+                                    .lt(cursor.timestamp_ms)
+                                    .or(dsl::timestamp_ms
+                                        .eq(cursor.timestamp_ms)
+                                        .and(dsl::id.lt(cursor.seq))),
+                            ),
+                            None => q,
+                        };
+                        q.order((dsl::timestamp_ms.desc(), dsl::id.desc()))
+                            .limit(limit)
+                            .load(conn)
+                            .map_err(db_err)?
+                    }
+                    SharedMediaFilter::Links => {
+                        let mut kept: Vec<MessageRow> = Vec::new();
+                        let mut cursor: Option<MessageCursor> = before;
+                        while (kept.len() as i64) < limit {
+                            let batch_size = (limit - kept.len() as i64).max(16);
+                            let q = dsl::messages
+                                .filter(dsl::rendition_parent_id.is_null())
+                                .filter(dsl::revoked.eq(false))
+                                .filter(dsl::device_id.eq(device_id))
+                                .filter(
+                                    dsl::chat_jid
+                                        .like("%@s.whatsapp.net")
+                                        .or(dsl::chat_jid.like("%@lid"))
+                                        .or(dsl::chat_jid.like("%@g.us")),
+                                )
+                                .filter(dsl::text_content.is_not_null())
+                                .filter(
+                                    dsl::text_content
+                                        .like("%http://%")
+                                        .or(dsl::text_content.like("%https://%"))
+                                        .or(dsl::text_content.like("%www.%")),
+                                )
+                                .into_boxed();
+                            let q = match &cursor {
+                                Some(cursor) => q.filter(
+                                    dsl::timestamp_ms
+                                        .lt(cursor.timestamp_ms)
+                                        .or(dsl::timestamp_ms
+                                            .eq(cursor.timestamp_ms)
+                                            .and(dsl::id.lt(cursor.seq))),
+                                ),
+                                None => q,
+                            };
+                            let batch: Vec<MessageRow> = q
+                                .order((dsl::timestamp_ms.desc(), dsl::id.desc()))
+                                .limit(batch_size)
+                                .load(conn)
+                                .map_err(db_err)?;
+                            let exhausted = (batch.len() as i64) < batch_size;
+                            if let Some(last) = batch.last() {
+                                cursor = Some(MessageCursor {
+                                    timestamp_ms: last.timestamp_ms,
+                                    seq: last.id,
+                                });
+                            }
+                            for row in batch {
+                                let has_links = row.text_content.as_deref().is_some_and(|t| {
+                                    !oxidezap_core::find_message_links(t).is_empty()
+                                });
+                                if has_links {
+                                    kept.push(row);
+                                    if (kept.len() as i64) >= limit {
+                                        break;
+                                    }
+                                }
+                            }
+                            if exhausted {
+                                break;
+                            }
+                        }
+                        kept
+                    }
+                };
+                finalize_messages(conn, device_id, selected)
+            })
+            .await?;
+        Ok(rows)
+    }
+
     /// Group chats that `contact_jid` (or its PN/LID aliases) has participated in.
     pub async fn common_groups(&self, contact_jid: &str) -> Result<Vec<ChatEntry>> {
         use schema::chats::dsl as c;

@@ -528,3 +528,107 @@ async fn shared_media_pages_survive_deleted_boundary() {
         }
     }
 }
+
+#[tokio::test]
+async fn shared_media_all_before_excludes_status_channels_and_broadcasts() {
+    use oxidezap_chat_store::SharedMediaFilter;
+    let (_store, chat_store) = test_store().await;
+    let at = 1_700_000_000;
+
+    let image = || {
+        let mut msg: wa::Message = Default::default();
+        msg.image_message = MessageField::some(wa::message::ImageMessage::default());
+        msg
+    };
+    let document = || {
+        let mut msg: wa::Message = Default::default();
+        msg.document_message = MessageField::some(wa::message::DocumentMessage::default());
+        msg
+    };
+
+    const LID_PEER: &str = "1234567890@lid";
+    const GROUP: &str = "120363000000000001@g.us";
+    const STATUS: &str = "status@broadcast";
+    const CHANNEL: &str = "120363000000000002@newsletter";
+    const BROADCAST: &str = "1700000000@broadcast";
+
+    feed(
+        &chat_store,
+        [
+            message_event(image(), incoming_info(PEER, PEER, "IMG-DM", at + 1)),
+            message_event(
+                image(),
+                incoming_info(LID_PEER, LID_PEER, "IMG-LID", at + 2),
+            ),
+            message_event(image(), incoming_info(GROUP, PEER, "IMG-GRP", at + 3)),
+            message_event(image(), incoming_info(STATUS, PEER, "IMG-STATUS", at + 4)),
+            message_event(image(), incoming_info(CHANNEL, CHANNEL, "IMG-CH", at + 5)),
+            message_event(image(), incoming_info(BROADCAST, PEER, "IMG-BC", at + 6)),
+            message_event(document(), incoming_info(PEER, PEER, "DOC-DM", at + 1)),
+            message_event(document(), incoming_info(GROUP, PEER, "DOC-GRP", at + 2)),
+            message_event(
+                document(),
+                incoming_info(CHANNEL, CHANNEL, "DOC-CH", at + 3),
+            ),
+            message_event(
+                wa::Message::text("see https://example.com/dm"),
+                incoming_info(PEER, PEER, "LINK-DM", at + 1),
+            ),
+            message_event(
+                wa::Message::text("see https://example.com/grp"),
+                incoming_info(GROUP, PEER, "LINK-GRP", at + 2),
+            ),
+            message_event(
+                wa::Message::text("see https://example.com/ch"),
+                incoming_info(CHANNEL, CHANNEL, "LINK-CH", at + 3),
+            ),
+            message_event(
+                wa::Message::text("see https://example.com/status"),
+                incoming_info(STATUS, PEER, "LINK-STATUS", at + 4),
+            ),
+        ],
+    )
+    .await;
+
+    let first_page = chat_store
+        .shared_media_all_before(SharedMediaFilter::Media, None, 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_page.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["IMG-GRP", "IMG-LID"]
+    );
+    let second_page = chat_store
+        .shared_media_all_before(
+            SharedMediaFilter::Media,
+            Some(MessageCursor::from(first_page.last().unwrap())),
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second_page
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["IMG-DM"]
+    );
+
+    let docs = chat_store
+        .shared_media_all_before(SharedMediaFilter::Docs, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        docs.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["DOC-GRP", "DOC-DM"]
+    );
+
+    let links = chat_store
+        .shared_media_all_before(SharedMediaFilter::Links, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        links.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["LINK-GRP", "LINK-DM"]
+    );
+}

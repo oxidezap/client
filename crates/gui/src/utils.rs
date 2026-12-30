@@ -244,6 +244,38 @@ pub fn format_size(bytes: u64) -> String {
     format!("{mib:.1} MiB")
 }
 
+/// Human-friendly file size label (`B`, `KB`, `MB`, `GB`) so small documents
+/// never display as `0.0 MiB`.
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        let kb = bytes.saturating_add(KB / 2) / KB;
+        format!("{} KB", kb.max(1))
+    } else if bytes < GB {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a figure printed to one decimal place; the exact byte count is not the point"
+        )]
+        let mb = bytes as f64 / MB as f64;
+        if mb >= 10.0 {
+            format!("{mb:.0} MB")
+        } else {
+            format!("{mb:.1} MB")
+        }
+    } else {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a figure printed to two decimal places; the exact byte count is not the point"
+        )]
+        let gb = bytes as f64 / GB as f64;
+        format!("{gb:.2} GB")
+    }
+}
+
 /// Whether `haystack` contains `needle`, ignoring case, without allocating.
 ///
 /// `needle` must already be lowercase — the search box lowercases what was
@@ -394,6 +426,8 @@ const MAX_ANIMATED_WEBP_SCAN_FRAMES: usize = 60;
 const MAX_STATIC_PHOTO_EDGE: u32 = 512;
 const MAX_PREVIEW_PHOTO_EDGE: u32 = 64;
 const MAX_HD_PHOTO_EDGE: u32 = 896;
+const MAX_MODAL_THUMB_EDGE: u32 = 512;
+const MAX_ORIGINAL_PHOTO_EDGE: u32 = 2048;
 
 /// Hard budget for the global decoded photo/sticker LRU cache.
 const MAX_DECODED_CACHE_BYTES: u64 = 12 * 1024 * 1024;
@@ -741,6 +775,17 @@ fn decode_photo_sync(
 /// The picker shows a still. Full animations belong to the conversation.
 pub(crate) fn sticker_preview(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
     decode_static_photo(bytes, 112).map(|(image, _)| image)
+}
+
+/// Static thumbnail (max 512px) for Media Modal grid tiles, decoded off-thread
+/// without evicting the 32-entry chat bubble photo cache.
+pub(crate) fn media_modal_thumb(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    decode_static_photo(bytes, MAX_MODAL_THUMB_EDGE).map(|(image, _)| image)
+}
+
+/// High/original-quality photo decode (up to 2048px) for the Media Viewer lightbox.
+pub(crate) fn original_photo(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    decode_static_photo(bytes, MAX_ORIGINAL_PHOTO_EDGE).map(|(image, _)| image)
 }
 
 pub(crate) fn status_photo(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {

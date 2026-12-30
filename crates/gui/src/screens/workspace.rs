@@ -88,6 +88,7 @@ impl WorkspaceScreen {
         let channels_page_esc = channels_page.downgrade();
         let communities_page_esc = communities_page.downgrade();
         let archived_page_esc = archived_page.downgrade();
+        let media_modal_esc = media_modal.downgrade();
         let status_overlay_esc = status_overlay.downgrade();
 
         let escape_sub = cx.intercept_keystrokes(move |event, window, cx| {
@@ -150,14 +151,17 @@ impl WorkspaceScreen {
             if handled_archived {
                 return;
             }
-            let closed_media = stores::nav(cx).update(cx, |n, cx| {
-                if n.is_media_modal_open() {
-                    n.close_media_modal(cx);
-                    true
-                } else {
-                    false
+            let closed_media = if stores::nav(cx).read(cx).is_media_modal_open() {
+                let handled = media_modal_esc
+                    .update(cx, |m, cx| m.handle_escape(window, cx))
+                    .unwrap_or(false);
+                if !handled {
+                    stores::nav(cx).update(cx, |n, cx| n.close_media_modal(cx));
                 }
-            });
+                true
+            } else {
+                false
+            };
             if closed_media {
                 return;
             }

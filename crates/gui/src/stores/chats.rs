@@ -739,6 +739,18 @@ impl ChatsStore {
         }
     }
 
+    /// Return JIDs of standard chats with messages, ordered newest-first,
+    /// independent of the sidebar's active filter or search query.
+    pub fn media_chat_jids(&self) -> Vec<String> {
+        let mut chats: Vec<&Arc<Chat>> = self
+            .chats
+            .iter()
+            .filter(|chat| is_standard_chat(chat) && has_messages(chat))
+            .collect();
+        chats.sort_by_key(|a| std::cmp::Reverse(a.last_message_time));
+        chats.into_iter().map(|c| c.jid.clone()).collect()
+    }
+
     /// Return visible normal & group chats that are currently archived (with messages),
     /// sorted identically to the main chat list (pinned first, then newest message).
     pub fn archived_chats(&self) -> Vec<Arc<Chat>> {

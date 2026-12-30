@@ -10,7 +10,7 @@ mod contact_info;
 pub mod group_info;
 mod header;
 mod history_scroll;
-mod media_viewer;
+pub(crate) mod media_viewer;
 mod picker_popover;
 pub(crate) mod rich_text;
 mod search_messages;
@@ -1877,6 +1877,15 @@ impl Render for ChatView {
         } else if self.pinned_to_bottom && max_y_before > self.last_max_scroll_y + 1.0 {
             self.scroll.scroll_to_bottom();
             self.last_max_scroll_y = max_y_before;
+        }
+
+        if !messages.is_empty()
+            && let Some(target_id) =
+                stores::timeline(cx).update(cx, |tl, _| tl.take_pending_jump(&jid))
+            && let Some(idx) = messages.iter().position(|m| m.id == target_id)
+        {
+            self.pinned_to_bottom = false;
+            self.scroll.scroll_to_item(idx);
         }
 
         let this = cx.entity();
@@ -5852,6 +5861,7 @@ impl Render for ChatView {
                 on_seek: Rc::new(move |frac, _, cx| {
                     e_seek.update(cx, |v, cx| v.seek_video(frac, cx));
                 }),
+                on_go_to_message: None,
                 on_reply: Rc::new(move |_, cx| {
                     let quoted = QuotedMessage {
                         remote_jid: None,

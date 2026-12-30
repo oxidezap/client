@@ -1633,11 +1633,40 @@ impl SessionHandle {
         self.ask(
             ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
                 chat_jid,
+                all_chats: false,
                 tab,
                 before_ms,
                 before_id,
                 before_seq,
                 limit: 200,
+            })),
+            Awaiting::SharedMedia(tx),
+        );
+        rx
+    }
+
+    /// Fetch shared media, documents, or links across all 1:1 and group chats
+    /// (including archived), excluding Status, Channels, and Broadcast lists.
+    pub fn load_all_shared_media(
+        &self,
+        tab: oxidezap_core::SharedMediaTab,
+        cursor: Option<(i64, Option<i64>, String)>,
+        limit: u32,
+    ) -> oneshot::Receiver<Result<oxidezap_ipc::SharedMediaResult, Failure>> {
+        let (tx, rx) = oneshot::channel();
+        let (before_ms, before_seq, before_id) = match cursor {
+            Some((ms, seq, id)) => (Some(ms), seq, Some(id)),
+            None => (None, None, None),
+        };
+        self.ask(
+            ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
+                chat_jid: String::new(),
+                all_chats: true,
+                tab,
+                before_ms,
+                before_id,
+                before_seq,
+                limit,
             })),
             Awaiting::SharedMedia(tx),
         );

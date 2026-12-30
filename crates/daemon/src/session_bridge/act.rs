@@ -1299,14 +1299,23 @@ impl Bridge {
                 };
                 let chat_jid = request.chat_jid.clone();
                 let tab = request.tab;
-                let task = client.get_shared_media(
-                    request.chat_jid,
-                    request.tab,
-                    request.before_ms,
-                    request.before_id,
-                    request.before_seq,
-                    request.limit,
-                );
+                let task = if request.all_chats {
+                    client.get_all_shared_media(
+                        request.tab,
+                        request.before_ms,
+                        request.before_seq,
+                        request.limit,
+                    )
+                } else {
+                    client.get_shared_media(
+                        request.chat_jid,
+                        request.tab,
+                        request.before_ms,
+                        request.before_id,
+                        request.before_seq,
+                        request.limit,
+                    )
+                };
                 let account_media = crate::media::AccountMedia::new(self.hub.account_id());
                 let epoch = account_media.epoch();
                 oxidezap_session::spawn(async move {

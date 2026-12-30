@@ -71,6 +71,7 @@ pub struct MediaViewerCallbacks {
     pub on_toggle_fullscreen: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_pip: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_seek: Rc<dyn Fn(f32, &mut Window, &mut App)>,
+    pub on_go_to_message: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     pub on_reply: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_star: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_sticker_favorite: Rc<dyn Fn(&mut Window, &mut App)>,
@@ -213,6 +214,7 @@ pub fn render_media_viewer(
     }
 
     let on_close = cb.on_close.clone();
+    let on_go_to_msg = cb.on_go_to_message.clone();
     let on_reply = cb.on_reply.clone();
     let on_star = cb.on_toggle_star.clone();
     let on_pin = cb.on_pin.clone();
@@ -440,6 +442,13 @@ pub fn render_media_viewer(
                     .flex()
                     .items_center()
                     .gap(metrics.space_xs())
+                    .when_some(on_go_to_msg, |el, cb| {
+                        el.child(
+                            IconButton::new("mv-go-to-msg", IconName::MessageSquare)
+                                .circular()
+                                .on_click(move |w, cx| cb(w, cx)),
+                        )
+                    })
                     .child(
                         IconButton::new("mv-reply", IconName::Reply)
                             .circular()

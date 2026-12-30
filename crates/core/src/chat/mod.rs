@@ -179,6 +179,9 @@ pub struct SharedMediaItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq: Option<i64>,
     pub chat_jid: String,
+    /// Sender JID (for group-sender avatars and "Reply privately").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_jid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
     pub timestamp_ms: i64,
@@ -187,6 +190,9 @@ pub struct SharedMediaItem {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<String>,
+    /// Link preview metadata (title, description, thumbnail) for Links tab rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_preview: Option<LinkPreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaContent>,
     /// The stored star flag, so a gallery item older than the loaded
@@ -778,18 +784,39 @@ mod tests {
         .expect("legacy shared item parses");
         assert!(!legacy.starred);
         assert!(!legacy.is_from_me);
+        assert!(legacy.sender_jid.is_none());
+        assert!(legacy.link_preview.is_none());
 
         let starred = SharedMediaItem {
             is_from_me: true,
+            sender_jid: Some("peer@s.whatsapp.net".into()),
+            link_preview: Some(LinkPreview {
+                url: "https://example.com".into(),
+                title: Some("Example".into()),
+                description: Some("Desc".into()),
+                thumbnail: None,
+            }),
             starred: true,
             ..legacy
         };
         let line = serde_json::to_string(&starred).expect("shared item serializes");
         assert!(line.contains(r#""starred":true"#), "{line}");
+        assert!(
+            line.contains(r#""sender_jid":"peer@s.whatsapp.net""#),
+            "{line}"
+        );
         let decoded: SharedMediaItem =
             serde_json::from_str(&line).expect("starred shared item parses");
         assert!(decoded.starred);
         assert!(decoded.is_from_me);
+        assert_eq!(decoded.sender_jid.as_deref(), Some("peer@s.whatsapp.net"));
+        assert_eq!(
+            decoded
+                .link_preview
+                .as_ref()
+                .and_then(|p| p.title.as_deref()),
+            Some("Example")
+        );
     }
 
     #[test]

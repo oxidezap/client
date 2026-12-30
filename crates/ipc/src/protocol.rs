@@ -1190,7 +1190,12 @@ pub struct LoadStarredRequest {
 /// Load shared media, docs, or links for a chat. See [`ClientRequest::LoadSharedMedia`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadSharedMediaRequest {
+    #[serde(default)]
     pub chat_jid: String,
+    /// When true, query across all 1:1 and group chats (including archived)
+    /// while excluding Status, Channels, and Broadcast lists.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_chats: bool,
     pub tab: SharedMediaTab,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_ms: Option<i64>,
@@ -3244,6 +3249,7 @@ mod tests {
             })),
             ClientRequest::LoadSharedMedia(Box::new(LoadSharedMediaRequest {
                 chat_jid: "559900000001@s.whatsapp.net".into(),
+                all_chats: false,
                 tab: SharedMediaTab::Links,
                 before_ms: Some(1_700_000_000_000),
                 before_id: Some("3EB0LINK".into()),
@@ -3339,11 +3345,13 @@ mod tests {
                     message_id: "3EB0LINK".into(),
                     seq: Some(42),
                     chat_jid: "559900000001@s.whatsapp.net".into(),
+                    sender_jid: Some("559900000001@s.whatsapp.net".into()),
                     sender_name: Some("Alice".into()),
                     timestamp_ms: 1_700_000_000_000,
                     kind: "text".into(),
                     text: "https://example.invalid".into(),
                     links: vec!["https://example.invalid".into()],
+                    link_preview: None,
                     media: None,
                     starred: true,
                 }],

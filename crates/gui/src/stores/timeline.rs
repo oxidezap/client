@@ -165,6 +165,7 @@ pub struct TimelineStore {
     pending_pages: HashMap<String, u64>,
     drafts: HashMap<String, String>,
     reply_targets: HashMap<String, QuotedMessage>,
+    pending_jump: Option<(String, String)>,
     downloaded_media: IndexMap<String, Arc<Vec<u8>>>,
     videos: VideoCache,
     downloaded_audio: IndexMap<String, Arc<Vec<u8>>>,
@@ -188,6 +189,7 @@ impl TimelineStore {
             pending_pages: HashMap::new(),
             drafts: HashMap::new(),
             reply_targets: HashMap::new(),
+            pending_jump: None,
             downloaded_media: IndexMap::new(),
             videos: VideoCache::default(),
             downloaded_audio: IndexMap::new(),
@@ -247,6 +249,28 @@ impl TimelineStore {
     pub fn clear_reply_target(&mut self, jid: &str, cx: &mut Context<Self>) {
         if self.reply_targets.remove(jid).is_some() {
             cx.notify();
+        }
+    }
+
+    pub fn request_jump_to_message(
+        &mut self,
+        chat_jid: String,
+        message_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_jump = Some((chat_jid, message_id));
+        cx.notify();
+    }
+
+    pub fn take_pending_jump(&mut self, chat_jid: &str) -> Option<String> {
+        if self
+            .pending_jump
+            .as_ref()
+            .is_some_and(|(j, _)| j == chat_jid)
+        {
+            self.pending_jump.take().map(|(_, id)| id)
+        } else {
+            None
         }
     }
 

@@ -2998,6 +2998,7 @@ async fn r1_r2_r3_out_of_band_requests_dispatch_and_require_ids() {
         })),
         ClientRequest::LoadSharedMedia(Box::new(oxidezap_ipc::LoadSharedMediaRequest {
             chat_jid: "1@s.whatsapp.net".into(),
+            all_chats: false,
             tab: oxidezap_core::SharedMediaTab::Media,
             before_ms: None,
             before_id: None,

@@ -18,6 +18,10 @@ impl super::demux::StreamingFrame {
         // A seek can finish before the browser returns the opening picture.
         (self.index == 0).then(|| video_image(Arc::clone(&self.image)))
     }
+
+    pub fn poster_image(&self) -> Option<Arc<RenderImage>> {
+        (self.index == 0).then(|| Arc::clone(&self.image))
+    }
 }
 
 pub fn video_image(image: Arc<RenderImage>) -> ImageSource {

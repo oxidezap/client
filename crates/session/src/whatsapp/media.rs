@@ -406,26 +406,42 @@ pub(super) fn media_of(msg: &wa::Message, fetched: Option<Vec<u8>>) -> Option<Me
     {
         let media_key = ext.media_key.clone().unwrap_or_default();
         let file_enc_sha256 = ext.thumbnail_enc_sha256.clone().unwrap_or_default();
-        let dl = DownloadableMedia {
-            direct_path: path.to_string(),
-            media_key,
-            file_enc_sha256,
-            file_sha256: sha.to_vec(),
-            static_url: None,
-            is_thumbnail: true,
-            file_length: 0,
-            mime_type: "image/jpeg".into(),
-            duration_secs: None,
-            download_type: whatsapp_rust::wacore::download::MediaType::Image,
-        };
+        let is_encrypted = !media_key.is_empty();
+        let valid_encryption =
+            !is_encrypted || (media_key.len() == 32 && file_enc_sha256.len() == 32);
         let thumb = thumbnail_bytes(ext.jpeg_thumbnail.as_deref());
-        let mut media = MediaContent::image(Arc::new(thumb), "image/jpeg".into(), true)
-            .with_size(ext.thumbnail_width, ext.thumbnail_height)
-            .with_download(Some(dl.clone()));
-        if dl.media_key.is_empty() {
-            media.preview_downloadable = Some(dl);
+        if valid_encryption {
+            let download_type = if is_encrypted {
+                whatsapp_rust::wacore::download::MediaType::LinkThumbnail
+            } else {
+                whatsapp_rust::wacore::download::MediaType::Image
+            };
+            let dl = DownloadableMedia {
+                direct_path: path.to_string(),
+                media_key,
+                file_enc_sha256,
+                file_sha256: sha.to_vec(),
+                static_url: None,
+                is_thumbnail: true,
+                file_length: 0,
+                mime_type: "image/jpeg".into(),
+                duration_secs: None,
+                download_type,
+            };
+            let mut media = MediaContent::image(Arc::new(thumb), "image/jpeg".into(), true)
+                .with_size(ext.thumbnail_width, ext.thumbnail_height)
+                .with_download(Some(dl.clone()));
+            if !is_encrypted {
+                media.preview_downloadable = Some(dl);
+            }
+            return Some(media);
         }
-        return Some(media);
+        if !thumb.is_empty() {
+            return Some(
+                MediaContent::image(Arc::new(thumb), "image/jpeg".into(), true)
+                    .with_size(ext.thumbnail_width, ext.thumbnail_height),
+            );
+        }
     }
 
     None
@@ -888,6 +904,54 @@ mod tests {
         let media = media_of(&message, None).expect("lottie sticker");
         assert_eq!(media.media_type, MediaType::Sticker);
         assert_eq!(media.data.as_slice(), [1]);
+    }
+
+    #[test]
+    fn extended_text_encrypted_link_preview_uses_link_thumbnail_media_type() {
+        use whatsapp_rust::wacore::download::{DownloadUtils, MediaDecryption, MediaRoute};
+
+        let mut ext = wa::message::ExtendedTextMessage::default();
+        ext.text = Some("https://example.invalid".to_string());
+        ext.thumbnail_direct_path = Some("/v/t62/link-thumb".to_string());
+        ext.thumbnail_sha256 = Some(vec![0x11; 32]);
+        ext.thumbnail_enc_sha256 = Some(vec![0x22; 32]);
+        ext.media_key = Some(vec![0x33; 32]);
+        let mut message = wa::Message::default();
+        message.extended_text_message = MessageField::some(ext.clone());
+
+        let media = media_of(&message, None).expect("encrypted link preview");
+        let dl = media.downloadable.expect("downloadable link preview");
+        assert_eq!(
+            dl.download_type,
+            whatsapp_rust::wacore::download::MediaType::LinkThumbnail
+        );
+        assert!(dl.is_encrypted());
+        assert!(media.preview_downloadable.is_none());
+        let requests =
+            DownloadUtils::prepare_download_requests(&dl, &MediaRoute::default_hosts()).unwrap();
+        assert!(!requests.is_empty());
+        assert!(matches!(
+            requests[0].decryption,
+            MediaDecryption::Encrypted {
+                media_type: whatsapp_rust::wacore::download::MediaType::LinkThumbnail,
+                ..
+            }
+        ));
+
+        // Plaintext channel link banners (no media_key) keep MediaType::Image
+        // and populate preview_downloadable.
+        ext.media_key = None;
+        ext.thumbnail_enc_sha256 = None;
+        let mut plaintext_msg = wa::Message::default();
+        plaintext_msg.extended_text_message = MessageField::some(ext);
+        let plain_media = media_of(&plaintext_msg, None).expect("plaintext link preview");
+        let plain_dl = plain_media.downloadable.expect("plaintext downloadable");
+        assert_eq!(
+            plain_dl.download_type,
+            whatsapp_rust::wacore::download::MediaType::Image
+        );
+        assert!(!plain_dl.is_encrypted());
+        assert_eq!(plain_media.preview_downloadable, Some(plain_dl));
     }
 }
 

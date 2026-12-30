@@ -862,25 +862,39 @@ fn shared_media_items(
     seqs: Vec<i64>,
     canonical: &str,
 ) -> Vec<oxidezap_core::SharedMediaItem> {
+    let chat_jids = vec![canonical.to_string(); messages.len()];
+    shared_media_items_with_jids(messages, kinds, seqs, chat_jids)
+}
+
+fn shared_media_items_with_jids(
+    messages: Vec<oxidezap_core::ChatMessage>,
+    kinds: Vec<String>,
+    seqs: Vec<i64>,
+    chat_jids: Vec<String>,
+) -> Vec<oxidezap_core::SharedMediaItem> {
     messages
         .into_iter()
         .zip(kinds)
         .zip(seqs)
-        .map(|((msg, kind), seq)| {
+        .zip(chat_jids)
+        .map(|(((msg, kind), seq), chat_jid)| {
             let links = oxidezap_core::find_message_links(&msg.content)
                 .into_iter()
                 .map(|span| span.target)
                 .collect();
+            let sender_jid = (!msg.sender.is_empty()).then_some(msg.sender);
             oxidezap_core::SharedMediaItem {
                 is_from_me: msg.is_from_me,
                 message_id: msg.id,
                 seq: Some(seq),
-                chat_jid: canonical.to_string(),
+                chat_jid,
+                sender_jid,
                 sender_name: msg.sender_name,
                 timestamp_ms: msg.timestamp.timestamp_millis(),
                 kind,
                 text: msg.content,
                 links,
+                link_preview: msg.link_preview,
                 media: msg.media,
                 starred: msg.starred,
             }
@@ -5217,6 +5231,70 @@ impl WhatsAppClient {
             )
             .await;
             let items = shared_media_items(messages, kinds, seqs, &canonical);
+            Ok((items, has_more))
+        })
+    }
+
+    /// Cross-chat shared media, documents, or link messages across all 1:1 and
+    /// group chats (including archived), excluding Status, Channels, and Broadcasts.
+    pub fn get_all_shared_media(
+        &self,
+        tab: oxidezap_core::SharedMediaTab,
+        before_ms: Option<i64>,
+        before_seq: Option<i64>,
+        limit: u32,
+    ) -> Task<Result<(Vec<oxidezap_core::SharedMediaItem>, bool), String>> {
+        let session = self.session.clone();
+        self.exec.spawn(async move {
+            let Some(live) = session.lock().await.clone() else {
+                return Err("no session yet".to_string());
+            };
+            let limit = limit.clamp(1, 200);
+            let cursor = match (before_ms, before_seq) {
+                (Some(timestamp_ms), Some(seq)) => {
+                    Some(oxidezap_chat_store::MessageCursor { timestamp_ms, seq })
+                }
+                _ => None,
+            };
+            let mut rows = live
+                .chat_store
+                .shared_media_all_before(tab.into(), cursor, i64::from(limit) + 1)
+                .await
+                .map_err(|e| format!("database query failed: {e}"))?;
+            let has_more = rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+
+            let mut canonical_cache: std::collections::HashMap<Jid, String> =
+                std::collections::HashMap::new();
+            let mut chat_jids = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let canonical = if let Some(cached) = canonical_cache.get(&row.chat_jid) {
+                    cached.clone()
+                } else {
+                    let resolved = live
+                        .names
+                        .chat_key(&live.client, &row.chat_jid)
+                        .await
+                        .unwrap_or_else(|| row.chat_jid.to_non_ad_string());
+                    canonical_cache.insert(row.chat_jid.clone(), resolved.clone());
+                    resolved
+                };
+                chat_jids.push(canonical);
+            }
+
+            let kinds: Vec<String> = rows.iter().map(|r| r.kind.as_str().to_owned()).collect();
+            let seqs: Vec<i64> = rows.iter().map(|r| r.seq).collect();
+            let mut messages: Vec<oxidezap_core::ChatMessage> =
+                rows.into_iter().map(stored_to_chat_message).collect();
+            Self::hydrate_sender_names(
+                &live.chat_store,
+                &live.client,
+                &mut messages,
+                &live.names,
+                false,
+            )
+            .await;
+            let items = shared_media_items_with_jids(messages, kinds, seqs, chat_jids);
             Ok((items, has_more))
         })
     }
