@@ -39,7 +39,7 @@ pub struct MediaViewerProps {
     pub caption: Option<String>,
     pub is_video: bool,
     pub is_sticker: bool,
-    pub is_sticker_favorite: bool,
+    pub sticker_favorite: Option<bool>,
     pub sticker_pack_label: Option<String>,
     pub caption_expanded: bool,
     pub caption_scroll: gpui::ScrollHandle,
@@ -238,11 +238,13 @@ pub fn render_media_viewer(
             st_avatar = st_avatar.photo(props.sender_avatar);
         }
         let st_sz = metrics.avatar_call() * 3.2;
-        let fav_label = if props.is_sticker_favorite {
-            crate::tr!(RemoveFromFavourites)
-        } else {
-            crate::tr!(AddToFavourites)
-        };
+        let fav_label = props.sticker_favorite.map(|favorite| {
+            if favorite {
+                crate::tr!(RemoveFromFavourites)
+            } else {
+                crate::tr!(AddToFavourites)
+            }
+        });
         let on_fav = cb.on_toggle_sticker_favorite.clone();
         let on_close_s = cb.on_close.clone();
         let on_reply_s = cb.on_reply.clone();
@@ -356,23 +358,25 @@ pub fn render_media_viewer(
                                             .child(label),
                                     )
                                 })
-                                .child(
-                                    div()
-                                        .id("sv-fav-pill")
-                                        .px(metrics.space_xl())
-                                        .py(metrics.space_sm())
-                                        .rounded_full()
-                                        .bg(theme.elevated)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(theme.list_hover))
-                                        .on_click(move |_, w, cx| on_fav(w, cx))
-                                        .text_size(metrics.text_secondary())
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.primary)
-                                        .child(fav_label),
-                                ),
+                                .when_some(fav_label, |column, fav_label| {
+                                    column.child(
+                                        div()
+                                            .id("sv-fav-pill")
+                                            .px(metrics.space_xl())
+                                            .py(metrics.space_sm())
+                                            .rounded_full()
+                                            .bg(theme.elevated)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.list_hover))
+                                            .on_click(move |_, w, cx| on_fav(w, cx))
+                                            .text_size(metrics.text_secondary())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.primary)
+                                            .child(fav_label),
+                                    )
+                                }),
                         )
                         .with_animation(
                             SharedString::from(format!("mv-enter-{}", props.open_seq)),

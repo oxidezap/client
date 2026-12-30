@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::Context;
 use indexmap::IndexMap;
-use oxidezap_core::{MediaContent, PickerSticker};
+use oxidezap_core::{DownloadableMedia, MediaContent, PickerSticker};
 
 const MAX_PREVIEWS: usize = 64;
 const MAX_REQUESTS: usize = 4;
@@ -16,6 +16,31 @@ fn identity(media: &oxidezap_core::DownloadableMedia) -> &[u8] {
     } else {
         &media.file_sha256
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StickerKey {
+    Plain([u8; 32]),
+    Encrypted([u8; 32]),
+}
+
+fn keys(media: &DownloadableMedia) -> impl Iterator<Item = StickerKey> + use<> {
+    [
+        media
+            .file_sha256
+            .as_slice()
+            .try_into()
+            .ok()
+            .map(StickerKey::Plain),
+        media
+            .file_enc_sha256
+            .as_slice()
+            .try_into()
+            .ok()
+            .map(StickerKey::Encrypted),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -32,8 +57,8 @@ pub enum LibraryState {
 pub struct StickersStore {
     favorites: Vec<PickerSticker>,
     recent: Vec<PickerSticker>,
-    favorite_hashes: HashSet<Vec<u8>>,
-    local_toggles: HashMap<Vec<u8>, bool>,
+    favorite_index: HashMap<StickerKey, usize>,
+    removed: HashSet<StickerKey>,
     previews: IndexMap<Vec<u8>, Arc<gpui::RenderImage>>,
     requested_previews: HashSet<Vec<u8>>,
     failed_previews: HashSet<Vec<u8>>,
@@ -47,8 +72,8 @@ impl StickersStore {
         Self {
             favorites: Vec::new(),
             recent: Vec::new(),
-            favorite_hashes: HashSet::new(),
-            local_toggles: HashMap::new(),
+            favorite_index: HashMap::new(),
+            removed: HashSet::new(),
             previews: IndexMap::new(),
             generation: 0,
             failed_previews: HashSet::new(),
@@ -89,35 +114,39 @@ impl StickersStore {
     pub fn apply_stickers(
         &mut self,
         favorites: bool,
-        mut items: Vec<PickerSticker>,
+        items: Vec<PickerSticker>,
         cx: &mut Context<Self>,
     ) {
         if favorites {
-            self.favorite_hashes.clear();
-            for item in &items {
-                if !item.media.file_sha256.is_empty() {
-                    self.favorite_hashes.insert(item.media.file_sha256.clone());
-                }
-                if !item.media.file_enc_sha256.is_empty() {
-                    self.favorite_hashes
-                        .insert(item.media.file_enc_sha256.clone());
-                }
-                if let Some(decoded) = oxidezap_core::base64::decode(&item.id)
-                    && !decoded.is_empty()
-                {
-                    self.favorite_hashes.insert(decoded);
+            // A local favorite is sent by chat and stanza ID. A synced ID
+            // stops working as soon as the phone removes its favorite.
+            self.favorites.retain(|item| item.source.is_some());
+            self.reindex();
+            for item in items {
+                if let Some(index) = self.index_of(&item.media) {
+                    // A re-add may know only the encrypted hash. Learn the
+                    // plaintext alias without replacing its original upload.
+                    let local = &mut self.favorites[index];
+                    if local.source.is_some() {
+                        for key in keys(&item.media) {
+                            self.removed.remove(&key);
+                            self.favorite_index.insert(key, index);
+                        }
+                        if local.media.file_sha256.is_empty() {
+                            local.media.file_sha256 = item.media.file_sha256;
+                        }
+                    }
+                } else if keys(&item.media).any(|key| self.removed.contains(&key)) {
+                    self.removed.extend(
+                        keys(&item.media).filter(|key| matches!(key, StickerKey::Plain(_))),
+                    );
+                } else {
+                    let index = self.favorites.len();
+                    self.favorite_index
+                        .extend(keys(&item.media).map(|key| (key, index)));
+                    self.favorites.push(item);
                 }
             }
-            items.retain(|item| self.local_toggles.get(identity(&item.media)) != Some(&false));
-            for item in &self.favorites {
-                let hash = identity(&item.media);
-                if self.local_toggles.get(hash) == Some(&true)
-                    && !self.favorite_hashes.contains(hash)
-                {
-                    items.push(item.clone());
-                }
-            }
-            self.favorites = items;
             self.favorites_state = LibraryState::Ready;
         } else {
             self.recent = items;
@@ -126,22 +155,30 @@ impl StickersStore {
         cx.notify();
     }
 
-    pub fn is_sticker_favorite(&self, media: &MediaContent) -> bool {
-        let Some(dl) = media.downloadable.as_ref() else {
-            return false;
-        };
-        for candidate in [&dl.file_sha256, &dl.file_enc_sha256] {
-            if candidate.is_empty() {
-                continue;
-            }
-            if let Some(&overridden) = self.local_toggles.get(candidate) {
-                return overridden;
-            }
-            if self.favorite_hashes.contains(candidate) {
-                return true;
-            }
+    fn reindex(&mut self) {
+        self.favorite_index.clear();
+        for (index, item) in self.favorites.iter().enumerate() {
+            self.favorite_index
+                .extend(keys(&item.media).map(|key| (key, index)));
         }
-        false
+    }
+
+    fn index_of(&self, sticker: &DownloadableMedia) -> Option<usize> {
+        keys(sticker).find_map(|key| self.favorite_index.get(&key).copied())
+    }
+
+    fn reusable(media: &MediaContent) -> Option<&DownloadableMedia> {
+        if media.media_type != oxidezap_core::MediaType::Sticker {
+            return None;
+        }
+        media
+            .downloadable
+            .as_ref()
+            .filter(|dl| !dl.is_thumbnail && keys(dl).next().is_some())
+    }
+
+    pub fn favorite_state(&self, media: &MediaContent) -> Option<bool> {
+        Self::reusable(media).map(|dl| self.index_of(dl).is_some())
     }
 
     pub fn toggle_local_favorite(
@@ -151,29 +188,29 @@ impl StickersStore {
         id: String,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next = !self.is_sticker_favorite(media);
-        if let Some(dl) = media.downloadable.as_ref() {
-            let hash = identity(dl);
-            self.favorites.retain(|item| identity(&item.media) != hash);
-            if next {
-                self.favorites.insert(
-                    0,
-                    PickerSticker {
-                        id,
-                        source: Some(source),
-                        media: dl.clone(),
-                    },
-                );
+        let Some(dl) = Self::reusable(media) else {
+            return false;
+        };
+        let existing = self.index_of(dl);
+        if let Some(index) = existing {
+            let old = self.favorites.remove(index);
+            self.removed.extend(keys(&old.media).chain(keys(dl)));
+        } else {
+            for key in keys(dl) {
+                self.removed.remove(&key);
             }
-            if !dl.file_sha256.is_empty() {
-                self.local_toggles.insert(dl.file_sha256.clone(), next);
-            }
-            if !dl.file_enc_sha256.is_empty() {
-                self.local_toggles.insert(dl.file_enc_sha256.clone(), next);
-            }
+            self.favorites.insert(
+                0,
+                PickerSticker {
+                    id,
+                    source: Some(source),
+                    media: dl.clone(),
+                },
+            );
         }
+        self.reindex();
         cx.notify();
-        next
+        existing.is_none()
     }
 
     pub fn generation(&self) -> u64 {
@@ -222,8 +259,8 @@ impl StickersStore {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.favorites.clear();
         self.recent.clear();
-        self.favorite_hashes.clear();
-        self.local_toggles.clear();
+        self.favorite_index.clear();
+        self.removed.clear();
         self.generation = self.generation.wrapping_add(1);
         self.failed_previews.clear();
         for (_, image) in self.previews.drain(..) {
@@ -316,6 +353,66 @@ pub(crate) mod tests {
         });
     }
 
+    fn sticker_content(sticker: &PickerSticker) -> MediaContent {
+        let mut media =
+            MediaContent::sticker(Arc::new(Vec::new()), "image/webp".into(), false, false);
+        media.downloadable = Some(sticker.media.clone());
+        media
+    }
+
+    #[gpui::test]
+    fn local_favorite_keeps_its_send_source_across_phone_refreshes(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StickersStore::new());
+        let synced = sample_sticker("synced", 9);
+        let content = sticker_content(&synced);
+        store.update(cx, |s, cx| {
+            assert!(s.toggle_local_favorite(&content, "chat".into(), "original".into(), cx));
+            s.apply_stickers(true, vec![synced], cx);
+            assert_eq!(s.favorites().len(), 1);
+            s.apply_stickers(true, vec![], cx);
+            assert_eq!(s.favorites()[0].source.as_deref(), Some("chat"));
+            assert_eq!(s.favorites()[0].id, "original");
+        });
+    }
+
+    #[gpui::test]
+    fn removing_by_encrypted_hash_also_hides_the_synced_entry(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| StickersStore::new());
+        let synced = sample_sticker("synced", 9);
+        let mut encrypted = synced.clone();
+        encrypted.media.file_sha256.clear();
+        let content = sticker_content(&encrypted);
+        store.update(cx, |s, cx| {
+            s.apply_stickers(true, vec![synced.clone()], cx);
+            assert_eq!(s.favorite_state(&content), Some(true));
+            assert!(!s.toggle_local_favorite(&content, "chat".into(), "id".into(), cx));
+            assert!(s.favorites().is_empty());
+            s.apply_stickers(true, vec![synced.clone()], cx);
+            assert!(s.favorites().is_empty());
+            assert_eq!(s.favorite_state(&sticker_content(&synced)), Some(false));
+            assert!(s.toggle_local_favorite(&content, "chat".into(), "again".into(), cx));
+            s.apply_stickers(true, vec![synced.clone()], cx);
+            assert_eq!(s.favorite_state(&sticker_content(&synced)), Some(true));
+            let mut reuploaded = synced.clone();
+            reuploaded.media.file_enc_sha256 = vec![44; 32];
+            assert_eq!(s.favorite_state(&sticker_content(&reuploaded)), Some(true));
+            assert_eq!(s.favorites().len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_preview_without_download_metadata_is_not_a_reusable_favorite(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| StickersStore::new());
+        let media = MediaContent::sticker(Arc::new(vec![1]), "image/webp".into(), true, false);
+        store.update(cx, |s, cx| {
+            assert_eq!(s.favorite_state(&media), None);
+            assert!(!s.toggle_local_favorite(&media, "chat".into(), "id".into(), cx));
+            assert!(s.favorites().is_empty());
+        });
+    }
+
     #[gpui::test]
     fn recognizes_synced_favorites_and_local_toggle(cx: &mut gpui::TestAppContext) {
         let store = cx.new(|_| StickersStore::new());
@@ -324,16 +421,20 @@ pub(crate) mod tests {
             MediaContent::sticker(Arc::new(Vec::new()), "image/webp".into(), false, false);
         content.downloadable = Some(st.media.clone());
 
-        store.read_with(cx, |s, _| assert!(!s.is_sticker_favorite(&content)));
+        store.read_with(cx, |s, _| {
+            assert_eq!(s.favorite_state(&content), Some(false))
+        });
         store.update(cx, |s, cx| s.apply_stickers(true, vec![st], cx));
-        store.read_with(cx, |s, _| assert!(s.is_sticker_favorite(&content)));
+        store.read_with(cx, |s, _| {
+            assert_eq!(s.favorite_state(&content), Some(true))
+        });
 
         let next = store.update(cx, |s, cx| {
             s.toggle_local_favorite(&content, "source".into(), "id".into(), cx)
         });
         assert!(!next);
         store.read_with(cx, |s, _| {
-            assert!(!s.is_sticker_favorite(&content));
+            assert_eq!(s.favorite_state(&content), Some(false));
             assert!(s.favorites().is_empty());
         });
         store.update(cx, |s, cx| {

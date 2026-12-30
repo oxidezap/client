@@ -5685,10 +5685,14 @@ impl Render for ChatView {
                 })
                 .collect();
 
-            let is_sticker_fav = is_sticker
-                && stores::stickers(cx)
-                    .read(cx)
-                    .is_sticker_favorite(active_media);
+            let sticker_favorite = if is_sticker
+                && stores::chats::is_standard_chat(&chat)
+                && !chat.jid.ends_with("@bot")
+            {
+                stores::stickers(cx).read(cx).favorite_state(active_media)
+            } else {
+                None
+            };
             let mv_props = media_viewer::MediaViewerProps {
                 open_seq: self.media_viewer_seq,
                 message_id: active_msg.id.clone(),
@@ -5699,7 +5703,7 @@ impl Render for ChatView {
                 caption,
                 is_video,
                 is_sticker,
-                is_sticker_favorite: is_sticker_fav,
+                sticker_favorite,
                 sticker_pack_label,
                 caption_expanded: self.caption_expanded,
                 caption_scroll: self.caption_scroll.clone(),
