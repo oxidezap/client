@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use gpui::Context;
+use gpui::{AppContext as _, Context};
 use indexmap::IndexMap;
 use oxidezap_core::{ChatMessage, MessageStatus, QuotedMessage, ReceiptType, SystemNotice};
 use oxidezap_ipc::PageCursor;
@@ -123,16 +123,22 @@ struct PendingRemoval {
 pub(crate) enum PosterPriority {
     Inactive,
     Replaceable,
-    Encoded,
+    Verified,
     Recent,
     Viewed,
+}
+
+struct VideoPoster {
+    image: gpui::ImageSource,
+    verified: Option<std::sync::Weak<Vec<u8>>>,
+    validation: Option<gpui::Task<()>>,
 }
 
 #[derive(Default)]
 struct VideoCache {
     last_viewed: Option<String>,
     payloads: IndexMap<String, Arc<Vec<u8>>>,
-    posters: IndexMap<String, gpui::ImageSource>,
+    posters: IndexMap<String, VideoPoster>,
     requests: HashMap<String, PosterRequest>,
 }
 
@@ -252,23 +258,21 @@ impl TimelineStore {
         self.videos.payloads.get(message_id).cloned()
     }
 
-    pub fn video_bytes(
-        &self,
+    pub fn video_sources<'a>(
+        &'a self,
         id: &str,
-        media: &oxidezap_core::MediaContent,
-    ) -> Option<Arc<Vec<u8>>> {
-        self.downloaded_video_for(id)
-            .or_else(|| {
-                self.downloaded_media
-                    .get(id)
-                    .filter(|b| crate::platform::picker::recognizable_video_container(b))
-                    .cloned()
-            })
-            .or_else(|| {
-                (!media.data_is_preview
-                    && crate::platform::picker::recognizable_video_container(&media.data))
-                .then(|| media.data.clone())
-            })
+        media: &'a oxidezap_core::MediaContent,
+    ) -> impl Iterator<Item = Arc<Vec<u8>>> + use<'a> {
+        // Incoming containers are validated by the decoder. Do not confuse
+        // a downloaded still preview with a copy of the video.
+        let downloaded = self.downloaded_media.get(id).filter(|bytes| {
+            !bytes.is_empty() && crate::platform::picker::previewable_image_mime(bytes).is_none()
+        });
+        let inline = (!media.data_is_preview && !media.data.is_empty()).then_some(&media.data);
+        [self.videos.payloads.get(id), downloaded, inline]
+            .into_iter()
+            .flatten()
+            .cloned()
     }
 
     pub fn apply_video_downloaded(
@@ -314,7 +318,10 @@ impl TimelineStore {
     }
 
     pub fn video_poster_for(&self, message_id: &str) -> Option<gpui::ImageSource> {
-        self.videos.posters.get(message_id).cloned()
+        self.videos
+            .posters
+            .get(message_id)
+            .map(|poster| poster.image.clone())
     }
 
     pub fn apply_video_poster(
@@ -325,7 +332,47 @@ impl TimelineStore {
     ) {
         self.videos.requests.remove(&message_id);
         self.videos.posters.shift_remove(&message_id);
-        self.videos.posters.insert(message_id, image);
+        let mut poster = VideoPoster {
+            image,
+            verified: None,
+            validation: None,
+        };
+        // A cold preview is an alternative only after decoding succeeds. Tie
+        // the proof to the bytes, so replacements cannot inherit it.
+        if let Some(bytes) = self
+            .active_jid
+            .as_deref()
+            .and_then(|jid| self.media_message(jid, &message_id))
+            .and_then(|row| row.media.as_ref())
+            .map(|media| &media.data)
+            .filter(|bytes| crate::platform::picker::previewable_image_mime(bytes).is_some())
+        {
+            let weak = Arc::downgrade(bytes);
+            if crate::utils::cached_photo_buffer(bytes).is_some() {
+                poster.verified = Some(weak);
+            } else {
+                let id = message_id.clone();
+                poster.validation = Some(cx.spawn(async move |this, cx| {
+                    let source = weak.clone();
+                    let valid = cx
+                        .background_spawn(async move {
+                            source
+                                .upgrade()
+                                .is_some_and(|bytes| crate::utils::decodable_preview(&bytes))
+                        })
+                        .await;
+                    if valid {
+                        let _ = this.update(cx, |tl, cx| {
+                            if let Some(entry) = tl.videos.posters.get_mut(&id) {
+                                entry.verified = Some(weak);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }));
+            }
+        }
+        self.videos.posters.insert(message_id, poster);
         self.trim_video_posters(MAX_VIDEO_POSTERS);
         cx.notify();
     }
@@ -353,21 +400,25 @@ impl TimelineStore {
         {
             return PosterPriority::Inactive;
         }
-        // Ranking may inspect up to a full window of videos on every paint.
-        // Only resident images and bytes in hand are evidence of a fallback.
-        let mut encoded = false;
         let alternate = self.video_preview_with(
             row,
-            |bytes| {
-                encoded = true;
-                crate::utils::cached_photo_buffer(bytes)
-            },
+            crate::utils::cached_photo_buffer,
             crate::session::get_avatar_image,
         );
         if alternate.is_some() {
             PosterPriority::Replaceable
-        } else if encoded {
-            PosterPriority::Encoded
+        } else if self
+            .videos
+            .posters
+            .get(&row.id)
+            .and_then(|poster| poster.verified.as_ref())
+            .is_some_and(|proof| {
+                row.media
+                    .as_ref()
+                    .is_some_and(|media| proof.as_ptr() == Arc::as_ptr(&media.data))
+            })
+        {
+            PosterPriority::Verified
         } else if viewed {
             PosterPriority::Viewed
         } else {
@@ -386,11 +437,11 @@ impl TimelineStore {
     fn video_preview_with(
         &self,
         row: &ChatMessage,
-        mut decode: impl FnMut(&[u8]) -> Option<gpui::ImageSource>,
+        decode: impl Fn(&[u8]) -> Option<gpui::ImageSource>,
         lookup: impl Fn(&str) -> Option<gpui::ImageSource>,
     ) -> Option<gpui::ImageSource> {
         let media = row.media.as_ref()?;
-        let mut image = |bytes: &[u8]| {
+        let image = |bytes: &[u8]| {
             crate::platform::picker::previewable_image_mime(bytes)?;
             decode(bytes)
         };
@@ -1263,7 +1314,6 @@ impl Default for TimelineStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::AppContext as _;
     use oxidezap_core::fixtures;
 
     #[gpui::test]
@@ -1411,12 +1461,37 @@ mod tests {
             tl.open_chat(fixtures::PEER.into(), cx);
             tl.set_test_messages(fixtures::PEER, rows, cx);
             fill_recent_posters(tl, cx);
+        });
+        cx.run_until_parked();
+        store.update(cx, |tl, cx| {
+            let first = AUTO_DOWNLOAD_WINDOW + 1 - MAX_VIDEO_POSTERS;
             tl.note_video_opened("0");
             tl.apply_video_poster("0".into(), gpui::ImageSource::from("old"), cx);
             assert!(tl.video_poster_for(&first.to_string()).is_some());
             assert!(tl.video_poster_for("0").is_some());
             #[cfg(not(target_family = "wasm"))]
             assert!(!crate::utils::photo_decode_started(&preview));
+        });
+    }
+
+    #[gpui::test]
+    fn a_truncated_jpeg_cannot_replace_the_gallery_frame(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        let preview = Arc::new(vec![0xff, 0xd8, 0xff, 0xe0, 0, 16]);
+        crate::utils::predecode_photo_buffer_sync(&preview);
+        assert!(crate::utils::cached_photo_buffer(&preview).is_none());
+        store.update(cx, |tl, cx| {
+            let mut rows = poster_rows();
+            let media = rows[0].media.as_mut().unwrap();
+            media.data = preview;
+            media.data_is_preview = true;
+            media.cache_key = None;
+            tl.open_chat(fixtures::PEER.into(), cx);
+            tl.set_test_messages(fixtures::PEER, rows, cx);
+            fill_recent_posters(tl, cx);
+            tl.note_video_opened("0");
+            tl.apply_video_poster("0".into(), gpui::ImageSource::from("gallery"), cx);
+            assert!(tl.video_poster_for("0").is_some());
         });
     }
 

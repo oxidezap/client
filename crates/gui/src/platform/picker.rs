@@ -280,7 +280,7 @@ fn selected_kind_and_mime(
     Ok((kind, mime_type.to_string()))
 }
 
-pub(crate) fn recognizable_video_container(bytes: &[u8]) -> bool {
+fn recognizable_video_container(bytes: &[u8]) -> bool {
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
         // HEIC/AVIF share ISO-BMFF's ftyp marker with MP4 but are not videos.
         return matches!(

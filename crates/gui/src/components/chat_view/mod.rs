@@ -237,6 +237,33 @@ pub struct ChatView {
     last_tail_len: usize,
 }
 
+async fn decode_gallery_video(
+    cx: &mut gpui::AsyncApp,
+    local: impl IntoIterator<Item = std::sync::Arc<Vec<u8>>>,
+    refill: impl AsyncFnOnce(&mut gpui::AsyncApp) -> Option<(String, std::sync::Arc<Vec<u8>>)>,
+    download: impl AsyncFnOnce(
+        &mut gpui::AsyncApp,
+        Option<String>,
+    ) -> anyhow::Result<std::sync::Arc<Vec<u8>>>,
+) -> anyhow::Result<(crate::video::StreamingVideoDecoder, std::sync::Arc<Vec<u8>>)> {
+    for bytes in local {
+        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
+            return Ok((decoder, bytes));
+        }
+    }
+    let rejected = if let Some((key, bytes)) = refill(cx).await {
+        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
+            return Ok((decoder, bytes));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let bytes = download(cx, rejected).await?;
+    let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
+    Ok((decoder, bytes))
+}
+
 impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let composer_input = cx.new(|cx| {
@@ -834,103 +861,91 @@ impl ChatView {
 
         let cached_bytes = stores::timeline(cx).update(cx, |tl, _| {
             tl.note_video_opened(&msg_id);
-            tl.video_bytes(&msg_id, media)
+            tl.video_sources(&msg_id, media)
+                .collect::<smallvec::SmallVec<[_; 3]>>()
         });
         let dl_meta = media.downloadable.clone();
         let prep = self.video_player.set_downloading();
         let account = stores::session(cx).read(cx).active_account();
         let client = stores::session(cx).read(cx).client_arc();
 
-        let read = if cached_bytes.is_none() {
-            client
-                .as_ref()
-                .zip(media.cache_key.as_deref())
-                .map(|(client, key)| {
-                    client
-                        .media_cache()
-                        .read_deferred(key, crate::hooks::media_queue::MAX_VIDEO_BYTES)
-                })
-        } else {
-            None
-        };
+        let key = media.cache_key.clone();
+        let request =
+            stores::timeline(cx).update(cx, |tl, _| tl.mark_video_poster_requested(&msg_id));
         cx.spawn(async move |this, cx| {
-            let cache_on_success = cached_bytes.is_none();
-            let bytes = if let Some(b) = cached_bytes {
-                b
-            } else if let Some(rx) = read
-                && let Ok(Ok(bytes)) = rx.await
-                && crate::platform::picker::recognizable_video_container(&bytes)
-            {
-                bytes
-            } else {
-                if !this
-                    .update(cx, |v, cx| {
-                        v.video_load_seq == seq
-                            && v.video_player.owns_preparation(&prep)
-                            && stores::session(cx).read(cx).active_account() == account
-                    })
-                    .unwrap_or(false)
-                {
-                    return;
-                }
-                let (Some(client), Some(dl)) = (client, dl_meta) else {
-                    let _ = this.update(cx, |v, cx| {
-                        if v.video_load_seq == seq {
-                            v.video_player.set_error("Video unavailable".to_string());
-                            cx.notify();
-                        }
-                    });
-                    return;
-                };
-                match client.download_downloadable_media(dl).await {
-                    Ok(Ok(b)) => b,
-                    _ => {
-                        let _ = this.update(cx, |v, cx| {
-                            if v.video_load_seq == seq {
-                                v.video_player
-                                    .set_error("Could not download video".to_string());
-                                cx.notify();
-                            }
-                        });
-                        return;
-                    }
-                }
+            let current = |v: &Self, cx: &App| {
+                v.video_load_seq == seq
+                    && v.video_player.owns_preparation(&prep)
+                    && stores::session(cx).read(cx).active_account() == account
+                    && stores::timeline(cx)
+                        .read(cx)
+                        .poster_is_current(&msg_id, request)
             };
-
-            let request = this
-                .update(cx, |v, cx| {
-                    if v.video_load_seq != seq
-                        || !v.video_player.owns_preparation(&prep)
-                        || stores::session(cx).read(cx).active_account() != account
-                    {
+            let active =
+                |cx: &mut gpui::AsyncApp| this.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
+            if !cached_bytes.is_empty() {
+                let _ = this.update(cx, |v, cx| {
+                    if current(v, cx) {
+                        v.video_player.set_decoding();
+                        cx.notify();
+                    }
+                });
+            }
+            let result = decode_gallery_video(
+                cx,
+                cached_bytes,
+                async |cx| {
+                    let key = key?;
+                    let client = client.as_ref()?;
+                    if !active(cx) {
                         return None;
                     }
-                    let request = stores::timeline(cx).update(cx, |tl, cx| {
-                        if cache_on_success {
-                            tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx);
-                        }
-                        tl.mark_video_poster_requested(&msg_id)
-                    });
-                    v.video_player.set_decoding();
-                    cx.notify();
-                    Some(request)
-                })
-                .ok()
-                .flatten();
-            let Some(request) = request else { return };
-
-            let decoded = crate::video::build_decoder(cx, bytes).await;
-            // The timeline owns the poster even after the viewer closes.
-            let poster = decoded
-                .as_ref()
-                .ok()
-                .and_then(|d| d.current_frame())
-                .and_then(|f| f.poster());
+                    let bytes = client
+                        .media_cache()
+                        .read_deferred(&key, crate::hooks::media_queue::MAX_VIDEO_BYTES)
+                        .await
+                        .ok()?
+                        .ok()?;
+                    active(cx).then_some((key, bytes))
+                },
+                async |cx, rejected| {
+                    anyhow::ensure!(active(cx), "Video unavailable");
+                    let (Some(client), Some(dl)) = (&client, dl_meta) else {
+                        anyhow::bail!("Video unavailable");
+                    };
+                    let bytes = client
+                        .download_after_cache_read(dl, rejected)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .ok_or_else(|| anyhow::anyhow!("Could not download video"))?;
+                    anyhow::ensure!(active(cx), "Video unavailable");
+                    Ok(bytes)
+                },
+            )
+            .await;
+            let visible = active(cx);
+            // Closing the gallery releases the payload but a successful decode
+            // still belongs to the timeline until its request is invalidated.
             cx.update(|cx| {
                 stores::timeline(cx).update(cx, |tl, cx| {
-                    tl.finish_video_poster(msg_id, request, poster, cx);
+                    if !tl.poster_is_current(&msg_id, request) {
+                        return;
+                    }
+                    let poster = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|(d, _)| d.current_frame())
+                        .and_then(|f| f.poster());
+                    tl.finish_video_poster(msg_id.clone(), request, poster, cx);
+                    if visible && let Ok((_, bytes)) = &result {
+                        tl.apply_video_downloaded(msg_id.clone(), bytes.clone(), cx);
+                    }
                 });
             });
+            if !visible {
+                return;
+            }
             let _ = this.update(cx, |v, cx| {
                 if v.video_load_seq != seq
                     || !v.video_player.owns_preparation(&prep)
@@ -938,8 +953,8 @@ impl ChatView {
                 {
                     return;
                 }
-                match decoded {
-                    Ok(mut decoder) => {
+                match result {
+                    Ok((mut decoder, _)) => {
                         if let Some(audio) = decoder.take_audio() {
                             v.video_player.set_audio(audio);
                         }
@@ -2310,7 +2325,7 @@ impl Render for ChatView {
                         if has_poster || tl.video_poster_pending(&msg.id) {
                             poster_candidates.push((msg.as_ref(), None));
                         } else if image.is_none() && tl.needs_video_poster(&msg.id) {
-                            let bytes = tl.video_bytes(&msg.id, media);
+                            let bytes = tl.video_sources(&msg.id, media).next();
                             if bytes.is_some()
                                 || (media.cache_key.is_some() && media_cache.is_some())
                             {
@@ -2497,7 +2512,7 @@ impl Render for ChatView {
                                     });
                                 let can_open = child.media.as_ref().is_some_and(|media| {
                                     let local_video = media.media_type == MediaType::Video
-                                        && (tl.video_bytes(&child.id, media).is_some()
+                                        && (tl.video_sources(&child.id, media).next().is_some()
                                             || media.cache_key.is_some());
                                     let needs_download = is_channel
                                         && child_downloaded.is_none()
@@ -7100,6 +7115,75 @@ mod composer_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    async fn damaged_local_video_retries_the_download_once(cx: &mut gpui::TestAppContext) {
+        let valid = std::sync::Arc::new(crate::video::synthetic_video());
+        let broken = std::sync::Arc::new(valid[..20].to_vec());
+        assert_eq!(&broken[4..8], b"ftyp");
+        for eager in [false, true] {
+            let mut downloads = 0;
+            let (decoder, bytes) = super::decode_gallery_video(
+                &mut cx.to_async(),
+                eager.then(|| broken.clone()),
+                async |_| Some(("damaged".into(), broken.clone())),
+                async |_, rejected| {
+                    assert_eq!(rejected.as_deref(), Some("damaged"));
+                    downloads += 1;
+                    Ok(valid.clone())
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(downloads, 1);
+            assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
+            assert_eq!(decoder.current_frame().unwrap().index, 0);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    async fn valid_local_sources_never_download_and_a_miss_rejects_no_key(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let valid = std::sync::Arc::new(crate::video::synthetic_video());
+        for eager in [false, true] {
+            let (_, bytes) = super::decode_gallery_video(
+                &mut cx.to_async(),
+                eager.then(|| valid.clone()),
+                async |_| {
+                    assert!(!eager);
+                    Some(("valid".into(), valid.clone()))
+                },
+                async |_, _| panic!("downloaded a playable local video"),
+            )
+            .await
+            .unwrap();
+            assert!(std::sync::Arc::ptr_eq(&valid, &bytes));
+        }
+        let broken = std::sync::Arc::new(valid[..20].to_vec());
+        let (_, bytes) = super::decode_gallery_video(
+            &mut cx.to_async(),
+            [broken, valid.clone()],
+            async |_| panic!("refilled before checking the inline copy"),
+            async |_, _| panic!("downloaded despite a playable inline copy"),
+        )
+        .await
+        .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
+        let failure = super::decode_gallery_video(
+            &mut cx.to_async(),
+            None,
+            async |_| None,
+            async |_, rejected| {
+                assert!(rejected.is_none());
+                Ok(std::sync::Arc::new(vec![0; 20]))
+            },
+        )
+        .await;
+        assert!(failure.is_err());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     fn opening_an_album_video_reuses_the_downloaded_file(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             stores::init(cx);
@@ -7117,10 +7201,14 @@ mod composer_tests {
             video.media = Some(fixtures::media(MediaType::Video));
             stores::timeline(cx).update(cx, |tl, cx| {
                 tl.set_test_messages(fixtures::PEER, vec![video], cx);
-                tl.apply_media_downloaded(
-                    "clip".into(),
-                    std::sync::Arc::new(crate::video::synthetic_video()),
-                    cx,
+                let mut clip = crate::video::synthetic_video();
+                clip[8..12].copy_from_slice(b"iso8");
+                tl.apply_media_downloaded("clip".into(), std::sync::Arc::new(clip), cx);
+                let row = tl.media_message(fixtures::PEER, "clip").unwrap();
+                assert!(
+                    tl.video_sources("clip", row.media.as_ref().unwrap())
+                        .next()
+                        .is_some()
                 );
             });
         });

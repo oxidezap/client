@@ -738,6 +738,10 @@ fn decode_photo_sync(
     }
 }
 
+pub(crate) fn decodable_preview(bytes: &[u8]) -> bool {
+    decode_static_photo(bytes, MAX_STATIC_PHOTO_EDGE).is_some()
+}
+
 fn insert_decoded_photo(key: u64, source: CachedImageSource, cost_bytes: u64) -> gpui::ImageSource {
     let out = source.to_gpui();
     let mut cache = DECODED_IMAGE_CACHE
