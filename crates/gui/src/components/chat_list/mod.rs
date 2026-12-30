@@ -570,16 +570,9 @@ impl Render for ChatListColumn {
                     },
                 };
 
-                let media_cache = stores::session(cx)
-                    .read(cx)
-                    .client_arc()
-                    .map(|c| c.media_cache());
-                let mut sticker_downloads = Vec::new();
                 let rows: Vec<gpui::AnyElement> = {
                     let c_entity = stores::chats(cx);
-                    let tl_entity = stores::timeline(cx);
                     let store = c_entity.read(cx);
-                    let tl = tl_entity.read(cx);
                     visible
                         .into_iter()
                         .map(|chat| {
@@ -597,29 +590,6 @@ impl Render for ChatListColumn {
                             );
                             let parent_avatar_key = store.parent_avatar_key_for(&chat);
                             let presence = store.presence_for(&jid);
-                            let preview_sticker = chat.messages.last().and_then(|msg| {
-                                let media = msg.media.as_ref()?;
-                                if media.media_type != oxidezap_core::MediaType::Sticker {
-                                    return None;
-                                }
-                                let found = tl
-                                    .downloaded_media_for(&msg.id)
-                                    .and_then(|b| crate::utils::decode_photo_buffer_preview(&b))
-                                    .or_else(|| {
-                                        let cache = media_cache.as_ref()?;
-                                        media
-                                            .cache_key
-                                            .as_deref()
-                                            .or(media.preview_cache_key.as_deref())
-                                            .and_then(|k| cache.static_image_source(k))
-                                    });
-                                if found.is_none()
-                                    && let Some(dl) = media.downloadable.clone()
-                                {
-                                    sticker_downloads.push((msg.id.clone(), dl));
-                                }
-                                found
-                            });
                             let checked = store.is_jid_selected(&jid);
                             let selected = selected_jid.as_deref() == Some(jid.as_str());
                             let e_ctx = this.clone();
@@ -635,13 +605,12 @@ impl Render for ChatListColumn {
                                     community_parent,
                                     parent_avatar_key,
                                     presence,
-                                    preview_sticker,
+                                    show_sticker: true,
                                     status_ring,
                                     selected,
                                     multi_select,
                                     checked,
                                     now,
-                                    _marker: std::marker::PhantomData,
                                 },
                                 move |window, cx| {
                                     window.blur(cx);
@@ -674,9 +643,6 @@ impl Render for ChatListColumn {
                         })
                         .collect()
                 };
-                for (mid, dl) in sticker_downloads {
-                    crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
-                }
                 let theme = cx.theme();
 
                 let is_empty = rows.is_empty();
@@ -806,13 +772,12 @@ impl Render for ChatListColumn {
                                     community_parent: None,
                                     parent_avatar_key: None,
                                     presence: None,
-                                    preview_sticker: None,
+                                    show_sticker: false,
                                     status_ring: None,
                                     selected: false,
                                     multi_select: false,
                                     checked: false,
                                     now,
-                                    _marker: std::marker::PhantomData,
                                 },
                                 move |window, cx| {
                                     window.blur(cx);

@@ -20,19 +20,18 @@ use oxidezap_core::{
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{Avatar, IconName};
 
-pub struct RowProps<'a> {
+pub struct RowProps {
     pub chat: Arc<Chat>,
     pub display_name: String,
     pub community_parent: Option<String>,
     pub parent_avatar_key: Option<String>,
     pub presence: Option<ComposingKind>,
-    pub preview_sticker: Option<ImageSource>,
+    pub show_sticker: bool,
     pub status_ring: Option<(String, bool)>,
     pub selected: bool,
     pub multi_select: bool,
     pub checked: bool,
     pub now: DateTime<Utc>,
-    pub _marker: std::marker::PhantomData<&'a ()>,
 }
 
 /// Infer an icon + clean label from a message or its raw text preview.
@@ -691,8 +690,89 @@ fn render_app_state_element(
         .into_any_element()
 }
 
+// Preserve variable row heights for scroll layout. Resolving offscreen photos
+// on each cache notification would cycle the same images through the LRU.
+fn viewport_row(
+    height: Pixels,
+    build: impl FnOnce(&mut App) -> gpui::AnyElement + 'static,
+) -> gpui::AnyElement {
+    gpui::canvas(
+        move |bounds, window, cx| {
+            if !bounds.intersects(&window.content_mask().bounds) {
+                return None;
+            }
+            let mut row = build(cx);
+            row.prepaint_as_root(
+                bounds.origin,
+                bounds.size.map(gpui::AvailableSpace::Definite),
+                window,
+                cx,
+            );
+            Some(row)
+        },
+        |_, row, window, cx| {
+            if let Some(mut row) = row {
+                row.paint(window, cx);
+            }
+        },
+    )
+    .w_full()
+    .h(height)
+    .flex_shrink_0()
+    .into_any_element()
+}
+
+fn sticker_preview(chat: &Chat, cx: &mut App) -> Option<ImageSource> {
+    let msg = chat.messages.last()?;
+    let media = msg
+        .media
+        .as_ref()
+        .filter(|m| m.media_type == MediaType::Sticker)?;
+    let preview = crate::stores::timeline(cx)
+        .read(cx)
+        .downloaded_media_for(&msg.id)
+        .and_then(|b| crate::utils::decode_photo_buffer_preview(&b))
+        .or_else(|| {
+            let client = crate::stores::session(cx).read(cx).client_arc()?;
+            let key = media
+                .cache_key
+                .as_deref()
+                .or(media.preview_cache_key.as_deref())?;
+            client.media_cache().static_image_source(key)
+        });
+    if preview.is_none()
+        && let Some(dl) = media.downloadable.clone()
+    {
+        crate::hooks::ensure_message_media_downloaded(msg.id.clone(), dl, cx);
+    }
+    preview
+}
+
 pub fn render_chat_row(
-    props: RowProps<'_>,
+    props: RowProps,
+    on_select: impl Fn(&mut gpui::Window, &mut App) + 'static,
+    on_context: impl Fn(gpui::Point<Pixels>, &mut gpui::Window, &mut App) + 'static,
+    cx: &App,
+) -> gpui::AnyElement {
+    let metrics = cx.product().metrics;
+    let height = if props.community_parent.is_some() {
+        metrics.chat_row_height() + metrics.space_md()
+    } else {
+        metrics.chat_row_height()
+    };
+    viewport_row(height, move |cx| {
+        let preview = if props.show_sticker {
+            sticker_preview(&props.chat, cx)
+        } else {
+            None
+        };
+        render_visible_row(props, preview, on_select, on_context, cx)
+    })
+}
+
+fn render_visible_row(
+    props: RowProps,
+    preview_sticker: Option<ImageSource>,
     on_select: impl Fn(&mut gpui::Window, &mut App) + 'static,
     on_context: impl Fn(gpui::Point<Pixels>, &mut gpui::Window, &mut App) + 'static,
     cx: &App,
@@ -746,7 +826,6 @@ pub fn render_chat_row(
     };
     let micro_size = Pixels::from(f32::from(metrics.icon_micro()).round());
 
-    let has_community_parent = props.community_parent.is_some();
     let profile_el = render_profile_element(
         &chat,
         &props.display_name,
@@ -769,7 +848,7 @@ pub fn render_chat_row(
     let preview_el = render_preview_element(
         preview_text,
         preview_icon,
-        props.preview_sticker,
+        preview_sticker,
         is_sticker,
         is_typing,
         out_status,
@@ -782,11 +861,7 @@ pub fn render_chat_row(
         .id(SharedString::from(format!("chat-row-{jid}")))
         .w_full()
         .flex_shrink_0()
-        .h(if has_community_parent {
-            metrics.chat_row_height() + metrics.space_md()
-        } else {
-            metrics.chat_row_height()
-        })
+        .h_full()
         .overflow_hidden()
         .px(metrics.chat_row_padding_x())
         .py(metrics.space_md())
@@ -858,6 +933,58 @@ pub fn render_chat_row(
 #[cfg(test)]
 mod tests {
     use super::single_line_preview;
+
+    #[gpui::test]
+    fn chat_repaints_only_demand_images_inside_the_scrolled_viewport(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{div, point, prelude::*, px, size};
+        use std::{cell::RefCell, rc::Rc};
+        struct Rows(gpui::ScrollHandle, Rc<RefCell<Vec<usize>>>);
+        impl Render for Rows {
+            fn render(
+                &mut self,
+                _: &mut gpui::Window,
+                _: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .id("rows")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.0)
+                    .flex()
+                    .flex_col()
+                    .children((0..300).map(|ix| {
+                        let demands = self.1.clone();
+                        let height = px(if ix % 2 == 0 { 30. } else { 20. });
+                        super::viewport_row(height, move |_| {
+                            demands.borrow_mut().push(ix);
+                            div().size_full().into_any_element()
+                        })
+                    }))
+            }
+        }
+        let scroll = gpui::ScrollHandle::new();
+        let demands = Rc::new(RefCell::new(Vec::new()));
+        let handle = cx.open_window(size(px(300.), px(49.)), |_, _| {
+            Rows(scroll.clone(), demands.clone())
+        });
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        for (offset, expected) in [
+            (0., vec![0, 1]),
+            (5010., vec![200, 201, 202]),
+            (0., vec![0, 1]),
+        ] {
+            demands.borrow_mut().clear();
+            scroll.set_offset(point(px(0.), px(-offset)));
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            assert_eq!(*demands.borrow(), expected);
+        }
+    }
 
     #[test]
     fn single_line_preview_collapses_newlines_and_truncates_with_ellipsis() {
