@@ -96,6 +96,8 @@ pub struct PairingCode {
 /// The newest message in a chat, as much as a list needs to render a row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagePreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participant: Option<String>,
     #[serde(default, skip_serializing_if = "zero_responses")]
     pub rsvp_count: u32,
     /// Which message this describes, when the daemon holds it.
@@ -2831,6 +2833,7 @@ mod tests {
                 ephemeral_expiration: None,
                 channel_info: None,
                 last_message: Some(MessagePreview {
+                    participant: None,
                     rsvp_count: 0,
                     id: Some("3EB0".into()),
                     text: "hi".into(),

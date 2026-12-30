@@ -2465,6 +2465,7 @@ mod tests {
             group_hierarchy: None,
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
+                participant: None,
                 rsvp_count: 0,
                 id: Some("3EB0".into()),
                 text: "olá".into(),

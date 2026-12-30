@@ -1312,21 +1312,27 @@ impl ChatsStore {
         ("Contact".to_string(), None)
     }
 
-    /// Apply a live edit / streaming chunk update to a chat's cached messages
-    /// and sidebar `last_message` preview.
-    pub fn apply_message_revoked(&mut self, jid: &str, id: &str, cx: &mut Context<Self>) {
-        if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == jid) {
-            let chat = Arc::make_mut(slot);
-            let last = chat.messages.last().is_some_and(|m| m.id == id);
-            if let Some(m) = chat.messages.iter_mut().find(|m| m.id == id) {
-                m.mark_revoked();
-                if last {
-                    chat.last_message = Some(m.preview_text());
-                }
-                cx.notify();
-            }
+    pub fn apply_message_revoked(
+        &mut self,
+        jid: &str,
+        id: &str,
+        author: &oxidezap_core::RevokeAuthor,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == jid)
+            && let Some(index) = slot
+                .messages
+                .iter()
+                .position(|m| m.id == id && author.matches(m.is_from_me, &m.sender))
+        {
+            // A live arrival can already be newer than this cached page.
+            // ChatUpdated carries the daemon's author-checked preview.
+            Arc::make_mut(slot).messages[index].mark_revoked();
+            cx.notify();
         }
     }
+
+    /// Apply a live edit to the cached message and sidebar preview.
     pub fn apply_message_edited(
         &mut self,
         chat_jid: &str,

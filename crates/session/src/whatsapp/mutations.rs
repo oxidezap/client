@@ -405,6 +405,7 @@ impl WhatsAppClient {
                 .await?;
                 if let Some(chat_jid) = live.names.chat_key(&live.client, &chat).await {
                     let _ = live.ui.send(oxidezap_core::UiEvent::MessageRevoked {
+                        author: oxidezap_core::RevokeAuthor::Own,
                         chat_jid,
                         message_id,
                     });

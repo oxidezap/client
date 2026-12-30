@@ -287,6 +287,7 @@ async fn live_revoke_names_the_original_message_in_the_canonical_chat() {
     assert_eq!(
         rx.try_recv(),
         Ok(UiEvent::MessageRevoked {
+            author: oxidezap_core::RevokeAuthor::DirectPeer,
             chat_jid: PEER_LID.into(),
             message_id: "original".into(),
         })
@@ -300,6 +301,50 @@ async fn live_revoke_names_the_original_message_in_the_canonical_chat() {
             .unwrap()
             .revoked
     );
+}
+
+#[tokio::test]
+async fn group_revoke_resolves_relay_direction_and_known_aliases() {
+    use oxidezap_core::RevokeAuthor;
+    let (_stores, live, mut rx) = inbound("group-revoke").await;
+    let peer = RevokeAuthor::Participant {
+        jid: PEER_LID.into(),
+        alternate: Some(TEST_PEER.into()),
+    };
+    for (index, (from_me, participant, expected)) in [
+        (true, Some(OWN_LID), peer.clone()),
+        (false, Some("559900000001:2@s.whatsapp.net"), peer),
+        (false, Some(OWN_LID), RevokeAuthor::Own),
+        (false, Some(OWN_PN), RevokeAuthor::Own),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut msg = wa::Message::default();
+        let protocol = msg.protocol_message.get_or_insert_default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::REVOKE);
+        let key = protocol.key.get_or_insert_default();
+        key.id = Some("same".into());
+        key.from_me = Some(from_me);
+        key.participant = participant.map(str::to_owned);
+        deliver(
+            &live,
+            TEST_GROUP,
+            TEST_PEER,
+            msg,
+            &format!("revoke-{index}"),
+            TS + 1,
+        )
+        .await;
+        assert_eq!(
+            rx.try_recv(),
+            Ok(UiEvent::MessageRevoked {
+                chat_jid: TEST_GROUP.into(),
+                message_id: "same".into(),
+                author: expected,
+            })
+        );
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -362,6 +407,40 @@ mod wire {
                 .is_some()
         );
         *message
+    }
+
+    #[test]
+    fn contact_lookup_keeps_the_phone_and_reports_its_chat_identity() {
+        run("contact-alias", async |api, live, _, _| {
+            live.client
+                .add_lid_pn_mapping(
+                    "111000011112222",
+                    "559900000001",
+                    whatsapp_rust::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            feed(
+                &live.chat_store,
+                super::super::from(
+                    TEST_PEER,
+                    TEST_PEER,
+                    Some("Orion"),
+                    wa::Message::text("hello"),
+                    "named",
+                    TS,
+                ),
+            )
+            .await;
+            let contacts = api
+                .list_contact_views(Some("orion".into()), 200)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].jid, TEST_PEER);
+            assert_eq!(contacts[0].canonical_jid.as_deref(), Some(PEER_LID));
+        });
     }
 
     #[test]

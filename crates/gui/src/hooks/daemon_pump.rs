@@ -680,14 +680,15 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             });
         }
         UiEvent::MessageRevoked {
+            author,
             chat_jid,
             message_id,
         } => {
             stores::timeline(cx).update(cx, |t, cx| {
-                t.apply_message_revoked(&chat_jid, &message_id, cx)
+                t.apply_message_revoked(&chat_jid, &message_id, Some(&author), cx)
             });
             stores::chats(cx).update(cx, |t, cx| {
-                t.apply_message_revoked(&chat_jid, &message_id, cx)
+                t.apply_message_revoked(&chat_jid, &message_id, &author, cx)
             });
         }
         UiEvent::EventResponsesUpdated {
@@ -966,6 +967,51 @@ mod tests {
     }
 
     #[gpui::test]
+    fn group_revoke_preserves_the_other_authors_with_the_same_id(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let jid = fixtures::GROUP;
+            let rows = vec![
+                fixtures::outgoing("same", "mine"),
+                fixtures::message("same", "234@lid", "first"),
+                fixtures::message("same", "567:4@s.whatsapp.net", "target"),
+            ];
+            let timeline = stores::timeline(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat_with(jid, 2, rows.clone())], cx);
+                c.apply_message_received(
+                    jid,
+                    &fixtures::message("same", "345@lid", "new tail"),
+                    None,
+                    false,
+                    cx,
+                );
+            });
+            timeline.update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+            dispatch_ui_event(
+                UiEvent::MessageRevoked {
+                    chat_jid: jid.into(),
+                    message_id: "same".into(),
+                    author: oxidezap_core::RevokeAuthor::Participant {
+                        jid: "678@lid".into(),
+                        alternate: Some("567@s.whatsapp.net".into()),
+                    },
+                },
+                cx,
+            );
+            let rows = timeline.read(cx).messages_for(jid);
+            assert!(!rows[0].revoked && !rows[1].revoked && rows[2].revoked);
+            let chat = chats.read(cx).chat_by_jid(jid).unwrap();
+            assert_eq!(chat.last_message.as_deref(), Some("new tail"));
+            assert!(
+                !chat.messages[0].revoked && !chat.messages[1].revoked && chat.messages[2].revoked
+            );
+        });
+    }
+
+    #[gpui::test]
     fn rsvp_hooks_preserve_the_event_and_stop_at_revoke(cx: &mut gpui::TestAppContext) {
         use oxidezap_core::{EventContent, EventRsvpEntry, EventRsvpStatus as Answer};
         cx.update(|cx| {
@@ -1012,6 +1058,7 @@ mod tests {
                 UiEvent::MessageRevoked {
                     chat_jid: fixtures::PEER.into(),
                     message_id: "ev".into(),
+                    author: oxidezap_core::RevokeAuthor::DirectPeer,
                 },
                 cx,
             );

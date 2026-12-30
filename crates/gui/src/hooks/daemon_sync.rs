@@ -845,7 +845,12 @@ pub fn star_message(chat_jid: String, message_id: String, starred: bool, cx: &mu
 /// Delete/revoke a message optimistically and forward to the daemon.
 pub fn revoke_message(chat_jid: String, message_id: String, for_everyone: bool, cx: &mut App) {
     stores::timeline(cx).update(cx, |tl, cx| {
-        tl.apply_message_revoked(&chat_jid, &message_id, cx);
+        tl.apply_message_revoked(
+            &chat_jid,
+            &message_id,
+            for_everyone.then_some(&oxidezap_core::RevokeAuthor::Own),
+            cx,
+        );
     });
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
         drop(client.revoke_message(chat_jid, message_id, for_everyone));

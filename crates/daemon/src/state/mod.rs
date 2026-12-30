@@ -414,6 +414,7 @@ mod tests {
             ephemeral_expiration: None,
             channel_info: None,
             last_message: Some(MessagePreview {
+                participant: None,
                 rsvp_count: 0,
                 id: Some(format!("{jid}-newest")),
                 text: "t".into(),

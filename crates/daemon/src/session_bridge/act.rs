@@ -4693,6 +4693,7 @@ fn run_wire_opt<T>(
 /// A session contact view as the protocol's contact.
 fn contact_to_dto(contact: oxidezap_session::ContactView) -> ContactDto {
     ContactDto {
+        canonical_jid: contact.canonical_jid,
         jid: contact.jid,
         name: contact.name,
         push_name: contact.push_name,

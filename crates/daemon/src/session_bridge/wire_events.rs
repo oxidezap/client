@@ -344,9 +344,11 @@ fn rsvp_dto(e: oxidezap_core::EventRsvpEntry) -> oxidezap_wire::dto::RsvpDto {
 fn translate_session_event(event: UiEvent, hub: &StateHub) -> Option<DaemonEvent> {
     match event {
         UiEvent::MessageRevoked {
+            author,
             chat_jid,
             message_id,
         } => Some(DaemonEvent::MessageRevoked {
+            author,
             chat_jid,
             message_id,
         }),

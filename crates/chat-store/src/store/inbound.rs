@@ -306,29 +306,21 @@ pub(super) fn apply_inbound(
                 ),
                 _ => return Ok(()),
             };
-            // Relay keys use the sending account's perspective. A true bit
-            // names that account, even when the group key has a participant.
-            // Only a peer's false bit needs checking against our own PN/LID;
-            // linked-device keys already use our account's perspective. A
-            // peer's false key without a participant names us in a direct chat.
             let wire_chat = status_post.then(|| info.source.chat.to_non_ad_string());
-            let (target_sender, target_from_me) = if target_from_me {
-                (sender.as_str(), info.source.is_from_me)
+            let own = if !target_from_me && !info.source.is_from_me && target_participant.is_some()
+            {
+                own_participant_jids(conn, device_id)?
             } else {
-                let fallback_author = if info.source.is_from_me
-                    && (info.source.chat.is_pn() || info.source.chat.is_lid())
-                {
-                    wire_chat.as_deref().unwrap_or(&chat)
-                } else {
-                    sender.as_str()
-                };
-                let author = target_participant.as_deref().unwrap_or(fallback_author);
-                let is_own = !info.source.is_from_me
-                    && (target_participant.is_none()
-                        || own_participant_jids(conn, device_id)?
-                            .contains(&stored_sender(author, false)));
-                (author, is_own)
+                Vec::new()
             };
+            let (target_sender, target_from_me) = crate::relay_revoke_target(
+                &info.source,
+                &sender,
+                wire_chat.as_deref().unwrap_or(&chat),
+                target_from_me,
+                target_participant.as_deref(),
+                &own,
+            );
             let target_id = if status_post {
                 scoped_id(conn, &target_id, target_sender, target_from_me)?
             } else {

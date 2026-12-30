@@ -1182,6 +1182,10 @@ fn live_revoke_retires_only_its_own_unread_receipt_and_preview() {
     }
     for _ in 0..2 {
         bridge.observe(UiEvent::MessageRevoked {
+            author: oxidezap_core::RevokeAuthor::Participant {
+                jid: "3@lid".into(),
+                alternate: None,
+            },
             chat_jid: chat.into(),
             message_id: "tail".into(),
         });
@@ -1218,4 +1222,40 @@ fn live_event_responses_update_only_the_corresponding_chat_tail() {
         assert_eq!(summary.unread, 1);
         assert_eq!(summary.last_message.unwrap().rsvp_count, expected);
     }
+}
+
+#[test]
+fn live_revoke_does_not_remove_a_different_authors_preview_or_receipt() {
+    let mut bridge = bridge();
+    let chat = "2@g.us";
+    for sender in ["3@lid", "4@lid"] {
+        bridge.observe(received(
+            chat,
+            message("same", sender, 10, false, false),
+            None,
+        ));
+    }
+    assert_eq!(bridge.hub.chat(chat).unwrap().unread, 2);
+    for author in [
+        oxidezap_core::RevokeAuthor::Own,
+        oxidezap_core::RevokeAuthor::Participant {
+            jid: "3@lid".into(),
+            alternate: None,
+        },
+    ] {
+        bridge.observe(UiEvent::MessageRevoked {
+            chat_jid: chat.into(),
+            message_id: "same".into(),
+            author,
+        });
+        assert_eq!(
+            bridge.hub.chat(chat).unwrap().last_message.unwrap().text,
+            "hi"
+        );
+    }
+    assert_eq!(bridge.hub.chat(chat).unwrap().unread, 1);
+    assert_eq!(
+        bridge.reads().take_receipts(chat),
+        [("same".into(), "4@lid".into())]
+    );
 }

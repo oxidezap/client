@@ -6907,7 +6907,7 @@ mod composer_tests {
             assert!(tl.read(cx).video_poster_for(&count.to_string()).is_some());
             assert!(tl.read(cx).needs_video_poster("0"));
             tl.update(cx, |tl, cx| {
-                tl.apply_message_revoked(fixtures::PEER, "1", cx);
+                tl.apply_message_revoked(fixtures::PEER, "1", None, cx);
                 let mut msg = fixtures::message("next", fixtures::PEER, "");
                 let mut media = fixtures::media(MediaType::Video);
                 media.cache_key = Some("next".into());
@@ -6980,7 +6980,7 @@ mod composer_tests {
                 "decoded and immediately evicted"
             );
             store.update(cx, |tl, cx| {
-                tl.apply_message_revoked(fixtures::PEER, "0", cx)
+                tl.apply_message_revoked(fixtures::PEER, "0", None, cx)
             });
         });
         cx.run_until_parked();

@@ -380,6 +380,7 @@ pub enum UiEvent {
         label_ids: Vec<String>,
     },
     MessageRevoked {
+        author: crate::RevokeAuthor,
         chat_jid: String,
         message_id: String,
     },

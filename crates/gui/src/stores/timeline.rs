@@ -958,16 +958,20 @@ impl TimelineStore {
         &mut self,
         chat_jid: &str,
         message_id: &str,
+        author: Option<&oxidezap_core::RevokeAuthor>,
         cx: &mut Context<Self>,
     ) {
         let Some(bucket) = self.messages.get_mut(chat_jid) else {
             return;
         };
-        if let Some(slot) = bucket.iter_mut().find(|m| m.id == message_id) {
+        let mut matches = bucket.iter_mut().filter(|m| {
+            m.id == message_id && author.is_none_or(|a| a.matches(m.is_from_me, &m.sender))
+        });
+        if let Some(slot) = matches.next()
+            && (author.is_some() || matches.next().is_none())
+        {
             self.videos.forget(message_id);
-            let mut updated = (**slot).clone();
-            updated.mark_revoked();
-            *slot = Arc::new(updated);
+            Arc::make_mut(slot).mark_revoked();
             cx.notify();
         }
     }
@@ -1488,7 +1492,7 @@ mod tests {
                     let generation = tl.begin_removal(jid).unwrap();
                     assert!(tl.finish_removal(jid, generation, Some(removal), cx));
                 } else {
-                    tl.apply_message_revoked(jid, "gone", cx);
+                    tl.apply_message_revoked(jid, "gone", None, cx);
                 }
                 tl.finish_video_poster(
                     "gone".into(),

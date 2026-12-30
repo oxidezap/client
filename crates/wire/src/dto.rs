@@ -203,6 +203,9 @@ pub struct MessageReceiptDto {
 /// Address book / WhatsApp contact entry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactDto {
+    /// Identity shared with chat search when a contact has a known alias.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_jid: Option<String>,
     pub jid: String,
     pub name: Option<String>,
     pub push_name: Option<String>,

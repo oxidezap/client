@@ -395,6 +395,8 @@ impl Bridge {
                 });
                 if newer {
                     summary.last_message = Some(MessagePreview {
+                        participant: (!message.is_from_me && participant_keyed(&chat_jid))
+                            .then(|| message.sender.clone()),
                         rsvp_count: message.event.as_ref().map_or(0, |e| e.rsvps.len() as u32),
                         id: Some(message.id.clone()),
                         text: message.public_content(),
@@ -474,19 +476,19 @@ impl Bridge {
             UiEvent::MessageRevoked {
                 chat_jid,
                 message_id,
+                author,
             } => {
-                let counted = self.reads().revoke(&chat_jid, &message_id);
+                let counted = self.reads().revoke(&chat_jid, &message_id, &author);
                 let Some(mut summary) = self.hub.chat(&chat_jid) else {
                     return vec![];
                 };
                 if counted {
                     summary.unread = summary.unread.saturating_sub(1);
                 }
-                if let Some(last) = summary
-                    .last_message
-                    .as_mut()
-                    .filter(|m| m.id.as_deref() == Some(message_id.as_str()))
-                {
+                if let Some(last) = summary.last_message.as_mut().filter(|m| {
+                    m.id.as_deref() == Some(message_id.as_str())
+                        && author.matches(m.from_me, m.participant.as_deref().unwrap_or_default())
+                }) {
                     last.text = "[Message deleted]".into();
                     last.rsvp_count = 0;
                 } else if !counted {
@@ -656,6 +658,9 @@ pub(super) fn chat_updated(chat: &Chat, reads: &mut ReadTracker) -> Change {
         ephemeral_expiration: chat.ephemeral_expiration,
         channel_info: chat.channel_info.clone(),
         last_message: chat.last_message.as_ref().map(|text| MessagePreview {
+            participant: newest
+                .filter(|m| !m.is_from_me && participant_keyed(&chat.jid))
+                .map(|m| m.sender.clone()),
             rsvp_count: newest
                 .and_then(|m| m.event.as_ref())
                 .map_or(0, |e| e.rsvps.len() as u32),

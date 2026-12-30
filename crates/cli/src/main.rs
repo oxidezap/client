@@ -3020,7 +3020,7 @@ fn resolve_recipient(
                 ]
                 .into_iter()
                 .flatten()
-                .map(move |label| (c.jid.as_str(), label))
+                .map(move |label| (c.canonical_jid.as_deref().unwrap_or(&c.jid), label))
             })),
     )
 }

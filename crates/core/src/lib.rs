@@ -77,6 +77,7 @@ pub use media_budget::{
 };
 pub use mentions::format_mentions;
 pub use message_status::MessageStatus;
+pub use oxidezap_wire::event::RevokeAuthor;
 pub use plugin::{PluginAction, PluginNode, PluginRoot, PluginSlot, PluginSurface, PluginWidget};
 pub use presence::{
     Availability, ChatTyping, ComposingKind, PresenceRegistry, TypingSummary, Typist,

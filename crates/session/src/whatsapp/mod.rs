@@ -2631,17 +2631,16 @@ impl WhatsAppClient {
         // forward the updated text immediately so open chats update live.
         if let Some(pm) = base_msg.protocol_message.as_option() {
             if pm.r#type == Some(wa::message::protocol_message::Type::REVOKE)
-                && let Some(message_id) = pm
-                    .key
-                    .as_option()
-                    .and_then(|k| k.id.clone())
-                    .filter(|id| !id.is_empty())
+                && let Some(key) = pm.key.as_option()
+                && let Some(id) = key.id.as_ref().filter(|id| !id.is_empty())
                 && let Some(chat_jid) = names.chat_key(client, &info.source.chat).await
+                && let Some(author) = revoke_author(client, names, &info.source, key).await
             {
                 debug!("[hook:revoke] group={}", info.source.chat.is_group());
                 let _ = ui_tx.send(UiEvent::MessageRevoked {
                     chat_jid,
-                    message_id,
+                    message_id: id.clone(),
+                    author,
                 });
             }
             if pm.r#type == Some(wa::message::protocol_message::Type::MESSAGE_EDIT)
@@ -3939,6 +3938,42 @@ impl WhatsAppClient {
             }
         })
     }
+}
+
+async fn revoke_author(
+    client: &Arc<Client>,
+    names: &NameBook,
+    source: &whatsapp_rust::wacore::types::message::MessageSource,
+    key: &wa::MessageKey,
+) -> Option<oxidezap_core::RevokeAuthor> {
+    use oxidezap_core::RevokeAuthor;
+    let sender = source.sender.to_non_ad_string();
+    let chat = source.chat.to_non_ad_string();
+    let (author, own) = oxidezap_chat_store::relay_revoke_target(
+        source,
+        &sender,
+        &chat,
+        key.from_me.unwrap_or(false),
+        key.participant.as_deref(),
+        &history::own_jids(client),
+    );
+    if own {
+        return Some(RevokeAuthor::Own);
+    }
+    if source.chat.is_pn() || source.chat.is_lid() {
+        return Some(RevokeAuthor::DirectPeer);
+    }
+    let jid = author.parse::<Jid>().ok()?;
+    let identity = names.identity(client, &jid).await;
+    let alternate = identity
+        .contact_jids
+        .iter()
+        .map(|j| j.to_non_ad_string())
+        .find(|j| *j != identity.canonical_jid);
+    Some(RevokeAuthor::Participant {
+        jid: identity.canonical_jid.clone(),
+        alternate,
+    })
 }
 
 async fn reaction_target_author(

@@ -24,6 +24,7 @@ struct Directory {
     archived: Option<&'static str>,
     alias: Option<&'static str>,
     repeat_cursor: bool,
+    canonical: Option<&'static str>,
 }
 
 fn chat(jid: &str, name: &str, is_archived: bool) -> ChatDto {
@@ -106,6 +107,7 @@ fn serve(listener: UnixListener, directory: Option<Directory>) -> Option<Value> 
                     .alias
                     .into_iter()
                     .map(|jid| ContactDto {
+                        canonical_jid: directory.as_ref().unwrap().canonical.map(str::to_owned),
                         jid: jid.into(),
                         alias: Some("ORION".into()),
                         name: Some("Star".into()),
@@ -678,4 +680,26 @@ fn an_incomplete_chat_directory_cannot_authorize_a_named_send() {
     assert!(mutation.is_none());
     let result: Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(result["error"]["code"], "internal_error");
+}
+
+#[test]
+fn mapped_contact_and_lid_chat_are_one_recipient() {
+    let cli = Cli::new();
+    let args = ["send", "text", "--to", NAME, "hello"];
+    let directory = |canonical| {
+        Some(Directory {
+            active: Some(JID),
+            alias: Some("12345678@s.whatsapp.net"),
+            canonical,
+            ..Default::default()
+        })
+    };
+    cli.check(
+        &args,
+        directory(Some(JID)),
+        "send_text",
+        json!({"to":JID,"message":"hello","enqueue_only":false}),
+    );
+    cli.reject(&args, directory(None), "ambiguous");
+    cli.reject(&args, directory(Some(OTHER)), "ambiguous");
 }

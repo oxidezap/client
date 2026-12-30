@@ -907,7 +907,17 @@ fn event_strings(event: &UiEvent) -> usize {
         UiEvent::MessageRevoked {
             chat_jid,
             message_id,
-        } => string_bytes(chat_jid) + string_bytes(message_id),
+            author,
+        } => {
+            string_bytes(chat_jid)
+                + string_bytes(message_id)
+                + match author {
+                    oxidezap_core::RevokeAuthor::Participant { jid, alternate } => {
+                        string_bytes(jid) + opt_string_bytes(alternate.as_deref())
+                    }
+                    _ => 0,
+                }
+        }
         UiEvent::EventResponsesUpdated {
             chat_jid,
             event_id,

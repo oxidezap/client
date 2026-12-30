@@ -131,6 +131,12 @@ const MAX_TRACKED_UNREAD: usize = 512;
 /// a chat busy enough to overflow one produces almost at once.
 const MAX_BOUNDARY: usize = 512;
 
+type BoundaryEntry = (Box<str>, bool, Option<Box<str>>);
+
+fn participant<'a>(jid: &str, sender: &'a str) -> &'a str {
+    if jid.ends_with("@g.us") { sender } else { "" }
+}
+
 /// What `MarkRead` needs and a [`oxidezap_ipc::ChatSummary`] cannot carry.
 ///
 /// A summary is a badge and a preview. Turning the sender's ticks blue needs
@@ -147,13 +153,13 @@ struct ChatReads {
     newest_secs: i64,
     /// Every message at `newest_secs`, oldest arrival first, shaped as
     /// `mark_chat_read` wants them. Bounded; see [`MAX_BOUNDARY`].
-    boundary: VecDeque<(Box<str>, bool, Option<Box<str>>)>,
+    boundary: VecDeque<BoundaryEntry>,
     /// The ids in `boundary`, so recognising a redelivery is a lookup.
     ///
     /// A burst is the shape that fills a boundary, and asking the list itself
     /// cost a pass per arrival: folding a same-second burst of n messages was
     /// n² comparisons, inside the lock a read action holds.
-    boundary_ids: HashSet<Box<str>>,
+    boundary_ids: HashSet<BoundaryEntry>,
     /// Incoming messages still unread, shaped as `send_read_receipts` wants
     /// them.
     unread: VecDeque<(Box<str>, Box<str>)>,
@@ -162,21 +168,23 @@ struct ChatReads {
     /// Separate from `unread` because that one is drained when the receipts
     /// go out: after a read, it remembers nothing, and a redelivery of a
     /// message already read would come back as a first sighting and put the
-    /// badge up over it. Ids only, and bounded the same way.
-    seen: VecDeque<Box<str>>,
+    /// badge up over it. Group senders can reuse the same stanza ID.
+    seen: VecDeque<(Box<str>, Box<str>)>,
 }
 
 impl ChatReads {
-    /// Drop what this chat remembers about `ids`, so a fresh answer about
-    /// them can be folded in.
-    ///
-    /// Both queues, because `seen` is what makes `observe` skip a message it
-    /// recognises: left behind, a message the store still reports unread
-    /// would never be queued for its receipt again.
-    fn forget<'a>(&mut self, ids: impl IntoIterator<Item = &'a str>) {
-        let ids: std::collections::HashSet<&str> = ids.into_iter().collect();
-        self.unread.retain(|(id, _)| !ids.contains(id.as_ref()));
-        self.seen.retain(|id| !ids.contains(id.as_ref()));
+    /// An older page only replaces the receipts of the senders it contains.
+    fn forget_page(&mut self, chat: &Chat) {
+        let keys: HashSet<_> = chat
+            .messages
+            .iter()
+            .filter(|m| !m.is_from_me && m.system.is_none())
+            .map(|m| (m.id.as_str(), participant(&chat.jid, &m.sender)))
+            .collect();
+        self.unread
+            .retain(|(id, sender)| !keys.contains(&(id.as_ref(), participant(&chat.jid, sender))));
+        self.seen
+            .retain(|(id, sender)| !keys.contains(&(id.as_ref(), sender.as_ref())));
     }
 
     /// Fold one message in, answering whether it is an incoming message this
@@ -187,7 +195,7 @@ impl ChatReads {
     /// catch-up, a retry) added 2 to the badge while this side recognised
     /// the duplicate and owed one receipt, and nothing reconciled them until
     /// a complete store reload.
-    fn observe(&mut self, message: &ChatMessage) -> bool {
+    fn observe(&mut self, jid: &str, message: &ChatMessage) -> bool {
         // Front ends bound reads by shared messages, never local/system rows.
         // A persisted membership notice must not move that boundary forward.
         if message.system.is_some() {
@@ -200,28 +208,32 @@ impl ChatReads {
             self.boundary.clear();
             self.boundary_ids.clear();
         }
-        if secs == self.newest_secs && self.boundary_ids.insert(message.id.as_str().into()) {
-            self.boundary.push_back((
+        if secs == self.newest_secs {
+            let entry = (
                 message.id.as_str().into(),
                 message.is_from_me,
                 (!message.is_from_me).then(|| message.sender.as_str().into()),
-            ));
-            if self.boundary.len() > MAX_BOUNDARY
-                && let Some((dropped, ..)) = self.boundary.pop_front()
-            {
-                self.boundary_ids.remove(&dropped);
+            );
+            if self.boundary_ids.insert(entry.clone()) {
+                self.boundary.push_back(entry);
+                if self.boundary.len() > MAX_BOUNDARY
+                    && let Some(dropped) = self.boundary.pop_front()
+                {
+                    self.boundary_ids.remove(&dropped);
+                }
             }
         }
 
+        let participant = participant(jid, &message.sender);
         if message.is_from_me
-            || self
-                .seen
-                .iter()
-                .any(|id| id.as_ref() == message.id.as_str())
+            || self.seen.iter().any(|(id, sender)| {
+                id.as_ref() == message.id.as_str() && sender.as_ref() == participant
+            })
         {
             return false;
         }
-        self.seen.push_back(message.id.as_str().into());
+        self.seen
+            .push_back((message.id.as_str().into(), participant.into()));
         if self.seen.len() > MAX_TRACKED_UNREAD {
             self.seen.pop_front();
         }
@@ -281,7 +293,7 @@ impl ReadTracker {
                     .chats
                     .entry(chat_jid.clone())
                     .or_default()
-                    .observe(message);
+                    .observe(chat_jid, message);
                 // A message the read never covered ends the override here
                 // too, so it cannot suppress a badge this message legitimately
                 // raised. By coverage rather than by time: an arrival landing
@@ -325,15 +337,10 @@ impl ReadTracker {
                         // the receipt owed for a live message the page does
                         // not carry: the boundary still admitted a read
                         // naming it, and no receipt went out for it.
-                        reads.forget(
-                            chat.messages
-                                .iter()
-                                .filter(|message| message.system.is_none())
-                                .map(|message| message.id.as_str()),
-                        );
+                        reads.forget_page(chat);
                     }
                     for message in &chat.messages {
-                        reads.observe(message);
+                        reads.observe(&chat.jid, message);
                     }
                 }
                 false
@@ -353,7 +360,7 @@ impl ReadTracker {
         self.chats
             .entry(jid.to_string())
             .or_default()
-            .observe(message);
+            .observe(jid, message);
     }
 
     /// Where a read action for `jid` must stop, if the daemon knows.
@@ -361,13 +368,19 @@ impl ReadTracker {
         self.chats.get(jid).and_then(ChatReads::boundary)
     }
 
-    pub(super) fn revoke(&mut self, jid: &str, message_id: &str) -> bool {
+    pub(super) fn revoke(
+        &mut self,
+        jid: &str,
+        message_id: &str,
+        author: &oxidezap_core::RevokeAuthor,
+    ) -> bool {
         let Some(chat) = self.chats.get_mut(jid) else {
             return false;
         };
         let before = chat.unread.len();
         // Keep the seen ID and the read boundary so a replay cannot raise a new badge.
-        chat.unread.retain(|(id, _)| id.as_ref() != message_id);
+        chat.unread
+            .retain(|(id, sender)| id.as_ref() != message_id || !author.matches(false, sender));
         chat.unread.len() != before
     }
 
@@ -1075,6 +1088,24 @@ mod tests {
             owed.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
             ["newest"],
             "the page said nothing about the message it does not carry"
+        );
+    }
+
+    #[test]
+    fn older_revoked_group_row_preserves_another_participants_receipt() {
+        let mut bridge = bridge();
+        let jid = "7@g.us";
+        bridge.observe(received(
+            jid,
+            message("same", "1@lid", 200, false, false),
+            None,
+        ));
+        let mut other = message("same", "2@lid", 100, false, false);
+        other.mark_revoked();
+        bridge.observe(loaded(vec![stored_chat(jid, 1, vec![other])]));
+        assert_eq!(
+            bridge.reads().take_receipts(jid),
+            [("same".into(), "1@lid".into())]
         );
     }
 

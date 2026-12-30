@@ -7,6 +7,33 @@ use waproto::whatsapp as wa;
 
 use crate::types::MessageKind;
 
+/// Relay keys describe the sending account's perspective. History keys
+/// already describe the local account and do not go through this translation.
+pub fn relay_revoke_target<'a>(
+    source: &wacore::types::message::MessageSource,
+    sender: &'a str,
+    chat: &'a str,
+    key_from_me: bool,
+    participant: Option<&'a str>,
+    own: &[String],
+) -> (&'a str, bool) {
+    if key_from_me {
+        return (sender, source.is_from_me);
+    }
+    let direct = source.chat.is_pn() || source.chat.is_lid();
+    let author = participant.unwrap_or(if source.is_from_me && direct {
+        chat
+    } else {
+        sender
+    });
+    let mine = !source.is_from_me
+        && (participant.is_none()
+            || own.contains(&crate::store::message_identity::stored_sender(
+                author, false,
+            )));
+    (author, mine)
+}
+
 /// Whether a pin-in-chat message pins or unpins its target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PinOpKind {

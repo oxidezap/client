@@ -270,6 +270,8 @@ pub struct ContactCheckView {
 /// One address-book row, labels included.
 #[derive(Debug, Clone)]
 pub struct ContactView {
+    /// Identity shared with chat search when a contact has a known alias.
+    pub canonical_jid: Option<String>,
     pub jid: String,
     pub name: Option<String>,
     pub push_name: Option<String>,
@@ -298,6 +300,7 @@ fn contact_view_of(entry: oxidezap_chat_store::ContactEntry) -> ContactView {
     let phone = jid.split('@').next().map(str::to_string);
     let is_business = entry.business_name.is_some();
     ContactView {
+        canonical_jid: None,
         jid,
         name: entry.full_name.or(entry.first_name).or(entry.business_name),
         push_name: entry.push_name,
@@ -3267,12 +3270,38 @@ view_once:false,                    data,
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
+            let lookup = query.as_deref().map(|q| q.trim().to_lowercase());
             let entries = live
                 .chat_store
                 .contacts(query, limit.clamp(1, 200))
                 .await
                 .map_err(|e| format!("loading contacts failed: {e}"))?;
-            Ok(entries.into_iter().map(contact_view_of).collect())
+            let mut contacts = Vec::with_capacity(entries.len());
+            for entry in entries {
+                // A broad directory search can return hundreds of partial matches.
+                // Only an exact name can be used as the destination of a send.
+                let canonical = if !entry.jid.is_lid()
+                    && let Some(name) = &lookup
+                    && [
+                        entry.alias.as_deref(),
+                        entry.full_name.as_deref(),
+                        entry.first_name.as_deref(),
+                        entry.push_name.as_deref(),
+                        entry.business_name.as_deref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|label| label.trim().to_lowercase() == *name)
+                {
+                    live.names.chat_key(&live.client, &entry.jid).await
+                } else {
+                    None
+                };
+                let mut contact = contact_view_of(entry);
+                contact.canonical_jid = canonical.filter(|jid| jid != &contact.jid);
+                contacts.push(contact);
+            }
+            Ok(contacts)
         })
     }
 
