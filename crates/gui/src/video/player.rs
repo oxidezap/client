@@ -154,24 +154,28 @@ impl VideoPlayer {
         self.audio = Some(Arc::new(audio));
     }
 
-    fn remaining_audio(&self) -> Option<(&[f32], u32)> {
+    fn remaining_audio(&self) -> Option<(&VideoAudio, usize)> {
         let audio = self.audio.as_ref()?;
         // The mono track and the picture can have different durations.
         let offset = (self.current_time().as_secs_f64() * f64::from(audio.sample_rate)) as usize;
-        let samples = audio.samples.get(offset..)?;
-        (!samples.is_empty() && audio.sample_rate > 0).then_some((samples, audio.sample_rate))
+        (offset < audio.samples.len() && audio.sample_rate > 0).then_some((audio, offset))
     }
 
     pub fn start_audio(&self, output: &mut oxidezap_audio::AudioPlayer) {
-        if let Some((samples, rate)) = self.remaining_audio() {
+        if let Some((audio, offset)) = self.remaining_audio() {
+            let remaining = (audio.samples.len() - offset) as f32 / audio.sample_rate as f32;
             if output.is_active()
-                && let Some(fraction) =
-                    seek_in_loaded_audio(output.total_secs(), samples.len() as f32 / rate as f32)
+                && let Some(fraction) = seek_in_loaded_audio(output.total_secs(), remaining)
                 && output.seek(fraction)
             {
                 return;
             }
-            let _ = output.play_video_samples(samples, rate, self.speed);
+            let _ = output.play_video_track(
+                Arc::clone(&audio.samples),
+                offset,
+                audio.sample_rate,
+                self.speed,
+            );
         } else if output.is_active() {
             output.stop();
         }
@@ -452,9 +456,9 @@ mod tests {
             sample_rate,
         });
         let elapsed = player.seek_fraction(0.5);
-        let (samples, rate) = player.remaining_audio().unwrap();
-        assert_eq!(rate, sample_rate);
-        assert_eq!(samples[0], elapsed.as_millis() as f32);
+        let (audio, offset) = player.remaining_audio().unwrap();
+        assert_eq!(audio.sample_rate, sample_rate);
+        assert_eq!(audio.samples[offset], elapsed.as_millis() as f32);
         player.seek_fraction(0.75);
         assert!(player.remaining_audio().is_none());
         player.seek_fraction(0.95);

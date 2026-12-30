@@ -135,7 +135,8 @@ fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
     let mut player = oxidezap_audio::AudioPlayer::new();
     let restore = record_rates();
     player.set_speed(2.0);
-    let result = player.play_video_samples(&[0.0; 4800], 48000, 1.5);
+    let result = player.play_video_track(std::sync::Arc::from([0.0; 5000]), 200, 48000, 1.5);
+    let duration = player.total_secs();
     let sought = player.seek(0.25);
     player.pause();
     player.set_speed(0.5);
@@ -143,6 +144,7 @@ fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
     player.stop();
     let rates = restore.call0(&JsValue::UNDEFINED).unwrap();
     result.unwrap();
+    assert!((duration - 0.1).abs() < 0.0001);
     assert!(sought);
     assert_eq!(
         js_sys::Array::from(&rates)

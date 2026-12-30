@@ -492,6 +492,17 @@ impl AudioPlayer {
         self.play_video_samples(samples, src_sample_rate, 1.0)
     }
 
+    pub fn play_video_track(
+        &mut self,
+        samples: std::sync::Arc<[f32]>,
+        offset: usize,
+        src_sample_rate: u32,
+        speed: f32,
+    ) -> Result<(), PlayerError> {
+        let samples = samples.get(offset..).ok_or(PlayerError::EmptyAudio)?;
+        self.play_video_samples(samples, src_sample_rate, speed)
+    }
+
     pub fn play_video_samples(
         &mut self,
         samples: &[f32],
