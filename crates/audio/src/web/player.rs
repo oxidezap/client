@@ -67,7 +67,11 @@ impl VoiceDecoder {
                     .as_deref()
                     == Some("EncodingError")
                 {
-                    PlayerError::DecodeError(format!("{e:?}"))
+                    if crate::ogg_opus::damaged_voice(&bytes) {
+                        PlayerError::DecodeError(format!("{e:?}"))
+                    } else {
+                        PlayerError::NoSupportedConfig
+                    }
                 } else {
                     PlayerError::DeviceError(format!("{e:?}"))
                 }
@@ -300,6 +304,13 @@ impl AudioPlayer {
         let (tx, rx) = oneshot::channel();
         self.state.borrow_mut().completion = Some(tx);
         rx
+    }
+
+    #[must_use]
+    pub fn output_suspended(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|ctx| ctx.state() != web_sys::AudioContextState::Running)
     }
 
     #[must_use]

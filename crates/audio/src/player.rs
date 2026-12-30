@@ -258,6 +258,10 @@ mod cpal_output {
             self.track.started.take(self.stream.is_some())
         }
 
+        pub fn output_suspended(&self) -> bool {
+            false
+        }
+
         pub fn is_playing(&self) -> bool {
             self.track.is_playing.load(Ordering::Acquire)
         }
@@ -691,6 +695,7 @@ mod cpal_output {
         let mut decoder: Option<OpusDecoder> = None;
         let mut channel_count = 1usize;
         let mut pre_skip = 0usize;
+        let mut stream = None;
 
         while let Some(packet) = packet_reader
             .read_packet()
@@ -707,6 +712,7 @@ mod cpal_output {
                     let channels = packet.data[9];
                     // 48kHz priming samples the decoder must discard before real audio
                     pre_skip = u16::from_le_bytes([packet.data[10], packet.data[11]]) as usize;
+                    stream = Some((packet.stream_serial(), all_samples.len(), pre_skip));
                     channel_count = if channels > 1 { 2 } else { 1 };
                     let opus_channels = if channel_count == 2 {
                         Channels::Stereo
@@ -753,7 +759,20 @@ mod cpal_output {
                     };
                     let skip = pre_skip.min(mono.len());
                     pre_skip -= skip;
+                    let before = all_samples.len();
                     all_samples.extend_from_slice(&mono[skip..]);
+                    // Opus end granules include the initial decoder delay but
+                    // exclude padding in the final packet of each stream.
+                    if packet.last_in_stream()
+                        && let Some((serial, base, delay)) = stream
+                        && serial == packet.stream_serial()
+                        && let Ok(granule) = usize::try_from(packet.absgp_page())
+                        && let Some(end) =
+                            granule.checked_sub(delay).and_then(|n| base.checked_add(n))
+                        && end >= before
+                    {
+                        all_samples.truncate(end);
+                    }
                 }
                 Err(e) => warn!("Opus decode error (packet {}): {}", packet_count, e),
             }

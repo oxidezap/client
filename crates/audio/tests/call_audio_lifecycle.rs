@@ -155,6 +155,43 @@ fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
     );
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function suspendedVoiceContext() {
+    const state = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state');
+    const resume = AudioContext.prototype.resume;
+    let calls = 0;
+    Object.defineProperty(BaseAudioContext.prototype, 'state', {
+        ...state, get() { return calls > 1 ? "running" : "suspended"; }
+    });
+    AudioContext.prototype.resume = function() { calls++; return Promise.resolve(); };
+    return () => {
+        Object.defineProperty(BaseAudioContext.prototype, 'state', state);
+        AudioContext.prototype.resume = resume;
+        return calls;
+    };
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = suspendedVoiceContext)]
+    fn suspended_voice_context() -> js_sys::Function;
+}
+
+#[wasm_bindgen_test]
+fn a_blocked_voice_context_can_be_unlocked_by_the_next_gesture() {
+    let restore = suspended_voice_context();
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    player.unlock();
+    let blocked = player.output_suspended();
+    player.unlock();
+    let resumed = !player.output_suspended();
+    let calls = restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(
+        blocked && resumed,
+        "blocked={blocked} resumed={resumed} calls={calls:?}"
+    );
+    assert_eq!(calls.as_f64(), Some(2.0));
+}
+
 #[wasm_bindgen_test]
 async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     use oxidezap_audio::{AudioPlayer, PlayerError, VoiceDecoder};
@@ -167,6 +204,14 @@ async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     ));
     assert!(!player.is_active());
 
+    let unsupported = VoiceDecoder::prepare(std::sync::Arc::new(
+        b"fLaCexample-unrecognized-format".to_vec(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        decoder.finish(unsupported).await,
+        Err(PlayerError::NoSupportedConfig)
+    ));
     // Two seconds of mono PCM silence at 8 kHz.
     let mut wav = b"RIFF".to_vec();
     wav.extend_from_slice(&32036u32.to_le_bytes());

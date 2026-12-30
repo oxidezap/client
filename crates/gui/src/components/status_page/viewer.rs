@@ -254,11 +254,9 @@ pub(super) fn render_status_viewer(
                                 .cursor_pointer()
                                 .hover(|s| s.bg(status_fg.opacity(0.18)))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    stores::status(cx).update(cx, |st, cx| {
-                                        st.update_viewer(|v| v.paused = !v.paused, cx);
-                                    });
-                                }))
+                                .on_click(
+                                    cx.listener(|overlay, _, _, cx| overlay.toggle_playback(cx)),
+                                )
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -506,6 +504,9 @@ pub(super) fn render_status_viewer(
                             .is_some_and(|v| v.slide_seq == slide)
                         {
                             target.update(cx, |overlay, cx| {
+                                if is_audible {
+                                    overlay.unlock_audio();
+                                }
                                 overlay.release_media(cx);
                                 cx.notify();
                             });

@@ -93,6 +93,13 @@ impl SlideDecoder {
     }
 }
 
+// Native playback starts a slice at the unmute offset. Web Audio keeps
+// the entire clip. Both clocks agree on how much audio remains.
+fn voice_position_ms(duration_ms: u64, total: f32, elapsed: f32) -> u64 {
+    let remaining = ((total - elapsed).max(0.0) * 1000.0).round() as u64;
+    duration_ms.saturating_sub(remaining)
+}
+
 pub struct StatusOverlay {
     picker_scroll: ScrollHandle,
     pub(super) viewer_caption_scroll: ScrollHandle,
@@ -160,6 +167,10 @@ impl StatusOverlay {
                     this.stop_viewer(cx);
                     return;
                 };
+                // Resume in the opening gesture, before any download or decode.
+                if st.read(cx).viewer().is_some_and(|v| !v.muted) {
+                    this.unlock_audio();
+                }
                 if st.read(cx).viewer().is_some_and(|v| v.viewing_mine) {
                     crate::hooks::load_status_viewers(msg.id, cx);
                 }
@@ -311,9 +322,7 @@ impl StatusOverlay {
                 true
             }
             "space" => {
-                stores::status(cx).update(cx, |st, cx| {
-                    st.update_viewer(|v| v.paused = !v.paused, cx);
-                });
+                self.toggle_playback(cx);
                 true
             }
             _ => false,
@@ -442,6 +451,17 @@ impl StatusOverlay {
         self.audio_player.unlock();
     }
 
+    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if stores::status(cx)
+            .read(cx)
+            .viewer()
+            .is_some_and(|v| v.paused && !v.muted)
+        {
+            self.unlock_audio();
+        }
+        stores::status(cx).update(cx, |st, cx| st.update_viewer(|v| v.paused = !v.paused, cx));
+    }
+
     fn playback_paused(&self, viewer: &StatusViewerState, cx: &App) -> bool {
         viewer.paused
             || viewer.menu_open
@@ -533,11 +553,37 @@ impl StatusOverlay {
                         cx.notify();
                         return 1u8;
                     }
-                    let next_ms = v.progress_ms.saturating_add(dt_ms);
-                    if next_ms >= v.duration_ms {
-                        overlay.step_viewer(true, cx);
-                        return 0u8;
-                    }
+                    let next_ms = if !v.muted && matches!(overlay.asset, Some(SlideAsset::Voice(_)))
+                    {
+                        let player = &overlay.audio_player;
+                        if player.playback_error().is_some() {
+                            overlay.audio_player.stop();
+                            overlay.asset = Some(SlideAsset::Failed);
+                            cx.notify();
+                            return 1u8;
+                        }
+                        if player.is_finished() {
+                            overlay.step_viewer(true, cx);
+                            return 0u8;
+                        }
+                        if !player.is_playing() {
+                            return 1u8;
+                        }
+                        if player.output_suspended() {
+                            overlay.audio_player.stop();
+                            stores::status(cx)
+                                .update(cx, |st, cx| st.update_viewer(|v| v.paused = true, cx));
+                            return 1u8;
+                        }
+                        voice_position_ms(v.duration_ms, player.total_secs(), player.elapsed_secs())
+                    } else {
+                        let next = v.progress_ms.saturating_add(dt_ms);
+                        if next >= v.duration_ms {
+                            overlay.step_viewer(true, cx);
+                            return 0u8;
+                        }
+                        next
+                    };
                     stores::status(cx).update(cx, |st, cx| {
                         st.update_viewer(
                             |state| {
@@ -861,6 +907,13 @@ mod tests {
     }
 
     #[test]
+    fn unmuted_voice_progress_follows_playback_not_the_poll_interval() {
+        assert_eq!(voice_position_ms(2000, 2.0, 0.0), 0);
+        assert_eq!(voice_position_ms(2000, 2.0, 1.95), 1950);
+        assert_eq!(voice_position_ms(2000, 0.5, 0.45), 1950);
+    }
+
+    #[test]
     fn only_unreadable_voice_data_allows_cache_replacement() {
         use oxidezap_audio::PlayerError;
         for error in [
@@ -920,7 +973,7 @@ mod tests {
         overlay.update(cx, |v, cx| {
             assert!(v.is_active_media_ready(&msg, cx));
             let duration = stores::status(cx).read(cx).viewer().unwrap().duration_ms;
-            assert!((1950..=2050).contains(&duration), "{duration}");
+            assert_eq!(duration, 2000);
             assert!(!v.audio_player.is_active());
             v.stop_viewer(cx);
         });
