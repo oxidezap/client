@@ -126,7 +126,7 @@ impl StickersStore {
             self.favorite_index
                 .retain(|_, i| *i < self.local_favorites.len());
             for item in items {
-                if let Some(index) = self.index_of(&item.media) {
+                if let Some(index) = self.merge_aliases(&item.media) {
                     for key in keys(&item.media) {
                         self.removed.remove(&key);
                         self.favorite_index.insert(key, index);
@@ -151,6 +151,39 @@ impl StickersStore {
             self.recent_state = LibraryState::Ready;
         }
         cx.notify();
+    }
+
+    // A phone entry can connect an encrypted-only upload to a reupload
+    // already indexed by plaintext. Keep one slot and all learned aliases.
+    fn merge_aliases(&mut self, media: &DownloadableMedia) -> Option<usize> {
+        let (first, second) = {
+            let mut slots = keys(media).filter_map(|k| self.favorite_index.get(&k).copied());
+            (slots.next()?, slots.next())
+        };
+        let Some(second) = second.filter(|&other| other != first) else {
+            return Some(first);
+        };
+        let keep = first.min(second);
+        let drop = first.max(second);
+        self.favorites.remove(drop);
+        if drop < self.local_favorites.len() {
+            self.local_favorites.remove(drop);
+        }
+        for slot in self.favorite_index.values_mut() {
+            if *slot == drop {
+                *slot = keep;
+            } else if *slot > drop {
+                *slot -= 1;
+            }
+        }
+        Some(keep)
+    }
+
+    pub fn local_fallback(&self, item: &PickerSticker) -> Option<&PickerSticker> {
+        if item.source.is_some() {
+            return None;
+        }
+        self.local_favorites.get(self.index_of(&item.media)?)
     }
 
     fn index_of(&self, sticker: &DownloadableMedia) -> Option<usize> {
@@ -377,7 +410,10 @@ pub(crate) mod tests {
             assert_eq!(s.favorites().len(), 1);
             assert_eq!(s.favorites()[0].source, None);
             assert_eq!(s.favorites()[0].id, "synced");
+            let rendered = s.favorites()[0].clone();
+            assert_eq!(s.local_fallback(&rendered).unwrap().id, "original");
             s.apply_stickers(true, vec![], cx);
+            assert_eq!(s.local_fallback(&rendered).unwrap().id, "original");
             assert_eq!(s.favorites()[0].source.as_deref(), Some("chat"));
             assert_eq!(s.favorites()[0].id, "original");
         });
@@ -413,6 +449,31 @@ pub(crate) mod tests {
             ));
             s.apply_stickers(true, vec![], cx);
             assert!(s.favorites().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_phone_alias_merges_encrypted_only_and_reuploaded_local_favorites(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| StickersStore::new());
+        let synced = sample_sticker("synced", 9);
+        let mut historical = synced.clone();
+        historical.media.file_sha256.clear();
+        let mut reupload = synced.clone();
+        reupload.media.file_enc_sha256 = vec![44; 32];
+        let one = sticker_content(&historical);
+        let two = sticker_content(&reupload);
+        store.update(cx, |s, cx| {
+            s.toggle_local_favorite(&one, "first".into(), "id1".into(), cx);
+            s.toggle_local_favorite(&two, "second".into(), "id2".into(), cx);
+            assert_eq!(s.favorites().len(), 2);
+            s.apply_stickers(true, vec![synced.clone()], cx);
+            assert_eq!(s.favorites().len(), 1);
+            assert!(!s.toggle_local_favorite(&one, "first".into(), "id1".into(), cx));
+            s.apply_stickers(true, vec![synced], cx);
+            assert!(s.favorites().is_empty());
+            assert_eq!(s.favorite_state(&two), Some(false));
         });
     }
 

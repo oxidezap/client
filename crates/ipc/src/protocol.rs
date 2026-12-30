@@ -1333,6 +1333,8 @@ pub enum ClientRequest {
         source: Option<String>,
         message_id: String,
         target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        favorite_id: Option<Box<str>>,
     },
     /// Forward messages from one chat to another, in the order given. At most
     /// [`MAX_FORWARD_MESSAGES`] at a time.
@@ -1967,6 +1969,23 @@ pub enum ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_fallback_round_trips_and_legacy_requests_keep_their_shape() {
+        let old = r#"{"request":"reuse_composer_media","source":"chat","message_id":"original","target":"other"}"#;
+        let mut request = serde_json::from_str::<ClientRequest>(old).unwrap();
+        assert_eq!(serde_json::to_string(&request).unwrap(), old);
+        let ClientRequest::ReuseComposerMedia { favorite_id, .. } = &mut request else {
+            panic!()
+        };
+        assert!(favorite_id.is_none());
+        *favorite_id = Some("phone".into());
+        let encoded = serde_json::to_string(&request).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClientRequest>(&encoded).unwrap(),
+            request
+        );
+    }
 
     #[test]
     fn partial_forward_error_round_trips_its_sent_prefix() {

@@ -270,13 +270,19 @@ impl Bridge {
                 source,
                 message_id,
                 target,
+                favorite_id,
                 answer_to,
             } => {
                 let Some(permit) = self.permit() else {
                     let _ = reply.send(too_busy());
                     return None;
                 };
-                let task = client.reuse_composer_media(source, message_id, target);
+                let task = client.reuse_composer_media_with_favorite(
+                    source,
+                    message_id,
+                    target,
+                    favorite_id,
+                );
                 oxidezap_session::spawn(async move {
                     let result = mutation_answer(id, task.await);
                     answer_now(&answer_to, answered(id, result));

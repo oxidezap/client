@@ -2085,6 +2085,36 @@ async fn starred_and_pending_media_reads_project_rehydrated_quotes() {
     assert_eq!(quote.kind, Some(oxidezap_core::QuotedKind::Image));
 }
 
+#[tokio::test]
+async fn stale_phone_favorite_resolves_the_original_sticker_before_sending() {
+    let (store, _client) = test_session("removed-favorite").await;
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.direct_path = Some("/media/original".into());
+    let mut message = wa::Message::default();
+    message.sticker_message = MessageField::some(sticker);
+    feed(&store, incoming(message, "local-id", 1_700_000_000)).await;
+    let sync = super::sticker_sync::StickerSync::default();
+    let (resolved, synced) = super::mutations::resolve_composer_media(
+        &store,
+        &sync,
+        Some(TEST_PEER),
+        "local-id",
+        Some("removed-phone-id"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced, None);
+    assert_eq!(
+        resolved.sticker_message.direct_path.as_deref(),
+        Some("/media/original")
+    );
+    assert!(
+        super::mutations::resolve_composer_media(&store, &sync, None, "removed-phone-id", None,)
+            .await
+            .is_err()
+    );
+}
+
 async fn test_session(name: &str) -> (Arc<ChatStore>, Arc<Client>) {
     let (chat_store, bot) = test_bot(name).await;
     (chat_store, bot.client())

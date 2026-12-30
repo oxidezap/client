@@ -1814,6 +1814,7 @@ impl SessionHandle {
         source: Option<String>,
         message_id: String,
         target: String,
+        favorite_id: Option<String>,
     ) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
@@ -1821,6 +1822,7 @@ impl SessionHandle {
                 source,
                 message_id,
                 target,
+                favorite_id: favorite_id.map(String::into_boxed_str),
             },
             Awaiting::Mutation(tx),
         );

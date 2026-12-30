@@ -159,6 +159,7 @@ pub(super) async fn handle_request(
             source,
             message_id,
             target,
+            favorite_id,
         } => {
             let id = match addressed(id, "a composer media send needs an id to answer under") {
                 Ok(id) => id,
@@ -173,6 +174,7 @@ pub(super) async fn handle_request(
                     source,
                     message_id,
                     target,
+                    favorite_id: favorite_id.map(String::from),
                     answer_to: outbox.clone(),
                 },
             )

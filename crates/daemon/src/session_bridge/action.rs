@@ -46,6 +46,7 @@ pub enum Action {
         source: Option<String>,
         message_id: String,
         target: String,
+        favorite_id: Option<String>,
         answer_to: Outbox,
     },
     ForwardMessages {
