@@ -47,6 +47,9 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
         return (None, false, "typing…".to_string());
     }
     if let Some(msg) = chat.messages.last() {
+        if msg.view_once.is_some() {
+            return (None, false, msg.preview_text());
+        }
         // 1. Stub / system messages never carry sender prefix or delivery ticks.
         if let Some(notice) = &msg.system {
             let text = match notice {
@@ -112,7 +115,8 @@ fn classify_preview(chat: &Chat, is_typing: bool) -> (Option<IconName>, bool, St
         if let Some(album) = &msg.album
             && album.parent_album_id.is_none()
         {
-            let total = album.expected_image_count + album.expected_video_count;
+            let total =
+                u64::from(album.expected_image_count) + u64::from(album.expected_video_count);
             let text = if total > 0 {
                 format!("{prefix}Album ({total})")
             } else {
@@ -730,7 +734,7 @@ fn viewport_row(
 }
 
 fn sticker_preview(chat: &Chat, cx: &mut App) -> Option<ImageSource> {
-    let msg = chat.messages.last()?;
+    let msg = chat.messages.last().filter(|msg| msg.view_once.is_none())?;
     let media = msg
         .media
         .as_ref()

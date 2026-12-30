@@ -26,9 +26,7 @@ pub(crate) fn externalize_media(hub: &StateHub, event: &mut UiEvent) {
     let media = AccountMedia::new(hub.account_id());
     let epoch = media.epoch();
     match event {
-        UiEvent::MessageReceived { message, .. } => {
-            cache_media(&media, epoch, &message.id, &mut message.media)
-        }
+        UiEvent::MessageReceived { message, .. } => externalize_message(&media, epoch, message),
         UiEvent::HistoryLoaded { chats, .. } => {
             for chat in chats {
                 externalize_messages(&media, epoch, &mut chat.messages);
@@ -52,9 +50,22 @@ pub(super) fn externalize_messages(
     messages: &mut [ChatMessage],
 ) {
     for message in messages {
-        let id = message.id.clone();
-        cache_media(media, epoch, &id, &mut message.media);
+        externalize_message(media, epoch, message);
     }
+}
+
+fn externalize_message(media: &AccountMedia, epoch: usize, message: &mut ChatMessage) {
+    // A private card needs no poster or cache lookup. Only a complete inline
+    // payload has to cross the process boundary before the user opens it.
+    if let Some(once) = message.view_once
+        && let Some(asset) = &mut message.media
+        && (!once.available || asset.data_is_preview || asset.data.is_empty())
+    {
+        asset.cache_key = None;
+        asset.preview_cache_key = None;
+        return;
+    }
+    cache_media(media, epoch, &message.id, &mut message.media);
 }
 
 /// Externalize media previews/payloads carried by shared-media gallery items.

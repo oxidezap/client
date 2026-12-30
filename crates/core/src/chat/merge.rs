@@ -299,10 +299,31 @@ impl ChatMessage {
 }
 
 fn merge_from_existing(existing: &ChatMessage, message: &mut ChatMessage) {
+    // A delivery echo carries the creation, but may predate every response.
+    if let (Some(old), Some(new)) = (&existing.event, &mut message.event)
+        && !message.revoked
+        && !old.rsvps.is_empty()
+        && new.rsvps.is_empty()
+    {
+        new.rsvps.clone_from(&old.rsvps);
+        new.my_rsvp = old.my_rsvp;
+    }
+    if let Some(once) = existing.view_once
+        && !message.revoked
+        && message.is_from_me == existing.is_from_me
+        && (message.is_from_me || message.sender == existing.sender)
+        && (message.view_once.is_none()
+            || (once.available && message.view_once.is_some_and(|next| !next.available)))
+    {
+        message.view_once = Some(once);
+        message.content.clone_from(&existing.content);
+        message.media.clone_from(&existing.media);
+    }
     // The store never holds downloaded media bytes — hydrated rows come back
     // empty or with just a preview thumbnail; graft the bytes the live bubble
     // already fetched so a reload can't downgrade a full download.
-    if let Some(new_media) = message.media.as_mut()
+    if existing.view_once.is_some() == message.view_once.is_some()
+        && let Some(new_media) = message.media.as_mut()
         && let Some(old_media) = existing.media.as_ref()
         && !old_media.data.is_empty()
         && (new_media.data.is_empty()
@@ -355,6 +376,26 @@ fn merge_from_existing(existing: &ChatMessage, message: &mut ChatMessage) {
 #[cfg(test)]
 mod delete_for_me_tests {
     use super::*;
+
+    #[test]
+    fn view_once_history_cannot_downgrade_an_openable_message() {
+        let mut live = ChatMessage::new_incoming("once".into(), "peer".into(), "private".into());
+        live.view_once = Some(crate::ViewOnceContent {
+            kind: crate::ViewOnceKind::Text,
+            available: true,
+        });
+        let mut placeholder = live.clone();
+        placeholder.view_once.as_mut().unwrap().available = false;
+        placeholder.content.clear();
+        live.merge(placeholder);
+        assert_eq!(live.content, "private");
+        assert!(live.view_once.unwrap().available);
+        let mut tombstone = live.clone();
+        tombstone.mark_revoked();
+        live.merge(tombstone);
+        assert!(live.view_once.is_none());
+        assert_ne!(live.content, "private");
+    }
 
     #[test]
     fn local_delete_removes_exact_row_and_updates_preview() {

@@ -638,6 +638,7 @@ impl StatusStore {
         synthetic.is_status = true;
         synthetic.messages = status_messages
             .iter()
+            .filter(|m| m.view_once.is_none())
             .filter(|m| m.is_from_me || !self.is_author_muted(&m.sender))
             .map(|arc_m| {
                 let mut m = (**arc_m).clone();
@@ -1295,6 +1296,7 @@ mod tests {
         duration_secs: Option<u32>,
     ) -> MediaContent {
         MediaContent {
+            sticker_audio: None,
             media_type,
             data: Arc::new(Vec::new()),
             cache_key: None,

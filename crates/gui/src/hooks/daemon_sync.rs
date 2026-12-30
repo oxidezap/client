@@ -622,7 +622,8 @@ pub fn send_reaction(chat_jid: String, message_id: String, emoji: String, cx: &m
     let sender = stores::session(cx)
         .read(cx)
         .account()
-        .and_then(|a| a.jid.clone().or_else(|| a.lid.clone()))
+        .and_then(|a| a.lid.as_deref().or(a.jid.as_deref()))
+        .map(stores::chats::bare_jid)
         .unwrap_or_else(|| "me".to_string());
     stores::timeline(cx).update(cx, |tl, cx| {
         tl.apply_reaction_received(&chat_jid, &message_id, (None, None), &sender, &emoji, cx);

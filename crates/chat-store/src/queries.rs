@@ -3792,10 +3792,15 @@ impl ChatStore {
                             .or(dsl::push_name.like(pattern.clone()))
                             .or(dsl::first_name.like(pattern.clone()))
                             .or(dsl::business_name.like(pattern.clone()))
-                            .or(dsl::jid.eq_any(schema::contact_labels::table.filter(
-                                schema::contact_labels::device_id.eq(device_id)
-                                .and(schema::contact_labels::alias.like(pattern))
-                            ).select(schema::contact_labels::jid))),
+                            .or(dsl::jid.eq_any(
+                                schema::contact_labels::table
+                                    .filter(
+                                        schema::contact_labels::device_id
+                                            .eq(device_id)
+                                            .and(schema::contact_labels::alias.like(pattern)),
+                                    )
+                                    .select(schema::contact_labels::jid),
+                            )),
                     );
                 }
                 let rows: Vec<ContactRow> = q

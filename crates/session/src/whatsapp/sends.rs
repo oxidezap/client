@@ -8,6 +8,9 @@
 //! and what comes back — rather than a bubble rename — is the id the server
 //! assigned, which is what a script keys on.
 
+use super::outgoing::Uploaded;
+use whatsapp_rust::protobuf::MessageField;
+use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore_binary::jid::Jid;
 use whatsapp_rust::waproto::whatsapp as wa;
 
@@ -36,6 +39,7 @@ impl WhatsAppClient {
         text: String,
         reply_to: Option<String>,
         mentions: Vec<String>,
+        view_once: bool,
         announce: Option<tokio::sync::oneshot::Sender<String>>,
     ) -> Task<Result<SentReceipt, String>> {
         let session = self.session.clone();
@@ -80,6 +84,7 @@ impl WhatsAppClient {
                 }
             };
 
+            let message = super::outgoing::wrap_once(message, view_once);
             let client = &live.client;
             let msg_id = client.generate_message_id();
             admit_announced_outgoing(
@@ -95,10 +100,11 @@ impl WhatsAppClient {
                 .send(whatsapp_rust::SendRequest::new(&chat, message).with_options(options))
                 .await
             {
-                Ok(_) => Ok((
-                    msg_id.into_string(),
-                    whatsapp_rust::wacore::time::now_millis(),
-                )),
+                Ok(_) => {
+                    live.emit_outgoing_live_message(&chat, msg_id.as_str())
+                        .await;
+                    Ok((msg_id.into_string(), wacore::time::now_millis()))
+                }
                 Err(e) => {
                     super::mark_send_failed(&live.chat_store, &chat, msg_id.as_str());
                     Err(e.to_string())
@@ -119,6 +125,7 @@ impl WhatsAppClient {
         caption: Option<String>,
         mime_type: Option<String>,
         as_document: bool,
+        view_once: bool,
     ) -> Task<Result<SentReceipt, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
@@ -146,6 +153,7 @@ impl WhatsAppClient {
                 oxidezap_core::OutgoingMedia::for_mime(&mime)
             };
             let file = super::OutgoingFile {
+                view_once,
                 data,
                 kind,
                 mime_type: mime,
@@ -167,28 +175,7 @@ impl WhatsAppClient {
                 Err(e) => return Err(e.to_string()),
             };
             let message = super::outgoing::message(&file, shape, uploaded, None);
-            let msg_id = client.generate_message_id();
-            super::record_outgoing(
-                &live.chat_store,
-                &chat,
-                msg_id.as_str(),
-                &message,
-                &live.resolve_chat_names,
-            )?;
-            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-            match client
-                .send(whatsapp_rust::SendRequest::new(&chat, message).with_options(options))
-                .await
-            {
-                Ok(_) => Ok((
-                    msg_id.into_string(),
-                    whatsapp_rust::wacore::time::now_millis(),
-                )),
-                Err(e) => {
-                    super::mark_send_failed(&live.chat_store, &chat, msg_id.as_str());
-                    Err(e.to_string())
-                }
-            }
+            live.send_uploaded_media(&chat, message).await
         })
     }
 
@@ -201,6 +188,7 @@ impl WhatsAppClient {
         to: String,
         file_path: String,
         ptt: bool,
+        view_once: bool,
     ) -> Task<Result<SentReceipt, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
@@ -216,65 +204,23 @@ impl WhatsAppClient {
             if data.is_empty() {
                 return Err(format!("{file_path} is empty"));
             }
-            let client = &live.client;
-            let upload = match client
-                .upload(
-                    data,
-                    whatsapp_rust::wacore::download::MediaType::Audio,
-                    Default::default(),
-                )
+            let uploaded = live
+                .client
+                .upload(data, MediaType::Audio, Default::default())
                 .await
-            {
-                Ok(response) => response,
-                Err(e) => return Err(e.to_string()),
-            };
-            let message = {
-                let mut constructed: wa::Message = Default::default();
-                constructed.audio_message = whatsapp_rust::protobuf::MessageField::some({
-                    let mut constructed: wa::message::AudioMessage = Default::default();
-                    constructed.url = Some(upload.url);
-                    constructed.direct_path = Some(upload.direct_path);
-                    constructed.media_key = Some(upload.media_key.as_bytes().to_vec());
-                    constructed.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
-                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
-                    constructed.file_length = Some(upload.file_length);
-                    constructed.mimetype = Some("audio/ogg; codecs=opus".to_string());
-                    constructed.seconds = Some(0);
-                    constructed.ptt = Some(ptt);
-                    constructed
-                });
-                constructed
-            };
-            let msg_id = client.generate_message_id();
-            super::record_outgoing(
-                &live.chat_store,
-                &chat,
-                msg_id.as_str(),
-                &message,
-                &live.resolve_chat_names,
-            )?;
-            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-            match client
-                .send(whatsapp_rust::SendRequest::new(&chat, message).with_options(options))
+                .map_err(|e| e.to_string())?;
+            let mut message = wa::Message::default();
+            message.audio_message = MessageField::some(uploaded_audio(uploaded.into(), ptt));
+            live.send_uploaded_media(&chat, super::outgoing::wrap_once(message, view_once))
                 .await
-            {
-                Ok(_) => Ok((
-                    msg_id.into_string(),
-                    whatsapp_rust::wacore::time::now_millis(),
-                )),
-                Err(e) => {
-                    super::mark_send_failed(&live.chat_store, &chat, msg_id.as_str());
-                    Err(e.to_string())
-                }
-            }
         })
     }
 
-    /// Send a WebP sticker read from a daemon-local path.
     pub fn send_sticker_from_path(
         &self,
         to: String,
         file_path: String,
+        audio_path: Option<String>,
     ) -> Task<Result<SentReceipt, String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
@@ -282,64 +228,151 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let path = std::path::PathBuf::from(&file_path);
-            let data = crate::exec::unblock(move || std::fs::read(&path))
-                .await
-                .map_err(|e| format!("the send could not start: {e}"))?
-                .map_err(|e| format!("could not read {file_path}: {e}"))?;
-            if data.is_empty() {
-                return Err(format!("{file_path} is empty"));
-            }
-            let client = &live.client;
-            let upload = match client
-                .upload(
-                    data,
-                    whatsapp_rust::wacore::download::MediaType::Sticker,
-                    Default::default(),
-                )
-                .await
-            {
-                Ok(response) => response,
-                Err(e) => return Err(e.to_string()),
-            };
-            let message = {
-                let mut constructed: wa::Message = Default::default();
-                constructed.sticker_message = whatsapp_rust::protobuf::MessageField::some({
-                    let mut constructed: wa::message::StickerMessage = Default::default();
-                    constructed.url = Some(upload.url);
-                    constructed.direct_path = Some(upload.direct_path);
-                    constructed.media_key = Some(upload.media_key.as_bytes().to_vec());
-                    constructed.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
-                    constructed.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
-                    constructed.file_length = Some(upload.file_length);
-                    constructed.mimetype = Some("image/webp".to_string());
-                    constructed
-                });
-                constructed
-            };
-            let msg_id = client.generate_message_id();
-            super::record_outgoing(
-                &live.chat_store,
-                &chat,
-                msg_id.as_str(),
-                &message,
-                &live.resolve_chat_names,
-            )?;
-            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-            match client
-                .send(whatsapp_rust::SendRequest::new(&chat, message).with_options(options))
-                .await
-            {
-                Ok(_) => Ok((
-                    msg_id.into_string(),
-                    whatsapp_rust::wacore::time::now_millis(),
-                )),
-                Err(e) => {
-                    super::mark_send_failed(&live.chat_store, &chat, msg_id.as_str());
-                    Err(e.to_string())
-                }
-            }
+            let (data, audio) = crate::exec::unblock(move || {
+                let data = read_sticker_file(&file_path)?;
+                let audio = audio_path.as_deref().map(read_sticker_file).transpose()?;
+                Ok::<_, String>((data, audio))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            live.send_sticker_payload(&chat, data, audio).await
         })
+    }
+}
+
+pub(super) fn read_sticker_file(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    const MAX_BYTES: usize = oxidezap_core::sticker_pack::MAX_STICKER_BYTES;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BYTES as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| format!("could not read {path}: {e}"))?;
+    if data.is_empty() || data.len() > MAX_BYTES {
+        return Err(format!("{path} must contain 1 byte to 2 MiB"));
+    }
+    Ok(data)
+}
+
+fn uploaded_audio(upload: Uploaded, ptt: bool) -> wa::message::AudioMessage {
+    let mut audio = wa::message::AudioMessage::default();
+    audio.url = Some(upload.url);
+    audio.direct_path = Some(upload.direct_path);
+    audio.media_key = Some(upload.media_key);
+    audio.file_sha256 = Some(upload.file_sha256);
+    audio.file_enc_sha256 = Some(upload.file_enc_sha256);
+    audio.file_length = Some(upload.file_length);
+    audio.media_key_timestamp = Some(upload.media_key_timestamp);
+    audio.mimetype = Some("audio/ogg; codecs=opus".to_string());
+    audio.seconds = Some(0);
+    audio.ptt = Some(ptt);
+    audio
+}
+
+pub(super) fn sticker_metadata(data: &[u8]) -> Result<wa::message::StickerMessage, String> {
+    use image::ImageDecoder as _;
+    let decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(data))
+        .map_err(|e| format!("invalid WebP sticker: {e}"))?;
+    let (width, height) = decoder.dimensions();
+    let mut sticker = wa::message::StickerMessage::default();
+    sticker.is_animated = Some(decoder.has_animation());
+    sticker.width = Some(width);
+    sticker.height = Some(height);
+    sticker.mimetype = Some("image/webp".to_string());
+    Ok(sticker)
+}
+
+fn uploaded_sticker(
+    mut sticker: wa::message::StickerMessage,
+    upload: Uploaded,
+    audio: Option<Uploaded>,
+) -> wa::Message {
+    sticker.url = Some(upload.url);
+    sticker.direct_path = Some(upload.direct_path);
+    sticker.media_key = Some(upload.media_key);
+    sticker.file_sha256 = Some(upload.file_sha256);
+    sticker.file_enc_sha256 = Some(upload.file_enc_sha256);
+    sticker.file_length = Some(upload.file_length);
+    sticker.media_key_timestamp = Some(upload.media_key_timestamp);
+    let mut msg = wa::Message::default();
+    if let Some(audio) = audio {
+        sticker.audio = Some(wa::message::sticker_message::Audio::AudioMessage(Box::new(
+            uploaded_audio(audio, false),
+        )));
+        let mut inner = wa::Message::default();
+        inner.sticker_message = MessageField::some(sticker);
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = MessageField::some(inner);
+        msg.audio_sticker_message = MessageField::some(wrapper);
+    } else {
+        msg.sticker_message = MessageField::some(sticker);
+    }
+    msg
+}
+
+impl super::Session {
+    pub(super) async fn send_sticker_payload(
+        &self,
+        chat: &Jid,
+        data: Vec<u8>,
+        audio: Option<Vec<u8>>,
+    ) -> Result<SentReceipt, String> {
+        let sticker = sticker_metadata(&data)?;
+        let soundtrack = if let Some(bytes) = audio {
+            let header = bytes
+                .get(26)
+                .and_then(|&segments| bytes.get(27 + usize::from(segments)..));
+            if !bytes.starts_with(b"OggS")
+                || !header.is_some_and(|p| p.len() >= 19 && p.starts_with(b"OpusHead"))
+            {
+                return Err("sticker audio must be Ogg Opus".to_string());
+            }
+            Some(
+                self.client
+                    .upload(bytes, MediaType::Audio, Default::default())
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into(),
+            )
+        } else {
+            None
+        };
+        let upload = self
+            .client
+            .upload(data, MediaType::Sticker, Default::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        self.send_uploaded_media(chat, uploaded_sticker(sticker, upload.into(), soundtrack))
+            .await
+    }
+
+    async fn send_uploaded_media(
+        &self,
+        chat: &Jid,
+        message: wa::Message,
+    ) -> Result<SentReceipt, String> {
+        let msg_id = self.client.generate_message_id();
+        super::record_outgoing(
+            &self.chat_store,
+            chat,
+            msg_id.as_str(),
+            &message,
+            &self.resolve_chat_names,
+        )?;
+        let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
+        match self
+            .client
+            .send(whatsapp_rust::SendRequest::new(chat, message).with_options(options))
+            .await
+        {
+            Ok(_) => {
+                self.emit_outgoing_live_message(chat, msg_id.as_str()).await;
+                Ok((msg_id.into_string(), wacore::time::now_millis()))
+            }
+            Err(e) => {
+                super::mark_send_failed(&self.chat_store, chat, msg_id.as_str());
+                Err(e.to_string())
+            }
+        }
     }
 }
 
@@ -370,19 +403,34 @@ pub(super) async fn quoted_for_reply(
         .await
         .map_err(|e| format!("database query failed: {e}"))?
         .ok_or_else(|| format!("no message {message_id} to reply to"))?;
+    let once = stored.is_view_once();
     // The stored proto is the original: its thumbnail, duration and
     // animation flag are the quote's, not defaults to invent.
     let base = stored
         .message
         .as_deref()
+        .filter(|_| !once)
         .map(oxidezap_chat_store::normalized_message);
     Ok(oxidezap_core::QuotedMessage {
         remote_jid: None,
         message_id: stored.id,
         sender: stored.sender_jid.to_string(),
         sender_name: String::new(),
-        preview: stored.text.unwrap_or_default(),
-        kind: quoted_kind_of(&stored.kind),
+        preview: if once {
+            stored
+                .message
+                .as_deref()
+                .and_then(oxidezap_chat_store::view_once_kind)
+                .unwrap_or(oxidezap_core::ViewOnceKind::Unknown)
+                .preview()
+        } else {
+            stored.text.unwrap_or_default()
+        },
+        kind: if once {
+            None
+        } else {
+            quoted_kind_of(&stored.kind)
+        },
         thumbnail: base.and_then(crate::quoting::quoted_thumbnail),
         duration_secs: base.and_then(crate::quoting::quoted_duration_secs),
         is_animated: base.is_some_and(crate::quoting::quoted_is_animated),
@@ -441,6 +489,44 @@ fn guess_mime(file_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_sticker_round_trips_through_history_normalization() {
+        let upload = |id| Uploaded {
+            url: String::new(),
+            direct_path: format!("/media/{id}"),
+            media_key: vec![id; 32],
+            file_sha256: vec![id; 32],
+            file_enc_sha256: vec![id; 32],
+            file_length: 42,
+            media_key_timestamp: 123,
+            streaming_sidecar: None,
+        };
+        let mut raw = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(12, 16)
+            .write_to(&mut raw, image::ImageFormat::WebP)
+            .unwrap();
+        let sticker = sticker_metadata(raw.get_ref()).unwrap();
+        assert_eq!(
+            (sticker.width, sticker.height, sticker.is_animated),
+            (Some(12), Some(16), Some(false))
+        );
+        let plain = uploaded_sticker(sticker.clone(), upload(1), None);
+        assert!(plain.sticker_message.as_option().unwrap().audio.is_none());
+        let message = uploaded_sticker(sticker, upload(1), Some(upload(2)));
+        assert!(message.audio_sticker_message.as_option().is_some());
+        let base = oxidezap_chat_store::normalized_message(&message);
+        let media = super::super::media::media_of(base, None).unwrap();
+        assert_eq!(
+            super::super::media::media_of(&message, None),
+            Some(media.clone())
+        );
+        assert_eq!(media.downloadable.unwrap().direct_path, "/media/1");
+        let audio = media.sticker_audio.unwrap();
+        assert_eq!(audio.direct_path, "/media/2");
+        assert_eq!(audio.download_type, MediaType::Audio);
+        assert!(sticker_metadata(b"not a WebP").is_err());
+    }
 
     /// The kind decides inline versus document, so a photo with an odd
     /// extension still sends — as a document, which promises nothing.

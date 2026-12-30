@@ -16,7 +16,11 @@ default = []
 fixtures = []
 
 [dependencies]
+oxidezap-wire = { workspace = true }
+url = "2.5.9"
 async-trait = { workspace = true }
+flate2 = { workspace = true }
+sha2 = { version = "0.11.3", default-features = false }
 
 # Only for the call-state transitions, which refuse a second offer and say so.
 log = { workspace = true }

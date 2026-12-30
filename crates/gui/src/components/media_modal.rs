@@ -3849,6 +3849,7 @@ impl Render for MediaModal {
                     .or_else(|| active.thumb.clone())
             };
             let props = MediaViewerProps {
+                view_once: false,
                 open_seq: self.lightbox_seq,
                 message_id: active.id.clone(),
                 sender_name: active.sender_label.clone(),
@@ -3858,6 +3859,7 @@ impl Render for MediaModal {
                 caption: active.caption.clone(),
                 is_video: active.is_video,
                 is_sticker: false,
+                sticker_sound: None,
                 sticker_favorite: None,
                 sticker_pack_label: None,
                 caption_expanded: self.caption_expanded,
@@ -3874,6 +3876,7 @@ impl Render for MediaModal {
                 video_speed: self.video_player.speed(),
                 video_fullscreen: self.video_fullscreen,
                 video_pip: self.video_pip,
+                album_position: None,
                 can_prev: prev_item.is_some(),
                 can_next: next_item.is_some(),
                 filmstrip,

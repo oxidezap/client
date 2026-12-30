@@ -417,9 +417,10 @@ mod tests {
 }
 
 /// Cap animated WebP decoding so stickers stay compact in memory & GPU atlas.
-const MAX_ANIMATED_WEBP_FRAMES: usize = 20;
-const MAX_ANIMATED_WEBP_EDGE: u32 = 96;
-const MAX_ANIMATED_WEBP_SCAN_FRAMES: usize = 60;
+const MAX_ANIMATED_WEBP_FRAMES: usize = 48;
+const MAX_ANIMATED_WEBP_EDGE: u32 = 192;
+const MAX_ANIMATED_WEBP_SCAN_FRAMES: usize = 240;
+const MAX_ANIMATED_WEBP_CANVAS: u32 = 1024;
 
 /// Cap static photos decoded into `RenderImage` so inline photos stay ≤ 1.0 MiB,
 /// sidebar previews stay ≤ 16 KiB, and full-screen viewers stay sharp at 896px.
@@ -430,7 +431,7 @@ const MAX_MODAL_THUMB_EDGE: u32 = 512;
 const MAX_ORIGINAL_PHOTO_EDGE: u32 = 2048;
 
 /// Hard budget for the global decoded photo/sticker LRU cache.
-const MAX_DECODED_CACHE_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_DECODED_CACHE_BYTES: u64 = oxidezap_core::DECODED_IMAGE_BUDGET_BYTES;
 const MAX_DECODED_CACHE_ENTRIES: usize = 32;
 
 const PREVIEW_MODE_SALT: u64 = 0x5052_4556_0000_0001;
@@ -607,52 +608,83 @@ pub fn trim_decoded_image_cache(target_bytes: u64) -> usize {
     removed
 }
 
-/// Decode a multi-frame animated WebP by streaming frames one-by-one.
-///
-/// Never collects all full-size frames into a `Vec`, keeping peak temporary RAM
-/// tiny (~1 MiB instead of ~160 MiB) and capping output to
-/// [`MAX_ANIMATED_WEBP_FRAMES`] frames at [`MAX_ANIMATED_WEBP_EDGE`].
+// image::AnimationDecoder exposes a streaming iterator without a frame count.
+// Walk only the outer RIFF chunks so the first frame already has the right cadence.
+fn webp_frame_count(bytes: &[u8]) -> Option<usize> {
+    let size = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    let mut chunks = bytes.get(12..8usize.checked_add(size)?)?;
+    let mut count = 0;
+    while !chunks.is_empty() && count < MAX_ANIMATED_WEBP_SCAN_FRAMES {
+        let (header, rest) = chunks.split_at_checked(8)?;
+        let len = u32::from_le_bytes(header[4..].try_into().ok()?) as usize;
+        chunks = rest.get(len.checked_add(len % 2)?..)?;
+        count += usize::from(&header[..4] == b"ANMF");
+    }
+    Some(count)
+}
+
+fn sticker_dimensions(w: u32, h: u32, edge: u32, frames: usize) -> (u32, u32) {
+    // Two square 48-frame stickers at 192px would evict each other on every paint.
+    let pixels = MAX_DECODED_CACHE_BYTES / 4 / 4 / frames.max(1) as u64;
+    let scale = (edge as f64 / f64::from(w.max(h)))
+        .min(1.0)
+        .min((pixels as f64 / f64::from(w * h)).sqrt());
+    (
+        ((f64::from(w) * scale) as u32).max(1),
+        ((f64::from(h) * scale) as u32).max(1),
+    )
+}
+
+/// Composite every frame, keeping at most 48 evenly spaced samples. Delays
+/// of discarded frames belong to the preceding retained frame.
 pub fn decode_animated_webp(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
-    use image::AnimationDecoder as _;
-    use image::codecs::webp::WebPDecoder;
+    animated_webp(bytes, MAX_ANIMATED_WEBP_EDGE, MAX_ANIMATED_WEBP_FRAMES)
+}
 
-    if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
+pub(crate) fn animated_webp(
+    bytes: &[u8],
+    edge: u32,
+    frames: usize,
+) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use image::{AnimationDecoder as _, ImageDecoder as _};
+
+    if bytes.get(8..12)? != b"WEBP" {
         return None;
     }
-    let mut decoder = WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    if !decoder.has_animation() {
+    let mut decoder = image::codecs::webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    if !decoder.has_animation() || w.max(h) > MAX_ANIMATED_WEBP_CANVAS {
         return None;
     }
-    let _ = decoder.set_background_color(image::Rgba([0, 0, 0, 0]));
-
+    decoder.set_background_color(image::Rgba([0; 4])).ok()?;
+    let count = webp_frame_count(bytes)?;
+    let kept = count.min(MAX_ANIMATED_WEBP_FRAMES).min(frames);
+    let edge = edge.min(MAX_ANIMATED_WEBP_EDGE);
     let mut frames = smallvec::SmallVec::<[image::Frame; 1]>::new();
-    for (idx, item) in decoder.into_frames().enumerate() {
-        if idx >= MAX_ANIMATED_WEBP_SCAN_FRAMES || frames.len() >= MAX_ANIMATED_WEBP_FRAMES {
-            break;
-        }
-        let Ok(frame) = item else {
-            continue;
-        };
-        if idx % 2 != 0 {
-            continue;
-        }
-        let (num, den) = frame.delay().numer_denom_ms();
-        let scaled_delay = image::Delay::from_numer_denom_ms(num.max(40).saturating_mul(2), den);
+    let (nw, nh) = sticker_dimensions(w, h, edge, kept);
+    let mut source = decoder.into_frames();
+    for i in 0..kept {
+        let frame = source.next()?.ok()?;
+        let mut delay = frame.delay().numer_denom_ms().0.max(1);
         let buf = frame.into_buffer();
-        let (w, h) = buf.dimensions();
-        let mut out = if w > MAX_ANIMATED_WEBP_EDGE || h > MAX_ANIMATED_WEBP_EDGE {
-            let scale = (MAX_ANIMATED_WEBP_EDGE as f32 / w.max(h) as f32).min(1.0);
-            let nw = ((w as f32 * scale).round() as u32).max(1);
-            let nh = ((h as f32 * scale).round() as u32).max(1);
+        let mut out = if (nw, nh) != (w, h) {
             image::imageops::resize(&buf, nw, nh, image::imageops::FilterType::Triangle)
         } else {
             buf
         };
-        // GPUI's RenderImage expects BGRA pixels.
         for pixel in out.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
-        frames.push(image::Frame::from_parts(out, 0, 0, scaled_delay));
+        for _ in i * count / kept + 1..(i + 1) * count / kept {
+            let next = source.next()?.ok()?;
+            delay = delay.saturating_add(next.delay().numer_denom_ms().0.max(1));
+        }
+        frames.push(image::Frame::from_parts(
+            out,
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(delay, 1),
+        ));
     }
     (!frames.is_empty()).then(|| std::sync::Arc::new(gpui::RenderImage::new(frames)))
 }
@@ -662,14 +694,16 @@ pub(crate) fn decode_first_webp_frame(
     bytes: &[u8],
     max_edge: u32,
 ) -> Option<(std::sync::Arc<gpui::RenderImage>, u64)> {
-    use image::AnimationDecoder as _;
     use image::codecs::webp::WebPDecoder;
+    use image::{AnimationDecoder as _, ImageDecoder as _};
 
     if bytes.len() < 12 || !bytes.starts_with(b"RIFF") || &bytes[8..12] != b"WEBP" {
         return None;
     }
     let decoder = WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    if !decoder.has_animation() {
+    if !decoder.has_animation()
+        || decoder.dimensions().0.max(decoder.dimensions().1) > MAX_ANIMATED_WEBP_CANVAS
+    {
         return None;
     }
     let frame = decoder.into_frames().next()?.ok()?;
@@ -749,16 +783,15 @@ fn decode_photo_sync(
 ) -> Option<(CachedImageSource, u64)> {
     match image::guess_format(bytes).ok()? {
         image::ImageFormat::WebP => {
-            if allow_animation && let Some(animated) = decode_animated_webp(bytes) {
+            if allow_animation
+                && let Some(animated) = animated_webp(bytes, max_edge, MAX_ANIMATED_WEBP_FRAMES)
+            {
                 let sz = animated.size(0);
                 let approx = (animated.frame_count().max(1) as u64)
                     .saturating_mul(u64::from(sz.width.0.max(1) as u32))
                     .saturating_mul(u64::from(sz.height.0.max(1) as u32))
                     .saturating_mul(4);
-                Some((
-                    CachedImageSource::Render(animated),
-                    approx.max(bytes.len() as u64),
-                ))
+                Some((CachedImageSource::Render(animated), approx))
             } else {
                 let (render_img, cost) = decode_static_photo(bytes, max_edge)?;
                 Some((CachedImageSource::Render(render_img), cost))
@@ -833,7 +866,12 @@ fn insert_decoded_photo(key: u64, source: CachedImageSource, cost_bytes: u64) ->
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn enqueue_photo_decode(key: u64, max_edge: u32, allow_animation: bool, bytes: Vec<u8>) {
+fn enqueue_photo_decode(
+    key: u64,
+    max_edge: u32,
+    allow_animation: bool,
+    bytes: std::borrow::Cow<'_, [u8]>,
+) {
     if FAILED_PHOTO_DECODES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -875,7 +913,10 @@ fn enqueue_photo_decode(key: u64, max_edge: u32, allow_animation: bool, bytes: V
             });
         tx
     });
-    if tx.send((key, max_edge, allow_animation, bytes)).is_err() {
+    if tx
+        .send((key, max_edge, allow_animation, bytes.into_owned()))
+        .is_err()
+    {
         PENDING_PHOTO_DECODES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -893,6 +934,17 @@ fn decode_photo_buffer_with_mode(
         return None;
     }
     let key = hash_image_bytes(bytes) ^ mode_salt;
+    decode_cached(key, max_edge, allow_animation, || {
+        Some(std::borrow::Cow::Borrowed(bytes))
+    })
+}
+
+fn decode_cached<'a>(
+    key: u64,
+    max_edge: u32,
+    allow_animation: bool,
+    load: impl FnOnce() -> Option<std::borrow::Cow<'a, [u8]>>,
+) -> Option<gpui::ImageSource> {
     {
         let mut cache = DECODED_IMAGE_CACHE
             .lock()
@@ -905,16 +957,17 @@ fn decode_photo_buffer_with_mode(
         }
     }
 
+    let bytes = load()?;
     #[cfg(not(target_family = "wasm"))]
     {
         // Never block the UI thread: enqueue decode and let the epoch watcher repaint.
-        enqueue_photo_decode(key, max_edge, allow_animation, bytes.to_vec());
+        enqueue_photo_decode(key, max_edge, allow_animation, bytes);
         None
     }
 
     #[cfg(target_family = "wasm")]
     {
-        let (source, cost_bytes) = decode_photo_sync(bytes, max_edge, allow_animation)?;
+        let (source, cost_bytes) = decode_photo_sync(&bytes, max_edge, allow_animation)?;
         Some(insert_decoded_photo(key, source, cost_bytes))
     }
 }
@@ -946,6 +999,17 @@ pub fn decode_photo_buffer(bytes: &[u8]) -> Option<gpui::ImageSource> {
     decode_photo_buffer_with_mode(bytes, MAX_STATIC_PHOTO_EDGE, true, 0)
 }
 
+pub(crate) fn reaction_image(encoded: &str) -> Option<(u64, gpui::ImageSource)> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    encoded.hash(&mut hash);
+    let key = hash.finish();
+    let image = decode_cached(key, MAX_PREVIEW_PHOTO_EDGE, true, || {
+        oxidezap_core::base64::decode(encoded).map(std::borrow::Cow::Owned)
+    })?;
+    Some((key, image))
+}
+
 /// Static 64px preview variant for sidebar rows (never animates).
 pub fn decode_photo_buffer_preview(bytes: &[u8]) -> Option<gpui::ImageSource> {
     decode_photo_buffer_with_mode(bytes, MAX_PREVIEW_PHOTO_EDGE, false, PREVIEW_MODE_SALT)
@@ -957,8 +1021,73 @@ pub fn decode_photo_buffer_hd(bytes: &[u8]) -> Option<gpui::ImageSource> {
 }
 
 #[cfg(test)]
-mod animated_webp_tests {
+pub(crate) mod animated_webp_tests {
     use super::{decode_animated_webp, decode_photo_buffer};
+
+    pub(crate) fn animation(frame_count: usize) -> Vec<u8> {
+        fn chunk(target: &mut Vec<u8>, name: &[u8; 4], payload: &[u8]) {
+            target.extend(name);
+            target.extend((payload.len() as u32).to_le_bytes());
+            target.extend(payload);
+            if !payload.len().is_multiple_of(2) {
+                target.push(0);
+            }
+        }
+        let img = image::RgbaImage::from_pixel(240, 4, image::Rgba([255, 0, 0, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut bytes, image::ImageFormat::WebP)
+            .unwrap();
+        let mut body = b"WEBP".to_vec();
+        chunk(&mut body, b"VP8X", &[18, 0, 0, 0, 239, 0, 0, 3, 0, 0]);
+        chunk(&mut body, b"ANIM", &[0; 6]);
+        for i in 0..frame_count {
+            let mut frame = vec![0; 6];
+            frame.extend([239, 0, 0, 3, 0, 0, 25 + (i % 2) as u8, 0, 0, 0]);
+            frame.extend(&bytes.get_ref()[12..]);
+            chunk(&mut body, b"ANMF", &frame);
+        }
+        let mut raw = Vec::new();
+        chunk(&mut raw, b"RIFF", &body);
+        raw
+    }
+
+    #[test]
+    fn sticker_dimensions_bound_each_animation_without_skipping_frames() {
+        assert_eq!(super::sticker_dimensions(512, 512, 192, 20), (192, 192));
+        assert_eq!(super::sticker_dimensions(512, 512, 192, 48), (128, 128));
+        assert_eq!(super::sticker_dimensions(512, 512, 64, 48), (64, 64));
+    }
+
+    #[test]
+    fn sticker_frame_count_bounds_riff_lengths_and_skips_padded_chunks() {
+        let mut bytes = animation(3);
+        let riff_len = bytes.len() - 8 + 10;
+        bytes[4..8].copy_from_slice(&(riff_len as u32).to_le_bytes());
+        bytes.splice(12..12, *b"JUNK\x01\0\0\0x\0");
+        assert_eq!(super::webp_frame_count(&bytes), Some(3));
+        bytes[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(super::webp_frame_count(&bytes), None);
+        assert_eq!(super::webp_frame_count(&animation(241)), Some(240));
+    }
+
+    #[test]
+    fn sticker_animation_preserves_short_cadence_and_long_duration() {
+        for n in [2, 47, 48, 49, 96] {
+            let image = decode_animated_webp(&animation(n)).unwrap();
+            assert_eq!(image.frame_count(), n.min(48));
+            assert_eq!(image.size(0).width.0, 192);
+            assert_eq!(&image.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+            let delay = |i| image.delay(i).numer_denom_ms().0;
+            if n <= 48 {
+                assert_eq!((delay(0), delay(1)), (25, 26));
+            }
+            assert_eq!(
+                (0..image.frame_count()).map(delay).sum::<u32>(),
+                (25 * n + n / 2) as u32
+            );
+        }
+    }
 
     fn wait_for_photo(bytes: &[u8]) -> Option<gpui::ImageSource> {
         for _ in 0..100 {

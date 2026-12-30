@@ -50,11 +50,7 @@ pub enum MessageKind {
     /// Placeholder for a message that could not be decrypted **yet** — a
     /// retry or a PDO placeholder-resend may still fill it in.
     Undecryptable,
-    /// A view-once photo, video or voice note the server fanned out as
-    /// `<unavailable>`. The phone never shares that content with a companion,
-    /// so unlike [`Undecryptable`](Self::Undecryptable) this will not resolve —
-    /// it is the one-time chip WA Web renders ("open on your phone"), not a
-    /// "waiting for this message" placeholder.
+    /// A view-once envelope or its phone-only unavailable placeholder.
     ViewOnce,
     /// A hosted-content fanout. Permanently unavailable to a companion, like
     /// [`ViewOnce`](Self::ViewOnce).
@@ -373,6 +369,14 @@ pub struct StoredMessage {
 }
 
 impl StoredMessage {
+    pub fn is_view_once(&self) -> bool {
+        self.kind == MessageKind::ViewOnce
+            || self
+                .message
+                .as_deref()
+                .is_some_and(|m| crate::view_once_kind(m).is_some())
+    }
+
     /// Whether this page row can occupy one slot in the unread tail returned
     /// by [`crate::ChatStore::page_with_unread`]. The count determines how
     /// many eligible rows, starting at the newest, are actually unread.

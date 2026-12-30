@@ -118,6 +118,13 @@ pub(super) async fn writer_loop(
                 }
                 let _ = done.send(outcome);
             }
+            WriterMsg::SaveStickerPack {
+                pack,
+                archive,
+                done,
+            } => {
+                let _ = done.send(super::saved_packs::save(&db, device_id, pack, archive).await);
+            }
             WriterMsg::InboundDurability { event, done } => {
                 // The hook is isolated on both sides: a poison inbound cannot
                 // roll back earlier local writes, and failure to persist those
@@ -166,6 +173,7 @@ pub(super) async fn writer_loop(
                                 WriterMsg::Flush(_)
                                     | WriterMsg::Stop(_)
                                     | WriterMsg::InboundDurability { .. }
+                                    | WriterMsg::SaveStickerPack { .. }
                             ) =>
                         {
                             pending.push_back(queued);
@@ -967,8 +975,8 @@ fn apply_writer_msg(
             }
             Ok(())
         }
-        // Barriers, both: neither ever reaches a batch.
-        WriterMsg::Flush(_) | WriterMsg::Stop(_) => Ok(()),
+        // These commands receive a reply outside the batched transaction.
+        WriterMsg::Flush(_) | WriterMsg::Stop(_) | WriterMsg::SaveStickerPack { .. } => Ok(()),
     }
 }
 

@@ -18,6 +18,25 @@ pub enum DaemonEvent {
         chat_jid: String,
         message_id: String,
     },
+    EventResponsesUpdated {
+        chat_jid: String,
+        event_id: String,
+        rsvps: Vec<crate::dto::RsvpDto>,
+        my_rsvp: Option<crate::dto::RsvpStatus>,
+    },
+    PollVotesUpdated {
+        chat_jid: String,
+        poll_id: String,
+        voters: Vec<Vec<String>>,
+        my_votes: Vec<u32>,
+    },
+    ReactionReceived {
+        chat_jid: String,
+        message_id: String,
+        target_author: Option<String>,
+        sender: String,
+        emoji: String,
+    },
     /// A chat was updated (unread count, last message, pinned, muted).
     ChatUpdated(ChatDto),
     /// Peer presence state changed.

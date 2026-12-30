@@ -297,3 +297,13 @@ diesel::allow_tables_to_appear_in_same_query!(
     pin_in_chat_message,
     poll_votes
 );
+
+diesel::table! {
+    saved_sticker_packs (device_id, hash) {
+        device_id -> Integer,
+        hash -> Binary,
+        name -> Text,
+        tray -> Nullable<Text>,
+        archive -> Binary,
+    }
+}

@@ -1145,6 +1145,49 @@ async fn status_envelopes_never_emit_live_conversation_bubbles() {
 }
 
 #[tokio::test]
+async fn view_once_phone_only_fanout_arrives_live() {
+    use whatsapp_rust::wacore::types::events::{
+        DecryptFailMode, EventKind, UnavailableType, UndecryptableMessage,
+    };
+    assert!(super::DATA_EVENT_KINDS.contains(&EventKind::UndecryptableMessage));
+    let (store, client) = test_session("once-unavailable").await;
+    let (ui_tx, mut ui_rx) = super::ui_queue::channel(
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(super::ui_queue::HistoryBudget::new()),
+    );
+    let event = UndecryptableMessage::builder()
+        .info(Arc::new(live_info(
+            TEST_PEER,
+            TEST_PEER,
+            None,
+            "ONCE",
+            1_700_000_100,
+        )))
+        .is_unavailable(true)
+        .unavailable_type(UnavailableType::ViewOnce)
+        .decrypt_fail_mode(DecryptFailMode::Show)
+        .build();
+    WhatsAppClient::handle_event(
+        Arc::new(Event::UndecryptableMessage(event)),
+        client,
+        ui_tx,
+        CallRegistry::default(),
+        Arc::new(book_with(&store)),
+        None,
+        None,
+        None,
+        0,
+    )
+    .await;
+    let Ok(oxidezap_core::UiEvent::MessageReceived { message, .. }) = ui_rx.try_recv() else {
+        panic!("missing view-once card");
+    };
+    assert_eq!(message.id, "ONCE");
+    assert!(!message.view_once.unwrap().available);
+    assert!(message.media.is_none());
+}
+
+#[tokio::test]
 async fn live_message_carries_store_notification_decision() {
     let (chat_store, client) = test_session("notification-policy").await;
     let info = live_info(
@@ -2362,6 +2405,7 @@ fn history_fallbacks_do_not_expose_internal_lids() {
 #[test]
 fn alias_history_unread_deduplicates_only_matching_messages() {
     let message = |id: &str| ChatMessage {
+        view_once: None,
         id: id.to_string(),
         sender: "12025550143@s.whatsapp.net".to_string(),
         sender_name: None,
@@ -2421,6 +2465,7 @@ fn alias_history_unread_deduplicates_only_matching_messages() {
 #[test]
 fn watched_updates_come_back_watched() {
     let update = |id: &str, from_me: bool| ChatMessage {
+        view_once: None,
         id: id.to_string(),
         sender: "12025550143@s.whatsapp.net".to_string(),
         sender_name: None,
@@ -5802,3 +5847,5 @@ fn rejected_references_and_transient_routes_are_distinct() {
         super::DownloadFailure::Transient(_)
     ));
 }
+
+mod rich_hooks;

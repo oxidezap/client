@@ -360,6 +360,8 @@ pub fn dispatch_ui_event(event: UiEvent, cx: &mut App) {
         | UiEvent::SystemNotice { .. }
         | UiEvent::ChatPresence { .. }
         | UiEvent::PresenceUpdated { .. }
+        | UiEvent::MessageRevoked { .. }
+        | UiEvent::EventResponsesUpdated { .. }
         | UiEvent::PollVotesUpdated { .. }
         | UiEvent::FavoritesUpdated { .. }
         | UiEvent::LabelsUpdated { .. }
@@ -677,6 +679,27 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
                 c.apply_availability(jid, availability, cx);
             });
         }
+        UiEvent::MessageRevoked {
+            chat_jid,
+            message_id,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_message_revoked(&chat_jid, &message_id, cx)
+            });
+            stores::chats(cx).update(cx, |t, cx| {
+                t.apply_message_revoked(&chat_jid, &message_id, cx)
+            });
+        }
+        UiEvent::EventResponsesUpdated {
+            chat_jid,
+            event_id,
+            rsvps,
+            my_rsvp,
+        } => {
+            stores::timeline(cx).update(cx, |t, cx| {
+                t.apply_event_responses(&chat_jid, &event_id, rsvps, my_rsvp, cx)
+            });
+        }
         UiEvent::PollVotesUpdated {
             chat_jid,
             poll_id,
@@ -939,6 +962,62 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].id, "new");
             assert!(!tl.read(cx).is_loading(jid));
+        });
+    }
+
+    #[gpui::test]
+    fn rsvp_hooks_preserve_the_event_and_stop_at_revoke(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{EventContent, EventRsvpEntry, EventRsvpStatus as Answer};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let timeline = stores::timeline(cx);
+            let mut row = fixtures::message("ev", fixtures::PEER, "Dinner");
+            row.event = Some(EventContent {
+                name: "Dinner".into(),
+                location_name: Some("Park".into()),
+                rsvps: vec![],
+                my_rsvp: None,
+                start_time: None,
+                end_time: None,
+                join_link: None,
+                description: None,
+                is_canceled: false,
+                extra_guests_allowed: false,
+            });
+            timeline.update(cx, |s, cx| {
+                s.apply_message_received(fixtures::PEER.into(), row.clone(), cx)
+            });
+            let response = UiEvent::EventResponsesUpdated {
+                chat_jid: fixtures::PEER.into(),
+                event_id: "ev".into(),
+                my_rsvp: Some(Answer::Going),
+                rsvps: vec![EventRsvpEntry {
+                    responder_jid: "1@lid".into(),
+                    status: Answer::Going,
+                    extra_guests: 0,
+                    timestamp_ms: 12345,
+                }],
+            };
+            dispatch_ui_event(response.clone(), cx);
+            timeline.update(cx, |s, cx| {
+                s.apply_message_received(fixtures::PEER.into(), row, cx)
+            });
+            let rows = timeline.read(cx).messages_for(fixtures::PEER);
+            let event = rows[0].event.as_ref().unwrap();
+            assert_eq!(event.location_name.as_deref(), Some("Park"));
+            assert_eq!(event.rsvps.len(), 1);
+            assert_eq!(event.my_rsvp, Some(Answer::Going));
+            dispatch_ui_event(
+                UiEvent::MessageRevoked {
+                    chat_jid: fixtures::PEER.into(),
+                    message_id: "ev".into(),
+                },
+                cx,
+            );
+            dispatch_ui_event(response, cx);
+            let rows = timeline.read(cx).messages_for(fixtures::PEER);
+            assert!(rows[0].revoked && rows[0].event.is_none());
         });
     }
 

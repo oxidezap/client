@@ -43,6 +43,7 @@ pub(super) fn apply_edit(
                 .filter(dsl::id.eq(target.id))
                 // A tombstone absorbs edits too: revoked content must not resurface.
                 .filter(dsl::revoked.eq(false))
+                .filter(dsl::kind.ne("view_once"))
                 .filter(dsl::edited_at_ms.is_null().or(dsl::edited_at_ms.le(ts_ms))),
         )
         .set((

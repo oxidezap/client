@@ -31,6 +31,7 @@ mod recovery;
 mod renditions;
 pub(crate) mod retirement;
 mod revoke;
+mod saved_packs;
 mod scheduled;
 pub use scheduled::opened_inbound;
 pub(crate) mod shared_history;
@@ -57,7 +58,7 @@ use whatsapp_rust_sqlite_storage::{SharedSqlite, SqliteStore};
 #[cfg(feature = "search")]
 use crate::error::db_err;
 use crate::error::{ChatStoreError, Result};
-use crate::materialize::{extract_text, message_kind};
+use crate::materialize::storage_projection;
 use crate::types::{ChatNameWrite, GroupHierarchyWrite, StoreChange};
 
 // Reachable at the paths they had while this was one file, so the rest of the
@@ -201,6 +202,11 @@ impl WriterSender {
 }
 
 pub(crate) enum WriterMsg {
+    SaveStickerPack {
+        pack: oxidezap_core::sticker_pack::SavedStickerPack,
+        archive: Vec<u8>,
+        done: oneshot::Sender<Result<()>>,
+    },
     Event(Arc<Event>),
     Operation {
         chat: Jid,
@@ -579,7 +585,9 @@ struct MigrationCount {
 }
 
 #[derive(diesel::QueryableByName)]
-struct UnknownKindRow {
+struct ProjectionRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    kind: String,
     #[diesel(sql_type = diesel::sql_types::BigInt)]
     id: i64,
     #[diesel(sql_type = diesel::sql_types::Integer)]
@@ -601,10 +609,10 @@ struct MetadataValue {
 /// One-time, classifier-versioned repair. Candidate rows are loaded in bounded
 /// id pages, and the marker is committed with the updates so an interrupted
 /// pass rolls back rather than leaving a half-repaired database.
-fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryResult<()> {
+fn repair_message_projections(conn: &mut diesel::SqliteConnection) -> QueryResult<()> {
     use diesel::sql_types::{BigInt, Nullable, Text};
     const KEY: &str = "message_kind_classifier";
-    const VERSION: &str = "2026-12-09-v3";
+    const VERSION: &str = "2026-12-30-v4";
     conn.transaction(|conn| {
         let version = diesel::sql_query("SELECT value FROM chat_store_meta WHERE key = ?")
             .bind::<Text, _>(KEY)
@@ -617,12 +625,13 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
         let mut after_id = 0_i64;
         loop {
             let rows = diesel::sql_query(
-                "SELECT id, device_id, chat_jid, proto, proto_codec FROM messages \
-                 WHERE id > ? AND kind = 'unknown' AND revoked = 0 AND proto IS NOT NULL \
-                 ORDER BY id LIMIT 256",
+                "SELECT id, device_id, chat_jid, kind, proto, proto_codec FROM messages \
+                 WHERE id > ? AND revoked = 0 AND proto IS NOT NULL \
+                 AND kind IN ('unknown', 'text', 'image', 'video', 'audio', 'ptt', 'document') \
+                 ORDER BY id LIMIT 128",
             )
             .bind::<BigInt, _>(after_id)
-            .load::<UnknownKindRow>(conn)?;
+            .load::<ProjectionRow>(conn)?;
             if rows.is_empty() {
                 break;
             }
@@ -634,6 +643,9 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                 else {
                     continue;
                 };
+                if row.kind != "unknown" && crate::view_once_kind(&message).is_none() {
+                    continue;
+                }
                 if shared_history::repair_legacy(
                     conn,
                     row.device_id,
@@ -644,19 +656,16 @@ fn repair_unknown_message_kinds(conn: &mut diesel::SqliteConnection) -> QueryRes
                     affected_chats.insert((row.device_id, row.chat_jid));
                     continue;
                 }
-                let kind = crate::materialize::message_kind(&message);
+                let (kind, text) = storage_projection(&message);
                 if kind == "unknown" {
                     continue;
                 }
                 if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
                     read_state::remove_row_badge(conn, row.device_id, &row.chat_jid, row.id)?;
                 }
-                let text = crate::materialize::extract_text(
-                    crate::materialize::normalized_message(&message),
-                );
                 diesel::sql_query(
                     "UPDATE messages SET kind = ?, text_content = ? \
-                     WHERE id = ? AND kind = 'unknown' AND revoked = 0",
+                     WHERE id = ? AND revoked = 0",
                 )
                 .bind::<Text, _>(kind)
                 .bind::<Nullable<Text>, _>(text)
@@ -694,7 +703,7 @@ impl ChatStore {
             adopt_renumbered(conn).map_err(crate::error::db_err)?;
             conn.run_pending_migrations(MIGRATIONS)
                 .map_err(StoreError::Migration)?;
-            repair_unknown_message_kinds(conn).map_err(crate::error::db_err)?;
+            repair_message_projections(conn).map_err(crate::error::db_err)?;
             renditions::backfill(conn).map_err(crate::error::db_err)?;
             read_state::repair_non_message_badges(conn).map_err(crate::error::db_err)?;
             #[cfg(feature = "search")]
@@ -855,14 +864,14 @@ impl ChatStore {
         message: &wa::Message,
         timestamp: DateTime<Utc>,
     ) -> Result<()> {
-        let base = crate::materialize::normalized_message(message);
+        let (kind, text) = storage_projection(message);
         self.tx
             .send(WriterMsg::Outgoing {
                 chat: chat.clone(),
                 msg_id: msg_id.into(),
                 proto: waproto::codec::message_to_vec(message),
-                kind: message_kind(message),
-                text: extract_text(base),
+                kind,
+                text,
                 timestamp_ms: timestamp.timestamp_millis(),
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
@@ -908,14 +917,14 @@ impl ChatStore {
         new_content: &wa::Message,
         timestamp: DateTime<Utc>,
     ) -> Result<()> {
-        let base = crate::materialize::normalized_message(new_content);
+        let (kind, text) = storage_projection(new_content);
         self.tx
             .send(WriterMsg::Edit {
                 chat: chat.clone(),
                 target_id: target_id.to_owned(),
                 proto: waproto::codec::message_to_vec(new_content),
-                kind: message_kind(new_content),
-                text: extract_text(base),
+                kind,
+                text,
                 timestamp_ms: timestamp.timestamp_millis(),
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))

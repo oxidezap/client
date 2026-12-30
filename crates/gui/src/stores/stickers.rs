@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use gpui::Context;
 use indexmap::IndexMap;
+use oxidezap_core::sticker_pack::SavedStickerPack;
 use oxidezap_core::{
     ComposerMediaRequest, DownloadableMedia, MediaContent, PickerSticker, StickerSource,
 };
@@ -59,9 +60,41 @@ struct LocalFavorite {
     fallbacks: Vec<StickerSource>,
 }
 
+#[derive(Default)]
+pub enum PackPage {
+    #[default]
+    Closed,
+    Loading,
+    Failed,
+    Ready(PackGrid),
+}
+
+pub struct PackGrid {
+    pub pack: SavedStickerPack,
+    pub archive: Option<Arc<Vec<u8>>>,
+    pub items: Vec<Arc<Vec<u8>>>,
+    pub previews: Vec<Option<Arc<gpui::RenderImage>>>,
+    pub preview: Option<usize>,
+    pub saving: bool,
+}
+
+impl Drop for PackGrid {
+    fn drop(&mut self) {
+        for image in self.previews.drain(..).flatten() {
+            crate::utils::queue_gpu_drop(image);
+        }
+    }
+}
+
 /// Observable slice holding the account's favorite and recent stickers plus
 /// bounded preview cache and optimistic favorite toggles.
 pub struct StickersStore {
+    pub saved_packs: Vec<SavedStickerPack>,
+    pub packs_state: LibraryState,
+    pub pack_page: PackPage,
+    pub pack_ticket: u64,
+    pub list_ticket: u64,
+
     // Local additions occupy the first slots. While a matching phone
     // favorite exists, its send ID takes precedence over the chat source.
     local_favorites: Vec<LocalFavorite>,
@@ -80,6 +113,11 @@ pub struct StickersStore {
 impl StickersStore {
     pub fn new() -> Self {
         Self {
+            saved_packs: Vec::new(),
+            packs_state: LibraryState::Idle,
+            pack_page: PackPage::Closed,
+            pack_ticket: 0,
+            list_ticket: 0,
             local_favorites: Vec::new(),
             favorites: Vec::new(),
             recent: Vec::new(),
@@ -356,7 +394,20 @@ impl StickersStore {
         cx.notify();
     }
 
+    pub fn close_pack(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.pack_page, PackPage::Closed) {
+            return;
+        }
+        self.pack_ticket = self.pack_ticket.wrapping_add(1);
+        self.pack_page = PackPage::Closed;
+        cx.notify();
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.close_pack(cx);
+        self.list_ticket = self.list_ticket.wrapping_add(1);
+        self.packs_state = LibraryState::Idle;
+        self.saved_packs.clear();
         self.local_favorites.clear();
         self.favorites.clear();
         self.recent.clear();

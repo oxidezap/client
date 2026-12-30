@@ -117,13 +117,24 @@ pub(super) fn apply_event_response(
     } else {
         write.responder_jid
     };
-    let changed=diesel::sql_query("INSERT INTO event_responses (device_id,chat_jid,event_id,responder_jid,enc_payload,enc_iv,sender_ts_ms)
- VALUES (?,?,?,?,?,?,?) ON CONFLICT(device_id,chat_jid,event_id,responder_jid) DO UPDATE SET
- enc_payload=excluded.enc_payload,enc_iv=excluded.enc_iv,sender_ts_ms=excluded.sender_ts_ms
- WHERE excluded.sender_ts_ms >= event_responses.sender_ts_ms")
- .bind::<Integer,_>(device_id).bind::<Text,_>(write.chat_jid).bind::<Text,_>(write.event_id)
- .bind::<Text,_>(responder).bind::<Binary,_>(write.enc_payload).bind::<Binary,_>(write.enc_iv)
- .bind::<BigInt,_>(write.sender_ts_ms).execute(conn)?;
+    let changed = diesel::sql_query(
+        "INSERT INTO event_responses
+            (device_id, chat_jid, event_id, responder_jid, enc_payload, enc_iv, sender_ts_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(device_id, chat_jid, event_id, responder_jid) DO UPDATE SET
+            enc_payload = excluded.enc_payload,
+            enc_iv = excluded.enc_iv,
+            sender_ts_ms = excluded.sender_ts_ms
+         WHERE excluded.sender_ts_ms >= event_responses.sender_ts_ms",
+    )
+    .bind::<Integer, _>(device_id)
+    .bind::<Text, _>(write.chat_jid)
+    .bind::<Text, _>(write.event_id)
+    .bind::<Text, _>(responder)
+    .bind::<Binary, _>(write.enc_payload)
+    .bind::<Binary, _>(write.enc_iv)
+    .bind::<BigInt, _>(write.sender_ts_ms)
+    .execute(conn)?;
     if changed != 0 {
         cs.message_chats.insert(write.chat_jid.to_owned());
     }

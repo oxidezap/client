@@ -53,6 +53,7 @@ use super::convert::quote_context;
 /// taken the bytes out of the cache.
 #[derive(Debug, Clone)]
 pub struct OutgoingFile {
+    pub view_once: bool,
     /// The whole file. There is no streaming upload a browser can drive, so
     /// this is what the encrypt-and-upload path wants either way.
     pub data: Vec<u8>,
@@ -748,7 +749,7 @@ pub(super) fn message(
     let mimetype = Some(file.mime_type.clone());
     let caption = file.caption.clone();
 
-    match file.kind {
+    let msg = match file.kind {
         OutgoingMedia::Image => {
             let mut constructed: wa::Message = Default::default();
             constructed.image_message = MessageField::some({
@@ -818,7 +819,36 @@ pub(super) fn message(
             });
             constructed
         }
+    };
+    wrap_once(msg, file.view_once)
+}
+
+pub(super) fn wrap_once(mut msg: wa::Message, once: bool) -> wa::Message {
+    if !once {
+        return msg;
     }
+    if let Some(m) = msg.image_message.as_option_mut() {
+        m.view_once = Some(true);
+    }
+    if let Some(m) = msg.video_message.as_option_mut() {
+        m.view_once = Some(true);
+    }
+    if let Some(m) = msg.audio_message.as_option_mut() {
+        m.view_once = Some(true);
+    }
+    if let Some(text) = msg.conversation.take() {
+        let mut m = wa::message::ExtendedTextMessage::default();
+        m.text = Some(text);
+        msg.extended_text_message = MessageField::some(m);
+    }
+    if let Some(m) = msg.extended_text_message.as_option_mut() {
+        m.view_once = Some(true);
+    }
+    let mut envelope = wa::message::FutureProofMessage::default();
+    envelope.message = MessageField::some(msg);
+    let mut outer = wa::Message::default();
+    outer.view_once_message_v2 = MessageField::some(envelope);
+    outer
 }
 
 #[cfg(test)]
@@ -843,6 +873,7 @@ mod tests {
 
     fn file(kind: OutgoingMedia, data: Vec<u8>) -> OutgoingFile {
         OutgoingFile {
+            view_once: false,
             data,
             kind,
             mime_type: "image/png".to_string(),
@@ -867,6 +898,7 @@ mod tests {
     /// uploaded.
     fn prepared(mime: &str, data: Vec<u8>) -> (Shape, OutgoingFile) {
         prepare(OutgoingFile {
+            view_once: false,
             mime_type: mime.to_string(),
             ..file(OutgoingMedia::Image, data)
         })
@@ -1323,6 +1355,50 @@ mod tests {
         assert_eq!(fit_within(10, 20, THUMBNAIL_EDGE), (10, 20));
     }
 
+    #[test]
+    fn view_once_uploads_keep_download_metadata_inside_the_wrapper() {
+        use oxidezap_core::{ViewOnceContent, ViewOnceKind};
+        for (kind, expected) in [
+            (OutgoingMedia::Image, ViewOnceKind::Image),
+            (OutgoingMedia::Video, ViewOnceKind::Video),
+            (OutgoingMedia::Document, ViewOnceKind::Document),
+        ] {
+            let mut file = file(kind, Vec::new());
+            file.view_once = true;
+            file.caption = Some("private".into());
+            let wrapped = message(
+                &file,
+                Shape::default(),
+                Uploaded {
+                    url: String::new(),
+                    direct_path: "/v/test".into(),
+                    media_key: vec![1; 32],
+                    file_sha256: vec![2; 32],
+                    file_enc_sha256: vec![3; 32],
+                    file_length: 1024,
+                    media_key_timestamp: 1_700_000_000,
+                    streaming_sidecar: None,
+                },
+                None,
+            );
+            assert!(wrapped.view_once_message_v2.is_set());
+            let base = oxidezap_chat_store::normalized_message(&wrapped);
+            let media = super::super::media::media_of(base, None).unwrap();
+            assert!(media.data.is_empty() && media.downloadable.is_some());
+            assert_eq!(
+                super::super::convert::view_once_of(Some(&wrapped), false, Some(&media)),
+                Some(ViewOnceContent {
+                    kind: expected,
+                    available: true
+                })
+            );
+            assert_eq!(
+                oxidezap_chat_store::storage_projection(&wrapped).1.unwrap(),
+                expected.preview()
+            );
+        }
+    }
+
     /// The fields the recipient needs to fetch the file, in the message the
     /// kind asks for. A field dropped here is a message that arrives and
     /// cannot be downloaded.
@@ -1360,6 +1436,7 @@ mod tests {
 
         let video = message(
             &OutgoingFile {
+                view_once: false,
                 kind: OutgoingMedia::Video,
                 mime_type: "video/mp4".to_string(),
                 ..file(OutgoingMedia::Video, Vec::new())
@@ -1381,6 +1458,7 @@ mod tests {
 
         let document = message(
             &OutgoingFile {
+                view_once: false,
                 kind: OutgoingMedia::Document,
                 mime_type: "application/pdf".to_string(),
                 file_name: "nota fiscal.pdf".to_string(),

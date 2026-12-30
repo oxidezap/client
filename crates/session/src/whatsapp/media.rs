@@ -79,15 +79,29 @@ async fn download_media<T: Downloadable>(
     }
 }
 
-/// Some animated stickers arrive wrapped in the `lottie_sticker_message`
-/// future-proof envelope instead of the top-level `sticker_message`.
 fn effective_sticker(msg: &wa::Message) -> Option<&wa::message::StickerMessage> {
-    msg.sticker_message.as_option().or_else(|| {
-        msg.lottie_sticker_message
+    oxidezap_chat_store::normalized_message(msg)
+        .sticker_message
+        .as_option()
+}
+
+pub(super) fn with_private_preview(
+    mut media: MediaContent,
+    body: &wa::Message,
+    once: Option<oxidezap_core::ViewOnceContent>,
+) -> MediaContent {
+    if once.is_some_and(|o| o.available && o.kind == oxidezap_core::ViewOnceKind::Document)
+        && media.data.is_empty()
+        && let Some(bytes) = body
+            .document_message
             .as_option()
-            .and_then(|w| w.message.as_option())
-            .and_then(|m| m.sticker_message.as_option())
-    })
+            .and_then(|d| d.jpeg_thumbnail.as_ref())
+        && (1..=128 * 1024).contains(&bytes.len())
+    {
+        media.data = Arc::new(bytes.clone());
+        media.data_is_preview = true;
+    }
+    media
 }
 
 fn image_of(msg: &wa::Message) -> Option<&wa::message::ImageMessage> {
@@ -137,7 +151,7 @@ fn is_media_cdn_url(url: &str) -> bool {
 /// what keeps a proto that grows a field from having to be found in five
 /// places. The mime and the duration stay arguments because the kind's default
 /// mime is the caller's business and only audio and video have a duration.
-fn downloadable_of<T: Downloadable>(
+pub(super) fn downloadable_of<T: Downloadable>(
     media: &T,
     mime_type: &str,
     duration_secs: Option<u32>,
@@ -287,16 +301,23 @@ pub(super) fn media_of(msg: &wa::Message, fetched: Option<Vec<u8>>) -> Option<Me
         }
         // `is_animated` is what the sticker *is*, not what the stand-in bytes
         // are; the constructor's own doc is where that reasoning lives.
-        return Some(
-            MediaContent::sticker(
-                Arc::new(still.data),
-                still.mime,
-                still.is_preview,
-                sticker.is_animated.unwrap_or(false),
+        let mut content = MediaContent::sticker(
+            Arc::new(still.data),
+            still.mime,
+            still.is_preview,
+            sticker.is_animated.unwrap_or(false),
+        )
+        .with_size(sticker.width, sticker.height)
+        .with_download(downloadable);
+        if let Some(wa::message::sticker_message::Audio::AudioMessage(audio)) = &sticker.audio {
+            content.sticker_audio = downloadable_of(
+                audio.as_ref(),
+                audio.mimetype.as_deref().unwrap_or("audio/ogg"),
+                audio.seconds,
             )
-            .with_size(sticker.width, sticker.height)
-            .with_download(downloadable),
-        );
+            .map(Box::new);
+        }
+        return Some(content);
     }
 
     if let Some(image) = image_of(msg) {
@@ -859,6 +880,25 @@ mod tests {
 
     /// A document is worth a row for its name alone, with or without a way to
     /// fetch it.
+    #[test]
+    fn a_document_preview_is_never_the_downloaded_file() {
+        let mut message = wa::Message::default();
+        let doc = message.document_message.get_or_insert_default();
+        doc.mimetype = Some("application/pdf".into());
+        doc.jpeg_thumbnail = Some(vec![1, 2, 3]);
+        doc.direct_path = Some(DIRECT_PATH.to_string());
+        doc.media_key = key();
+        doc.file_enc_sha256 = key();
+        let media = media_of(&message, None).unwrap();
+        assert!(media.data.is_empty());
+        let wrapped = super::super::outgoing::wrap_once(message.clone(), true);
+        let once = super::super::convert::view_once_of(Some(&wrapped), false, Some(&media));
+        let media = with_private_preview(media, &message, once);
+        assert!(media.data_is_preview);
+        assert_eq!(media.data.as_slice(), [1, 2, 3]);
+        assert_eq!(media.downloadable.unwrap().mime_type, "application/pdf");
+    }
+
     #[test]
     fn a_document_is_a_row_even_with_nothing_to_fetch() {
         let message = {

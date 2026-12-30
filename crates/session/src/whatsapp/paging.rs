@@ -236,7 +236,10 @@ impl WhatsAppClient {
                 .await
                 .map_err(|e| format!("database query failed: {e}"))?;
             if let Some(s) = stored {
+                let meta = poll_hydration_meta_of(std::slice::from_ref(&s));
                 let mut msgs = vec![stored_to_chat_message(s)];
+                hydrate_my_poll_votes(&live.client, &live.chat_store, &chat, &meta, &mut msgs)
+                    .await;
                 Self::hydrate_sender_names(
                     &live.chat_store,
                     &live.client,
@@ -281,11 +284,14 @@ impl WhatsAppClient {
                 .messages(&chat, Some(before_cursor), (limit / 2).max(1) as i64)
                 .await
                 .map_err(|e| format!("query failed: {e}"))?;
+            let mut meta = poll_hydration_meta_of(&before_messages);
+            meta.extend(poll_hydration_meta_of(std::slice::from_ref(&target)));
             let mut result = Vec::with_capacity(before_messages.len() + 1);
             for m in before_messages.into_iter().rev() {
                 result.push(stored_to_chat_message(m));
             }
             result.push(stored_to_chat_message(target));
+            hydrate_my_poll_votes(&live.client, &live.chat_store, &chat, &meta, &mut result).await;
             Self::hydrate_sender_names(
                 &live.chat_store,
                 &live.client,

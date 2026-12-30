@@ -93,7 +93,7 @@ pub(super) async fn resolve_composer_media<'a>(
 fn reusable_composer_media(original: &wa::Message) -> Option<wa::Message> {
     use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
 
-    if original.is_view_once() {
+    if oxidezap_chat_store::view_once_kind(original).is_some() {
         return None;
     }
     let base = original.get_base_message();
@@ -205,6 +205,10 @@ impl WhatsAppClient {
                     .send_reaction_raw(&chat, server_id, &emoji)
                     .await
                     .map_err(|e| e.to_string())?;
+                let mut key = wa::MessageKey::default();
+                key.id = Some(message_id);
+                key.remote_jid = Some(chat.to_string());
+                live.emit_outgoing_reaction(&chat, &key, &emoji).await;
                 return Ok(stanza.as_str().to_owned());
             }
             let stored = live
@@ -228,9 +232,10 @@ impl WhatsAppClient {
             };
             let result = live
                 .client
-                .send_reaction_raw(&chat, key, &emoji)
+                .send_reaction_raw(&chat, key.clone(), &emoji)
                 .await
                 .map_err(|e| e.to_string())?;
+            live.emit_outgoing_reaction(&chat, &key, &emoji).await;
             if let Err(error) = live
                 .chat_store
                 .record_operation(&chat, result.message_id.as_str())
@@ -397,7 +402,14 @@ impl WhatsAppClient {
                     },
                     live.chat_store.flush(),
                 )
-                .await
+                .await?;
+                if let Some(chat_jid) = live.names.chat_key(&live.client, &chat).await {
+                    let _ = live.ui.send(oxidezap_core::UiEvent::MessageRevoked {
+                        chat_jid,
+                        message_id,
+                    });
+                }
+                Ok(())
             } else {
                 // Local delete rides the app-state path, so linked devices
                 // converge on it; the store catches up through the event
@@ -548,24 +560,27 @@ impl WhatsAppClient {
                 super::mark_send_failed(&live.chat_store, &target, id.as_str());
                 return Err(error.to_string());
             }
+            live.emit_outgoing_live_message(&target, id.as_str()).await;
             Ok(())
         })
     }
 
-    /// Answer an interactive list message by selecting one of its rows.
-    ///
-    /// The row id is the caller's, taken from the list message the sender
-    /// wrote. The library has no named helper for this, so the response proto
-    /// is composed here and sent through the generic send, which is what
-    /// `send select` in the CLI needs and what a script automating a bot
-    /// menu is for.
+    /// A reply names a stored list, which supplies the selected label. Legacy
+    /// scripts may also send a standalone row without an original message.
     pub fn send_list_response(
         &self,
         to: String,
         title: String,
         row_id: String,
         reply_to: Option<String>,
-    ) -> Task<Result<SendId, String>> {
+    ) -> Task<Result<(SendId, i64), String>> {
+        if let Some(original) = reply_to {
+            return self.send_business_reply(
+                to,
+                original,
+                oxidezap_core::BusinessReply::List { id: row_id },
+            );
+        }
         let session = self.session.clone();
         self.exec.spawn(async move {
             let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
@@ -575,42 +590,22 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".to_string());
             };
-            let context = match reply_to {
-                Some(id) => Some(super::convert::quote_context(
-                    &super::sends::quoted_for_reply(&live.chat_store, &chat, &id).await?,
-                )),
-                None => None,
-            };
-            let message = {
-                let mut constructed: wa::Message = Default::default();
-                constructed.list_response_message = whatsapp_rust::protobuf::MessageField::some({
-                    let mut constructed: wa::message::ListResponseMessage = Default::default();
-                    constructed.title = Some(title);
-                    constructed.list_type =
-                        Some(wa::message::list_response_message::ListType::SingleSelect);
-                    constructed.single_select_reply = whatsapp_rust::protobuf::MessageField::some({
-                        let mut constructed: wa::message::list_response_message::SingleSelectReply =
-                            Default::default();
-                        constructed.selected_row_id = Some(row_id);
-                        constructed
-                    });
-                    constructed.context_info = context
-                        .map(whatsapp_rust::protobuf::MessageField::some)
-                        .unwrap_or_default();
-                    constructed
-                });
-                constructed
-            };
-            let msg_id = live.client.generate_message_id();
-            live.chat_store
-                .record_operation(&chat, msg_id.as_str())
-                .map_err(|error| format!("list response was not sent: {error}"))?;
-            let options = whatsapp_rust::SendOptions::default().with_message_id(msg_id.clone());
-            live.client
-                .send(whatsapp_rust::SendRequest::new(&chat, message).with_options(options))
+            let mut message = wa::Message::default();
+            let response = message.list_response_message.get_or_insert_default();
+            response.title = Some(title);
+            response.list_type = Some(wa::message::list_response_message::ListType::SingleSelect);
+            response
+                .single_select_reply
+                .get_or_insert_default()
+                .selected_row_id = Some(row_id);
+            let sent = live
+                .client
+                .send_message(chat.clone(), message)
                 .await
-                .map(|result| result.message_id.to_string())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            live.remember_sent(&chat, sent.message_id.as_str(), &sent.message)
+                .await;
+            Ok((sent.message_id.to_string(), wacore::time::now_millis()))
         })
     }
 
@@ -1236,6 +1231,9 @@ async fn forward_one(
         .await
         .map_err(|e| format!("database query failed: {e}"))?
         .ok_or_else(|| "message not found".to_string())?;
+    if stored.is_view_once() {
+        return Err("View-once messages cannot be forwarded".into());
+    }
     let Some(proto) = stored.message.map(|boxed| *boxed) else {
         return Err("that message has no forwardable content".to_string());
     };
@@ -1244,11 +1242,7 @@ async fn forward_one(
         .forward_message(target.clone(), &proto)
         .await
         .map_err(|e| e.to_string())?;
-    if let Err(error) = live
-        .chat_store
-        .record_operation(&target, result.message_id.as_str())
-    {
-        log::warn!("message was forwarded but its acknowledgement could not be tracked: {error}");
-    }
+    live.remember_sent(&target, result.message_id.as_str(), &result.message)
+        .await;
     Ok(result.message_id.into_string())
 }

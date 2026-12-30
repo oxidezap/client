@@ -395,8 +395,9 @@ impl Bridge {
                 });
                 if newer {
                     summary.last_message = Some(MessagePreview {
+                        rsvp_count: message.event.as_ref().map_or(0, |e| e.rsvps.len() as u32),
                         id: Some(message.id.clone()),
-                        text: message.content.clone(),
+                        text: message.public_content(),
                         from_me: message.is_from_me,
                         timestamp_ms: message.timestamp.timestamp_millis(),
                     });
@@ -454,6 +455,44 @@ impl Bridge {
                     message_id,
                     starred,
                 })]
+            }
+            UiEvent::EventResponsesUpdated {
+                chat_jid,
+                event_id,
+                rsvps,
+                ..
+            } => {
+                if let Some(mut summary) = self.hub.chat(&chat_jid)
+                    && let Some(last) = summary.last_message.as_mut()
+                    && last.id.as_deref() == Some(event_id.as_str())
+                {
+                    last.rsvp_count = rsvps.len() as u32;
+                    return vec![Change::live(DaemonEvent::ChatUpdated(summary))];
+                }
+                vec![]
+            }
+            UiEvent::MessageRevoked {
+                chat_jid,
+                message_id,
+            } => {
+                let counted = self.reads().revoke(&chat_jid, &message_id);
+                let Some(mut summary) = self.hub.chat(&chat_jid) else {
+                    return vec![];
+                };
+                if counted {
+                    summary.unread = summary.unread.saturating_sub(1);
+                }
+                if let Some(last) = summary
+                    .last_message
+                    .as_mut()
+                    .filter(|m| m.id.as_deref() == Some(message_id.as_str()))
+                {
+                    last.text = "[Message deleted]".into();
+                    last.rsvp_count = 0;
+                } else if !counted {
+                    return vec![];
+                }
+                vec![Change::live(DaemonEvent::ChatUpdated(summary))]
             }
             UiEvent::MessageEdited {
                 chat_jid,
@@ -617,6 +656,9 @@ pub(super) fn chat_updated(chat: &Chat, reads: &mut ReadTracker) -> Change {
         ephemeral_expiration: chat.ephemeral_expiration,
         channel_info: chat.channel_info.clone(),
         last_message: chat.last_message.as_ref().map(|text| MessagePreview {
+            rsvp_count: newest
+                .and_then(|m| m.event.as_ref())
+                .map_or(0, |e| e.rsvps.len() as u32),
             id: newest.map(|m| m.id.clone()),
             text: text.clone(),
             from_me,

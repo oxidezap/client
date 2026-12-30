@@ -466,6 +466,8 @@ fn class_of(event: &UiEvent) -> Class {
         | UiEvent::ReceiptReceived { .. }
         | UiEvent::ReactionReceived { .. }
         | UiEvent::MessageEdited { .. }
+        | UiEvent::EventResponsesUpdated { .. }
+        | UiEvent::MessageRevoked { .. }
         | UiEvent::PollVotesUpdated { .. } => Class::Recoverable,
         UiEvent::ChatPresence { .. } | UiEvent::PresenceUpdated { .. } => Class::Ephemeral,
         // A batch of resolved pictures is control, not data. It is bounded by
@@ -583,6 +585,124 @@ fn opt_string_bytes(value: Option<&str>) -> usize {
     value.map(string_bytes).unwrap_or_default()
 }
 
+fn business_bytes(content: &oxidezap_core::BusinessContent) -> usize {
+    use oxidezap_core::{BusinessButton, BusinessFormInput};
+    fn buttons(items: &Vec<BusinessButton>) -> usize {
+        items.capacity() * std::mem::size_of::<BusinessButton>()
+            + items
+                .iter()
+                .map(|button| {
+                    string_bytes(&button.label)
+                        + [
+                            &button.id,
+                            &button.url,
+                            &button.phone,
+                            &button.copy_code,
+                            &button.flow_name,
+                            &button.params_json,
+                        ]
+                        .iter()
+                        .map(|s| opt_string_bytes(s.as_deref()))
+                        .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+    string_bytes(&content.header)
+        + string_bytes(&content.body)
+        + string_bytes(&content.footer)
+        + opt_string_bytes(content.notice.as_deref())
+        + opt_string_bytes(content.question_prompt.as_deref())
+        + opt_string_bytes(content.list_title.as_deref())
+        + content.choice_form.as_deref().map_or(0, |mapping| {
+            std::mem::size_of_val(mapping)
+                + mapping
+                    .option_ids
+                    .iter()
+                    .map(|(field, options)| {
+                        string_bytes(field)
+                            + options
+                                .iter()
+                                .map(|(label, id)| string_bytes(label) + string_bytes(id))
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+                + mapping
+                    .defaults
+                    .iter()
+                    .map(|(field, answer)| {
+                        string_bytes(field)
+                            + match answer {
+                                oxidezap_core::BusinessAnswer::Text(s) => string_bytes(s),
+                                oxidezap_core::BusinessAnswer::Multiple(values) => {
+                                    values.iter().map(|s| string_bytes(s)).sum::<usize>()
+                                }
+                                oxidezap_core::BusinessAnswer::Toggle(_) => 0,
+                            }
+                    })
+                    .sum::<usize>()
+        })
+        + buttons(&content.buttons)
+        + content.cards.capacity() * std::mem::size_of::<oxidezap_core::BusinessCarouselCard>()
+        + content
+            .cards
+            .iter()
+            .map(|card| {
+                string_bytes(&card.header)
+                    + string_bytes(&card.body)
+                    + string_bytes(&card.footer)
+                    + buttons(&card.buttons)
+            })
+            .sum::<usize>()
+        + content.sections.capacity() * std::mem::size_of::<oxidezap_core::BusinessListSection>()
+        + content
+            .sections
+            .iter()
+            .map(|section| {
+                string_bytes(&section.title)
+                    + section.rows.capacity()
+                        * std::mem::size_of::<oxidezap_core::BusinessListRow>()
+                    + section
+                        .rows
+                        .iter()
+                        .map(|r| {
+                            string_bytes(&r.title)
+                                + string_bytes(&r.description)
+                                + string_bytes(&r.id)
+                        })
+                        .sum::<usize>()
+            })
+            .sum::<usize>()
+        + content.form.as_ref().map_or(0, |form| {
+            string_bytes(&form.title)
+                + form.fields.capacity() * std::mem::size_of::<oxidezap_core::BusinessFormField>()
+                + form
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        string_bytes(&f.id)
+                            + string_bytes(&f.label)
+                            + match &f.input {
+                                BusinessFormInput::SingleChoice(options)
+                                | BusinessFormInput::MultiChoice(options) => {
+                                    options.capacity() * std::mem::size_of::<String>()
+                                        + options.iter().map(|s| string_bytes(s)).sum::<usize>()
+                                }
+                                BusinessFormInput::Text | BusinessFormInput::Toggle => 0,
+                            }
+                    })
+                    .sum::<usize>()
+        })
+}
+
+fn download_bytes(download: &oxidezap_core::DownloadableMedia) -> usize {
+    string_bytes(&download.direct_path)
+        + download.media_key.len()
+        + download.file_enc_sha256.len()
+        + download.file_sha256.len()
+        + opt_string_bytes(download.static_url.as_deref())
+        + string_bytes(&download.mime_type)
+}
+
 fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
     // Every variable-sized field counts: a field left out here is a field
     // that can carry the queue past its byte budget without the oversized
@@ -600,11 +720,13 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
             + string_bytes(&media.mime_type)
             + opt_string_bytes(media.caption.as_deref())
             + opt_string_bytes(media.file_name.as_deref())
-            + media.downloadable.as_ref().map_or(0, |download| {
-                string_bytes(&download.direct_path)
-                    + download.media_key.len()
-                    + download.file_enc_sha256.len()
-                    + string_bytes(&download.mime_type)
+            + media.downloadable.as_ref().map_or(0, download_bytes)
+            + media
+                .preview_downloadable
+                .as_ref()
+                .map_or(0, download_bytes)
+            + media.sticker_audio.as_deref().map_or(0, |audio| {
+                std::mem::size_of_val(audio) + download_bytes(audio)
             })
     });
     std::mem::size_of_val(message)
@@ -612,18 +734,7 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
         + string_bytes(&message.sender)
         + opt_string_bytes(message.sender_name.as_deref())
         + string_bytes(&message.content)
-        + message.business.as_ref().map_or(0, |business| {
-            string_bytes(&business.header)
-                + string_bytes(&business.body)
-                + string_bytes(&business.footer)
-                + opt_string_bytes(business.notice.as_deref())
-                + business.buttons.capacity() * std::mem::size_of::<oxidezap_core::BusinessButton>()
-                + business
-                    .buttons
-                    .iter()
-                    .map(|button| string_bytes(&button.label))
-                    .sum::<usize>()
-        })
+        + message.business.as_ref().map_or(0, business_bytes)
         + media
         + message
             .reactions
@@ -674,6 +785,8 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
             string_bytes(&event.name)
                 + opt_string_bytes(event.description.as_deref())
                 + opt_string_bytes(event.join_link.as_deref())
+                + opt_string_bytes(event.location_name.as_deref())
+                + rsvp_bytes(&event.rsvps)
         })
         + message.scheduled.as_ref().map_or(0, |scheduled| {
             opt_string_bytes(scheduled.reveal_key_id.as_deref())
@@ -687,6 +800,19 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
                 + string_bytes(&pack.publisher)
                 + opt_string_bytes(pack.description.as_deref())
                 + opt_string_bytes(pack.caption.as_deref())
+                + opt_string_bytes(pack.tray_icon_file_name.as_deref())
+                + pack.archive.as_ref().map_or(0, download_bytes)
+                + pack.thumbnail.as_ref().map_or(0, download_bytes)
+                + pack.stickers.capacity() * std::mem::size_of::<oxidezap_core::StickerPackEntry>()
+                + pack
+                    .stickers
+                    .iter()
+                    .map(|item| {
+                        string_bytes(&item.file_name)
+                            + item.emojis.capacity() * std::mem::size_of::<String>()
+                            + item.emojis.iter().map(|e| string_bytes(e)).sum::<usize>()
+                    })
+                    .sum::<usize>()
         })
         + message.link_preview.as_ref().map_or(0, |preview| {
             string_bytes(&preview.url)
@@ -712,6 +838,13 @@ fn message_bytes(message: &oxidezap_core::ChatMessage) -> usize {
         })
 }
 
+fn rsvp_bytes(rows: &[oxidezap_core::EventRsvpEntry]) -> usize {
+    std::mem::size_of_val(rows)
+        + rows
+            .iter()
+            .map(|e| string_bytes(&e.responder_jid))
+            .sum::<usize>()
+}
 /// Estimate heap bytes held by the variable-sized fields of an event.
 fn event_strings(event: &UiEvent) -> usize {
     match event {
@@ -771,6 +904,16 @@ fn event_strings(event: &UiEvent) -> usize {
                 + string_bytes(emoji)
         }
         UiEvent::PresenceUpdated { jid, .. } => string_bytes(jid),
+        UiEvent::MessageRevoked {
+            chat_jid,
+            message_id,
+        } => string_bytes(chat_jid) + string_bytes(message_id),
+        UiEvent::EventResponsesUpdated {
+            chat_jid,
+            event_id,
+            rsvps,
+            ..
+        } => string_bytes(chat_jid) + string_bytes(event_id) + rsvp_bytes(rsvps),
         UiEvent::PollVotesUpdated {
             chat_jid,
             poll_id,
@@ -1081,6 +1224,9 @@ mod tests {
         }];
         message.event = Some(oxidezap_core::EventContent {
             name: "Party".into(),
+            location_name: None,
+            rsvps: vec![],
+            my_rsvp: None,
             description: Some("y".repeat(50_000)),
             start_time: None,
             end_time: None,
@@ -1089,6 +1235,14 @@ mod tests {
             extra_guests_allowed: false,
         });
         message.sticker_pack = Some(oxidezap_core::StickerPackContent {
+            thumbnail: None,
+            archive: None,
+            tray_icon_file_name: None,
+            stickers: vec![oxidezap_core::StickerPackEntry {
+                file_name: "a.webp".into(),
+                emojis: vec!["a".repeat(20_000)],
+                is_animated: true,
+            }],
             pack_id: "p".into(),
             name: "Pack".into(),
             publisher: "Pub".into(),
@@ -1103,7 +1257,7 @@ mod tests {
             thumbnail: Some(vec![0u8; 50_000]),
         });
         assert!(
-            message_bytes(&message) >= plain + 250_000,
+            message_bytes(&message) >= plain + 270_000,
             "every payload field is counted"
         );
     }
@@ -1245,7 +1399,10 @@ mod tests {
         use oxidezap_core::{
             BusinessAction, BusinessButton, BusinessContent, BusinessKind, Chat, ChatMessage,
         };
-        for field in ["header", "body", "footer", "notice", "buttons"] {
+        for field in [
+            "header", "body", "footer", "notice", "buttons", "question", "carousel", "params",
+            "rows", "fields", "choices",
+        ] {
             let mut chat = Chat::new("example@lid".into());
             chat.messages.push(ChatMessage::new_incoming(
                 "synthetic".into(),
@@ -1268,17 +1425,48 @@ mod tests {
                 footer: String::new(),
                 buttons: vec![],
                 notice: None,
+                ..Default::default()
             };
             match field {
                 "header" => business.header = "h".repeat(4096),
                 "body" => business.body = "b".repeat(4096),
                 "footer" => business.footer = "f".repeat(4096),
                 "notice" => business.notice = Some("n".repeat(4096)),
+                "question" => business.question_prompt = Some("q".repeat(4096)),
+                "carousel" => business.cards.push(oxidezap_core::BusinessCarouselCard {
+                    body: "b".repeat(4096),
+                    ..Default::default()
+                }),
+                "params" => business.buttons.push(BusinessButton {
+                    params_json: Some("p".repeat(4096)),
+                    ..Default::default()
+                }),
+                "rows" => business.sections.push(oxidezap_core::BusinessListSection {
+                    title: "t".repeat(4096),
+                    rows: vec![],
+                }),
+                "fields" => {
+                    business.form = Some(oxidezap_core::BusinessFormSpec {
+                        title: "f".repeat(4096),
+                        fields: vec![],
+                    })
+                }
+                "choices" => {
+                    business.choice_form = Some(Box::new(oxidezap_core::BusinessChoiceForm {
+                        defaults: [(
+                            "text".into(),
+                            oxidezap_core::BusinessAnswer::Text("a".repeat(4096)),
+                        )]
+                        .into(),
+                        ..Default::default()
+                    }))
+                }
                 "buttons" => {
                     business.buttons = (0..8)
                         .map(|_| BusinessButton {
                             label: "c".repeat(512),
                             action: BusinessAction::Reply,
+                            ..Default::default()
                         })
                         .collect()
                 }

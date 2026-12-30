@@ -195,6 +195,10 @@ pub enum ViewOnceKind {
     Unknown,
 }
 impl ViewOnceKind {
+    pub fn preview(self) -> String {
+        format!("① {}", self.label())
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "Text",
@@ -510,6 +514,11 @@ impl ChatMessage {
             .map(Resend::VoiceNote)
     }
 
+    pub fn public_content(&self) -> String {
+        self.view_once
+            .map_or_else(|| self.content.clone(), |once| once.kind.preview())
+    }
+
     /// Get the preview text for chat list display.
     ///
     /// Returns:
@@ -517,7 +526,7 @@ impl ChatMessage {
     /// - For media messages: "[MediaType] caption" or just "[MediaType]"
     pub fn preview_text(&self) -> String {
         if let Some(once) = self.view_once {
-            return format!("① {}", once.kind.label());
+            return once.kind.preview();
         }
         if let Some(business) = &self.business {
             if !self.content.is_empty() {

@@ -1314,6 +1314,19 @@ impl ChatsStore {
 
     /// Apply a live edit / streaming chunk update to a chat's cached messages
     /// and sidebar `last_message` preview.
+    pub fn apply_message_revoked(&mut self, jid: &str, id: &str, cx: &mut Context<Self>) {
+        if let Some(slot) = self.chats.iter_mut().find(|c| c.jid == jid) {
+            let chat = Arc::make_mut(slot);
+            let last = chat.messages.last().is_some_and(|m| m.id == id);
+            if let Some(m) = chat.messages.iter_mut().find(|m| m.id == id) {
+                m.mark_revoked();
+                if last {
+                    chat.last_message = Some(m.preview_text());
+                }
+                cx.notify();
+            }
+        }
+    }
     pub fn apply_message_edited(
         &mut self,
         chat_jid: &str,
@@ -1335,6 +1348,9 @@ impl ChatsStore {
         let mut hit_last = false;
         for (idx, msg) in updated.messages.iter_mut().enumerate() {
             if msg.id == message_id {
+                if msg.view_once.is_some() {
+                    return;
+                }
                 if msg.content != new_content {
                     msg.content = new_content.to_string();
                     msg.edited = true;
@@ -2072,7 +2088,7 @@ impl ChatsStore {
                 .last_message_time
                 .is_none_or(|t| message.timestamp >= t)
             {
-                updated.last_message = Some(message.content.clone());
+                updated.last_message = Some(message.public_content());
                 updated.last_message_time = Some(message.timestamp);
             }
             if let Some(name) = chat_name
@@ -2093,7 +2109,7 @@ impl ChatsStore {
             {
                 chat.name = name.to_string();
             }
-            chat.last_message = Some(message.content.clone());
+            chat.last_message = Some(message.public_content());
             chat.last_message_time = Some(message.timestamp);
             if message.is_unread_incoming() && !is_selected {
                 chat.unread_count = 1;

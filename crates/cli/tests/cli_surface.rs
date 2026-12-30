@@ -29,6 +29,19 @@ fn top_level_commands_exist() {
     }
 }
 
+#[test]
+fn channel_forward_options_are_available() {
+    let out = cli()
+        .args(["send", "channel-forward", "--help"])
+        .output()
+        .expect("run the cli");
+    assert!(out.status.success());
+    let help = String::from_utf8_lossy(&out.stdout);
+    for option in ["--to", "--channel", "--name", "--server-message-id"] {
+        assert!(help.contains(option), "missing {option} in {help}");
+    }
+}
+
 /// Each family names the subcommands added after the audit.
 #[test]
 fn new_subcommands_exist() {

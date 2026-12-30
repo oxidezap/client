@@ -232,7 +232,10 @@ impl<'a> Frames<'a> {
                 // a history load fills its media here: a page names photos,
                 // and getting them is I/O.
                 fill_many(
-                    messages.iter_mut().map(|message| &mut message.media),
+                    messages
+                        .iter_mut()
+                        .filter(|message| message.view_once.is_none())
+                        .map(|message| &mut message.media),
                     self.media,
                 );
                 self.publish(FromDaemon::Messages {
@@ -264,6 +267,7 @@ impl<'a> Frames<'a> {
                     chats
                         .iter_mut()
                         .flat_map(|chat| &mut chat.messages)
+                        .filter(|message| message.view_once.is_none())
                         .map(|message| &mut message.media),
                     self.media,
                 );
@@ -590,6 +594,18 @@ impl<'a> Frames<'a> {
                 }
                 None => debug!("message receipts arrived for a cancelled request"),
             },
+            DaemonMessage::SavedStickerPacks { id, packs } => {
+                match take_pending(self.pending, id) {
+                    Some(Awaiting::SavedStickerPacks(tx)) => {
+                        let _ = tx.send(Ok(packs));
+                    }
+                    Some(waiting) => self.fail(
+                        waiting,
+                        &Failure::permanent("unexpected sticker pack listing"),
+                    ),
+                    None => debug!("a sticker pack listing arrived for a cancelled request"),
+                }
+            }
             DaemonMessage::SyncedStickers { id, items } => match take_pending(self.pending, id) {
                 Some(Awaiting::SyncedStickers(tx)) => {
                     let _ = tx.send(Ok(items));
@@ -816,10 +832,12 @@ pub(super) fn media_keys(message: &DaemonMessage, pending: &Pending) -> Vec<Stri
     let mut keys = Vec::new();
     match message {
         DaemonMessage::Session { event } => match event.as_ref() {
-            UiEvent::MessageReceived { message, .. } => key_of(&message.media, &mut keys),
+            UiEvent::MessageReceived { message, .. } if message.view_once.is_none() => {
+                key_of(&message.media, &mut keys)
+            }
             UiEvent::HistoryLoaded { chats, .. } => {
                 for chat in chats {
-                    for message in &chat.messages {
+                    for message in chat.messages.iter().filter(|m| m.view_once.is_none()) {
                         key_of(&message.media, &mut keys);
                     }
                 }
@@ -833,13 +851,13 @@ pub(super) fn media_keys(message: &DaemonMessage, pending: &Pending) -> Vec<Stri
         // the same path — a page whose photos were not fetched with it draws
         // every one of them as a download nobody asked for.
         DaemonMessage::Messages { messages, .. } => {
-            for message in messages {
+            for message in messages.iter().filter(|m| m.view_once.is_none()) {
                 key_of(&message.media, &mut keys);
             }
         }
         DaemonMessage::Chats { chats, .. } => {
             for chat in chats {
-                for message in &chat.messages {
+                for message in chat.messages.iter().filter(|m| m.view_once.is_none()) {
                     key_of(&message.media, &mut keys);
                 }
             }
@@ -1084,12 +1102,15 @@ fn remaining_secs(expires_at_ms: i64) -> u64 {
 /// avatar readiness still materializes here, independently of message payloads.
 fn load_media(event: &mut UiEvent, cache: &dyn MediaCache) {
     match event {
-        UiEvent::MessageReceived { message, .. } => fill(&mut message.media, cache),
+        UiEvent::MessageReceived { message, .. } if message.view_once.is_none() => {
+            fill(&mut message.media, cache)
+        }
         UiEvent::HistoryLoaded { chats, .. } => {
             fill_many(
                 chats
                     .iter_mut()
                     .flat_map(|chat| &mut chat.messages)
+                    .filter(|message| message.view_once.is_none())
                     .map(|message| &mut message.media),
                 cache,
             );
@@ -1355,6 +1376,45 @@ mod tests {
         assert!(rows[0].as_ref().unwrap().data.is_empty());
         assert_eq!(rows[1].as_ref().unwrap().data.as_slice(), [42]);
         assert!(!rows[1].as_ref().unwrap().data_is_preview);
+    }
+
+    #[test]
+    fn view_once_history_does_not_read_files_or_previews() {
+        struct Cache;
+        impl MediaCache for Cache {
+            fn read(&self, _: &str) -> Result<Arc<Vec<u8>>, String> {
+                panic!("a view-once frame read the cache")
+            }
+            fn stage(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                unreachable!()
+            }
+            fn discard(&self, _: &str) {
+                unreachable!()
+            }
+        }
+        let mut chat = Chat::new("peer@example.invalid".into());
+        let mut row = oxidezap_core::ChatMessage::new_incoming(
+            "private".into(),
+            chat.jid.clone(),
+            String::new(),
+        );
+        let mut image = MediaContent::image(Arc::default(), "image/jpeg".into(), true);
+        image.cache_key = Some("full".into());
+        image.preview_cache_key = Some("preview".into());
+        row.media = Some(image);
+        row.view_once = Some(oxidezap_core::ViewOnceContent {
+            kind: oxidezap_core::ViewOnceKind::Image,
+            available: true,
+        });
+        chat.messages.push(row);
+        let mut event = UiEvent::HistoryLoaded {
+            chats: vec![chat],
+            complete: false,
+            next: None,
+        };
+        let before = event.clone();
+        load_media(&mut event, &Cache);
+        assert_eq!(event, before);
     }
 
     #[test]
@@ -2405,6 +2465,7 @@ mod tests {
             group_hierarchy: None,
             channel_info: None,
             last_message: Some(oxidezap_ipc::MessagePreview {
+                rsvp_count: 0,
                 id: Some("3EB0".into()),
                 text: "olá".into(),
                 from_me: false,

@@ -114,9 +114,32 @@ pub struct SharedContactDto {
     pub vcard: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RsvpStatus {
+    Going,
+    NotGoing,
+    Maybe,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RsvpDto {
+    pub responder_jid: String,
+    pub status: RsvpStatus,
+    pub timestamp_ms: i64,
+    pub extra_guests: i32,
+}
+
 /// Structured event metadata parsed from an `EventMessage`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageEventDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rsvps: Vec<RsvpDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub my_rsvp: Option<RsvpStatus>,
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,

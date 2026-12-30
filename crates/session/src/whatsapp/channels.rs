@@ -316,32 +316,8 @@ pub(super) async fn fetch_and_store_channel_messages(
         let (kind, text, proto) = if revoked {
             ("text".to_string(), None, None)
         } else if let Some(wa_msg) = msg.message.as_ref() {
-            let base = oxidezap_chat_store::normalized_message(wa_msg);
-            let kind = oxidezap_chat_store::message_kind(base).to_string();
-            let text = base
-                .conversation
-                .clone()
-                .or_else(|| {
-                    base.extended_text_message
-                        .as_option()
-                        .and_then(|m| m.text.clone())
-                })
-                .or_else(|| {
-                    base.image_message
-                        .as_option()
-                        .and_then(|m| m.caption.clone())
-                })
-                .or_else(|| {
-                    base.video_message
-                        .as_option()
-                        .and_then(|m| m.caption.clone())
-                })
-                .or_else(|| {
-                    base.document_message
-                        .as_option()
-                        .and_then(|m| m.caption.clone())
-                });
-            (kind, text, Some(Box::new(wa_msg.clone())))
+            let (kind, text) = oxidezap_chat_store::storage_projection(wa_msg);
+            (kind.to_owned(), text, Some(Box::new(wa_msg.clone())))
         } else {
             ("text".to_string(), None, None)
         };

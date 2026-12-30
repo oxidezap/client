@@ -19,6 +19,9 @@ fn eligible(message: &StoredMessage) -> bool {
         return false;
     }
     match message.kind {
+        MessageKind::ViewOnce => message.message.as_deref().is_some_and(|m| {
+            oxidezap_chat_store::view_once_kind(m) == Some(oxidezap_core::ViewOnceKind::Audio)
+        }),
         MessageKind::VoiceNote => true,
         MessageKind::Audio => {
             message.chat_jid.is_newsletter()

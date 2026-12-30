@@ -361,6 +361,16 @@ impl ReadTracker {
         self.chats.get(jid).and_then(ChatReads::boundary)
     }
 
+    pub(super) fn revoke(&mut self, jid: &str, message_id: &str) -> bool {
+        let Some(chat) = self.chats.get_mut(jid) else {
+            return false;
+        };
+        let before = chat.unread.len();
+        // Keep the seen ID and the read boundary so a replay cannot raise a new badge.
+        chat.unread.retain(|(id, _)| id.as_ref() != message_id);
+        chat.unread.len() != before
+    }
+
     /// Take the receipts this chat owes, leaving the boundary behind.
     ///
     /// The boundary describes where the chat ends, which the next read still
