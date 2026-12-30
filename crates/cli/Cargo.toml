@@ -22,7 +22,7 @@ usage-rs = { workspace = true }
 # `CREATE_NO_WINDOW`, so a daemon the CLI starts does not pop a console window
 # of its own. The same flag the window's own launch passes.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 # The surface tests parse the JSON contract the binary prints.

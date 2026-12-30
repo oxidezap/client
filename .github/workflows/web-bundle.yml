@@ -51,7 +51,7 @@ jobs:
 
       # Stable runs xtask. Only its shared-memory build child uses nightly:
       # build-std and wasm_thread still require unstable features.
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.100.0"
       - name: Install nightly for the shared-memory web bundle
@@ -60,9 +60,9 @@ jobs:
       # Host builds even though the artifact is wasm: the build script that
       # embeds gpui-component's icons runs on the host, and `waproto`
       # generates code with protoc.
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
-          tool: protoc,trunk@0.22.1
+          tool: protoc,trunk@0.22.3
 
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:

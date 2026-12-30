@@ -7,20 +7,18 @@ retain `nightly-2026-10-29` for `build-std` and `wasm_thread`'s unstable feature
 `cargo xtask web build` selects that compiler independently of the stable
 compiler running xtask; set `WEB_TOOLCHAIN` to explicitly test another one.
 
-The GUI uses the published `gpui-fast` family and GPUI Kit's `gpui-fast`
-feature. Enable it on `gpui-base`, `gpui-component` and `gpui-kit-assets` so
-components, assets and the application share the same entity types.
-`Cargo.lock` records the GPUI Kit revision and backend versions. The root's
-GPUI optimization overrides name `gpui-fast`. Keep `gpu-allocator` on the
-same `windows` version as `wgpu-hal` in the lockfile. Its broad version range
-also accepts GPUI Kit's older Win32 bindings, but those types cannot cross
-into wgpu's Direct3D allocator.
+The GUI uses the published crates from the standalone
+[GPUI Fast workspace](https://github.com/longbridge/gpui-fast). Update the core,
+platform, test renderer and vendored web backend together. GPUI passes
+`SmallVec` across its public image API, so the client and the WebCodecs tests
+must use the same major version as GPUI.
 
-The web backend still needs a patch. `vendor/gpui-fast-web` replaces
-`vendor/gpui-pre-web` and carries the same integer-coordinate fix for Canvas
-readback under `web_sys_unstable_apis`. The published gpui-fast-web 0.1.13
-still passes floats to that binding. See
-[its patch notes](../vendor/gpui-fast-web/LOCAL_CHANGES.md).
+The web backend needs a local patch for Canvas readback with
+`web_sys_unstable_apis`. See the [patch notes](../vendor/gpui-fast-web/LOCAL_CHANGES.md).
+
+The browser session uses `sqlite-wasm-vfs` 0.2 with `sqlite-wasm-rs` 0.5.
+The 0.3 VFS dropped the IndexedDB backend. The OPFS backend requires a
+dedicated worker, while the session currently runs in the page.
 
 The Windows camera backend uses a local Nokhwa patch to read and apply
 Media Foundation frame-rate ratios. See
@@ -137,7 +135,7 @@ take the pin from `Cargo.lock` rather than from this line:
 
 ```bash
 rustup target add wasm32-unknown-unknown          # ordinary WASM tests
-cargo install wasm-bindgen-cli --version 0.2.129  # must match Cargo.lock
+cargo install wasm-bindgen-cli --version 0.2.131  # must match Cargo.lock
 # Chrome and a matching chromedriver, however your platform supplies them.
 ```
 

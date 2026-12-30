@@ -363,15 +363,24 @@ async fn production_call_audio_releases_every_track_and_callback() {
             let result = oxidezap_audio::open_call_audio().await;
             if matches!(mode, "speaker" | "mic") {
                 let (mic, speaker, _) = result.unwrap();
-                let frame = futures_lite::future::or(async { mic.recv().await.unwrap() }, async {
+                // Chrome can deliver silence while the oscillator's MediaStream
+                // crosses into the capture context. Require its signal by the same deadline.
+                let signal = async {
+                    loop {
+                        let frame = mic.recv().await.unwrap();
+                        assert_eq!(frame.len(), 960);
+                        if frame.iter().any(|&s| s != 0) {
+                            break frame;
+                        }
+                    }
+                };
+                let frame = futures_lite::future::or(signal, async {
                     for _ in 0..100 {
                         settle().await;
                     }
-                    panic!("capture callback did not deliver audio");
+                    panic!("capture callback did not deliver the oscillator signal");
                 })
                 .await;
-                assert_eq!(frame.len(), 960);
-                assert!(frame.iter().any(|&s| s != 0));
                 speaker.send(frame).await.unwrap();
                 settle().await;
                 if mode == "speaker" {

@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-fast-web"
-version = "0.1.13"
+version = "0.1.25"
 authors = ["Longbridge"]
 build = false
 include = [
@@ -30,9 +30,8 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "gpui_web: GPUI with gpui-fast rendering and layout optimizations"
-homepage = "https://github.com/longbridge/gpui-fast"
-documentation = "https://docs.rs/gpui-fast-web/0.1.13/gpui_web/"
+description = "gpui_platform_web: GPUI with gpui-fast rendering and layout optimizations"
+documentation = "https://docs.rs/gpui-fast-web/0.1.25/gpui_platform_web/"
 readme = "README.md"
 license = "Apache-2.0"
 repository = "https://github.com/longbridge/gpui-fast"
@@ -42,16 +41,16 @@ resolver = "2"
 default = ["multithreaded"]
 multithreaded = [
     "dep:wasm_thread",
-    "scheduler/wasm-threads",
+    "gpui_scheduler/wasm-threads",
 ]
 
 [lib]
-name = "gpui_web"
-path = "src/gpui_web.rs"
+name = "gpui_platform_web"
+path = "src/gpui_platform_web.rs"
 doctest = false
 
 [dependencies.unicode-properties]
-version = "=0.1.3"
+version = "0.1.3"
 
 [dependencies.unicode-script]
 version = "0.5.7"
@@ -73,17 +72,25 @@ version = "0.1.7"
 version = "0.3.34"
 
 [target.'cfg(target_family = "wasm")'.dependencies.gpui]
-version = "^0.1.13"
+version = "^0.1.25"
 default-features = false
 package = "gpui-fast"
 
-[target.'cfg(target_family = "wasm")'.dependencies.gpui_wgpu]
-version = "^0.1.13"
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_renderer_wgpu]
+version = "^0.1.25"
 package = "gpui-fast-wgpu"
 
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_scheduler]
+version = "^0.1.25"
+package = "gpui-fast-scheduler"
+
+[target.'cfg(target_family = "wasm")'.dependencies.gpui_util]
+version = "=0.3.0"
+package = "gpui_util"
+
 [target.'cfg(target_family = "wasm")'.dependencies.http_client]
-version = "=0.3.11"
-package = "gpui-pre-http-client"
+version = "=0.3.0"
+package = "gpui_http_client"
 
 [target.'cfg(target_family = "wasm")'.dependencies.js-sys]
 version = "0.3"
@@ -99,10 +106,6 @@ features = ["nightly"]
 
 [target.'cfg(target_family = "wasm")'.dependencies.raw-window-handle]
 version = "0.6"
-
-[target.'cfg(target_family = "wasm")'.dependencies.scheduler]
-version = "=0.3.11"
-package = "gpui-pre-scheduler"
 
 [target.'cfg(target_family = "wasm")'.dependencies.smallvec]
 version = "1.6"
@@ -130,6 +133,8 @@ optional = true
 version = "0.3"
 features = [
     "console",
+    "AbortController",
+    "AbortSignal",
     "Blob",
     "Clipboard",
     "ClipboardEvent",
@@ -160,6 +165,7 @@ features = [
     "Navigator",
     "OffscreenCanvas",
     "OffscreenCanvasRenderingContext2d",
+    "Performance",
     "PointerEvent",
     "ReadableStream",
     "ReadableStreamDefaultReader",

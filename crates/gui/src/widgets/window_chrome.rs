@@ -618,7 +618,7 @@ fn rounded_rect_path(
     h: f32,
     r: f32,
     stroke: Pixels,
-) -> Result<gpui::Path<Pixels>, anyhow::Error> {
+) -> Result<gpui::Path, anyhow::Error> {
     let p =
         |px_x: f32, px_y: f32| -> Point<Pixels> { point(origin.x + px(px_x), origin.y + px(px_y)) };
     let mut b = PathBuilder::stroke(stroke);

@@ -43,7 +43,7 @@ workspace = true
 # Exercise the actual build-time visitor against all runtime regex categories.
 # The backend already uses this dependency; this edge is test-only.
 [dev-dependencies.regex]
-version = "1.7"
+version = "1.13.2"
 
 [[test]]
 name = "phone_metadata_build"

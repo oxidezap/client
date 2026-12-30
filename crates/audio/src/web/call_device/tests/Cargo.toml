@@ -20,12 +20,12 @@ name = "stats"
 path = "stats.rs"
 
 [dependencies]
-futures-lite = "2.6.1"
-log = "0.4.34"
+futures-lite = "2.7.0"
+log = "0.4.35"
 oxidezap-platform = { path = "../../../../../platform" }
-js-sys = "0.3.106"
-wasm-bindgen = "0.2.129"
-web-sys = { version = "=0.3.106", features = ["AudioBuffer", "AudioContext"] }
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+web-sys = { version = "=0.3.108", features = ["AudioBuffer", "AudioContext"] }
 
 [dev-dependencies]
-wasm-bindgen-test = "0.3.79"
+wasm-bindgen-test = "0.3.81"
