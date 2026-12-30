@@ -3,7 +3,7 @@ use std::env;
 #[cfg(not(test))]
 use std::fs::File;
 #[cfg(not(test))]
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, Write};
 #[cfg(not(test))]
 use std::path::Path;
 
@@ -27,12 +27,17 @@ fn main() {
     validate_patterns(&metadata);
     println!("cargo:rerun-if-changed={pnm_path}");
 
-    let mut out = BufWriter::new(
-        File::create(Path::new(&env::var("OUT_DIR").unwrap()).join("database.bin"))
-            .expect("could not create database file"),
+    let data = postcard::to_stdvec(&metadata).expect("could not serialize phone metadata");
+    println!("cargo:rustc-env=PHONE_METADATA_LEN={}", data.len());
+    let path = Path::new(&env::var("OUT_DIR").unwrap()).join("database.zlib");
+    let mut encoder = flate2::write::ZlibEncoder::new(
+        File::create(path).expect("could not create database file"),
+        flate2::Compression::best(),
     );
-
-    postcard::to_io(&metadata, &mut out).expect("failed to serialize database");
+    encoder
+        .write_all(&data)
+        .expect("could not compress phone metadata");
+    encoder.finish().expect("could not finish phone database");
 }
 
 #[cfg(test)]

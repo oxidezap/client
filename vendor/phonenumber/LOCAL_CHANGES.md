@@ -12,6 +12,12 @@ The manifest marks `serde` as required for cargo-machete: `serde_derive`
 expands references to it in the retained loader, although source scanning
 does not see a direct import.
 
+The build compresses the validated postcard database with zlib. On first use,
+the loader reserves the original size plus one byte so the decoder can finish
+and verify its checksum. It checks the exact length and releases the buffer
+before building the search indexes. Custom databases keep their original
+input format.
+
 The default database uses immutable build-generated metadata. `build.rs` now
 validates every descriptor, formatting, leading-digit, international-prefix and
 national-prefix regex with `regex::RegexBuilder::ignore_whitespace(true)`.
