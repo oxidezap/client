@@ -233,6 +233,63 @@ fn current_feed(cx: &App, now: DateTime<Utc>) -> StatusFeed {
     )
 }
 
+fn can_open_chat_status(cx: &App) -> bool {
+    let nav = stores::nav(cx);
+    let nav = nav.read(cx);
+    let status = stores::status(cx);
+    let status = status.read(cx);
+    matches!(
+        nav.active_page(),
+        stores::NavPage::Chats | stores::NavPage::Archived
+    ) && !nav.viewer_open()
+        && !nav.is_media_modal_open()
+        && !stores::ui(cx).read(cx).is_app_locked()
+        && !stores::calls(cx).read(cx).calls.is_busy()
+        && status.viewer().is_none()
+        && status.composer().is_none()
+        && status.privacy_picker_mode().is_none()
+}
+
+fn open_loaded_chat_status(jid: &str, cx: &mut App) -> bool {
+    let feed = current_feed(cx, oxidezap_core::time::now_utc());
+    let Some(author) = ({
+        let chats = stores::chats(cx);
+        let chats = chats.read(cx);
+        chats
+            .chat_by_jid(jid)
+            .and_then(|chat| StatusStore::author_for_chat(&feed, &chat, chats))
+    }) else {
+        return false;
+    };
+    open_slide(&feed, author, false, cx);
+    true
+}
+
+pub(crate) fn open_chat_status(jid: &str, cx: &mut App) {
+    if !can_open_chat_status(cx) || open_loaded_chat_status(jid, cx) {
+        return;
+    }
+    let status = stores::status(cx);
+    if !status.read(cx).loading_page() {
+        crate::hooks::reload_status_messages(cx);
+    }
+    if status.read(cx).loading_page() {
+        status.update(cx, |s, _| s.pending_avatar = Some(jid.to_owned()));
+    }
+}
+
+pub(crate) fn resume_chat_status(cx: &mut App) {
+    let status = stores::status(cx);
+    let Some(jid) = status.read(cx).pending_avatar.clone() else {
+        return;
+    };
+    if !can_open_chat_status(cx)
+        || (!open_loaded_chat_status(&jid, cx) && !status.read(cx).loading_page())
+    {
+        status.update(cx, |s, _| s.pending_avatar = None);
+    }
+}
+
 pub fn open_author_in_viewer(author_jid: String, viewing_mine: bool, cx: &mut App) {
     let feed = current_feed(cx, oxidezap_core::time::now_utc());
     let Some(author) = (if viewing_mine {
@@ -242,6 +299,11 @@ pub fn open_author_in_viewer(author_jid: String, viewing_mine: bool, cx: &mut Ap
     }) else {
         return;
     };
+    open_slide(&feed, author, viewing_mine, cx);
+}
+
+fn open_slide(feed: &StatusFeed, author: &StatusAuthor, viewing_mine: bool, cx: &mut App) {
+    let author_jid = author.jid.clone();
     let Some(msg) = feed
         .updates_of(author)
         .find(|m| viewing_mine || !m.is_read)

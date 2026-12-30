@@ -224,7 +224,12 @@ pub(super) fn insert_with_source(
             changes.message_chats.insert(new.chat_jid.to_owned());
             return Ok(StoredRow::Skipped);
         }
+        let recovers_view_once = old_kind == "view_once"
+            && new.kind == "view_once"
+            && new.proto.is_some()
+            && !new.overwrite;
         if !new.overwrite
+            && !recovers_view_once
             && !(old_kind == crate::materialize::KIND_UNDECRYPTABLE
                 && new.rendition_parent_id.is_some())
             // A keyed history copy opens a sealed row the refresh below
@@ -256,6 +261,8 @@ pub(super) fn insert_with_source(
             .first(conn)?;
         let (revoked, text, proto, codec, edited_at_ms) = existing_content;
         if revoked
+            || (old_kind == "view_once" && (new.kind != "view_once" || new.proto.is_none()))
+            || (recovers_view_once && proto.is_some())
             || edited_at_ms.is_some()
             || (text.as_deref() == new.text
                 && proto.as_deref() == new.proto

@@ -395,6 +395,7 @@ pub fn mark_active_chat_read(jid: &str, through_override: Option<String>, cx: &m
 /// Select a conversation, request its first message page if needed, and mark read.
 #[allow(dead_code)]
 pub fn select_chat(jid: Option<String>, cx: &mut App) {
+    stores::status(cx).update(cx, |s, _| s.pending_avatar = None);
     let has_unread = jid.as_deref().is_some_and(|id| {
         stores::chats(cx)
             .read(cx)
@@ -622,7 +623,8 @@ pub fn send_reaction(chat_jid: String, message_id: String, emoji: String, cx: &m
     let sender = stores::session(cx)
         .read(cx)
         .account()
-        .and_then(|a| a.jid.clone().or_else(|| a.lid.clone()))
+        .and_then(|a| a.lid.as_deref().or(a.jid.as_deref()))
+        .map(stores::chats::bare_jid)
         .unwrap_or_else(|| "me".to_string());
     stores::timeline(cx).update(cx, |tl, cx| {
         tl.apply_reaction_received(&chat_jid, &message_id, (None, None), &sender, &emoji, cx);
@@ -844,7 +846,12 @@ pub fn star_message(chat_jid: String, message_id: String, starred: bool, cx: &mu
 /// Delete/revoke a message optimistically and forward to the daemon.
 pub fn revoke_message(chat_jid: String, message_id: String, for_everyone: bool, cx: &mut App) {
     stores::timeline(cx).update(cx, |tl, cx| {
-        tl.apply_message_revoked(&chat_jid, &message_id, cx);
+        tl.apply_message_revoked(
+            &chat_jid,
+            &message_id,
+            for_everyone.then_some(&oxidezap_core::RevokeAuthor::Own),
+            cx,
+        );
     });
     if let Some(client) = stores::session(cx).read(cx).client_arc() {
         drop(client.revoke_message(chat_jid, message_id, for_everyone));

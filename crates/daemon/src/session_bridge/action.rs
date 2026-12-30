@@ -36,6 +36,23 @@ pub enum Action {
         mode: String,
         user_jids: Vec<String>,
     },
+    ListSavedStickerPacks {
+        id: RequestId,
+        answer_to: Outbox,
+    },
+    LoadSavedStickerPack {
+        id: RequestId,
+        hash: [u8; 32],
+        answer_to: Outbox,
+    },
+    SaveStickerPack {
+        pack: Box<oxidezap_core::sticker_pack::SavedStickerPack>,
+        upload: String,
+    },
+    SendStickerBytes {
+        chat_jid: String,
+        upload: String,
+    },
     SyncedStickers {
         id: RequestId,
         favorites: bool,
@@ -105,6 +122,11 @@ pub enum Action {
     /// means the session took it, and a vote it cannot cast (unknown poll,
     /// bad index, missing secret) is a log line rather than a state change.
     VotePoll(oxidezap_ipc::VotePoll),
+    BusinessReply {
+        chat_jid: String,
+        message_id: String,
+        response: oxidezap_core::BusinessReply,
+    },
     /// Fetch media and answer on `answer_to` rather than through the command's
     /// own reply, which resolves in microseconds while this takes seconds.
     Download {
@@ -321,7 +343,12 @@ pub enum Action {
     SendStickerReaction {
         chat_jid: String,
         message_id: String,
-        webp: Vec<u8>,
+        payload: oxidezap_ipc::StickerReactionPayload,
+    },
+    RespondEvent {
+        chat_jid: String,
+        event_id: String,
+        response: oxidezap_core::EventRsvpStatus,
     },
     /// Create a custom WhatsApp App State chat list.
     CreateChatList {
@@ -467,6 +494,9 @@ impl Action {
                     | Self::LoadMessages { .. }
                     | Self::LoadChats { .. }
                     | Self::RefreshAvatars
+                    | Self::ListSavedStickerPacks { .. }
+                    | Self::LoadSavedStickerPack { .. }
+                    | Self::SaveStickerPack { .. }
                     | Self::Download { .. }
                     | Self::GroupMembers { .. }
                     | Self::LoadPinnedMessages { .. }
@@ -607,6 +637,14 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::SendMedia { .. }
         | R::SendAudio { .. }
         | R::SendReaction { .. }
+        | R::SendButtons { .. }
+        | R::SendList { .. }
+        | R::SendInteractive { .. }
+        | R::SendForm { .. }
+        | R::SendQuestion { .. }
+        | R::SendButtonReply { .. }
+        | R::SendInteractiveResponse { .. }
+        | R::SendQuestionResponse { .. }
         | R::SendPoll { .. }
         | R::SendChannelQuestion { .. }
         | R::SendStickerReaction { .. }
@@ -617,6 +655,7 @@ fn wire_needs_network(request: &oxidezap_wire::request::ClientRequest) -> bool {
         | R::RespondEvent { .. }
         | R::ScheduleMessage { .. }
         | R::UnscheduleMessage { .. }
+        | R::SendChannelForward { .. }
         | R::SendAlbum { .. }
         | R::SendStickerPack { .. }
         | R::InviteChannelAdmin { .. }

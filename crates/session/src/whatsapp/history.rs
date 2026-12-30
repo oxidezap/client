@@ -871,6 +871,7 @@ impl WhatsAppClient {
             // neighbour, and it has only just been named.
             chat.name_quoted_authors();
             chat.ephemeral_expiration = entry.ephemeral_expiration;
+            chat.preview_kind = chat.messages.last().and_then(ChatMessage::preview_kind);
             chat.last_message = if entry.jid.is_newsletter() {
                 history_preview(None, chat.messages.last())
             } else if entry
@@ -879,6 +880,7 @@ impl WhatsAppClient {
                 .is_some_and(|k| k.as_str() == "reaction")
                 && entry.last_message_preview.is_some()
             {
+                chat.preview_kind = Some(oxidezap_core::PreviewKind::Reaction);
                 entry.last_message_preview.clone()
             } else {
                 history_preview(entry.last_message_preview.clone(), chat.messages.last())
@@ -1003,10 +1005,8 @@ impl WhatsAppClient {
         wanted
     }
 
-    /// Reactions live in their own table, so hydrated messages come out with
-    /// an empty map; fold the stored rows back in. Per-message point lookups:
-    /// the store exposes no per-chat batch query. Best-effort: one bad row
-    /// must not abort the whole history load and blank the chat list.
+    /// Restore reactions for a page with one store query. A sticker's CDN
+    /// reference travels with the row so that history hydration stays offline.
     pub(super) async fn hydrate_reactions(
         chat_store: &Arc<ChatStore>,
         client: &Arc<Client>,
@@ -1044,7 +1044,7 @@ impl WhatsAppClient {
             // A linear scan rather than a map: a message has a handful of
             // reactors, and keeping the order they were stored in is what
             // makes a reloaded row draw them the way the live one did.
-            let mut latest: Vec<(String, String)> = Vec::new();
+            let mut latest: Vec<(String, oxidezap_chat_store::ReactionEntry)> = Vec::new();
             for entry in entries.extract_if(.., |entry| {
                 msg.accepts_reaction(entry.target_author.as_deref())
             }) {
@@ -1060,8 +1060,8 @@ impl WhatsAppClient {
                     .await
                 };
                 match latest.iter_mut().find(|(jid, _)| *jid == canonical) {
-                    Some((_, emoji)) => *emoji = entry.emoji,
-                    None => latest.push((canonical, entry.emoji)),
+                    Some((_, previous)) => *previous = entry,
+                    None => latest.push((canonical, entry)),
                 }
             }
             // Through `add_reaction` rather than into the map, because the
@@ -1069,8 +1069,35 @@ impl WhatsAppClient {
             // straight in restored every stored reactor, so a message the
             // live path had capped came back over the cap after a reload —
             // and drew a different set from the copy beside it.
-            for (sender, emoji) in latest {
-                msg.add_reaction(emoji, sender);
+            for (sender, entry) in latest {
+                if let Some(download) = entry
+                    .sticker_proto
+                    .as_deref()
+                    .and_then(|bytes| whatsapp_rust::waproto::codec::message_decode(bytes).ok())
+                    .and_then(|message| {
+                        super::media::downloadable_of(
+                            message.sticker_message.as_option()?,
+                            "image/webp",
+                            None,
+                        )
+                    })
+                {
+                    let key = format!(
+                        "sticker:{}",
+                        oxidezap_core::base64::encode(download.content_hash())
+                    );
+                    msg.add_reaction(key.clone(), sender);
+                    if msg.reactions.contains_key(&key) {
+                        msg.reaction_stickers.entry(key).or_insert_with(|| {
+                            oxidezap_core::ReactionSticker {
+                                download,
+                                thumbnail: entry.emoji.strip_prefix("webp:").map(str::to_owned),
+                            }
+                        });
+                    }
+                } else {
+                    msg.add_reaction(entry.emoji, sender);
+                }
             }
         }
     }

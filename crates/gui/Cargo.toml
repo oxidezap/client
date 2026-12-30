@@ -36,6 +36,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true, features = ["std", "clock"] }
 # Unicode sequences, searchable names, shortcodes and skin-tone variants.
 emojis = "0.9.1"
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 unicode-segmentation = "1.14.0"
 
 # GPUI backend.

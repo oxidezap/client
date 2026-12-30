@@ -15,7 +15,7 @@ pub(super) struct ReactionWrite<'a> {
     pub sender: &'a str,
     pub emoji: &'a str,
     pub time: ReactionTime<'a>,
-    pub sticker_fallback: bool,
+    pub sticker: Option<&'a waproto::whatsapp::message::StickerMessage>,
 }
 
 pub(super) enum ReactionTime<'a> {
@@ -139,7 +139,7 @@ impl<'a> ReactionWrite<'a> {
                 emoji.is_empty(),
                 event_id,
             ),
-            sticker_fallback: reaction.is_none(),
+            sticker: base.sticker_message.as_option(),
         }
     }
 }
@@ -338,11 +338,11 @@ pub(super) fn bind_pending(
         if old == resolved || resolved == UNSCOPED {
             continue;
         }
-        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author)
-            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,? FROM reactions
+        diesel::sql_query("INSERT INTO reactions (device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,target_author,sticker_proto)
+            SELECT device_id,chat_jid,msg_id,sender_jid,emoji,ts_ms,?,sticker_proto FROM reactions
             WHERE device_id=? AND chat_jid=? AND msg_id=? AND target_author=? AND NOT unscoped_only
             ON CONFLICT(device_id,chat_jid,msg_id,sender_jid,target_author) DO UPDATE
-            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms
+            SET emoji=excluded.emoji, ts_ms=excluded.ts_ms, sticker_proto=excluded.sticker_proto
             WHERE excluded.ts_ms>reactions.ts_ms OR (excluded.ts_ms=reactions.ts_ms AND excluded.emoji='')")
             .bind::<Text,_>(&resolved).bind::<Integer,_>(device)
             .bind::<Text,_>(chat).bind::<Text,_>(id).bind::<Text,_>(&old).execute(conn)?;
@@ -461,6 +461,32 @@ pub(super) fn reconcile_targets(
     Ok(())
 }
 
+// History has no live download step. Retain just enough to let an open
+// conversation fetch this sticker through the normal verified media queue.
+fn sticker_reference(source: &waproto::whatsapp::message::StickerMessage) -> Option<Vec<u8>> {
+    let path = source
+        .direct_path
+        .as_ref()
+        .filter(|p| (1..=4096).contains(&p.len()))?;
+    let key = source.media_key.as_ref().filter(|k| k.len() == 32)?;
+    let hash = source.file_enc_sha256.as_ref().filter(|h| h.len() == 32)?;
+    if source.file_length.is_some_and(|len| len > 1024 * 1024) {
+        return None;
+    }
+    let mut message = waproto::whatsapp::Message::default();
+    let sticker = message.sticker_message.get_or_insert_default();
+    sticker.direct_path = Some(path.clone());
+    sticker.media_key = Some(key.clone());
+    sticker.file_enc_sha256 = Some(hash.clone());
+    sticker.file_sha256 = source
+        .file_sha256
+        .as_ref()
+        .filter(|h| h.len() == 32)
+        .cloned();
+    sticker.file_length = source.file_length;
+    Some(waproto::codec::message_to_vec(&message))
+}
+
 pub(super) fn apply_reaction(
     conn: &mut SqliteConnection,
     device_id: i32,
@@ -474,7 +500,7 @@ pub(super) fn apply_reaction(
         sender,
         emoji,
         time,
-        sticker_fallback,
+        sticker,
     } = write;
     let Some(ReactionKey {
         target: author,
@@ -509,7 +535,7 @@ pub(super) fn apply_reaction(
     // What this sender already holds, so a redelivery says so rather than
     // buying a reload: an invalidation is a claim that something changed, and
     // the server repeats app-state mutations on every resync.
-    let held: Option<(String, i64)> = dsl::reactions
+    let held: Option<(String, i64, bool)> = dsl::reactions
         .filter(
             dsl::device_id
                 .eq(device_id)
@@ -518,7 +544,7 @@ pub(super) fn apply_reaction(
                 .and(dsl::sender_jid.eq(sender))
                 .and(dsl::target_author.eq(&author)),
         )
-        .select((dsl::emoji, dsl::ts_ms))
+        .select((dsl::emoji, dsl::ts_ms, dsl::sticker_proto.is_not_null()))
         .first(conn)
         .optional()?;
     let resolved = time.resolve(
@@ -527,14 +553,19 @@ pub(super) fn apply_reaction(
         chat,
         target_id,
         sender,
-        held.as_ref().map(|(_, ts)| *ts),
+        held.as_ref().map(|(_, ts, _)| *ts),
     )?;
+    let sticker_proto = sticker.and_then(sticker_reference);
     let Some(ts_ms) = resolved.filter(|ts_ms| {
         unscoped_cutoff.is_none_or(|cutoff| *ts_ms > cutoff)
-            && !held.as_ref().is_some_and(|(held, held_ts)| {
+            && !held.as_ref().is_some_and(|(held, held_ts, has_reference)| {
+                let enrich = (held == "[sticker]" || held == emoji)
+                    && !has_reference
+                    && sticker_proto.is_some();
                 *held_ts == *ts_ms
+                    && !enrich
                     && (held == emoji
-                        || (sticker_fallback && held.starts_with("webp:"))
+                        || (sticker.is_some() && held.starts_with("webp:"))
                         || held.is_empty())
             })
     }) else {
@@ -554,6 +585,7 @@ pub(super) fn apply_reaction(
             dsl::sender_jid.eq(sender),
             dsl::target_author.eq(&author),
             dsl::emoji.eq(emoji),
+            dsl::sticker_proto.eq(sticker_proto.as_deref()),
             dsl::ts_ms.eq(ts_ms),
         ))
         .on_conflict_do_nothing()
@@ -573,6 +605,7 @@ pub(super) fn apply_reaction(
     )
     .set((
         dsl::emoji.eq(emoji),
+        dsl::sticker_proto.eq(sticker_proto.as_deref()),
         dsl::ts_ms.eq(ts_ms),
         dsl::unscoped_only.eq(false),
     ))

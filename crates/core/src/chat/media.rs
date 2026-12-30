@@ -212,6 +212,8 @@ impl DownloadableMedia {
 /// Media content attached to a message
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sticker_audio: Option<Box<DownloadableMedia>>,
     /// Type of media
     pub media_type: MediaType,
     /// Raw data for display (thumbnail for video, full data for images/stickers)
@@ -300,6 +302,7 @@ impl MediaContent {
     fn of(media_type: MediaType, data: Arc<Vec<u8>>, mime_type: String) -> Self {
         Self {
             media_type,
+            sticker_audio: None,
             data,
             cache_key: None,
             preview_cache_key: None,

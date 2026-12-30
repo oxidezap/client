@@ -226,3 +226,47 @@ async fn own_vote_with_empty_voter_reads_back_as_account_identity() {
     assert_eq!(lid_votes.len(), 1);
     assert_eq!(lid_votes[0].voter_jid, jid("111000011119999@lid"));
 }
+
+#[tokio::test]
+async fn event_responses_do_not_create_bubbles_or_overwrite_newer_answers() {
+    use waproto::protobuf::MessageField;
+    let (_db, store) = test_store().await;
+    let mut msg = wa::Message::default();
+    let mut reply = wa::message::EncEventResponseMessage::default();
+    let mut key = wa::MessageKey::default();
+    key.id = Some("event".into());
+    reply.event_creation_message_key = MessageField::some(key);
+    reply.enc_payload = Some(vec![7; 32]);
+    reply.enc_iv = Some(vec![2; 12]);
+    msg.enc_event_response_message = MessageField::some(reply);
+    feed(
+        &store,
+        [message_event(
+            msg,
+            incoming_info(PEER, PEER, "answer", 1_700_000_100),
+        )],
+    )
+    .await;
+    assert!(store.message(&jid(PEER), "answer").await.unwrap().is_none());
+    store
+        .record_event_response(
+            jid(PEER),
+            "event".into(),
+            jid(PEER),
+            vec![1; 32],
+            vec![3; 12],
+            1_700_000_000_000,
+        )
+        .unwrap();
+    store.flush().await.unwrap();
+    let answers = store.event_responses(&jid(PEER), "event").await.unwrap();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].enc_payload, vec![7; 32]);
+    assert!(
+        store
+            .poll_votes(&jid(PEER), "event")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}

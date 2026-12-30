@@ -4,6 +4,12 @@ use wacore::store::error::StoreError;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ChatStoreError {
+    #[error("invalid sticker pack")]
+    InvalidStickerPack,
+
+    #[error("the sticker library reached its storage limit")]
+    StickerLibraryFull,
+
     #[error("storage error")]
     Store(#[from] StoreError),
 

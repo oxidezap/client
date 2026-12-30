@@ -68,9 +68,26 @@ impl Global for HooksRuntime {}
 /// Install the [`HooksRuntime`] global once during app or test initialization.
 pub fn init(cx: &mut App) {
     cx.set_global(HooksRuntime::default());
+    let nav = crate::stores::nav(cx);
+    let mut page = nav.read(cx).active_page();
+    cx.observe(&nav, move |nav, cx| {
+        let nav = nav.read(cx);
+        if nav.active_page() != page || nav.viewer_open() || nav.is_media_modal_open() {
+            page = nav.active_page();
+            crate::stores::status(cx).update(cx, |s, _| s.pending_avatar = None);
+        }
+    })
+    .detach();
     let chats = crate::stores::chats(cx);
     let mut selected = chats.read(cx).selected_jid().map(str::to_owned);
+    let mut sub_page = chats.read(cx).sub_page_seq();
     cx.observe(&chats, move |chats, cx| {
+        if chats.read(cx).sub_page_seq() != sub_page
+            || chats.read(cx).selected_jid() != selected.as_deref()
+        {
+            sub_page = chats.read(cx).sub_page_seq();
+            crate::stores::status(cx).update(cx, |s, _| s.pending_avatar = None);
+        }
         if chats.read(cx).selected_jid() != selected.as_deref() {
             selected = chats.read(cx).selected_jid().map(str::to_owned);
             media_queue::retain_visible_posters(selected.as_deref(), cx);

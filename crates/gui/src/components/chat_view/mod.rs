@@ -3,17 +3,26 @@
 //! compact bubbles, real sender avatars & cached media, message multi-select,
 //! `Message info`, and full right-click context menu + quick-reaction bar.
 
+mod album;
 mod bubble;
 pub(crate) mod channel_info;
 mod composer;
 mod contact_info;
+mod document;
+mod event_card;
+mod forwarded_channel;
 pub mod group_info;
 mod header;
 mod history_scroll;
+mod interactive_modals;
 pub(crate) mod media_viewer;
 mod picker_popover;
+mod reactions;
 pub(crate) mod rich_text;
 mod search_messages;
+mod sticker_pack_modal;
+mod sticker_sound;
+mod view_once;
 mod wallpaper;
 
 use std::collections::{HashMap, HashSet};
@@ -32,8 +41,8 @@ use oxidezap_core::{
 };
 
 use self::bubble::{
-    AlbumChildRender, BubbleCallbacks, BubbleProps, VoicePlaybackState, format_msg_time,
-    render_date_divider, render_message_bubble, render_system_notice,
+    BubbleCallbacks, BubbleProps, VoicePlaybackState, format_msg_time, render_date_divider,
+    render_message_bubble, render_system_notice,
 };
 use self::composer::{
     AttachAction, ComposerCallbacks, VoiceBarProps, VoiceRecordMode, render_attach_menu,
@@ -75,7 +84,9 @@ fn export_chat_transcript(
                 .sender_display_name(&m.sender, None, false, own_jid, own_lid)
                 .0
         };
-        let body = if !m.content.trim().is_empty() {
+        let body = if m.view_once.is_some() {
+            m.preview_text()
+        } else if !m.content.trim().is_empty() {
             m.content.clone()
         } else if let Some(media) = &m.media {
             media
@@ -94,7 +105,7 @@ fn export_chat_transcript(
         .map(|c| if c.is_alphanumeric() { c } else { '_' })
         .collect();
     let file_name = format!("WhatsApp Chat with {safe_title}.txt");
-    let fut = crate::platform::download::save_with_dialog(cx, &file_name, data);
+    let fut = crate::platform::download::save_with_dialog(cx, &file_name, data.into());
     cx.spawn(async move |_cx| {
         if let Err(err) = fut.await {
             log::warn!("[chat] export failed: {err}");
@@ -177,6 +188,10 @@ pub struct ChatView {
     select_mode: bool,
     selected_msg_ids: HashSet<String>,
     info_msg_id: Option<String>,
+    event_responses_id: Option<String>,
+    document: Option<document::Dialog>,
+    business_dialog: Option<interactive_modals::Dialog>,
+    business_pending: Option<u64>,
     poll_votes_msg_id: Option<String>,
     sticker_pack_msg_id: Option<String>,
     contact_info_jid: Option<String>,
@@ -189,6 +204,7 @@ pub struct ChatView {
     copied_toast: Option<String>,
     _toast_task: Option<Task<()>>,
     media_viewer_msg_id: Option<String>,
+    reveal: Option<view_once::Reveal>,
     video_player: crate::video::VideoPlayer,
     audio_player: oxidezap_audio::AudioPlayer,
     video_muted: bool,
@@ -197,10 +213,12 @@ pub struct ChatView {
     video_tick_task: Option<Task<()>>,
     video_load_seq: u64,
     voice_msg_id: Option<String>,
+    looping_sticker: bool,
     voice_downloading_id: Option<String>,
     voice_error: Option<String>,
     voice_speed: f32,
     voice_tick_task: Option<Task<()>>,
+    voice_load_task: Option<Task<()>>,
     voice_load_seq: u64,
     chat_enter_seq: u64,
     contact_info_seq: u64,
@@ -239,6 +257,7 @@ pub struct ChatView {
     group_perm_add_members: bool,
     group_perm_send_history: bool,
     group_perm_approve_members: bool,
+    reaction_popup: Option<reactions::ReactionPopup>,
     react_menu: Option<(String, Point<Pixels>, u64)>,
     msg_menu: Option<(String, Point<Pixels>, u64)>,
     bg_menu: Option<(Point<Pixels>, u64)>,
@@ -324,11 +343,28 @@ impl ChatView {
         .detach();
         cx.observe(&timeline, |v, timeline, cx| {
             v.sync_composer(cx);
+            if let Some(id) = &v.sticker_pack_msg_id
+                && !stores::chats(cx)
+                    .read(cx)
+                    .selected_jid()
+                    .is_some_and(|jid| timeline.read(cx).sticker_pack(jid, id).is_some())
+            {
+                v.dismiss_popovers(cx);
+            }
+            if let Some(id) = &v.voice_msg_id
+                && !stores::chats(cx)
+                    .read(cx)
+                    .selected_jid()
+                    .is_some_and(|jid| timeline.read(cx).media_message(jid, id).is_some())
+            {
+                v.stop_voice_playback();
+            }
             if let Some(id) = &v.media_viewer_msg_id
                 && !stores::chats(cx)
                     .read(cx)
                     .selected_jid()
-                    .is_some_and(|jid| timeline.read(cx).has_media(jid, id))
+                    .and_then(|jid| timeline.read(cx).viewer_message(jid, id))
+                    .is_some_and(|m| m.view_once.is_some() == v.reveal.is_some())
             {
                 v.close_media_viewer(cx);
             }
@@ -338,6 +374,17 @@ impl ChatView {
         cx.observe(&session, |v, _, cx| {
             v.sync_composer(cx);
             cx.notify();
+        })
+        .detach();
+        cx.observe(&stores::ui(cx), |v, ui, cx| {
+            if ui.read(cx).is_app_locked() {
+                if v.reveal.is_some() {
+                    v.close_media_viewer(cx);
+                }
+                if v.document.take().is_some() {
+                    cx.notify();
+                }
+            }
         })
         .detach();
         cx.observe(&stickers, |_, _, cx| cx.notify()).detach();
@@ -418,6 +465,10 @@ impl ChatView {
             select_mode: false,
             selected_msg_ids: HashSet::new(),
             info_msg_id: None,
+            event_responses_id: None,
+            document: None,
+            business_dialog: None,
+            business_pending: None,
             poll_votes_msg_id: None,
             sticker_pack_msg_id: None,
             contact_info_jid: None,
@@ -430,6 +481,7 @@ impl ChatView {
             copied_toast: None,
             _toast_task: None,
             media_viewer_msg_id: None,
+            reveal: None,
             video_player: crate::video::VideoPlayer::new(),
             audio_player: oxidezap_audio::AudioPlayer::new(),
             video_muted: false,
@@ -438,10 +490,12 @@ impl ChatView {
             video_tick_task: None,
             video_load_seq: 0,
             voice_msg_id: None,
+            looping_sticker: false,
             voice_downloading_id: None,
             voice_error: None,
             voice_speed: 1.0,
             voice_tick_task: None,
+            voice_load_task: None,
             voice_load_seq: 0,
             chat_enter_seq: 1,
             contact_info_seq: 1,
@@ -480,6 +534,7 @@ impl ChatView {
             group_perm_add_members: false,
             group_perm_send_history: true,
             group_perm_approve_members: false,
+            reaction_popup: None,
             react_menu: None,
             msg_menu: None,
             bg_menu: None,
@@ -509,8 +564,15 @@ impl ChatView {
         let owner = self.composer_owner.as_ref().map(|(a, j)| (*a, j.as_str()));
         let changed = owner != selected.map(|jid| (account, jid));
         if changed {
+            self.business_dialog = None;
+            self.document = None;
+            self.business_pending = None;
+            self.sticker_pack_msg_id = None;
             self.composer_owner = selected.map(|jid| (account, jid.to_owned()));
+            stores::stickers(cx).update(cx, |s, cx| s.close_pack(cx));
             self.discard_voice_recording(cx);
+            self.stop_voice_playback();
+            self.reaction_popup = None;
             if self.media_viewer_msg_id.is_some() {
                 self.close_media_viewer(cx);
             }
@@ -542,6 +604,11 @@ impl ChatView {
             return;
         };
         if stores::calls(cx).read(cx).calls.is_busy()
+            || self.business_dialog.is_some()
+            || self.document.is_some()
+            || self.event_responses_id.is_some()
+            || self.sticker_pack_msg_id.is_some()
+            || (self.media_viewer_msg_id.is_some() && !self.video_pip)
             || !self.owns_composer(&jid, cx)
             || text.trim().is_empty()
             || input.read(cx).value() != text
@@ -564,7 +631,9 @@ impl ChatView {
 
     fn stop_voice_playback(&mut self) {
         self.voice_error = None;
+        self.looping_sticker = false;
         self.voice_tick_task = None;
+        self.voice_load_task = None;
         self.voice_load_seq = self.voice_load_seq.wrapping_add(1);
         self.voice_downloading_id = None;
         if self.voice_msg_id.take().is_some() {
@@ -575,10 +644,15 @@ impl ChatView {
     fn install_voice(
         &mut self,
         prepared: oxidezap_audio::PreparedAudio,
+        looping: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), oxidezap_audio::PlayerError> {
         let completion = self.audio_player.on_complete();
-        self.audio_player.play_prepared(prepared)?;
+        if looping {
+            self.audio_player.play_looped(prepared)?;
+        } else {
+            self.audio_player.play_prepared(prepared)?;
+        }
         let seq = self.voice_load_seq;
         // Pausing stops repaint ticks. The stream can still fail while paused.
         cx.spawn(async move |this, cx| {
@@ -594,7 +668,9 @@ impl ChatView {
             }
         })
         .detach();
-        self.spawn_voice_tick(cx);
+        if !looping || self.audio_player.is_loading() {
+            self.spawn_voice_tick(cx);
+        }
         Ok(())
     }
 
@@ -618,7 +694,9 @@ impl ChatView {
                         if finished {
                             v.voice_msg_id = None;
                         }
-                        let keep = v.voice_msg_id.is_some() && active;
+                        let keep = v.voice_msg_id.is_some()
+                            && active
+                            && (!v.looping_sticker || v.audio_player.is_loading());
                         if !keep {
                             v.voice_tick_task = None;
                         }
@@ -635,7 +713,8 @@ impl ChatView {
     }
 
     pub fn toggle_voice_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
-        if self.voice_msg_id.as_deref() == Some(msg_id.as_str())
+        if !self.looping_sticker
+            && self.voice_msg_id.as_deref() == Some(msg_id.as_str())
             && (self.audio_player.is_loading() || self.audio_player.total_secs() > 0.0)
             && !self.audio_player.is_finished()
         {
@@ -650,34 +729,47 @@ impl ChatView {
         }
 
         self.close_media_viewer(cx);
+        self.play_message_audio(msg_id, false, cx);
+    }
+
+    fn play_message_audio(&mut self, msg_id: String, looping: bool, cx: &mut Context<Self>) {
         self.stop_voice_playback();
+        self.audio_player.unlock();
         let seq = self.voice_load_seq;
         self.voice_msg_id = Some(msg_id.clone());
-        let speed = self.voice_speed;
-
-        let cached_bytes = stores::timeline(cx).read(cx).downloaded_audio_for(&msg_id);
-        let msg_opt = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
+        self.looping_sticker = looping;
+        let speed = if looping { 1.0 } else { self.voice_speed };
+        let private = matches!(self.reveal, Some(view_once::Reveal::Audio));
+        let cached_bytes = if private {
+            self.voice_downloading_id = Some(msg_id.clone());
+            None
+        } else {
+            stores::timeline(cx).read(cx).downloaded_audio_for(&msg_id)
+        };
+        let row = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
             stores::timeline(cx)
                 .read(cx)
-                .messages_for(jid)
-                .into_iter()
-                .find(|m| m.id == msg_id)
+                .media_message(jid, &msg_id)
+                .cloned()
         });
-        let inline_bytes = msg_opt
+        let media = row
             .as_ref()
-            .and_then(|m| m.media.as_ref())
+            .filter(|m| m.view_once.is_some() == private)
+            .and_then(|m| m.media.as_ref());
+        let voice = media.filter(|m| m.media_type == MediaType::Audio);
+        let inline_bytes = voice
             .filter(|md| !md.data.is_empty())
             .map(|md| md.data.clone());
-        let cache_key = msg_opt
-            .as_ref()
-            .and_then(|m| m.media.as_ref()?.cache_key.clone());
-        let dl_meta = msg_opt
-            .as_ref()
-            .and_then(|m| m.media.as_ref()?.downloadable.clone());
+        let cache_key = voice.and_then(|m| m.cache_key.as_deref());
+        let dl_meta = if looping {
+            media.and_then(|m| m.sticker_audio.as_deref().cloned())
+        } else {
+            voice.and_then(|m| m.downloadable.clone())
+        };
 
         let client = stores::session(cx).read(cx).client_arc();
         let read_rx = if cached_bytes.is_none() && inline_bytes.is_none() {
-            cache_key.as_deref().and_then(|k| {
+            cache_key.and_then(|k| {
                 client
                     .as_ref()
                     .map(|c| c.media_cache().read_deferred(k, 64 * 1024 * 1024))
@@ -686,52 +778,45 @@ impl ChatView {
             None
         };
 
-        if cached_bytes.is_none() && inline_bytes.is_none() && read_rx.is_none() {
+        if looping || (cached_bytes.is_none() && inline_bytes.is_none() && read_rx.is_none()) {
             self.voice_downloading_id = Some(msg_id.clone());
         }
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let bytes = if let Some(b) = cached_bytes.or(inline_bytes) {
-                b
+        self.voice_load_task = Some(cx.spawn(async move |this, cx| {
+            let (bytes, cache) = if let Some(b) = cached_bytes.or(inline_bytes) {
+                (Ok(b), false)
             } else if let Some(rx) = read_rx
                 && let Ok(Ok(b)) = rx.await
             {
-                let b_store = b.clone();
-                let mid_store = msg_id.clone();
-                cx.update(|cx| {
-                    stores::timeline(cx).update(cx, |tl, cx| {
-                        tl.apply_audio_downloaded(mid_store, b_store, cx);
-                    });
-                });
-                b
+                (Ok(b), true)
             } else if let (Some(client), Some(dl)) = (client, dl_meta) {
-                match voice_download(client.download_downloadable_media(dl).await) {
-                    Ok(b) => {
-                        let b_store = b.clone();
-                        let mid_store = msg_id.clone();
-                        cx.update(|cx| {
+                (
+                    voice_download(client.download_downloadable_media(dl).await),
+                    true,
+                )
+            } else {
+                (Err(crate::tr!(AudioUnavailable).to_string()), false)
+            };
+            let Ok(Some(bytes)) = this.update(cx, |v, cx| {
+                if v.voice_load_seq != seq {
+                    return None;
+                }
+                match bytes {
+                    Ok(bytes) => {
+                        if cache && !private {
                             stores::timeline(cx).update(cx, |tl, cx| {
-                                tl.apply_audio_downloaded(mid_store, b_store, cx);
+                                tl.apply_audio_downloaded(msg_id, bytes.clone(), cx);
                             });
-                        });
-                        b
+                        }
+                        Some(bytes)
                     }
                     Err(detail) => {
-                        let _ = this.update(cx, |v, cx| {
-                            if v.voice_load_seq == seq {
-                                v.voice_failed(detail, cx);
-                            }
-                        });
-                        return;
+                        v.voice_failed(detail, cx);
+                        None
                     }
                 }
-            } else {
-                let _ = this.update(cx, |v, cx| {
-                    if v.voice_load_seq == seq {
-                        v.voice_failed(crate::tr!(AudioUnavailable).to_string(), cx);
-                    }
-                });
+            }) else {
                 return;
             };
 
@@ -747,13 +832,12 @@ impl ChatView {
                 }
                 v.voice_downloading_id = None;
                 v.audio_player.set_speed(speed);
-                if let Err(error) = prepared.and_then(|p| v.install_voice(p, cx)) {
+                if let Err(error) = prepared.and_then(|p| v.install_voice(p, looping, cx)) {
                     return v.voice_failed(error.to_string(), cx);
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     pub fn cycle_voice_speed(&mut self, msg_id: String, cx: &mut Context<Self>) {
@@ -766,6 +850,10 @@ impl ChatView {
             1.0
         };
         self.voice_speed = next;
+        if self.looping_sticker {
+            cx.notify();
+            return;
+        }
         self.audio_player.set_speed(next);
 
         if self.voice_msg_id.as_deref() == Some(msg_id.as_str())
@@ -791,7 +879,7 @@ impl ChatView {
                     let frac = v.audio_player.progress();
                     let was_playing = v.audio_player.is_active();
                     v.voice_load_seq = v.voice_load_seq.wrapping_add(1);
-                    if let Err(error) = prepared.and_then(|p| v.install_voice(p, cx)) {
+                    if let Err(error) = prepared.and_then(|p| v.install_voice(p, false, cx)) {
                         return v.voice_failed(error.to_string(), cx);
                     }
                     let _ = v.audio_player.seek(frac);
@@ -814,6 +902,9 @@ impl ChatView {
     }
 
     fn switch_media_item(&mut self, next: Option<String>, cx: &mut Context<Self>) {
+        if self.reveal.take().is_some() || self.looping_sticker {
+            self.stop_voice_playback();
+        }
         self.audio_player.stop();
         self.rec_preview_playing = false;
         self.video_tick_task = None;
@@ -836,21 +927,69 @@ impl ChatView {
         });
     }
 
+    pub(crate) fn step_gallery(
+        &mut self,
+        step: media_viewer::GalleryStep,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(active) = self.media_viewer_msg_id.as_deref() else {
+            return false;
+        };
+        if self.video_pip || self.video_fullscreen || self.reveal.is_some() {
+            return false;
+        }
+        let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) else {
+            return false;
+        };
+        let messages = stores::timeline(cx).read(cx).messages_for(&jid);
+        let Some(row) = messages
+            .iter()
+            .find(|m| m.id == active && album::gallery_item(m))
+        else {
+            return false;
+        };
+        let gallery = album::gallery(&messages, row);
+        if let Some(position) = gallery.iter().position(|m| m.id == active)
+            && let Some(next) = step.neighbor(&gallery, position)
+        {
+            self.open_media_viewer(next.id.clone(), cx);
+        }
+        true
+    }
+
     pub fn open_media_viewer(&mut self, msg_id: String, cx: &mut Context<Self>) {
         let Some(row) = stores::chats(cx).read(cx).selected_jid().and_then(|jid| {
             stores::timeline(cx)
                 .read(cx)
-                .media_message(jid, &msg_id)
+                .viewer_message(jid, &msg_id)
                 .cloned()
         }) else {
             return;
         };
+        if row.view_once.is_some() && stores::ui(cx).read(cx).is_app_locked() {
+            return;
+        }
         self.dismiss_popovers(cx);
         self.stop_voice_playback();
         self.media_viewer_seq = self.media_viewer_seq.wrapping_add(1);
         self.switch_media_item(Some(msg_id.clone()), cx);
+        if row.view_once.is_none()
+            && let Some(media) = row.media.as_ref()
+            && (media.media_type == MediaType::Sticker
+                || (album::is_grouped(&row) && media.media_type == MediaType::Image))
+            && media.cache_key.is_none()
+            && (media.data_is_preview || media.data.is_empty())
+            && let Some(dl) = media
+                .downloadable
+                .as_ref()
+                .or(media.preview_downloadable.as_ref())
+        {
+            crate::hooks::enqueue_media_priority(msg_id.clone(), dl.clone(), cx);
+        }
 
-        if let Some(media) = row
+        if let Some(once) = row.view_once {
+            self.open_view_once(&row, once.kind, cx);
+        } else if let Some(media) = row
             .media
             .as_ref()
             .filter(|media| media.media_type == MediaType::Video)
@@ -963,7 +1102,8 @@ impl ChatView {
     }
 
     fn cache_video_poster(&self, cx: &mut Context<Self>) {
-        if let Some(id) = &self.media_viewer_msg_id
+        if self.reveal.is_none()
+            && let Some(id) = &self.media_viewer_msg_id
             && stores::timeline(cx).read(cx).video_poster_for(id).is_none()
             && let Some(poster) = self.video_player.poster()
         {
@@ -1428,10 +1568,14 @@ impl ChatView {
             || self.channel_status_menu.is_some()
             || self.chat_more_menu.is_some()
             || self.community_switcher_menu.is_some()
+            || self.reaction_popup.is_some()
             || self.react_menu.is_some()
             || self.msg_menu.is_some()
             || self.bg_menu.is_some()
             || self.info_msg_id.is_some()
+            || self.event_responses_id.is_some()
+            || self.document.is_some()
+            || self.business_dialog.is_some()
             || self.poll_votes_msg_id.is_some()
             || self.sticker_pack_msg_id.is_some()
             || self.attach_menu_open
@@ -1446,12 +1590,17 @@ impl ChatView {
         self.chat_more_menu = None;
         self.chat_more_submenu = None;
         self.community_switcher_menu = None;
+        self.reaction_popup = None;
         self.react_menu = None;
         self.msg_menu = None;
         self.bg_menu = None;
         self.info_msg_id = None;
+        self.event_responses_id = None;
+        self.document = None;
+        self.business_dialog = None;
         self.poll_votes_msg_id = None;
         self.sticker_pack_msg_id = None;
+        stores::stickers(cx).update(cx, |s, cx| s.close_pack(cx));
         self.attach_menu_open = false;
         self.picker_open = false;
         if had {
@@ -1805,11 +1954,7 @@ impl Render for ChatView {
             && dist_from_bottom > f32::from(metrics.chat_row_height());
 
         let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str());
-        let first = messages.iter().find(|m| {
-            !m.album
-                .as_ref()
-                .is_some_and(|a| a.parent_album_id.is_some())
-        });
+        let first = messages.iter().find(|m| !album::is_grouped(m));
         // The first bubble follows its day divider and, when present, the load button.
         let first_index = 1 + usize::from(has_older);
         let start_changed = self
@@ -1856,6 +2001,7 @@ impl Render for ChatView {
                     cx,
                 );
             });
+            self.reaction_popup = None;
             self.react_menu = None;
             self.msg_menu = None;
             self.bg_menu = None;
@@ -1863,8 +2009,9 @@ impl Render for ChatView {
             self.stop_voice_playback();
             self.chat_enter_seq = self.chat_enter_seq.wrapping_add(1);
             self.info_msg_id = None;
+            self.event_responses_id = None;
+            self.business_dialog = None;
             self.poll_votes_msg_id = None;
-            self.sticker_pack_msg_id = None;
             self.select_mode = false;
             self.selected_msg_ids.clear();
             self.scroll.scroll_to_bottom();
@@ -2148,10 +2295,14 @@ impl Render for ChatView {
                     });
                 })
             },
-            on_toggle_reaction: {
-                let jid_r = jid.clone();
-                Rc::new(move |mid, emoji, _, cx| {
-                    crate::hooks::send_reaction(jid_r.clone(), mid, emoji, cx);
+            on_reaction_details: {
+                let view = this.clone();
+                Rc::new(move |mid, pos, _, cx| {
+                    view.update(cx, |v, cx| {
+                        v.dismiss_popovers(cx);
+                        v.reaction_popup = Some(reactions::ReactionPopup::Details(mid, pos));
+                        cx.notify();
+                    });
                 })
             },
             on_toggle_select: {
@@ -2163,6 +2314,13 @@ impl Render for ChatView {
                         }
                         cx.notify();
                     });
+                })
+            },
+            on_document: {
+                let view = this.clone();
+                let target = jid.clone();
+                Rc::new(move |msg, action, cx| {
+                    view.update(cx, |v, cx| v.document_action(&target, msg, action, cx));
                 })
             },
             on_download_media: Rc::new(move |mid, dl, _, cx| {
@@ -2192,10 +2350,7 @@ impl Render for ChatView {
                     e.update(cx, |v, cx| v.seek_voice_message(mid, frac, cx));
                 })
             },
-            on_open_channel: Rc::new(|ch_jid, _, cx| {
-                stores::nav(cx).update(cx, |n, cx| n.open_page(stores::NavPage::Channels, cx));
-                crate::hooks::select_chat(Some(ch_jid), cx);
-            }),
+            on_open_channel: Rc::new(|source, _, cx| forwarded_channel::open(source, cx)),
             on_open_contact: Rc::new(|phone, _, cx| {
                 if !phone.trim().is_empty() {
                     crate::hooks::check_and_open_phone(phone, cx);
@@ -2227,6 +2382,27 @@ impl Render for ChatView {
                     crate::hooks::vote_poll(jid_v.clone(), poll_id, selected, cx);
                 })
             },
+            on_event: {
+                let e = this.clone();
+                let chat = jid.clone();
+                Rc::new(move |mid, response, cx| {
+                    e.update(cx, |v, cx| {
+                        if let Some(answer) = response {
+                            v.send_rsvp(chat.clone(), mid, answer, cx);
+                        } else {
+                            v.event_responses_id = Some(mid);
+                            cx.notify();
+                        }
+                    });
+                })
+            },
+            on_business: {
+                let e = this.clone();
+                let jid = jid.clone();
+                Rc::new(move |mid, action, cx| {
+                    e.update(cx, |v, cx| v.interact(jid.clone(), mid, action, cx));
+                })
+            },
             on_view_poll_votes: {
                 let e = this.clone();
                 Rc::new(move |mid, _, cx| {
@@ -2240,26 +2416,19 @@ impl Render for ChatView {
                 let e = this.clone();
                 Rc::new(move |mid, _, cx| {
                     e.update(cx, |v, cx| {
-                        v.sticker_pack_msg_id = Some(mid);
-                        cx.notify();
+                        v.open_pack(mid, cx);
                     });
                 })
             },
         };
 
         // Group child media items under their parent album header message.
-        let mut album_children: HashMap<String, Vec<std::sync::Arc<oxidezap_core::ChatMessage>>> =
-            HashMap::new();
+        let mut album_children: HashMap<&str, Vec<&oxidezap_core::ChatMessage>> = HashMap::new();
         for msg in &messages {
-            if !msg.revoked
-                && msg.media.is_some()
-                && let Some(album) = &msg.album
-                && let Some(parent_id) = &album.parent_album_id
+            if album::gallery_item(msg)
+                && let Some(id) = album::parent(msg)
             {
-                album_children
-                    .entry(parent_id.clone())
-                    .or_default()
-                    .push(msg.clone());
+                album_children.entry(id).or_default().push(msg);
             }
         }
         let mut auto_downloads: Vec<(String, oxidezap_core::DownloadableMedia)> = Vec::new();
@@ -2302,18 +2471,16 @@ impl Render for ChatView {
                 .len()
                 .saturating_sub(stores::timeline::AUTO_DOWNLOAD_WINDOW);
             for (msg_idx, msg) in messages.iter().enumerate() {
-                let album_child = msg
-                    .album
-                    .as_ref()
-                    .is_some_and(|a| a.parent_album_id.is_some());
+                let album_child = album::is_grouped(msg);
                 let last_viewed = tl.last_viewed_video() == Some(msg.id.as_str());
                 if album_child && !last_viewed {
                     continue;
                 }
-                let recent = msg_idx >= auto_dl_start;
+                let recent = msg.view_once.is_none() && msg_idx >= auto_dl_start;
                 let video = msg
                     .media
                     .as_ref()
+                    .filter(|_| msg.view_once.is_none())
                     .filter(|m| m.media_type == MediaType::Video);
                 let video_image = video.and_then(|media| {
                     let poster = tl.video_poster_for(&msg.id);
@@ -2390,7 +2557,22 @@ impl Render for ChatView {
                 };
 
                 let downloaded_bytes = tl.downloaded_media_for(&msg.id);
-                let media_image: Option<ImageSource> = if video.is_some() {
+                if downloaded_bytes.is_none()
+                    && !msg.revoked
+                    && msg.view_once.is_none()
+                    && let Some(thumbnail) =
+                        msg.sticker_pack.as_ref().and_then(|p| p.thumbnail.as_ref())
+                {
+                    auto_downloads.push((msg.id.clone(), thumbnail.clone()));
+                }
+                let media_image: Option<ImageSource> = if msg.view_once.is_some()
+                    || msg
+                        .media
+                        .as_ref()
+                        .is_some_and(|m| m.media_type == MediaType::Document)
+                {
+                    None
+                } else if video.is_some() {
                     video_image
                 } else {
                     downloaded_bytes
@@ -2432,16 +2614,15 @@ impl Render for ChatView {
                                     .or_else(|| media.preview_downloadable.clone())
                             })
                             .flatten(),
-                        MediaType::Sticker => {
-                            (media_image.is_none() || media.data_is_preview || media.is_animated)
-                                .then(|| {
-                                    media
-                                        .downloadable
-                                        .clone()
-                                        .or_else(|| media.preview_downloadable.clone())
-                                })
-                                .flatten()
-                        }
+                        MediaType::Sticker => (media.data_is_preview
+                            || (media.data.is_empty() && media_image.is_none()))
+                        .then(|| {
+                            media
+                                .downloadable
+                                .clone()
+                                .or_else(|| media.preview_downloadable.clone())
+                        })
+                        .flatten(),
                         MediaType::Video if media_image.is_none() => {
                             media.preview_downloadable.clone()
                         }
@@ -2452,85 +2633,16 @@ impl Render for ChatView {
                     }
                 }
 
-                let album_items: Vec<AlbumChildRender> = album_children
-                    .get(&msg.id)
-                    .map(|children| {
-                        children
-                            .iter()
-                            .map(|child| {
-                                let child_downloaded = tl.downloaded_media_for(&child.id);
-                                let img_src = if child
-                                    .media
-                                    .as_ref()
-                                    .is_some_and(|m| m.media_type == MediaType::Video)
-                                {
-                                    tl.video_poster_for(&child.id).or_else(|| {
-                                        tl.video_preview(child, |key| {
-                                            media_cache.as_ref()?.image_source(key)
-                                        })
-                                    })
-                                } else {
-                                    child_downloaded
-                                        .as_deref()
-                                        .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                                        .or_else(|| {
-                                            let m = child.media.as_ref()?;
-                                            (!m.data.is_empty())
-                                                .then_some(m.data.as_slice())
-                                                .and_then(crate::utils::decode_photo_buffer)
-                                        })
-                                        .or_else(|| {
-                                            let m = child.media.as_ref()?;
-                                            let cache = media_cache.as_ref()?;
-                                            m.cache_key
-                                                .as_deref()
-                                                .or(m.preview_cache_key.as_deref())
-                                                .and_then(|k| cache.image_source(k))
-                                        })
-                                };
-                                let dl = child.media.as_ref().and_then(|m| {
-                                    m.downloadable
-                                        .clone()
-                                        .or_else(|| m.preview_downloadable.clone())
-                                });
-                                if msg_idx >= auto_dl_start
-                                    && child_downloaded.is_none()
-                                    && (img_src.is_none()
-                                        || child.media.as_ref().is_some_and(|m| m.data_is_preview))
-                                    && let Some(d) = dl.clone()
-                                {
-                                    auto_downloads.push((child.id.clone(), d));
-                                }
-                                let caption = child
-                                    .media
-                                    .as_ref()
-                                    .and_then(|m| m.caption.clone())
-                                    .filter(|c| !c.trim().is_empty())
-                                    .or_else(|| {
-                                        (!child.content.trim().is_empty())
-                                            .then(|| child.content.clone())
-                                    });
-                                let can_open = child.media.as_ref().is_some_and(|media| {
-                                    let local_video = media.media_type == MediaType::Video
-                                        && (tl.video_sources(&child.id, media).next().is_some()
-                                            || media.cache_key.is_some());
-                                    let needs_download = is_channel
-                                        && child_downloaded.is_none()
-                                        && media.cache_key.is_none()
-                                        && dl.is_some();
-                                    local_video || (img_src.is_some() && !needs_download)
-                                });
-                                AlbumChildRender {
-                                    can_open,
-                                    message_id: child.id.clone(),
-                                    image: img_src,
-                                    downloadable: dl,
-                                    caption,
-                                }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let album = album::preview(
+                    msg,
+                    album_children
+                        .get(msg.id.as_str())
+                        .map_or(&[], Vec::as_slice),
+                    tl,
+                    media_cache.as_deref(),
+                    recent,
+                    &mut auto_downloads,
+                );
 
                 let poll_voter_avatars: Vec<Vec<ImageSource>> = msg
                     .poll
@@ -2627,20 +2739,22 @@ impl Render for ChatView {
                         media_image,
                         is_downloading_media,
                         has_full_media,
+                        sticker_sound: self.sticker_sound(msg, &this, cx),
                         voice_state,
                         voice_avatar,
                         quote_speaker,
                         select_mode: self.select_mode,
                         selected: is_sel,
                         bubble_max_w,
-                        album_items,
+                        album,
                         poll_voter_avatars,
                     },
                     BubbleCallbacks {
                         on_quick_react: bubble_cb.on_quick_react.clone(),
                         on_open_menu: bubble_cb.on_open_menu.clone(),
-                        on_toggle_reaction: bubble_cb.on_toggle_reaction.clone(),
+                        on_reaction_details: bubble_cb.on_reaction_details.clone(),
                         on_toggle_select: bubble_cb.on_toggle_select.clone(),
+                        on_document: bubble_cb.on_document.clone(),
                         on_download_media: bubble_cb.on_download_media.clone(),
                         on_open_media: bubble_cb.on_open_media.clone(),
                         on_voice_toggle: bubble_cb.on_voice_toggle.clone(),
@@ -2652,6 +2766,8 @@ impl Render for ChatView {
                         on_copy_phone: bubble_cb.on_copy_phone.clone(),
                         on_save_contact: bubble_cb.on_save_contact.clone(),
                         on_vote_poll: bubble_cb.on_vote_poll.clone(),
+                        on_event: bubble_cb.on_event.clone(),
+                        on_business: bubble_cb.on_business.clone(),
                         on_view_poll_votes: bubble_cb.on_view_poll_votes.clone(),
                         on_view_sticker_pack: bubble_cb.on_view_sticker_pack.clone(),
                     },
@@ -2689,6 +2805,7 @@ impl Render for ChatView {
         let theme = cx.theme();
         let slide_px = f32::from(metrics.motion_page_offset());
 
+        let reaction_popup = self.reaction_overlay(&messages, &jid, window, cx);
         let react_overlay = self.react_menu.clone().map(|(mid, anchor, seq)| {
             let e_close = this.clone();
             let e_pick = this.clone();
@@ -2764,6 +2881,7 @@ impl Render for ChatView {
                                                 metrics.text_body(),
                                             ))
                                     }))
+                                    .child(reactions::picker_trigger(this.clone(), mid, anchor))
                                     .with_animation(
                                         SharedString::from(format!("qr-open-{seq}")),
                                         Animation::new(Duration::from_millis(FAST_MS))
@@ -2814,17 +2932,22 @@ impl Render for ChatView {
             let sender_priv = msg.sender.clone();
             let sender_dm = msg.sender.clone();
 
-            let copy_content = msg.content.clone();
-            let q_preview = msg.content.clone();
+            let copy_content = if msg.view_once.is_none() {
+                msg.content.clone()
+            } else {
+                String::new()
+            };
+            let q_preview = msg.public_content();
             let q_kind = msg
                 .media
                 .as_ref()
+                .filter(|_| msg.view_once.is_none())
                 .and_then(|m| QuotedKind::of(&m.media_type));
             let q_sender = msg.sender.clone();
             let q_sender_name = sender_label.clone();
             let q_mid = msg.id.clone();
 
-            let qp_preview = msg.content.clone();
+            let qp_preview = q_preview.clone();
             let qp_kind = q_kind;
             let qp_sender = msg.sender.clone();
             let qp_sender_name = sender_label.clone();
@@ -2877,23 +3000,7 @@ impl Render for ChatView {
                             metrics.text_body(),
                         ))
                 }))
-                .child(
-                    div()
-                        .id("ctx-qr-more")
-                        .size(metrics.avatar_inline())
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(IconName::Plus.path())
-                                .size(Pixels::from(f32::from(metrics.icon_micro()).round()))
-                                .text_color(theme.muted_foreground),
-                        ),
-                );
+                .child(reactions::picker_trigger(this.clone(), mid.clone(), anchor));
 
             let menu_card = div()
                 .id("msg-menu-panel")
@@ -3286,9 +3393,10 @@ impl Render for ChatView {
                         if v.picker_open {
                             v.attach_menu_open = false;
                             if v.picker_tab == PickerTab::Stickers {
-                                crate::hooks::load_synced_stickers(true, cx);
-                                crate::hooks::load_synced_stickers(false, cx);
+                                sticker_pack_modal::select_tab(v.sticker_tab, cx);
                             }
+                        } else {
+                            stores::stickers(cx).update(cx, |s, cx| s.close_pack(cx));
                         }
                         cx.notify();
                     });
@@ -3492,6 +3600,38 @@ impl Render for ChatView {
                 )
         });
 
+        let event_overlay = self.event_responses_id.as_deref().and_then(|id| {
+            let event = messages
+                .iter()
+                .find(|m| m.id == id && !m.revoked)?
+                .event
+                .as_ref()?;
+            Some(event_card::attendees(
+                event,
+                this.clone(),
+                own_jid.as_deref(),
+                own_lid.as_deref(),
+                cx,
+            ))
+        });
+        let document_overlay = self
+            .document
+            .as_ref()
+            .and_then(|dialog| dialog.render(&messages, this.clone(), cx));
+        if document_overlay.is_none() {
+            self.document = None;
+        }
+        let business_overlay = self.business_dialog.as_ref().and_then(|dialog| {
+            let content = messages
+                .iter()
+                .find(|m| m.id == dialog.mid && !m.revoked && m.view_once.is_none())?
+                .business
+                .as_ref()?;
+            dialog.render(content, &jid, self.business_pending.is_some(), cx)
+        });
+        if business_overlay.is_none() {
+            self.business_dialog = None;
+        }
         let poll_votes_overlay = self.poll_votes_msg_id.clone().and_then(|mid| {
             let msg = messages.iter().find(|m| m.id == mid)?;
             let poll = msg.poll.as_ref()?;
@@ -3629,74 +3769,16 @@ impl Render for ChatView {
             )
         });
 
-        let sticker_pack_overlay = self.sticker_pack_msg_id.clone().and_then(|mid| {
-            let msg = messages.iter().find(|m| m.id == mid)?;
-            let pack = msg.sticker_pack.as_ref()?;
-            let e_close = this.clone();
-            let e_ok = this.clone();
-            Some(
-                deferred(
-                    div()
-                        .id("sticker-pack-backdrop")
-                        .absolute()
-                        .inset_0()
-                        .size_full()
-                        .bg(theme.scrim)
-                        .occlude()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            e_close.update(cx, |v, cx| {
-                                v.sticker_pack_msg_id = None;
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            div()
-                                .id("sticker-pack-panel")
-                                .w(metrics.call_card_width())
-                                .p(metrics.space_xl())
-                                .rounded(metrics.radius_xl())
-                                .bg(theme.elevated)
-                                .border_1()
-                                .border_color(theme.border)
-                                .occlude()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .flex()
-                                .flex_col()
-                                .gap(metrics.space_md())
-                                .child(Heading::subtitle(pack.name.clone()))
-                                .child(
-                                    Text::new(format!(
-                                        "{} · {} stickers",
-                                        pack.publisher, pack.sticker_count
-                                    ))
-                                    .scale(TextScale::Meta)
-                                    .relevancy(Relevancy::Muted),
-                                )
-                                .when_some(pack.description.clone(), |el, d| {
-                                    el.child(
-                                        Text::new(d)
-                                            .scale(TextScale::Body)
-                                            .relevancy(Relevancy::Secondary),
-                                    )
-                                })
-                                .child(
-                                    Button::new("sticker-pack-ok", crate::tr!(Ok))
-                                        .primary()
-                                        .full_width()
-                                        .on_click(move |_, cx| {
-                                            e_ok.update(cx, |v, cx| {
-                                                v.sticker_pack_msg_id = None;
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-                .with_priority(28),
-            )
+        let sticker_pack_overlay = self.sticker_pack_msg_id.as_ref().and_then(|mid| {
+            let msg = messages
+                .iter()
+                .find(|m| m.id == *mid && !m.revoked && m.view_once.is_none())?;
+            Some(sticker_pack_modal::modal(
+                this.clone(),
+                jid.clone(),
+                msg.sticker_pack.as_ref()?,
+                cx,
+            ))
         });
 
         let scroll_bottom_btn = self.scroll.clone();
@@ -5078,6 +5160,7 @@ impl Render for ChatView {
                 let g_msgs = stores::timeline(cx).read(cx).messages_for(&gjid);
                 let media_previews: Vec<Option<ImageSource>> = g_msgs
                     .iter()
+                    .filter(|m| m.view_once.is_none())
                     .rev()
                     .filter(|m| {
                         m.media
@@ -5095,6 +5178,7 @@ impl Render for ChatView {
                     .collect();
                 let total_media_count = g_msgs
                     .iter()
+                    .filter(|m| m.view_once.is_none())
                     .filter(|m| {
                         m.media.as_ref().is_some_and(|md| {
                             matches!(
@@ -5600,13 +5684,17 @@ impl Render for ChatView {
             wallpaper::render_chat_wallpaper(stores::ui(cx).read(cx).chat_wallpaper_photo(), cx);
 
         let media_viewer_overlay = self.media_viewer_msg_id.clone().and_then(|active_id| {
+            if let Some(modal) = self.render_reveal_modal(window, cx) {
+                return Some(modal);
+            }
             let active_msg = messages
                 .iter()
                 .find(|m| m.id == active_id && !m.revoked && m.media.is_some())?
                 .clone();
             let active_media = active_msg.media.as_ref()?;
             let is_video = active_media.media_type == MediaType::Video;
-            let is_sticker = active_media.media_type == MediaType::Sticker;
+            let is_sticker =
+                active_msg.view_once.is_none() && active_media.media_type == MediaType::Sticker;
             let sticker_pack_label = is_sticker.then(|| {
                 active_msg
                     .sticker_pack
@@ -5620,20 +5708,7 @@ impl Render for ChatView {
                     })
                     .unwrap_or_else(|| crate::tr!(StickerText).to_string())
             });
-            let gallery: Vec<std::sync::Arc<oxidezap_core::ChatMessage>> = if is_sticker {
-                Vec::new()
-            } else {
-                messages
-                    .iter()
-                    .filter(|m| {
-                        !m.revoked
-                            && m.media.as_ref().is_some_and(|md| {
-                                matches!(md.media_type, MediaType::Image | MediaType::Video)
-                            })
-                    })
-                    .cloned()
-                    .collect()
-            };
+            let gallery = album::gallery(&messages, &active_msg);
             let pos = gallery.iter().position(|m| m.id == active_id);
 
             let (sender_name, sender_phone, sender_avatar) = {
@@ -5651,43 +5726,15 @@ impl Render for ChatView {
                 (name, phone, av)
             };
 
-            let resolve_thumb = |m: &oxidezap_core::ChatMessage| -> Option<ImageSource> {
-                let tl_store = stores::timeline(cx);
-                let tl = tl_store.read(cx);
-                let is_vid = m
-                    .media
-                    .as_ref()
-                    .is_some_and(|md| md.media_type == MediaType::Video);
-                if is_vid {
-                    tl.video_poster_for(&m.id).or_else(|| {
-                        tl.video_preview(m, |key| media_cache.as_ref()?.image_source(key))
-                    })
-                } else {
-                    tl.downloaded_media_for(&m.id)
-                        .as_deref()
-                        .and_then(|bytes| crate::utils::decode_photo_buffer(bytes))
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            (!md.data.is_empty())
-                                .then_some(md.data.as_slice())
-                                .and_then(crate::utils::decode_photo_buffer)
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.cache_key.as_deref().and_then(|k| cache.image_source(k))
-                        })
-                        .or_else(|| {
-                            let md = m.media.as_ref()?;
-                            let cache = media_cache.as_ref()?;
-                            md.preview_cache_key
-                                .as_deref()
-                                .and_then(|k| cache.image_source(k))
-                        })
-                }
+            let resolve_thumb = |m: &oxidezap_core::ChatMessage| {
+                album::thumbnail(m, stores::timeline(cx).read(cx), media_cache.as_deref())
             };
 
-            let poster = resolve_thumb(&active_msg);
+            let poster = match &self.reveal {
+                Some(view_once::Reveal::Photo(image)) => Some(ImageSource::Render(image.clone())),
+                Some(_) => None,
+                None => resolve_thumb(&active_msg),
+            };
             let display_media = if is_video {
                 self.video_player
                     .current_frame()
@@ -5717,12 +5764,21 @@ impl Render for ChatView {
                 local_ts.format("%d/%m/%Y at %H:%M").to_string()
             };
 
-            let prev_id = pos
-                .and_then(|p| p.checked_sub(1))
-                .and_then(|i| gallery.get(i))
-                .map(|m| m.id.clone());
-            let next_id = pos.and_then(|p| gallery.get(p + 1)).map(|m| m.id.clone());
-            let filmstrip: Vec<media_viewer::MediaFilmstripItem> = gallery
+            let neighbor = |step: media_viewer::GalleryStep| {
+                pos.and_then(|p| step.neighbor(&gallery, p))
+                    .map(|m| m.id.clone())
+            };
+            let prev_id = neighbor(media_viewer::GalleryStep::Previous);
+            let next_id = neighbor(media_viewer::GalleryStep::Next);
+            let album_index = album::parent(&active_msg).and(pos);
+            let strip = if let Some(index) = album_index {
+                let available = viewport.width - metrics.space_lg() * 2. + metrics.space_sm();
+                let visible = available / (metrics.thumb_preview() + metrics.space_sm());
+                &gallery[album::filmstrip_range(gallery.len(), index, visible as usize)]
+            } else {
+                &gallery[..]
+            };
+            let filmstrip: Vec<media_viewer::MediaFilmstripItem> = strip
                 .iter()
                 .map(|m| media_viewer::MediaFilmstripItem {
                     message_id: m.id.clone(),
@@ -5744,7 +5800,9 @@ impl Render for ChatView {
             } else {
                 None
             };
+            let view_once = active_msg.view_once.is_some();
             let mv_props = media_viewer::MediaViewerProps {
+                view_once,
                 open_seq: self.media_viewer_seq,
                 message_id: active_msg.id.clone(),
                 sender_name,
@@ -5754,6 +5812,7 @@ impl Render for ChatView {
                 caption,
                 is_video,
                 is_sticker,
+                sticker_sound: self.sticker_sound(&active_msg, &this, cx),
                 sticker_favorite,
                 sticker_pack_label,
                 caption_expanded: self.caption_expanded,
@@ -5770,6 +5829,7 @@ impl Render for ChatView {
                 video_speed: self.video_player.speed(),
                 video_fullscreen: self.video_fullscreen,
                 video_pip: self.video_pip,
+                album_position: album_index.map(|index| (index + 1, gallery.len())),
                 can_prev: prev_id.is_some(),
                 can_next: next_id.is_some(),
                 filmstrip,
@@ -5802,7 +5862,7 @@ impl Render for ChatView {
             let was_from_me = active_msg.is_from_me;
             let dl_opt = active_media.downloadable.clone();
             let was_starred = active_msg.starred;
-            let reply_preview = active_msg.content.clone();
+            let reply_preview = active_msg.public_content();
             let reply_sender = active_msg.sender.clone();
             let reply_sender_name = active_msg.sender_name.clone().unwrap_or_default();
             let reply_kind = if is_video {
@@ -5926,6 +5986,9 @@ impl Render for ChatView {
                     e_del.update(cx, |v, cx| v.close_media_viewer(cx));
                 }),
                 on_download: Rc::new(move |_, cx| {
+                    if view_once {
+                        return;
+                    }
                     let bytes_opt = stores::timeline(cx)
                         .read(cx)
                         .downloaded_media_for(&active_id_dl);
@@ -5945,11 +6008,7 @@ impl Render for ChatView {
                             "jpg"
                         };
                         let name = format!("oxidezap-{}.{ext}", active_id_dl);
-                        let fut = crate::platform::download::save_with_dialog(
-                            cx,
-                            &name,
-                            bytes.as_ref().clone(),
-                        );
+                        let fut = crate::platform::download::save_with_dialog(cx, &name, bytes);
                         cx.spawn(async move |_cx| match fut.await {
                             Ok(Some(_)) => {
                                 log::info!("[media] saved {name}");
@@ -5980,9 +6039,7 @@ impl Render for ChatView {
                 }),
             };
 
-            Some(media_viewer::render_media_viewer(
-                mv_props, mv_cb, window, cx,
-            ))
+            Some(media_viewer::render_media_viewer(mv_props, mv_cb, window, cx).into_any_element())
         });
 
         let drop_jid = jid.clone();
@@ -6305,13 +6362,18 @@ impl Render for ChatView {
                             let e_new = this.clone();
                             let j_send = jid.clone();
                             let j_new = jid.clone();
+                            let pack_view = this.clone();
+                            let pack_chat = jid.clone();
                             let pk_cb = PickerCallbacks {
+                                reacting: false,
+                                on_send_pack_sticker: Rc::new(move |bytes, _, cx| {
+                                    pack_view.update(cx, |v, cx| v.send_pack_sticker(pack_chat.clone(), bytes, cx));
+                                }),
                                 on_select_tab: Rc::new(move |tab, _, cx| {
                                     e_tab.update(cx, |v, cx| {
                                         v.picker_tab = tab;
                                         if tab == PickerTab::Stickers {
-                                            crate::hooks::load_synced_stickers(true, cx);
-                                            crate::hooks::load_synced_stickers(false, cx);
+                                            sticker_pack_modal::select_tab(v.sticker_tab, cx);
                                         }
                                         cx.notify();
                                     });
@@ -6334,10 +6396,7 @@ impl Render for ChatView {
                                 on_select_sticker_tab: Rc::new(move |st, _, cx| {
                                     e_stab.update(cx, |v, cx| {
                                         v.sticker_tab = st;
-                                        crate::hooks::load_synced_stickers(
-                                            st == StickerTab::Favorites,
-                                            cx,
-                                        );
+                                        sticker_pack_modal::select_tab(st, cx);
                                         cx.notify();
                                     });
                                 }),
@@ -6485,10 +6544,14 @@ impl Render for ChatView {
             .when_some(community_switcher_overlay, |el, ov| el.child(ov))
             .when_some(channel_more_overlay, |el, ov| el.child(ov))
             .when_some(channel_status_overlay, |el, ov| el.child(ov))
+            .when_some(reaction_popup, |el, ov| el.child(ov))
             .when_some(react_overlay, |el, ov| el.child(ov))
             .when_some(msg_overlay, |el, ov| el.child(ov))
             .when_some(bg_overlay, |el, ov| el.child(ov))
             .when_some(info_overlay, |el, ov| el.child(ov))
+            .when_some(event_overlay,|el,ov|el.child(ov))
+            .when_some(document_overlay, |el, ov| el.child(ov))
+            .when_some(business_overlay, |el, ov| el.child(ov))
             .when_some(poll_votes_overlay, |el, ov| el.child(ov))
             .when_some(sticker_pack_overlay, |el, ov| el.child(ov))
             .with_animation(
@@ -6511,7 +6574,7 @@ impl Render for ChatView {
                 let c_store = stores::chats(cx);
                 let store = c_store.read(cx);
                 for m in messages.iter().rev() {
-                    if m.revoked || m.system.is_some() {
+                    if m.revoked || m.view_once.is_some() || m.system.is_some() {
                         continue;
                     }
                     let msg_date = m.timestamp.with_timezone(&Local).date_naive();
@@ -6793,6 +6856,144 @@ mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
 
+    #[gpui::test]
+    fn chat_gallery_arrows_skip_revoked_rows_and_stop_at_album_edges(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use media_viewer::GalleryStep::{Next, Previous};
+        let view = cx.update(|cx| {
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            let jid = fixtures::PEER;
+            stores::chats(cx).update(cx, |chats, cx| {
+                chats.set_test_chats(vec![fixtures::chat(jid, 0)], cx);
+                chats.select_chat(Some(jid.into()), cx);
+            });
+            let mut rows = Vec::new();
+            for id in ["one", "gone", "two", "outside"] {
+                let mut item = fixtures::message(id, jid, "");
+                item.media = Some(fixtures::image(stores::generate_qr_png(id).unwrap()));
+                if id != "outside" {
+                    item.album = Some(oxidezap_core::AlbumContent {
+                        parent_album_id: Some("album".into()),
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                    });
+                }
+                if id == "gone" {
+                    item.mark_revoked();
+                }
+                rows.push(item);
+            }
+            stores::timeline(cx).update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+            cx.new(ChatView::new)
+        });
+        view.update(cx, |v, cx| {
+            v.sync_composer(cx);
+            assert!(!v.step_gallery(Next, cx));
+            v.open_media_viewer("one".into(), cx);
+            assert!(v.step_gallery(Next, cx));
+            assert_eq!(v.media_viewer_msg_id.as_deref(), Some("two"));
+            let seq = v.media_viewer_seq;
+            assert!(v.step_gallery(Next, cx));
+            assert_eq!(v.media_viewer_seq, seq);
+            assert!(v.step_gallery(Previous, cx));
+            assert_eq!(v.media_viewer_msg_id.as_deref(), Some("one"));
+            v.close_media_viewer(cx);
+            assert!(!v.step_gallery(Previous, cx));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter"]
+    fn quick_reactions_paint_each_bundled_emoji_in_deferred_menu() {
+        use gpui::{px, size};
+        use std::sync::Arc;
+        let mut cx = gpui::HeadlessAppContext::with_platform(
+            Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
+                "Geist",
+            )),
+            Arc::new(crate::assets::Assets),
+            || Ok(Some(Box::new(gpui_wgpu::WgpuHeadlessRenderer::new()?))),
+        );
+        cx.update(|cx| {
+            cx.text_system()
+                .add_fonts(vec![std::borrow::Cow::Borrowed(
+                    include_bytes!("../../../assets/fonts/geist/Geist-Regular.ttf").as_slice(),
+                )])
+                .unwrap();
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0)], cx);
+                c.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(fixtures::PEER.into(), cx);
+                tl.set_test_messages(
+                    fixtures::PEER,
+                    vec![fixtures::message(
+                        "sample",
+                        fixtures::PEER,
+                        "*hello 👍* friend",
+                    )],
+                    cx,
+                );
+            });
+        });
+        let window = cx
+            .open_window(size(px(800.), px(650.)), |_, cx| cx.new(ChatView::new))
+            .unwrap();
+        cx.run_until_parked();
+        for context in [true, false] {
+            cx.update(|cx| {
+                window
+                    .update(cx, |v, _, cx| {
+                        let menu = ("sample".into(), point(px(200.), px(135.)), 1);
+                        v.msg_menu = context.then_some(menu.clone());
+                        v.react_menu = (!context).then_some(menu);
+                        cx.notify();
+                    })
+                    .unwrap()
+            });
+            cx.run_until_parked();
+            cx.advance_clock(Duration::from_millis(350));
+            cx.update_window(*window, |_, w, _| w.refresh()).unwrap();
+            cx.run_until_parked();
+            let pixels = cx.capture_screenshot(*window).unwrap();
+            let metrics = cx.update(|cx| cx.product().metrics);
+            let scale = pixels.width() as f32 / 800.;
+            let mixed = pixels
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    (*x as f32) < 180. * scale
+                        && (100. * scale..250. * scale).contains(&(*y as f32))
+                        && p[0].abs_diff(p[2]) > 70
+                })
+                .count();
+            assert!(mixed > 10, "emoji inside formatted message was blank");
+            let side = f32::from(metrics.avatar_inline());
+            for (idx, emoji) in QUICK_REACTIONS.into_iter().enumerate() {
+                let x = 200. + f32::from(metrics.space_xs()) + idx as f32 * side;
+                let y = 135. + f32::from(metrics.space_xxs());
+                let colored = image::imageops::crop_imm(
+                    &pixels,
+                    (x * scale) as u32,
+                    (y * scale) as u32,
+                    (side * scale) as u32,
+                    (side * scale) as u32,
+                )
+                .to_image()
+                .pixels()
+                .filter(|p| p[0].abs_diff(p[2]) > 40)
+                .count();
+                assert!(colored > 10, "{emoji} was blank in context={context}");
+            }
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[gpui::test]
     fn both_sticker_tabs_draw_only_visible_rows(cx: &mut gpui::TestAppContext) {
@@ -6908,7 +7109,7 @@ mod composer_tests {
             assert!(tl.read(cx).video_poster_for(&count.to_string()).is_some());
             assert!(tl.read(cx).needs_video_poster("0"));
             tl.update(cx, |tl, cx| {
-                tl.apply_message_revoked(fixtures::PEER, "1", cx);
+                tl.apply_message_revoked(fixtures::PEER, "1", None, cx);
                 let mut msg = fixtures::message("next", fixtures::PEER, "");
                 let mut media = fixtures::media(MediaType::Video);
                 media.cache_key = Some("next".into());
@@ -6981,7 +7182,7 @@ mod composer_tests {
                 "decoded and immediately evicted"
             );
             store.update(cx, |tl, cx| {
-                tl.apply_message_revoked(fixtures::PEER, "0", cx)
+                tl.apply_message_revoked(fixtures::PEER, "0", None, cx)
             });
         });
         cx.run_until_parked();
@@ -7632,6 +7833,36 @@ mod composer_tests {
             v.poll_votes_msg_id = None;
             v.sticker_pack_msg_id = Some("three".into());
             assert!(!v.page_history(false, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn reply_dialog_never_submits_a_focused_chat_draft(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| c.select_chat(Some(fixtures::PEER.into()), cx));
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            v.sync_composer(cx);
+            v.composer_input
+                .update(cx, |i, cx| i.set_value("draft", cx));
+            v.interact(
+                fixtures::PEER.into(),
+                "question".into(),
+                interactive_modals::Interaction::Show(interactive_modals::Panel::Question),
+                cx,
+            );
+            assert!(v.business_dialog.is_some());
+            v.submit_text("draft".into(), v.composer_input.clone(), cx);
+            assert_eq!(v.composer_input.read(cx).value(), "draft");
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .messages_for(fixtures::PEER)
+                    .is_empty()
+            );
         });
     }
 

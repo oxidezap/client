@@ -138,6 +138,45 @@ pub(super) async fn handle_request(
         ClientRequest::SetStatusPrivacy { mode, user_jids } => {
             acted(dispatch(hub, commands, Action::SetStatusPrivacy { mode, user_jids }).await)
         }
+        ClientRequest::ListSavedStickerPacks => {
+            let id = match addressed(id, "a sticker pack listing needs an id") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::ListSavedStickerPacks {
+                    id,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::LoadSavedStickerPack { hash } => {
+            let id = match addressed(id, "a sticker pack download needs an id") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::LoadSavedStickerPack {
+                    id,
+                    hash,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::SaveStickerPack { pack, upload } => {
+            acted(dispatch(hub, commands, Action::SaveStickerPack { pack, upload }).await)
+        }
+        ClientRequest::SendStickerBytes { chat_jid, upload } => {
+            acted(dispatch(hub, commands, Action::SendStickerBytes { chat_jid, upload }).await)
+        }
         ClientRequest::SyncedStickers { favorites } => {
             let id = match addressed(id, "sticker sync needs an id to answer under") {
                 Ok(id) => id,
@@ -334,6 +373,70 @@ pub(super) async fn handle_request(
         ClientRequest::Typing(request) => {
             acted(dispatch(hub, commands, Action::Typing(request)).await)
         }
+        ClientRequest::SendButtonReply {
+            chat_jid,
+            message_id,
+            button_id: id,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::BusinessReply {
+                    chat_jid,
+                    message_id,
+                    response: oxidezap_core::BusinessReply::Button { id },
+                },
+            )
+            .await,
+        ),
+        ClientRequest::SendInteractiveResponse {
+            chat_jid,
+            message_id,
+            response,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::BusinessReply {
+                    chat_jid,
+                    message_id,
+                    response: oxidezap_core::BusinessReply::Native(response),
+                },
+            )
+            .await,
+        ),
+        ClientRequest::SendQuestionResponse {
+            chat_jid,
+            message_id,
+            text,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::BusinessReply {
+                    chat_jid,
+                    message_id,
+                    response: oxidezap_core::BusinessReply::Question { text },
+                },
+            )
+            .await,
+        ),
+        ClientRequest::SendListResponse {
+            chat_jid,
+            message_id,
+            row_id: id,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::BusinessReply {
+                    chat_jid,
+                    message_id,
+                    response: oxidezap_core::BusinessReply::List { id },
+                },
+            )
+            .await,
+        ),
         ClientRequest::VotePoll(request) => {
             acted(dispatch(hub, commands, Action::VotePoll(request)).await)
         }
@@ -1069,28 +1172,35 @@ pub(super) async fn handle_request(
         ClientRequest::SendStickerReaction {
             chat_jid,
             message_id,
-            webp_base64,
-        } => {
-            // Decode here so a malformed payload is refused before it
-            // occupies the session; the session bounds the size.
-            let Some(webp) = oxidezap_core::base64::decode(&webp_base64) else {
-                return acted(Err(ProtocolError::Malformed {
-                    detail: "sticker reaction payload is not base64".into(),
-                }));
-            };
-            acted(
-                dispatch(
-                    hub,
-                    commands,
-                    Action::SendStickerReaction {
-                        chat_jid,
-                        message_id,
-                        webp,
-                    },
-                )
-                .await,
+            payload,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::SendStickerReaction {
+                    chat_jid,
+                    message_id,
+                    payload,
+                },
             )
-        }
+            .await,
+        ),
+        ClientRequest::RespondEvent {
+            chat_jid,
+            event_id,
+            response,
+        } => acted(
+            dispatch(
+                hub,
+                commands,
+                Action::RespondEvent {
+                    chat_jid,
+                    event_id,
+                    response,
+                },
+            )
+            .await,
+        ),
         ClientRequest::CreateChatList { name, color } => {
             acted(dispatch(hub, commands, Action::CreateChatList { name, color }).await)
         }
@@ -1447,6 +1557,14 @@ pub(super) async fn handle_wire_request(
         | WireRequest::EditMessage { .. }
         | WireRequest::RevokeMessage { .. }
         | WireRequest::ForwardMessage { .. }
+        | WireRequest::SendButtons { .. }
+        | WireRequest::SendList { .. }
+        | WireRequest::SendInteractive { .. }
+        | WireRequest::SendForm { .. }
+        | WireRequest::SendQuestion { .. }
+        | WireRequest::SendButtonReply { .. }
+        | WireRequest::SendInteractiveResponse { .. }
+        | WireRequest::SendQuestionResponse { .. }
         | WireRequest::SendPoll { .. }
         | WireRequest::SendChannelQuestion { .. }
         | WireRequest::SendStickerReaction { .. }
@@ -1540,6 +1658,7 @@ pub(super) async fn handle_wire_request(
         | WireRequest::RespondEvent { .. }
         | WireRequest::ScheduleMessage { .. }
         | WireRequest::UnscheduleMessage { .. }
+        | WireRequest::SendChannelForward { .. }
         | WireRequest::SendAlbum { .. }
         | WireRequest::SendStickerPack { .. }
         | WireRequest::InviteChannelAdmin { .. }

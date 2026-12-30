@@ -188,6 +188,11 @@ panic = "abort"
 strip = true
 incremental = false
 
+# Size the CLI for one-shot commands, independently of the GUI and daemon.
+[profile.release.package.oxidezap-cli]
+opt-level = "z"
+strip = true
+
 # Off-hot-path crates run per connection / sync / request, not per frame, so
 # size-optimizing them shrinks the binary at no measurable cost. This mirrors
 # the same sweep in whatsapp-rust's own manifest, because profile settings only apply

@@ -72,6 +72,8 @@ impl ChatMessage {
             senders.retain(|s| s != &sender);
         }
         self.reactions.retain(|_, senders| !senders.is_empty());
+        self.reaction_stickers
+            .retain(|key, _| key == &emoji || self.reactions.contains_key(key));
 
         // Empty emoji means remove reaction
         if emoji.is_empty() {
