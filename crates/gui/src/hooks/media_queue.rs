@@ -15,7 +15,7 @@ use crate::stores;
 use crate::stores::timeline::DownloadFailure;
 
 const INTER_DOWNLOAD_DELAY: Duration = Duration::from_millis(80);
-const MAX_POSTER_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct PosterQueue {
@@ -46,11 +46,7 @@ impl PosterJob {
             let key = self.cache_key.as_deref()?;
             let rx = cx.update(|cx| {
                 let client = stores::session(cx).read(cx).client_arc()?;
-                Some(
-                    client
-                        .media_cache()
-                        .read_deferred(key, MAX_POSTER_VIDEO_BYTES),
-                )
+                Some(client.media_cache().read_deferred(key, MAX_VIDEO_BYTES))
             })?;
             rx.await.ok()?.ok()?
         };

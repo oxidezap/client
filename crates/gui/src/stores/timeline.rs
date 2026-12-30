@@ -123,15 +123,9 @@ struct PendingRemoval {
 pub(crate) enum PosterPriority {
     Inactive,
     Replaceable,
-    Rebuildable,
+    Encoded,
     Recent,
     Viewed,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum PreviewLookup<'a> {
-    Resident,
-    Load(Option<&'a dyn crate::session::MediaCache>),
 }
 
 #[derive(Default)]
@@ -258,6 +252,25 @@ impl TimelineStore {
         self.videos.payloads.get(message_id).cloned()
     }
 
+    pub fn video_bytes(
+        &self,
+        id: &str,
+        media: &oxidezap_core::MediaContent,
+    ) -> Option<Arc<Vec<u8>>> {
+        self.downloaded_video_for(id)
+            .or_else(|| {
+                self.downloaded_media
+                    .get(id)
+                    .filter(|b| crate::platform::picker::recognizable_video_container(b))
+                    .cloned()
+            })
+            .or_else(|| {
+                (!media.data_is_preview
+                    && crate::platform::picker::recognizable_video_container(&media.data))
+                .then(|| media.data.clone())
+            })
+    }
+
     pub fn apply_video_downloaded(
         &mut self,
         message_id: String,
@@ -330,11 +343,7 @@ impl TimelineStore {
         self.request_seq
     }
 
-    pub(crate) fn poster_priority(
-        &self,
-        row: &ChatMessage,
-        lookup: PreviewLookup<'_>,
-    ) -> PosterPriority {
+    pub(crate) fn poster_priority(&self, row: &ChatMessage) -> PosterPriority {
         let viewed = self.last_viewed_video() == Some(row.id.as_str());
         if !viewed
             && row
@@ -344,34 +353,23 @@ impl TimelineStore {
         {
             return PosterPriority::Inactive;
         }
-        // A full video key can hold megabytes. Only ask for a cold image
-        // when the key explicitly names a preview.
-        let preview_key = row
-            .media
-            .as_ref()
-            .and_then(|m| m.preview_cache_key.as_deref());
+        // Ranking may inspect up to a full window of videos on every paint.
+        // Only resident images and bytes in hand are evidence of a fallback.
+        let mut encoded = false;
         let alternate = self.video_preview_with(
             row,
-            match lookup {
-                PreviewLookup::Load(_) => crate::utils::decode_photo_buffer,
-                PreviewLookup::Resident => crate::utils::cached_photo_buffer,
+            |bytes| {
+                encoded = true;
+                crate::utils::cached_photo_buffer(bytes)
             },
-            |key| {
-                if Some(key) == preview_key
-                    && let PreviewLookup::Load(Some(cache)) = lookup
-                {
-                    cache.image_source(key)
-                } else {
-                    crate::session::get_avatar_image(key)
-                }
-            },
+            crate::session::get_avatar_image,
         );
         if alternate.is_some() {
             PosterPriority::Replaceable
+        } else if encoded {
+            PosterPriority::Encoded
         } else if viewed {
             PosterPriority::Viewed
-        } else if row.media.as_ref().is_some_and(|m| m.cache_key.is_some()) {
-            PosterPriority::Rebuildable
         } else {
             PosterPriority::Recent
         }
@@ -388,12 +386,12 @@ impl TimelineStore {
     fn video_preview_with(
         &self,
         row: &ChatMessage,
-        decode: fn(&[u8]) -> Option<gpui::ImageSource>,
+        mut decode: impl FnMut(&[u8]) -> Option<gpui::ImageSource>,
         lookup: impl Fn(&str) -> Option<gpui::ImageSource>,
     ) -> Option<gpui::ImageSource> {
         let media = row.media.as_ref()?;
-        let image = |bytes: &[u8]| {
-            image::guess_format(bytes).ok()?;
+        let mut image = |bytes: &[u8]| {
+            crate::platform::picker::previewable_image_mime(bytes)?;
             decode(bytes)
         };
         self.downloaded_media
@@ -423,11 +421,6 @@ impl TimelineStore {
         // Keep the most recently opened gallery video ahead of background
         // work. Completion order can be the reverse of message order.
         let mut priority = [(PosterPriority::Inactive, 0); MAX_VIDEO_POSTERS + 1];
-        let lookup = if limit < MAX_VIDEO_POSTERS {
-            PreviewLookup::Resident
-        } else {
-            PreviewLookup::Load(None)
-        };
         let last = self.videos.posters.len() - 1;
         priority[last] = (PosterPriority::Viewed, 0);
         let (older, recent) = active.split_at(active.len().saturating_sub(AUTO_DOWNLOAD_WINDOW));
@@ -437,7 +430,7 @@ impl TimelineStore {
                 viewed = None;
             }
             if let Some(slot) = self.videos.posters.get_index_of(&row.id) {
-                priority[slot] = (self.poster_priority(row, lookup), AUTO_DOWNLOAD_WINDOW - i);
+                priority[slot] = (self.poster_priority(row), AUTO_DOWNLOAD_WINDOW - i);
             }
         }
         if let Some(id) = viewed
@@ -447,9 +440,7 @@ impl TimelineStore {
                 .iter()
                 .rev()
                 .find(|row| row.id == id)
-                .map_or(PosterPriority::Viewed, |row| {
-                    self.poster_priority(row, lookup)
-                });
+                .map_or(PosterPriority::Viewed, |row| self.poster_priority(row));
             priority[slot] = (rank, 0);
         }
         while self.videos.posters.len() > limit {
@@ -637,10 +628,14 @@ impl TimelineStore {
     }
 
     pub fn has_media(&self, jid: &str, id: &str) -> bool {
-        self.messages.get(jid).is_some_and(|rows| {
-            rows.iter()
-                .any(|m| m.id == id && !m.revoked && m.media.is_some())
-        })
+        self.media_message(jid, id).is_some()
+    }
+
+    pub fn media_message(&self, jid: &str, id: &str) -> Option<&Arc<ChatMessage>> {
+        self.messages
+            .get(jid)?
+            .iter()
+            .find(|m| m.id == id && !m.revoked && m.media.is_some())
     }
 
     pub fn mark_media_download_requested(&mut self, message_id: &str) {
@@ -1421,7 +1416,28 @@ mod tests {
             assert!(tl.video_poster_for(&first.to_string()).is_some());
             assert!(tl.video_poster_for("0").is_some());
             #[cfg(not(target_family = "wasm"))]
-            assert!(crate::utils::photo_decode_started(&preview));
+            assert!(!crate::utils::photo_decode_started(&preview));
+        });
+    }
+
+    #[gpui::test]
+    fn a_stale_cache_key_cannot_displace_the_newest_poster(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let mut rows = poster_rows();
+            for row in &mut rows[..AUTO_DOWNLOAD_WINDOW] {
+                row.media.as_mut().unwrap().cache_key = None;
+            }
+            tl.open_chat(fixtures::PEER.into(), cx);
+            tl.set_test_messages(fixtures::PEER, rows, cx);
+            fill_recent_posters(tl, cx);
+            tl.note_video_opened("0");
+            tl.apply_video_poster("0".into(), gpui::ImageSource::from("gallery"), cx);
+            assert!(
+                tl.video_poster_for(&AUTO_DOWNLOAD_WINDOW.to_string())
+                    .is_some()
+            );
+            assert!(tl.video_poster_for("0").is_some());
         });
     }
 
@@ -1506,7 +1522,7 @@ mod tests {
             media.data_is_preview = true;
             old.media = Some(media);
             tl.note_video_opened("old");
-            assert!(tl.poster_priority(&old, PreviewLookup::Resident) == PosterPriority::Viewed);
+            assert!(tl.poster_priority(&old) == PosterPriority::Viewed);
             tl.apply_video_poster("old".into(), gpui::ImageSource::from("gallery"), cx);
             let rows: Vec<_> = (0..AUTO_DOWNLOAD_WINDOW)
                 .map(|i| {
@@ -1522,7 +1538,7 @@ mod tests {
             assert!(tl.video_poster_for("old").is_some());
             assert_eq!(tl.memory_stats().video_posters, MAX_VIDEO_POSTERS);
             tl.open_chat(fixtures::GROUP.into(), cx);
-            assert!(tl.poster_priority(&old, PreviewLookup::Resident) == PosterPriority::Recent);
+            assert!(tl.poster_priority(&old) == PosterPriority::Recent);
             tl.apply_video_poster("new".into(), gpui::ImageSource::from("new"), cx);
             assert!(tl.video_poster_for("old").is_none());
             tl.note_video_opened("new");
