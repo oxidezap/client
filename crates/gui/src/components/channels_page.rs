@@ -18,7 +18,7 @@ use crate::stores;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{
     Avatar, Button, CustomScrollbar, Heading, IconButton, IconName, InputEvent, Relevancy, Text,
-    TextInput, TextInputState, TextScale,
+    TextInput, TextInputState, TextScale, secondary_press,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1701,12 +1701,14 @@ impl Render for ChannelsPage {
                                     Avatar::from_name(&name)
                                 };
                                 let jid_rclick = jid.clone();
+                                let page_rclick = cx.entity();
                                 let jid_chev = jid.clone();
                                 let jid_open = jid.clone();
                                 let group_name = SharedString::from(format!("ch-row-g-{jid}"));
 
                                 div()
                                     .id(SharedString::from(format!("channel-row-{jid}")))
+                                    .relative()
                                     .group(group_name.clone())
                                     .w_full()
                                     .flex_shrink_0()
@@ -1715,18 +1717,6 @@ impl Render for ChannelsPage {
                                     .rounded(theme.radius_md)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Right,
-                                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                            cx.stop_propagation();
-                                            log::info!(
-                                                "[channels] row context menu opened jid={jid_rclick}"
-                                            );
-                                            this.row_menu =
-                                                Some((jid_rclick.clone(), ev.position));
-                                            cx.notify();
-                                        }),
-                                    )
                                     .on_click(move |_, _, cx| {
                                         log::info!("[channels] channel row clicked jid={jid_open}");
                                         crate::hooks::select_chat(Some(jid_open.clone()), cx);
@@ -1862,6 +1852,16 @@ impl Render for ChannelsPage {
                                                     ),
                                             ),
                                     )
+                                    .child(secondary_press(move |position, _, cx| {
+                                        log::info!(
+                                            "[channels] row context menu opened jid={jid_rclick}"
+                                        );
+                                        let jid = jid_rclick.clone();
+                                        page_rclick.update(cx, |this, cx| {
+                                            this.row_menu = Some((jid, position));
+                                            cx.notify();
+                                        });
+                                    }))
                             }))
                             .when(!rec_rows.is_empty(), |el| {
                                 el.child(

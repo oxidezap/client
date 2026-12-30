@@ -58,7 +58,7 @@ use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::motion::{FAST_MS, NORMAL_MS, ease_out_cubic};
 use crate::widgets::{
     Avatar, Button, CustomScrollbar, Divider, Heading, IconButton, IconName, InputEvent, Relevancy,
-    Text, TextInputState, TextScale,
+    Text, TextInputState, TextScale, secondary_press,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2058,18 +2058,22 @@ impl Render for ChatView {
         };
 
         let viewport = window.viewport_size();
-        let is_narrow = stores::UiStore::is_narrow_viewport(viewport.width, metrics);
+        let layout = stores::LayoutMode::for_viewport(viewport.width, metrics);
+        let is_narrow = layout.shows_one_pane();
         let sidebar_width = stores::ui(cx)
             .read(cx)
             .effective_sidebar_width(viewport.width, metrics);
-        let detail_w = if is_narrow {
-            (f32::from(viewport.width) - f32::from(metrics.nav_rail_width()))
-                .max(f32::from(metrics.sidebar_width_min()))
-        } else {
-            (f32::from(viewport.width)
+        // On a phone there is no rail to subtract: the conversation is the
+        // whole viewport, and bubbles size against that.
+        let detail_w = match layout {
+            stores::LayoutMode::Phone => f32::from(viewport.width),
+            stores::LayoutMode::SinglePane => (f32::from(viewport.width)
+                - f32::from(metrics.nav_rail_width()))
+            .max(f32::from(metrics.sidebar_width_min())),
+            stores::LayoutMode::Split => (f32::from(viewport.width)
                 - f32::from(metrics.nav_rail_width())
                 - f32::from(sidebar_width))
-            .max(f32::from(metrics.sidebar_width_min()))
+            .max(f32::from(metrics.sidebar_width_min())),
         };
         let bubble_max_w = Pixels::from((detail_w * 0.78).clamp(
             f32::from(metrics.gallery_col_chat()),
@@ -2178,7 +2182,11 @@ impl Render for ChatView {
                 if handle.is_focused(window) {
                     window.blur(cx);
                 }
-            } else if !self.search_open
+            // On a coarse pointer this focus would summon the software
+            // keyboard over the conversation just opened; there, focus
+            // waits for the tap on the composer.
+            } else if !crate::platform::keyboard::coarse_pointer()
+                && !self.search_open
                 && self.contact_info_jid.is_none()
                 && !self.has_popover()
                 && self.media_viewer_msg_id.is_none()
@@ -6233,6 +6241,19 @@ impl Render for ChatView {
                     .min_h(Pixels::ZERO)
                     .w_full()
                     .child(wallpaper_el)
+                    // Painted under the scroll content so a bubble's own
+                    // secondary press claims first; this only sees presses
+                    // on the timeline background around them.
+                    .child(secondary_press(move |position, _, cx| {
+                        e_bg_rclick.update(cx, |v, cx| {
+                            v.pin_menu_anchor = None;
+                            v.react_menu = None;
+                            v.msg_menu = None;
+                            let seq = v.next_seq();
+                            v.bg_menu = Some((position, seq));
+                            cx.notify();
+                        });
+                    }))
                     .child(
                         div()
                             .id("chat-timeline-scroll")
@@ -6242,16 +6263,6 @@ impl Render for ChatView {
                             .on_scroll(cx.listener(move |this, _, _, cx| {
                                 this.timeline_scrolled(&jid_scroll_prefetch, cx);
                             }))
-                            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-                                e_bg_rclick.update(cx, |v, cx| {
-                                    v.pin_menu_anchor = None;
-                                    v.react_menu = None;
-                                    v.msg_menu = None;
-                                    let seq = v.next_seq();
-                                    v.bg_menu = Some((ev.position, seq));
-                                    cx.notify();
-                                });
-                            })
                             .py(metrics.space_md())
                             .flex()
                             .flex_col()
@@ -6583,6 +6594,7 @@ impl Render for ChatView {
                                             self.picker_search_input.clone(),
                                             &self.picker_scroll,
                                             pk_cb,
+                                            viewport,
                                             cx,
                                         )),
                                 )

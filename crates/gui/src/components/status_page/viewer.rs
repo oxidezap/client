@@ -115,12 +115,9 @@ pub(super) fn render_status_viewer(
         c.chars().count() > CAPTION_COLLAPSE_CHARS || c.matches('\n').count() >= 2
     });
     let caption_expanded = viewer.caption_expanded;
-    let card_w = metrics
-        .status_viewer_card_max_w()
-        .min(vw - metrics.space_xxl() * 2.0);
-    let card_h = metrics
-        .status_viewer_card_max_h()
-        .min(vh - metrics.space_xl() * 2.0);
+    let is_phone = stores::LayoutMode::for_viewport(vw, metrics).is_phone();
+    let card_w = stores::LayoutMode::clamp_extent(metrics.status_viewer_card_max_w(), vw, metrics);
+    let card_h = stores::LayoutMode::clamp_extent(metrics.status_viewer_card_max_h(), vh, metrics);
     let icon_sm = Pixels::from(f32::from(metrics.icon_small()).round());
     let icon_md = Pixels::from(f32::from(metrics.icon_media()).round());
 
@@ -346,7 +343,11 @@ pub(super) fn render_status_viewer(
             .absolute()
             .top(metrics.space_xxl() + metrics.space_xl())
             .right(metrics.space_md())
-            .w(metrics.status_menu_width())
+            .w(stores::LayoutMode::clamp_extent(
+                metrics.status_menu_width(),
+                vw,
+                metrics,
+            ))
             .p(metrics.space_xs())
             .rounded(theme.radius_lg)
             .bg(theme.elevated)
@@ -1098,10 +1099,16 @@ pub(super) fn render_status_viewer(
                             .right(metrics.space_lg())
                             .child(close_btn),
                     )
+                    .child(animated_card)
                     .child(
                         div()
                             .id("sv-prev")
-                            .mr(metrics.space_xl())
+                            .when(!is_phone, |el| el.mr(metrics.space_xl()))
+                            .when(is_phone, |el| {
+                                el.absolute().left(metrics.space_sm()).top(Pixels::from(
+                                    (f32::from(vh) - f32::from(metrics.media_control())) / 2.0,
+                                ))
+                            })
                             .size(metrics.media_control())
                             .rounded_full()
                             .bg(input_bg.opacity(0.88))
@@ -1121,11 +1128,15 @@ pub(super) fn render_status_viewer(
                                     .text_color(status_fg),
                             ),
                     )
-                    .child(animated_card)
                     .child(
                         div()
                             .id("sv-next")
-                            .ml(metrics.space_xl())
+                            .when(!is_phone, |el| el.ml(metrics.space_xl()))
+                            .when(is_phone, |el| {
+                                el.absolute().right(metrics.space_sm()).top(Pixels::from(
+                                    (f32::from(vh) - f32::from(metrics.media_control())) / 2.0,
+                                ))
+                            })
                             .size(metrics.media_control())
                             .rounded_full()
                             .bg(input_bg.opacity(0.88))

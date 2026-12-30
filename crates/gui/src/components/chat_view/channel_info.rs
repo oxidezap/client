@@ -268,7 +268,7 @@ pub fn render_channel_info_panel(
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let viewport = window.viewport_size();
-    let is_mobile = viewport.width < metrics.breakpoint_mobile();
+    let is_mobile = stores::LayoutMode::for_viewport(viewport.width, metrics).is_phone();
     let info = props.chat.channel_info.as_ref();
     let is_admin = info.is_some_and(|c| matches!(c.role, ChannelRole::Owner | ChannelRole::Admin));
     let is_owner = info.is_some_and(|c| matches!(c.role, ChannelRole::Owner));
@@ -349,8 +349,12 @@ pub fn render_channel_info_panel(
         .id("channel-info-panel")
         .when(is_mobile, |el| el.w_full())
         .when(!is_mobile, |el| {
-            el.w(metrics.sidebar_width() + metrics.space_xl())
-                .flex_shrink_0()
+            el.w(stores::LayoutMode::clamp_extent(
+                metrics.sidebar_width() + metrics.space_xl(),
+                viewport.width,
+                metrics,
+            ))
+            .flex_shrink_0()
         })
         .h_full()
         .bg(theme.surface)
@@ -1536,7 +1540,17 @@ fn render_modal(
     let card: gpui::AnyElement = match modal {
         ChannelModal::Privacy => div()
             .id("ch-modal-privacy")
-            .w(metrics.modal_min_width() * 0.72)
+            .w(stores::LayoutMode::clamp_extent(
+                metrics.modal_min_width() * 0.72,
+                viewport.width,
+                metrics,
+            ))
+            .max_h(stores::LayoutMode::clamp_extent(
+                viewport.height,
+                viewport.height,
+                metrics,
+            ))
+            .overflow_y_scroll()
             .p(metrics.space_xl())
             .rounded(theme.radius_lg)
             .bg(theme.elevated)
@@ -1613,7 +1627,13 @@ fn render_modal(
                         .text_color(theme.foreground)
                         .child(props.display_name.clone()),
                 )
-                .child(QrFrame::new(qr_img, crate::tr!(QrCodeLabel)).size(metrics.qr_size()))
+                .child(QrFrame::new(qr_img, crate::tr!(QrCodeLabel)).size(
+                    stores::LayoutMode::clamp_extent(
+                        metrics.qr_size() + metrics.space_xl() * 2.0,
+                        viewport.width,
+                        metrics,
+                    ) - metrics.space_xl() * 2.0,
+                ))
                 .child(
                     div()
                         .flex()
@@ -1636,7 +1656,17 @@ fn render_modal(
             let on_del = cb.on_delete_channel.clone();
             div()
                 .id("ch-modal-delete")
-                .w(metrics.modal_min_width() * 0.68)
+                .w(stores::LayoutMode::clamp_extent(
+                    metrics.modal_min_width() * 0.68,
+                    viewport.width,
+                    metrics,
+                ))
+                .max_h(stores::LayoutMode::clamp_extent(
+                    viewport.height,
+                    viewport.height,
+                    metrics,
+                ))
+                .overflow_y_scroll()
                 .p(metrics.space_xl())
                 .rounded(theme.radius_lg)
                 .bg(theme.elevated)
@@ -1704,7 +1734,16 @@ fn render_modal(
             let on_next = cb.on_set_modal.clone();
             div()
                 .id("ch-modal-invite-select")
-                .w(metrics.modal_min_width() * 0.72)
+                .w(stores::LayoutMode::clamp_extent(
+                    metrics.modal_min_width() * 0.72,
+                    viewport.width,
+                    metrics,
+                ))
+                .max_h(stores::LayoutMode::clamp_extent(
+                    viewport.height,
+                    viewport.height,
+                    metrics,
+                ))
                 .max_h(Pixels::from(f32::from(viewport.height) * 0.78))
                 .p(metrics.space_lg())
                 .rounded(theme.radius_lg)
@@ -1839,7 +1878,17 @@ fn render_modal(
 
             div()
                 .id("ch-modal-invite-confirm")
-                .w(metrics.modal_min_width() * 0.72)
+                .w(stores::LayoutMode::clamp_extent(
+                    metrics.modal_min_width() * 0.72,
+                    viewport.width,
+                    metrics,
+                ))
+                .max_h(stores::LayoutMode::clamp_extent(
+                    viewport.height,
+                    viewport.height,
+                    metrics,
+                ))
+                .overflow_y_scroll()
                 .p(metrics.space_lg())
                 .rounded(theme.radius_lg)
                 .bg(theme.elevated)
@@ -1943,6 +1992,7 @@ fn render_modal(
                     .flex()
                     .items_center()
                     .justify_center()
+                    .p(metrics.space_lg())
                     .child(card),
             ),
     )

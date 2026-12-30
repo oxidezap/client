@@ -17,7 +17,7 @@ use oxidezap_core::{ChatMessage, DownloadableMedia, MediaType, MessageStatus, Sy
 
 use super::rich_text::render_rich_message_body;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
-use crate::widgets::{Avatar, Divider, IconName, Spinner};
+use crate::widgets::{Avatar, Divider, IconName, Spinner, secondary_press};
 
 pub struct VoicePlaybackState {
     pub is_playing: bool,
@@ -993,6 +993,7 @@ pub fn render_message_bubble(
         let mid = msg_id.clone();
         div()
             .id(SharedString::from(format!("view-once-{mid}")))
+            .relative()
             .debug_selector(move || {
                 if once.available {
                     "once-card".into()
@@ -1070,6 +1071,9 @@ pub fn render_message_bubble(
                 meta_fg,
                 cx,
             ))
+            .child(secondary_press(move |position, w, cx| {
+                on_menu_rclick(mid_rc.clone(), position, w, cx);
+            }))
             .into_any_element()
     } else if is_borderless_sticker {
         let dl = msg.media.as_ref().and_then(|m| m.downloadable.clone());
@@ -1077,10 +1081,6 @@ pub fn render_message_bubble(
         div()
             .id(SharedString::from(format!("msg-card-{}", msg.id)))
             .relative()
-            .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
-                cx.stop_propagation();
-                on_menu_rclick(mid_rc.clone(), ev.position, w, cx);
-            })
             .when(channel.is_some(), |el| {
                 el.flex()
                     .flex_col()
@@ -1107,16 +1107,15 @@ pub fn render_message_bubble(
             .when_some(props.sticker_sound, |el, sound| el.child(sound))
             .when_some(channel_footer, |el, footer| el.child(footer))
             .when_some(chevron, |el, c| el.child(c))
+            .child(secondary_press(move |position, w, cx| {
+                on_menu_rclick(mid_rc.clone(), position, w, cx);
+            }))
             .into_any_element()
     } else if let Some(clusters) = emoji_only {
         let chevron = make_top_right_chevron(theme.elevated);
         div()
             .id(SharedString::from(format!("msg-card-{}", msg.id)))
             .relative()
-            .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
-                cx.stop_propagation();
-                on_menu_rclick(mid_rc.clone(), ev.position, w, cx);
-            })
             .flex()
             .flex_col()
             .when(from_me, |el| el.items_end())
@@ -1148,6 +1147,9 @@ pub fn render_message_bubble(
                     )),
             )
             .when_some(chevron, |el, c| el.child(c))
+            .child(secondary_press(move |position, w, cx| {
+                on_menu_rclick(mid_rc.clone(), position, w, cx);
+            }))
             .into_any_element()
     } else {
         let quote_el = (!msg.revoked)
@@ -2117,10 +2119,6 @@ pub fn render_message_bubble(
                 el.rounded_tl(metrics.radius_bubble_tail())
             })
             .bg(bubble_bg)
-            .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
-                cx.stop_propagation();
-                on_menu_rclick(mid_rc.clone(), ev.position, w, cx);
-            })
             .flex()
             .flex_col()
             .gap(metrics.space_xxs())
@@ -2190,6 +2188,9 @@ pub fn render_message_bubble(
             .when_some(footer_el, |el, f| el.child(f))
             .when_some(channel_footer, |el, f| el.child(f))
             .when_some(chevron, |el, c| el.child(c))
+            .child(secondary_press(move |position, w, cx| {
+                on_menu_rclick(mid_rc.clone(), position, w, cx);
+            }))
             .into_any_element()
     };
 

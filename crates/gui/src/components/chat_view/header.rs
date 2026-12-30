@@ -11,6 +11,7 @@ use gpui::{
 };
 use oxidezap_core::{ChannelRole, Chat, PinnedMessage};
 
+use crate::stores::LayoutMode;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::motion::{FAST_MS, ease_out_cubic};
 use crate::widgets::{Avatar, Divider, IconButton, IconName, Text, TextInputState, TextScale};
@@ -68,6 +69,9 @@ pub fn render_chat_header(
         avatar = Avatar::from_name(&display_name).small();
     }
 
+    // On a phone the header keeps back, identity and overflow; in-chat
+    // search is the action that gives way.
+    let is_phone = LayoutMode::for_viewport(window.viewport_size().width, metrics).is_phone();
     let is_channel = chat.jid.ends_with("@newsletter");
     let is_subgroup = matches!(
         chat.group_hierarchy,
@@ -536,12 +540,14 @@ pub fn render_chat_header(
                                     .on_click(move |w, cx| on_open_channel_link(w, cx)),
                             )
                         })
-                        .child(
-                            IconButton::new("chat-hdr-search", IconName::Search)
-                                .circular()
-                                .active(search_open)
-                                .on_click(move |w, cx| on_toggle_search(w, cx)),
-                        )
+                        .when(!is_phone, |el| {
+                            el.child(
+                                IconButton::new("chat-hdr-search", IconName::Search)
+                                    .circular()
+                                    .active(search_open)
+                                    .on_click(move |w, cx| on_toggle_search(w, cx)),
+                            )
+                        })
                         .child(if is_channel {
                             div()
                                 .id("chat-hdr-more")

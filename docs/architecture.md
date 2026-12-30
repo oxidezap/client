@@ -252,6 +252,15 @@ breakpoints are themselves rem-derived, because "is there room for two panes"
 is a question about the content and not about the glass — the same 700px
 window holds two panes at the reference base and one at double it.
 
+The one shape change the fit cannot express is navigation: below the mobile
+breakpoint a left rail spends width a phone does not have, so the shell
+switches to a bottom tab bar. That decision is typed once —
+`stores::LayoutMode` (`Phone` / `SinglePane` / `Split`), derived from the
+same rem breakpoints — and read by the shell and by floating surfaces
+clamping themselves to the viewport, rather than each surface re-deriving
+"narrow" from its own threshold. Inside a pane, components still only see
+the rem.
+
 Two consequences. A base font is bounded in exactly one place — `Metrics` —
 so the rem handed to gpui-component's `Theme` is the one `Metrics` resolved
 rather than a second multiplication beside it; the smallest configurable font

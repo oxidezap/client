@@ -64,7 +64,7 @@ pub struct VideoPlayer {
 
 // A seek before the start of the loaded PCM slice needs a fresh buffer.
 fn seek_in_loaded_audio(loaded: f32, remaining: f32) -> Option<f32> {
-    (loaded >= remaining && loaded > 0.0).then(|| 1.0 - remaining / loaded)
+    (loaded >= remaining && loaded > 0.0).then_some(1.0 - remaining / loaded)
 }
 
 impl Default for VideoPlayer {

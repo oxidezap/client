@@ -1611,16 +1611,7 @@ impl Render for CommunitiesPage {
         let metrics = cx.product().metrics;
         let viewport_w = window.viewport_size().width;
         let is_narrow = stores::UiStore::is_narrow_viewport(viewport_w, metrics);
-        let sidebar_width = if is_narrow {
-            Pixels::from(
-                (f32::from(viewport_w) - f32::from(metrics.nav_rail_width()))
-                    .max(f32::from(metrics.sidebar_width_min())),
-            )
-        } else {
-            stores::ui(cx)
-                .read(cx)
-                .effective_sidebar_width(viewport_w, metrics)
-        };
+        let sidebar_width = stores::ui(cx).read(cx).column_width(viewport_w, metrics);
 
         div()
             .id("communities-column")

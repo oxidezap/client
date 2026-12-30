@@ -122,8 +122,9 @@ pub fn render_media_viewer(
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let viewport = window.viewport_size();
-    let vw = f32::from(viewport.width).max(320.0);
-    let vh = f32::from(viewport.height).max(240.0);
+    let vw = f32::from(viewport.width);
+    let vh = f32::from(viewport.height);
+    let is_phone = crate::stores::LayoutMode::for_viewport(viewport.width, metrics).is_phone();
     let icon_sm = Pixels::from(f32::from(metrics.icon_small()).round());
     let icon_md = Pixels::from(f32::from(metrics.space_xl()).round());
     let icon_micro = Pixels::from(f32::from(metrics.icon_micro()).round());
@@ -269,7 +270,11 @@ pub fn render_media_viewer(
         if props.sender_avatar.is_some() {
             st_avatar = st_avatar.photo(props.sender_avatar);
         }
-        let st_sz = metrics.avatar_call() * 3.2;
+        let st_sz = crate::stores::LayoutMode::clamp_extent(
+            metrics.avatar_call() * 3.2,
+            viewport.width.min(viewport.height),
+            metrics,
+        );
         let fav_label = props.sticker_favorite.map(|favorite| {
             if favorite {
                 crate::tr!(RemoveFromFavourites)
@@ -549,7 +554,13 @@ pub fn render_media_viewer(
             )
     });
 
-    let side_margin = if props.video_fullscreen { 24.0 } else { 112.0 };
+    // Prev/next overlay the stage edges, so on a phone the stage keeps
+    // nearly the whole width instead of reserving room beside them.
+    let side_margin = if props.video_fullscreen || is_phone {
+        f32::from(metrics.space_xl()) * 2.0
+    } else {
+        112.0
+    };
     let header_h = if props.video_fullscreen {
         0.0
     } else {
@@ -571,8 +582,8 @@ pub fn render_media_viewer(
     } else {
         header_h + filmstrip_h + caption_h + stage_pad_h
     };
-    let stage_max_w = (vw - side_margin).max(200.0);
-    let stage_max_h = (vh - chrome_h).max(120.0);
+    let stage_max_w = (vw - side_margin).clamp(0.0, vw.max(0.0));
+    let stage_max_h = (vh - chrome_h).clamp(0.0, vh.max(0.0));
 
     let speed_label = if (props.video_speed - props.video_speed.round()).abs() < 0.01 {
         format!("{:.1}x", props.video_speed)

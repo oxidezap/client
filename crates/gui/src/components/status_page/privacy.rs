@@ -300,8 +300,6 @@ pub(super) fn render_privacy_picker_modal(
                 div()
                     .id("status-picker-backdrop")
                     .size_full()
-                    .min_w(metrics.status_picker_max_w())
-                    .min_h(metrics.status_picker_max_h())
                     .bg(theme.scrim)
                     .occlude()
                     .flex()

@@ -4,10 +4,14 @@
     <meta charset="utf-8" />
     <!-- `user-scalable=0`: the canvas handles its own gestures, and a
          pinch-zoom over it would scale the whole page away from the pointer
-         positions gpui is tracking. -->
+         positions gpui is tracking. `viewport-fit=cover`: the canvas
+         reaches under the notch and home indicator, and the app pads
+         itself by the safe-area insets the platform reports — without
+         it the browser letterboxes the page and the insets are zero,
+         so nothing can tell where the notch is. -->
     <meta
       name="viewport"
-      content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0"
+      content="width=device-width, height=device-height, initial-scale=1.0, user-scalable=0, viewport-fit=cover"
     />
     <meta name="color-scheme" content="dark light" />
     <title>oxidezap</title>

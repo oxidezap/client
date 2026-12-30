@@ -15,6 +15,7 @@ pub mod input;
 pub mod modal;
 pub mod motion;
 pub mod parent;
+pub mod press;
 pub mod scrollbar;
 pub mod sub_element;
 #[cfg(not(target_family = "wasm"))]
@@ -37,7 +38,7 @@ pub use hierarchy::{
     surface_bg,
 };
 #[allow(unused_imports)]
-pub use input::{InputEvent, TextInput, TextInputState};
+pub use input::{InputEvent, InputKind, TextInput, TextInputState};
 #[allow(unused_imports)]
 pub use modal::Modal;
 #[allow(unused_imports)]
@@ -47,6 +48,8 @@ pub use motion::{
 };
 #[allow(unused_imports)]
 pub use parent::{Stage, WindowShell};
+#[allow(unused_imports)]
+pub use press::secondary_press;
 #[allow(unused_imports)]
 pub use scrollbar::CustomScrollbar;
 #[allow(unused_imports)]
