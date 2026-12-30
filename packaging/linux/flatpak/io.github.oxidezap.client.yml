@@ -43,6 +43,7 @@ modules:
       # themselves. All run in one sandbox per app id, which shares $XDG_RUNTIME_DIR (the
       # daemon's socket and lock) between `flatpak run` instances.
       - install -Dm755 -t /app/bin bin/oxidezap bin/oxidezapd bin/oxidezap-cli
+      - install -Dm644 share/oxidezap/OxideZapEmoji.ttf /app/share/oxidezap/OxideZapEmoji.ttf
       - install -Dm644 share/applications/org.oxidezap.client.local.desktop /app/share/applications/org.oxidezap.client.local.desktop
       # rename-desktop-file and rename-icon do not touch the metainfo: point it at the new names.
       - >-

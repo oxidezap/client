@@ -42,10 +42,10 @@ Prebuilt binaries for Linux, macOS and Windows are attached to each
 [release](https://github.com/oxidezap/client/releases). Builds of `main` are
 published continuously under the `nightly` tag.
 
-Each platform archive holds three binaries that belong together: `oxidezap` is
-the window, `oxidezapd` holds the session, and `oxidezap-cli` is the scriptable
-front end onto that same daemon. Keep them in the same directory — the window
-and the CLI look for the daemon beside themselves.
+Keep the archive contents together. The window (`oxidezap`) and the CLI
+(`oxidezap-cli`) look for the daemon (`oxidezapd`) beside them. The window
+uses the system's emoji when available and reads `OxideZapEmoji.ttf` from
+the same directory if a sequence needs fallback artwork.
 
 ```bash
 tar -xzf oxidezap-nightly-linux-x86_64.tar.gz
@@ -60,7 +60,8 @@ uses the installed launcher whose ID matches the window. The installer requires
 `iconv` and an archive path encoded as UTF-8; newline, `=` and `%` characters
 are rejected because they cannot reliably be represented in its desktop entry.
 For a source build,
-copy `packaging/linux/install-desktop.sh` and
+copy `crates/gui/assets/fonts/noto-color-emoji/OxideZapEmoji.ttf`,
+`packaging/linux/install-desktop.sh` and
 `packaging/linux/org.oxidezap.client.local.png` beside the three binaries first.
 
 Linux also has packages that hold all three binaries and their launcher: a
