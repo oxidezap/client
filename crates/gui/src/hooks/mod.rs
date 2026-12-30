@@ -53,6 +53,7 @@ pub struct HooksRuntime {
     pub(crate) control_pump: Option<Task<()>>,
     pub(crate) retry_task: Option<Task<()>>,
     pub(crate) pairing_tick_task: Option<Task<()>>,
+    theme_write: Option<Task<()>>,
     pub(crate) theme_watch_task: Option<Task<()>>,
     posters: media_queue::PosterQueue,
     pub(crate) media_queue: VecDeque<media_queue::QueuedDownload>,

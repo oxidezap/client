@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use wacore_binary::Jid;
+use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
 
 /// Content class of a stored message: one label per renderable bubble type,
@@ -370,6 +370,21 @@ pub struct StoredMessage {
     pub views_count: Option<u64>,
     /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
     pub pinned_until_ms: Option<i64>,
+}
+
+impl StoredMessage {
+    /// Whether this page row can occupy one slot in the unread tail returned
+    /// by [`crate::ChatStore::page_with_unread`]. The count determines how
+    /// many eligible rows, starting at the newest, are actually unread.
+    pub fn is_unread_candidate(&self) -> bool {
+        !self.chat_jid.is_status_broadcast()
+            && !self.from_me
+            && !self.revoked
+            && !self.local_revoke_placeholder
+            && !self.received_as_shared_history
+            && !self.unread_backfill
+            && crate::store::read_state::counts_incoming(self.kind.as_str())
+    }
 }
 
 /// Filter tab for `ChatStore::shared_media`.

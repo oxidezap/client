@@ -40,7 +40,7 @@ pub const MAX_FONT_SIZE: f32 = 24.0;
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeFile {
-    /// Preset to start from. Omitted means the product default (`"emerald"`).
+    /// Preset to start from. Omitted means the product default (`"geist"`).
     pub preset: Option<String>,
     /// The preset's name before it was renamed from `extends`:
     /// every document written before the rename carries it, so

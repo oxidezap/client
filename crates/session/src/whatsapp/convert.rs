@@ -30,17 +30,7 @@ pub(super) fn stored_with_unread_tail(
         .into_iter()
         .rev()
         .map(|row| {
-            let eligible = !row.chat_jid.is_status_broadcast()
-                && !row.from_me
-                && !row.revoked
-                && !row.local_revoke_placeholder
-                && !row.received_as_shared_history
-                && !row.unread_backfill
-                && row.kind != oxidezap_chat_store::MessageKind::CallLog
-                && row.kind != oxidezap_chat_store::MessageKind::System
-                && row.kind != oxidezap_chat_store::MessageKind::HistoryNotice
-                && row.kind != oxidezap_chat_store::MessageKind::GroupMembership
-                && row.kind != oxidezap_chat_store::MessageKind::ScheduledMessage;
+            let eligible = row.is_unread_candidate();
             let mut message = stored_to_chat_message(row);
             if eligible && remaining > 0 {
                 message.is_read = false;

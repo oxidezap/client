@@ -366,6 +366,15 @@ pub(crate) struct MessageRow {
     _seed_revoke_ms: Option<i64>,
 }
 
+#[diesel::dsl::auto_type(no_type_alias)]
+fn phone_history_anchor() -> _ {
+    schema::messages::kind.ne("group_membership").and(
+        schema::messages::kind
+            .ne("call")
+            .or(schema::messages::msg_id.not_like("call:%")),
+    )
+}
+
 impl MessageRow {
     fn same_stanza_id(&self, other: &Self) -> bool {
         self.msg_id == other.msg_id && (self.chat_jid == POSTS) == (other.chat_jid == POSTS)
@@ -1413,11 +1422,9 @@ impl ChatStore {
     /// One page of a chat's messages and how much of the unread tail it still
     /// owes, out of one snapshot.
     ///
-    /// Read state is per chat rather than per row, so whoever turns stored
-    /// rows into messages has to place the unread tail itself: it is the
-    /// newest incoming rows, and the count is how many of them this page
-    /// still owes. On the newest page that is just the chat's counter; on an
-    /// older one it is the counter less the incoming rows in front of it.
+    /// Starting with the newest row, spend one slot on each
+    /// [`StoredMessage::is_unread_candidate`] until the count reaches zero.
+    /// Older pages already discount eligible rows ahead of their cursor.
     ///
     /// Both out of one read, and not only to save a permit and a transaction.
     /// Asked separately, a message committed between the two raises the
@@ -2946,9 +2953,8 @@ impl ChatStore {
 
     /// The oldest stored message usable as a history anchor, if the chat has one.
     ///
-    /// Membership notifications remain in timeline queries, but their locally
-    /// minted IDs cannot identify a message in an on-demand history request.
-    /// A chat containing only those notifications has no anchor.
+    /// Membership notices and synced call logs have local IDs. A call sent
+    /// as a message still carries a stanza ID the phone can resolve.
     pub async fn oldest_message(&self, chat: &Jid) -> Result<Option<StoredMessage>> {
         use schema::messages::dsl;
         let device_id = self.device_id();
@@ -2961,7 +2967,7 @@ impl ChatStore {
                 let rows: Vec<MessageRow> = dsl::messages
                     .filter(dsl::rendition_parent_id.is_null())
                     .filter(dsl::device_id.eq(device_id).and(dsl::chat_jid.eq_any(keys)))
-                    .filter(dsl::kind.ne("group_membership"))
+                    .filter(phone_history_anchor())
                     .order((dsl::timestamp_ms.asc(), dsl::id.asc()))
                     .limit(1)
                     .load(conn)

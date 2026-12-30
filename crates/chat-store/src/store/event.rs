@@ -5,7 +5,7 @@
 use diesel::prelude::*;
 use wacore::stanza::groups::GroupNotificationAction;
 use wacore::types::events::Event;
-use wacore_binary::JidExt;
+use wacore_binary::{Jid, JidExt};
 use waproto::whatsapp as wa;
 
 use crate::materialize::{KIND_UNDECRYPTABLE, unavailable_kind};
@@ -50,16 +50,6 @@ pub(super) fn apply_event(
         }
         Event::Messages(batch) => {
             for inbound in batch.iter() {
-                if inbound.info.is_status_stanza || inbound.info.source.chat.is_status_broadcast() {
-                    super::history_sync::sync_debug_log(&format!(
-                        "LIVE_STATUS device={device_id} id={} chat={} sender={} is_status_stanza={} ts_ms={}",
-                        inbound.info.id,
-                        inbound.info.source.chat,
-                        inbound.info.source.sender,
-                        inbound.info.is_status_stanza,
-                        inbound.info.timestamp.as_millis()
-                    ));
-                }
                 apply_inbound(conn, device_id, inbound, cs)?;
             }
             Ok(())
@@ -695,7 +685,7 @@ pub(super) fn apply_event(
                 device_id,
                 &sync.call_id,
                 Some(&sync.call_creator_jid),
-                sync.from_me,
+                Some(sync.from_me),
                 ts_ms,
                 &sync.record,
                 cs,
@@ -719,7 +709,7 @@ pub(super) fn apply_event(
                 device_id,
                 call_id,
                 hist.call_creator_jid.as_ref(),
-                hist.from_me.unwrap_or(false),
+                hist.from_me,
                 ts_ms,
                 &hist.record,
                 cs,
@@ -729,63 +719,102 @@ pub(super) fn apply_event(
     }
 }
 
+// An unmapped LID and a phone number alone cannot establish different users.
+fn call_is_ours(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    own: &[Jid],
+    party: &Jid,
+) -> QueryResult<Option<bool>> {
+    let mut comparable = false;
+    for key in crate::lid::chat_key_candidates(conn, device_id, &party.to_non_ad_string())? {
+        let Ok(alias) = key.parse::<Jid>() else {
+            continue;
+        };
+        if own.contains(&alias) {
+            return Ok(Some(true));
+        }
+        comparable |= own.iter().any(|id| id.server == alias.server);
+    }
+    Ok(comparable.then_some(false))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_call_log_record(
     conn: &mut SqliteConnection,
     device_id: i32,
     call_id: &str,
-    creator_jid: Option<&wacore_binary::jid::Jid>,
-    from_me: bool,
+    creator_jid: Option<&Jid>,
+    direction: Option<bool>,
     ts_ms: i64,
     record: &wa::CallLogRecord,
     cs: &mut ChangeSet,
 ) -> QueryResult<()> {
     use wa::call_log_record::CallResult;
 
-    let group_jid = record
+    let creator = creator_jid
+        .cloned()
+        .or_else(|| record.call_creator_jid.as_deref()?.trim().parse().ok());
+    let Some(creator) = creator.filter(|j| (j.is_pn() || j.is_lid()) && !j.user.is_empty()) else {
+        return Ok(());
+    };
+    let sender = creator.to_non_ad_string();
+    let group = record
         .group_jid
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let creator_str = creator_jid.map(|j| j.to_string()).or_else(|| {
-        record
-            .call_creator_jid
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
-    let raw_chat = if let Some(g) = group_jid {
-        g.to_owned()
+    let mut own = if direction.is_none() || (direction == Some(true) && group.is_none()) {
+        super::message_identity::own_participant_jids(conn, device_id)?
+            .into_iter()
+            .filter_map(|s| s.parse::<Jid>().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let from_me = match direction {
+        Some(known) => known,
+        None => {
+            let Some(ours) = call_is_ours(conn, device_id, &own, &creator)? else {
+                return Ok(());
+            };
+            ours
+        }
+    };
+    let raw_chat = if let Some(group) = group {
+        let Some(jid) = group
+            .parse::<Jid>()
+            .ok()
+            .filter(|j| j.is_group() && !j.user.is_empty())
+        else {
+            return Ok(());
+        };
+        jid.to_non_ad_string()
     } else if from_me {
-        match record.participants.iter().find_map(|p| {
-            let u = p
+        own.push(creator.into_non_ad());
+        let mut peer = None;
+        for participant in &record.participants {
+            let Some(user) = participant
                 .user_jid
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            if creator_str.as_deref() == Some(u) {
-                None
-            } else {
-                Some(u.to_owned())
+                .and_then(|s| s.trim().parse::<Jid>().ok())
+                .filter(|j| (j.is_pn() || j.is_lid()) && !j.user.is_empty())
+            else {
+                continue;
+            };
+            if call_is_ours(conn, device_id, &own, &user)? == Some(false) {
+                peer = Some(user.to_non_ad_string());
+                break;
             }
-        }) {
-            Some(peer) => peer,
-            None => match creator_str.clone() {
-                Some(c) => c,
-                None => return Ok(()),
-            },
         }
+        let Some(peer) = peer else { return Ok(()) };
+        peer
     } else {
-        match creator_str.clone() {
-            Some(c) => c,
-            None => return Ok(()),
-        }
+        sender.clone()
     };
 
     let chat = crate::lid::route_chat_key(conn, device_id, &raw_chat, cs)?;
-    let sender = creator_str.unwrap_or_else(|| chat.clone());
-    let is_group = group_jid.is_some();
+    let is_group = group.is_some();
     let is_video = record.is_video.unwrap_or(false);
     let label = if is_group {
         "Group call"

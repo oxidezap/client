@@ -182,6 +182,7 @@ pub struct ChatView {
     video_load_seq: u64,
     voice_msg_id: Option<String>,
     voice_downloading_id: Option<String>,
+    voice_error: Option<String>,
     voice_speed: f32,
     voice_tick_task: Option<Task<()>>,
     voice_load_seq: u64,
@@ -449,6 +450,7 @@ impl ChatView {
             video_load_seq: 0,
             voice_msg_id: None,
             voice_downloading_id: None,
+            voice_error: None,
             voice_speed: 1.0,
             voice_tick_task: None,
             voice_load_seq: 0,
@@ -565,7 +567,14 @@ impl ChatView {
         cx.notify();
     }
 
+    fn voice_failed(&mut self, detail: String, cx: &mut Context<Self>) {
+        self.stop_voice_playback();
+        self.voice_error = Some(detail);
+        cx.notify();
+    }
+
     fn stop_voice_playback(&mut self) {
+        self.voice_error = None;
         self.voice_tick_task = None;
         self.voice_load_seq = self.voice_load_seq.wrapping_add(1);
         self.voice_downloading_id = None;
@@ -695,9 +704,10 @@ impl ChatView {
                     _ => {
                         let _ = this.update(cx, |v, cx| {
                             if v.voice_load_seq == seq {
-                                v.voice_downloading_id = None;
-                                v.voice_msg_id = None;
-                                cx.notify();
+                                v.voice_failed(
+                                    crate::tr!(CouldNotDownloadThatAudio).to_string(),
+                                    cx,
+                                );
                             }
                         });
                         return;
@@ -706,9 +716,7 @@ impl ChatView {
             } else {
                 let _ = this.update(cx, |v, cx| {
                     if v.voice_load_seq == seq {
-                        v.voice_downloading_id = None;
-                        v.voice_msg_id = None;
-                        cx.notify();
+                        v.voice_failed(crate::tr!(AudioUnavailable).to_string(), cx);
                     }
                 });
                 return;
@@ -725,18 +733,10 @@ impl ChatView {
                     return;
                 }
                 v.voice_downloading_id = None;
-                match prepared {
-                    Ok(p) => {
-                        v.audio_player.set_speed(speed);
-                        if v.audio_player.play_prepared(p).is_ok() {
-                            v.spawn_voice_tick(cx);
-                        } else {
-                            v.voice_msg_id = None;
-                        }
-                    }
-                    Err(_) => {
-                        v.voice_msg_id = None;
-                    }
+                v.audio_player.set_speed(speed);
+                match prepared.and_then(|p| v.audio_player.play_prepared(p)) {
+                    Ok(()) => v.spawn_voice_tick(cx),
+                    Err(error) => return v.voice_failed(error.to_string(), cx),
                 }
                 cx.notify();
             });
@@ -762,6 +762,7 @@ impl ChatView {
         {
             let frac = self.audio_player.progress();
             let was_playing = self.audio_player.is_playing();
+            self.voice_load_seq = self.voice_load_seq.wrapping_add(1);
             let seq = self.voice_load_seq;
             cx.spawn(async move |this, cx| {
                 let prepared = cx
@@ -773,15 +774,14 @@ impl ChatView {
                     if v.voice_load_seq != seq {
                         return;
                     }
-                    if let Ok(p) = prepared
-                        && v.audio_player.play_prepared(p).is_ok()
-                    {
-                        let _ = v.audio_player.seek(frac);
-                        if !was_playing {
-                            v.audio_player.pause();
-                        } else {
-                            v.spawn_voice_tick(cx);
-                        }
+                    if let Err(error) = prepared.and_then(|p| v.audio_player.play_prepared(p)) {
+                        return v.voice_failed(error.to_string(), cx);
+                    }
+                    let _ = v.audio_player.seek(frac);
+                    if !was_playing {
+                        v.audio_player.pause();
+                    } else {
+                        v.spawn_voice_tick(cx);
                     }
                     cx.notify();
                 });
@@ -6390,6 +6390,24 @@ impl Render for ChatView {
                         )),
                 )
             })
+            .when_some(self.voice_error.clone(), |el, error| {
+                let dismiss = this.clone();
+                el.child(div()
+                    .w_full().flex_shrink_0().flex().items_center()
+                    .bg(theme.elevated).p(metrics.space_sm()).gap(metrics.space_sm())
+                    .child(div().flex_1().min_w(Pixels::ZERO)
+                        .text_size(metrics.text_small()).text_color(theme.foreground)
+                        .child(error.clone()))
+                    .child(Button::new("copy-voice-error", crate::tr!(CopyText))
+                        .secondary()
+                        .on_click(move |_, cx| cx.write_to_clipboard(ClipboardItem::new_string(error.clone()))))
+                    .child(IconButton::new("close-voice-error", IconName::X)
+                        .circular()
+                        .on_click(move |_, cx| dismiss.update(cx, |view, cx| {
+                            view.voice_error = None;
+                            cx.notify();
+                        }))))
+            })
             .when(
                 is_channel && !is_channel_following && !self.channel_privacy_banner_dismissed,
                 |el| {
@@ -7592,6 +7610,53 @@ mod composer_tests {
             v.open_media_viewer("photo".into(), cx);
             assert!(v.media_viewer_msg_id.is_none());
             assert!(!stores::nav(cx).read(cx).viewer_open());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn a_failed_voice_decode_clears_loading_and_reports_the_error(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::timeline(cx).update(cx, |timeline, cx| {
+                timeline.apply_audio_downloaded(
+                    "bad".into(),
+                    std::sync::Arc::new(vec![1, 2, 3]),
+                    cx,
+                );
+            });
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| v.toggle_voice_message("bad".into(), cx));
+        cx.run_until_parked();
+        view.update(cx, |v, _| {
+            assert!(v.voice_error.is_some());
+            assert!(v.voice_msg_id.is_none() && v.voice_downloading_id.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn failed_voice_playback_retains_the_complete_error_until_dismissed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let view = cx.new(ChatView::new);
+        view.update(cx, |v, cx| {
+            let detail = oxidezap_audio::PlayerError::StreamError(
+                "Failed to build audio client (test endpoint)".into(),
+            )
+            .to_string();
+            v.voice_msg_id = Some("voice".into());
+            v.voice_downloading_id = v.voice_msg_id.clone();
+            v.voice_failed(detail.clone(), cx);
+            assert_eq!(v.voice_error.as_deref(), Some(detail.as_str()));
+            assert!(v.voice_msg_id.is_none() && v.voice_downloading_id.is_none());
+            v.stop_voice_playback();
+            assert!(v.voice_error.is_none());
         });
     }
 

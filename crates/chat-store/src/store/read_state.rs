@@ -55,38 +55,40 @@ pub(super) fn range_bound(
     })
 }
 
-pub(super) fn counts_incoming(kind: &str) -> bool {
-    !matches!(
-        kind,
-        "history_notice"
-            | "group_membership"
-            | "system"
-            | "call"
-            | crate::materialize::KIND_SCHEDULED_MESSAGE
-    )
+const NON_CONTENT: &[&str] = &[
+    "history_notice",
+    "group_membership",
+    "system",
+    "call",
+    crate::materialize::KIND_SCHEDULED_MESSAGE,
+];
+
+pub(crate) fn counts_incoming(kind: &str) -> bool {
+    !NON_CONTENT.contains(&kind)
 }
 
 /// A row can occupy a slot in the unread tail only while it represents
 /// incoming content. The cursor and explicitly covered ids apply separately.
 #[diesel::dsl::auto_type(no_type_alias)]
 pub(crate) fn unread_candidate() -> _ {
+    let broadcast: &'static str = oxidezap_core::STATUS_BROADCAST_JID;
+    let posts: &'static str = super::status_posts::POSTS;
     incoming_content()
+        .and(m::chat_jid.ne(broadcast))
+        .and(m::chat_jid.ne(posts))
         .and(m::revoked.eq(false))
         .and(m::unread_backfill.eq(false))
 }
 
 #[diesel::dsl::auto_type]
 fn incoming_content() -> _ {
+    let excluded: &'static [&'static str] = NON_CONTENT;
     m::from_me
         .eq(false)
         .and(m::local_revoke_placeholder.eq(false))
         .and(m::received_as_shared_history.eq(false))
         .and(m::rendition_parent_id.is_null())
-        .and(m::kind.ne("history_notice"))
-        .and(m::kind.ne("group_membership"))
-        .and(m::kind.ne("system"))
-        .and(m::kind.ne("call"))
-        .and(m::kind.ne("scheduled_message"))
+        .and(m::kind.ne_all(excluded))
 }
 
 /// Distinct incoming ids timestamped above `frontier_ms`: rows a capped

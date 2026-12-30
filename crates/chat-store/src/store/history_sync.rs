@@ -109,27 +109,6 @@ impl HistoryBatch {
     }
 }
 
-pub(super) fn sync_debug_log(msg: &str) {
-    log::info!(target: "oxidezap_sync_diag", "{msg}");
-    #[cfg(not(target_family = "wasm"))]
-    {
-        use std::io::Write as _;
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let path = std::path::Path::new(&local)
-                .join("oxidezap")
-                .join("sync-debug.log");
-            if let Ok(mut file) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-            {
-                let ts = wacore::time::now_millis();
-                let _ = writeln!(file, "[{ts}] {msg}");
-            }
-        }
-    }
-}
-
 pub(super) fn apply_history_sync(
     conn: &mut SqliteConnection,
     device_id: i32,
@@ -147,9 +126,6 @@ pub(super) fn apply_history_sync(
                 // of this chunk is unreadable (per-conversation decode errors
                 // are skipped inside the stream, not surfaced here).
                 warn!("chat-store: history sync chunk framing broken, aborting chunk: {e}");
-                sync_debug_log(&format!(
-                    "HISTORY_SYNC device={device_id} framing_error={e} convs_before_err={conv_count}"
-                ));
                 return Ok(());
             }
         };
@@ -162,24 +138,20 @@ pub(super) fn apply_history_sync(
     }
     match stream.remainder() {
         Ok(rest) => {
-            sync_debug_log(&format!(
+            log::debug!(target: "oxidezap_sync_diag",
                 "HISTORY_SYNC device={device_id} sync_type={:?} progress={:?} chunk_order={:?} convs={conv_count} skipped={skipped} pushnames={} status_v3_messages={}",
                 rest.sync_type,
                 rest.progress,
                 rest.chunk_order,
                 rest.pushnames.len(),
                 rest.status_v3_messages.len()
-            ));
+            );
             for pushname in &rest.pushnames {
                 if let (Some(jid), Some(name)) = (&pushname.id, &pushname.pushname) {
                     cs.contacts |= upsert_contact_push_name(conn, device_id, jid, name)?;
                 }
             }
             if !rest.status_v3_messages.is_empty() {
-                log::info!(
-                    "chat-store: materializing {} status_v3_messages into status@broadcast",
-                    rest.status_v3_messages.len()
-                );
                 crate::store::chat_rows::ensure_chat(conn, device_id, "status@broadcast")?;
                 let mut batch = HistoryBatch::default();
                 for wmi in &rest.status_v3_messages {
@@ -203,17 +175,10 @@ pub(super) fn apply_history_sync(
                 recompute_chat_preview(conn, device_id, "status@broadcast")?;
                 cs.chats = true;
                 cs.message_chats.insert("status@broadcast".to_string());
-                sync_debug_log(&format!(
-                    "STATUS_V3_MATERIALIZED device={device_id} count={}",
-                    rest.status_v3_messages.len()
-                ));
             }
         }
         Err(e) => {
             warn!("chat-store: history sync remainder unreadable: {e}");
-            sync_debug_log(&format!(
-                "HISTORY_SYNC device={device_id} remainder_error={e} convs={conv_count}"
-            ));
         }
     }
     Ok(())
