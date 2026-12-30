@@ -237,33 +237,6 @@ pub struct ChatView {
     last_tail_len: usize,
 }
 
-async fn decode_gallery_video(
-    cx: &mut gpui::AsyncApp,
-    local: impl IntoIterator<Item = std::sync::Arc<Vec<u8>>>,
-    refill: impl AsyncFnOnce(&mut gpui::AsyncApp) -> Option<(String, std::sync::Arc<Vec<u8>>)>,
-    download: impl AsyncFnOnce(
-        &mut gpui::AsyncApp,
-        Option<String>,
-    ) -> anyhow::Result<std::sync::Arc<Vec<u8>>>,
-) -> anyhow::Result<(crate::video::StreamingVideoDecoder, std::sync::Arc<Vec<u8>>)> {
-    for bytes in local {
-        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
-            return Ok((decoder, bytes));
-        }
-    }
-    let rejected = if let Some((key, bytes)) = refill(cx).await {
-        if let Ok(decoder) = crate::video::build_decoder(cx, bytes.clone()).await {
-            return Ok((decoder, bytes));
-        }
-        Some(key)
-    } else {
-        None
-    };
-    let bytes = download(cx, rejected).await?;
-    let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
-    Ok((decoder, bytes))
-}
-
 impl ChatView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let composer_input = cx.new(|cx| {
@@ -881,50 +854,26 @@ impl ChatView {
                         .read(cx)
                         .poster_is_current(&msg_id, request)
             };
-            let active =
-                |cx: &mut gpui::AsyncApp| this.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
-            if !cached_bytes.is_empty() {
-                let _ = this.update(cx, |v, cx| {
-                    if current(v, cx) {
-                        v.video_player.set_decoding();
-                        cx.notify();
-                    }
-                });
-            }
-            let result = decode_gallery_video(
+            let result = crate::hooks::media_queue::load_video(
                 cx,
                 cached_bytes,
-                async |cx| {
-                    let key = key?;
-                    let client = client.as_ref()?;
-                    if !active(cx) {
-                        return None;
-                    }
-                    let bytes = client
-                        .media_cache()
-                        .read_deferred(&key, crate::hooks::media_queue::MAX_VIDEO_BYTES)
-                        .await
-                        .ok()?
-                        .ok()?;
-                    active(cx).then_some((key, bytes))
-                },
-                async |cx, rejected| {
-                    anyhow::ensure!(active(cx), "Video unavailable");
-                    let (Some(client), Some(dl)) = (&client, dl_meta) else {
-                        anyhow::bail!("Video unavailable");
-                    };
-                    let bytes = client
-                        .download_after_cache_read(dl, rejected)
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .ok_or_else(|| anyhow::anyhow!("Could not download video"))?;
-                    anyhow::ensure!(active(cx), "Video unavailable");
-                    Ok(bytes)
+                key,
+                dl_meta,
+                client,
+                |cx, stage| {
+                    this.update(cx, |v, cx| {
+                        if !current(v, cx) {
+                            return false;
+                        }
+                        v.video_player.set_load_stage(stage);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
                 },
             )
             .await;
-            let visible = active(cx);
+            let visible = this.update(cx, |v, cx| current(v, cx)).unwrap_or(false);
             // Closing the gallery releases the payload but a successful decode
             // still belongs to the timeline until its request is invalidated.
             cx.update(|cx| {
@@ -7158,14 +7107,42 @@ mod composer_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[gpui::test]
+    async fn unsupported_codec_does_not_reject_a_good_cache_entry(cx: &mut gpui::TestAppContext) {
+        let mut bytes = crate::video::synthetic_video();
+        let pos = bytes.windows(4).rposition(|b| b == b"avc1").unwrap();
+        bytes[pos..pos + 4].copy_from_slice(b"zzzz");
+        let bytes = std::sync::Arc::new(bytes);
+        let mut downloads = 0;
+        let result = crate::hooks::media_queue::decode_video_sources(
+            &mut cx.to_async(),
+            |_, _| true,
+            None,
+            async |_| Some(("cached".into(), bytes.clone())),
+            async |_, _| {
+                downloads += 1;
+                Ok(bytes.clone())
+            },
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(downloads, 0);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
     async fn damaged_local_video_retries_the_download_once(cx: &mut gpui::TestAppContext) {
         let valid = std::sync::Arc::new(crate::video::synthetic_video());
         let broken = std::sync::Arc::new(valid[..20].to_vec());
         assert_eq!(&broken[4..8], b"ftyp");
         for eager in [false, true] {
             let mut downloads = 0;
-            let (decoder, bytes) = super::decode_gallery_video(
+            let mut stages = Vec::new();
+            let (decoder, bytes) = crate::hooks::media_queue::decode_video_sources(
                 &mut cx.to_async(),
+                |_, stage| {
+                    stages.push(stage);
+                    true
+                },
                 eager.then(|| broken.clone()),
                 async |_| Some(("damaged".into(), broken.clone())),
                 async |_, rejected| {
@@ -7177,6 +7154,9 @@ mod composer_tests {
             .await
             .unwrap();
             assert_eq!(downloads, 1);
+            use crate::video::LoadStage::{Decoding, Fetching};
+            let expected = [Decoding, Fetching, Decoding, Fetching, Decoding];
+            assert_eq!(stages, expected[usize::from(!eager)..]);
             assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
             assert_eq!(decoder.current_frame().unwrap().index, 0);
         }
@@ -7189,8 +7169,9 @@ mod composer_tests {
     ) {
         let valid = std::sync::Arc::new(crate::video::synthetic_video());
         for eager in [false, true] {
-            let (_, bytes) = super::decode_gallery_video(
+            let (_, bytes) = crate::hooks::media_queue::decode_video_sources(
                 &mut cx.to_async(),
+                |_, _| true,
                 eager.then(|| valid.clone()),
                 async |_| {
                     assert!(!eager);
@@ -7203,8 +7184,9 @@ mod composer_tests {
             assert!(std::sync::Arc::ptr_eq(&valid, &bytes));
         }
         let broken = std::sync::Arc::new(valid[..20].to_vec());
-        let (_, bytes) = super::decode_gallery_video(
+        let (_, bytes) = crate::hooks::media_queue::decode_video_sources(
             &mut cx.to_async(),
+            |_, _| true,
             [broken, valid.clone()],
             async |_| panic!("refilled before checking the inline copy"),
             async |_, _| panic!("downloaded despite a playable inline copy"),
@@ -7212,8 +7194,9 @@ mod composer_tests {
         .await
         .unwrap();
         assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
-        let failure = super::decode_gallery_video(
+        let failure = crate::hooks::media_queue::decode_video_sources(
             &mut cx.to_async(),
+            |_, _| true,
             None,
             async |_| None,
             async |_, rejected| {

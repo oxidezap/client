@@ -743,6 +743,10 @@ pub(crate) fn sticker_preview(bytes: &[u8]) -> Option<std::sync::Arc<gpui::Rende
     decode_static_photo(bytes, 112).map(|(image, _)| image)
 }
 
+pub(crate) fn status_photo(bytes: &[u8]) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    decode_static_photo(bytes, MAX_HD_PHOTO_EDGE).map(|(image, _)| image)
+}
+
 pub(crate) fn decodable_preview(bytes: &[u8]) -> bool {
     decode_static_photo(bytes, MAX_STATIC_PHOTO_EDGE).is_some()
 }

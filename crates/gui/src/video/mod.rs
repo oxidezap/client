@@ -54,7 +54,7 @@ pub use call::{CallFrame, CallVideo, FrameSink, LatestFrames};
 pub use recovery::RecoverySink;
 
 // Video player state machine
-pub use player::{VideoPlayer, VideoPlayerState};
+pub use player::{LoadStage, VideoPlayer, VideoPlayerState};
 pub use texture::video_image;
 
 /// Return a decoder with the opening picture ready for playback and poster caching.

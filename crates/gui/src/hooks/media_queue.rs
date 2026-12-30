@@ -13,9 +13,96 @@ use oxidezap_core::DownloadableMedia;
 use super::HooksRuntime;
 use crate::stores;
 use crate::stores::timeline::DownloadFailure;
+use crate::video::{LoadStage, StreamingVideoDecoder};
 
 const INTER_DOWNLOAD_DELAY: Duration = Duration::from_millis(80);
 pub(crate) const MAX_VIDEO_BYTES: usize = 128 * 1024 * 1024;
+
+/// An unsupported codec, a device error or a WebCodecs timeout says
+/// nothing about the integrity of the cached container.
+fn damaged_container(error: &anyhow::Error, bytes: &[u8]) -> bool {
+    match error.downcast_ref::<mp4::Error>() {
+        Some(mp4::Error::IoError(e)) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+        Some(mp4::Error::BoxNotFound(mp4::BoxType::MoovBox | mp4::BoxType::FtypBox)) => true,
+        // InvalidData also includes unsupported handlers and profiles.
+        Some(mp4::Error::InvalidData(_)) => bytes
+            .first_chunk::<4>()
+            .is_some_and(|size| u32::from_be_bytes(*size) as usize > bytes.len()),
+        _ => false,
+    }
+}
+
+type VideoBytes = Arc<Vec<u8>>;
+pub(crate) async fn decode_video_sources(
+    cx: &mut gpui::AsyncApp,
+    mut progress: impl FnMut(&mut gpui::AsyncApp, LoadStage) -> bool,
+    local: impl IntoIterator<Item = VideoBytes>,
+    refill: impl AsyncFnOnce(&mut gpui::AsyncApp) -> Option<(String, VideoBytes)>,
+    download: impl AsyncFnOnce(&mut gpui::AsyncApp, Option<String>) -> anyhow::Result<VideoBytes>,
+) -> anyhow::Result<(StreamingVideoDecoder, VideoBytes)> {
+    for bytes in local {
+        anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
+        match crate::video::build_decoder(cx, bytes.clone()).await {
+            Ok(decoder) => return Ok((decoder, bytes)),
+            Err(error) if !damaged_container(&error, &bytes) => return Err(error),
+            Err(_) => {}
+        }
+    }
+    anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
+    let rejected = if let Some((key, bytes)) = refill(cx).await {
+        anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
+        match crate::video::build_decoder(cx, bytes.clone()).await {
+            Ok(decoder) => return Ok((decoder, bytes)),
+            Err(error) if !damaged_container(&error, &bytes) => return Err(error),
+            Err(_) => Some(key),
+        }
+    } else {
+        None
+    };
+    anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
+    let bytes = download(cx, rejected).await?;
+    anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
+    let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
+    Ok((decoder, bytes))
+}
+
+pub(crate) async fn load_video(
+    cx: &mut gpui::AsyncApp,
+    local: impl IntoIterator<Item = VideoBytes>,
+    key: Option<String>,
+    media: Option<DownloadableMedia>,
+    client: Option<Arc<crate::session::Session>>,
+    progress: impl FnMut(&mut gpui::AsyncApp, LoadStage) -> bool,
+) -> anyhow::Result<(StreamingVideoDecoder, VideoBytes)> {
+    decode_video_sources(
+        cx,
+        progress,
+        local,
+        async |_| {
+            let key = key?;
+            let bytes = client
+                .as_ref()?
+                .media_cache()
+                .read_deferred(&key, MAX_VIDEO_BYTES)
+                .await
+                .ok()?
+                .ok()?;
+            Some((key, bytes))
+        },
+        async |_, rejected| {
+            let (Some(client), Some(media)) = (&client, media) else {
+                anyhow::bail!(crate::tr!(CouldNotDownloadThatVideo));
+            };
+            client
+                .download_after_cache_read(media, rejected)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or_else(|| anyhow::anyhow!(crate::tr!(CouldNotDownloadThatVideo)))
+        },
+    )
+    .await
+}
 
 #[derive(Default)]
 pub(super) struct PosterQueue {
@@ -40,22 +127,34 @@ impl PosterJob {
     }
 
     async fn extract(&self, cx: &mut gpui::AsyncApp) -> Option<gpui::ImageSource> {
-        let bytes = if let Some(bytes) = self.bytes.upgrade() {
-            bytes
-        } else {
-            let key = self.cache_key.as_deref()?;
-            let rx = cx.update(|cx| {
-                let client = stores::session(cx).read(cx).client_arc()?;
-                Some(client.media_cache().read_deferred(key, MAX_VIDEO_BYTES))
-            })?;
-            rx.await.ok()?.ok()?
-        };
-        if !cx.update(|cx| self.current(cx)) {
-            return None;
+        let (mut sources, client) = cx.update(|cx| {
+            let timeline = stores::timeline(cx);
+            let tl = timeline.read(cx);
+            let mut sources = smallvec::SmallVec::<[VideoBytes; 3]>::new();
+            if let Some(row) = tl.media_message(&self.jid, &self.message_id)
+                && let Some(media) = &row.media
+            {
+                sources.extend(tl.video_sources(&self.message_id, media));
+            }
+            (sources, stores::session(cx).read(cx).client_arc())
+        });
+        if sources.is_empty()
+            && let Some(bytes) = self.bytes.upgrade()
+        {
+            sources.push(bytes);
         }
         #[cfg(all(test, not(target_family = "wasm")))]
         let _guard = tests::DecoderGuard::enter();
-        let decoder = crate::video::build_decoder(cx, bytes).await.ok()?;
+        let (decoder, _) = load_video(
+            cx,
+            sources,
+            self.cache_key.clone(),
+            None,
+            client,
+            |cx, _| cx.update(|cx| self.current(cx)),
+        )
+        .await
+        .ok()?;
         decoder.current_frame()?.poster()
     }
 }
@@ -525,6 +624,34 @@ mod tests {
             super::super::init(cx);
             ensure_video_poster("old", "clip".into(), None, None, cx);
             assert!(stores::timeline(cx).read(cx).needs_video_poster("clip"));
+        });
+    }
+
+    #[gpui::test]
+    fn damaged_download_does_not_hide_a_playable_inline_video(cx: &mut gpui::TestAppContext) {
+        use oxidezap_core::{MediaType, fixtures};
+        cx.update(|cx| {
+            stores::init(cx);
+            super::super::init(cx);
+            let mut msg = fixtures::message("clip", fixtures::PEER, "");
+            let mut media = fixtures::media(MediaType::Video);
+            media.adopt_full_bytes(Arc::new(crate::video::synthetic_video()));
+            msg.media = Some(media);
+            let bad = Arc::new(vec![0; 20]);
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(fixtures::PEER, vec![msg], cx);
+                tl.apply_media_downloaded("clip".into(), bad.clone(), cx);
+            });
+            ensure_video_poster(fixtures::PEER, "clip".into(), None, Some(bad), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(
+                stores::timeline(cx)
+                    .read(cx)
+                    .video_poster_for("clip")
+                    .is_some()
+            )
         });
     }
 

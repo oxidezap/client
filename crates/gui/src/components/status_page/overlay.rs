@@ -45,6 +45,29 @@ impl<'a> ActiveSlide<'a> {
     }
 }
 
+enum SlideAsset {
+    Photo(std::sync::Arc<gpui::RenderImage>),
+    Voice(Option<oxidezap_audio::PreparedAudio>),
+    Failed,
+}
+
+async fn prepare_slide(
+    cx: &mut gpui::AsyncApp,
+    kind: MediaType,
+    bytes: std::sync::Arc<Vec<u8>>,
+) -> Option<SlideAsset> {
+    cx.background_spawn(async move {
+        if kind == MediaType::Audio {
+            oxidezap_audio::AudioPlayer::prepare(bytes.to_vec(), 1.0)
+                .ok()
+                .map(|audio| SlideAsset::Voice(Some(audio)))
+        } else {
+            crate::utils::status_photo(&bytes).map(SlideAsset::Photo)
+        }
+    })
+    .await
+}
+
 pub struct StatusOverlay {
     picker_scroll: ScrollHandle,
     pub(super) viewer_caption_scroll: ScrollHandle,
@@ -55,6 +78,8 @@ pub struct StatusOverlay {
     pub(super) video_player: Option<VideoPlayer>,
     audio_player: oxidezap_audio::AudioPlayer,
     active_video_msg_id: Option<String>,
+    media_task: Option<Task<()>>,
+    asset: Option<SlideAsset>,
     last_open_seq: u64,
     autoplay_task: Option<Task<()>>,
     _input_subs: Vec<Subscription>,
@@ -84,7 +109,7 @@ impl StatusOverlay {
             if account_generation != st.read(cx).account_generation() {
                 account_generation = st.read(cx).account_generation();
                 this.autoplay_task = None;
-                this.release_video(cx);
+                this.release_media(cx);
                 for input in [
                     &this.composer_text_input,
                     &this.composer_caption_input,
@@ -105,7 +130,7 @@ impl StatusOverlay {
             {
                 this.last_open_seq = seq;
                 this.viewer_reply_input.update(cx, |i, cx| i.clear(cx));
-                this.release_video(cx);
+                this.release_media(cx);
                 let Some((_, msg)) = this.active_viewer_message(cx) else {
                     this.stop_viewer(cx);
                     return;
@@ -116,7 +141,7 @@ impl StatusOverlay {
                 this.restart_autoplay_if_needed(cx);
             } else if open_seq.is_none() && this.autoplay_task.is_some() {
                 this.autoplay_task = None;
-                this.release_video(cx);
+                this.release_media(cx);
             }
             cx.notify();
         })
@@ -186,6 +211,8 @@ impl StatusOverlay {
             video_player: None,
             audio_player: oxidezap_audio::AudioPlayer::new(),
             active_video_msg_id: None,
+            media_task: None,
+            asset: None,
             last_open_seq: 0,
             autoplay_task: None,
             _input_subs: subs,
@@ -269,33 +296,43 @@ impl StatusOverlay {
     }
 
     /// True once the active status slide's media is fully ready to play / count down.
-    pub(super) fn is_active_media_ready(&self, msg: &ChatMessage, cx: &App) -> bool {
+    pub(super) fn is_active_media_ready(&self, msg: &ChatMessage, _cx: &App) -> bool {
         let Some(media) = msg.media.as_ref() else {
-            return true; // text status is immediately ready
+            return true;
         };
         match media.media_type {
             MediaType::Video => {
                 self.active_video_msg_id.as_deref() == Some(msg.id.as_str())
                     && self.video_player.as_ref().is_some_and(|vp| vp.has_frame())
             }
-            MediaType::Audio => stores::timeline(cx)
-                .read(cx)
-                .downloaded_media_for(&msg.id)
-                .is_some(),
-            _ => {
-                stores::timeline(cx)
-                    .read(cx)
-                    .downloaded_media_for(&msg.id)
-                    .is_some()
-                    || (media.downloadable.is_none()
-                        && !media.data_is_preview
-                        && (!media.data.is_empty() || media.cache_key.is_some()))
-            }
+            MediaType::Audio => matches!(self.asset, Some(SlideAsset::Voice(_))),
+            _ => matches!(self.asset, Some(SlideAsset::Photo(_))),
         }
     }
 
-    fn release_video(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_failed(&self) -> bool {
+        matches!(self.asset, Some(SlideAsset::Failed))
+            || self
+                .video_player
+                .as_ref()
+                .is_some_and(|p| p.state().is_error() && !p.has_frame())
+    }
+
+    pub(super) fn photo(&self) -> Option<gpui::ImageSource> {
+        match &self.asset {
+            Some(SlideAsset::Photo(image)) => Some(gpui::ImageSource::Render(image.clone())),
+            _ => None,
+        }
+    }
+
+    pub(super) fn release_media(&mut self, cx: &mut Context<Self>) {
+        self.media_task = None;
         self.active_video_msg_id = None;
+        match self.asset.take() {
+            Some(SlideAsset::Photo(image)) => crate::utils::queue_gpu_drop(image),
+            Some(SlideAsset::Voice(_)) => self.audio_player.stop(),
+            _ => {}
+        }
         if self.video_player.take().is_some() {
             self.audio_player.stop();
             stores::timeline(cx).update(cx, |tl, cx| tl.retry_video_posters(cx));
@@ -304,7 +341,7 @@ impl StatusOverlay {
 
     pub(super) fn stop_viewer(&mut self, cx: &mut Context<Self>) {
         self.autoplay_task = None;
-        self.release_video(cx);
+        self.release_media(cx);
         stores::status(cx).update(cx, |st, cx| st.close_viewer(cx));
         cx.notify();
     }
@@ -356,7 +393,7 @@ impl StatusOverlay {
         let msg_id = message.id.clone();
         let viewing_mine = current.viewing_mine;
         self.viewer_reply_input.update(cx, |i, cx| i.clear(cx));
-        self.release_video(cx);
+        self.release_media(cx);
         stores::status(cx).update(cx, |st, cx| {
             st.step_or_open_viewer(
                 author.jid.clone(),
@@ -394,7 +431,7 @@ impl StatusOverlay {
         };
         player.update();
         // Completion resets the playback clock and leaves the player paused.
-        if player.is_completed() || player.state().is_error() {
+        if player.is_completed() || (player.state().is_error() && player.has_frame()) {
             self.step_viewer(true, cx);
             return true;
         }
@@ -502,79 +539,168 @@ impl StatusOverlay {
         cx: &mut Context<Self>,
     ) {
         let Some(media) = msg.media.as_ref() else {
-            self.release_video(cx);
+            self.release_media(cx);
             return;
         };
-        if stores::timeline(cx).read(cx).needs_viewer_download(&msg.id)
-            && let Some(dl) = media.downloadable.clone()
-        {
-            crate::hooks::enqueue_media_priority(msg.id.clone(), dl, cx);
-        }
-
-        if media.media_type != MediaType::Video {
-            self.release_video(cx);
-            return;
-        }
-
-        let is_new = self.active_video_msg_id.as_deref() != Some(msg.id.as_str());
-        if is_new {
-            self.release_video(cx);
-            let downloaded = stores::timeline(cx)
-                .read(cx)
-                .downloaded_media_for(&msg.id)
-                .or_else(|| {
-                    (!media.data_is_preview && !media.data.is_empty()).then(|| media.data.clone())
-                });
-            if downloaded.is_none() {
-                crate::hooks::ensure_video_poster(
-                    oxidezap_core::STATUS_BROADCAST_JID,
-                    msg.id.clone(),
-                    media.cache_key.clone(),
-                    None,
-                    cx,
-                );
-            } else if let Some(bytes) = downloaded {
-                self.active_video_msg_id = Some(msg.id.clone());
-                let mut vp = VideoPlayer::new();
-                let prep = vp.set_downloading();
-                let msg_id = msg.id.clone();
-                self.video_player = Some(vp);
-                cx.spawn(async move |this, cx| {
-                    let decoded = crate::video::build_decoder(cx, bytes).await;
+        if self.media_task.is_none() && self.video_player.is_none() && self.asset.is_none() {
+            let id = msg.id.clone();
+            let slide = viewer.slide_seq;
+            let generation = stores::status(cx).read(cx).account_generation();
+            let current = move |cx: &App| {
+                let status = stores::status(cx);
+                let st = status.read(cx);
+                st.account_generation() == generation
+                    && st.viewer().is_some_and(|v| v.slide_seq == slide)
+            };
+            let key = media.cache_key.clone();
+            let client = stores::session(cx).read(cx).client_arc();
+            let dl = media.downloadable.clone();
+            let kind = media.media_type.clone();
+            if kind == MediaType::Video {
+                let mut local = stores::timeline(cx)
+                    .read(cx)
+                    .video_sources(&id, media)
+                    .collect::<smallvec::SmallVec<[_; 3]>>();
+                let mut player = VideoPlayer::new();
+                player.set_downloading();
+                self.video_player = Some(player);
+                self.active_video_msg_id = Some(id.clone());
+                self.media_task = Some(cx.spawn(async move |this, cx| {
+                    if local.is_empty()
+                        && let Some(hash) = dl
+                            .as_ref()
+                            .map(|d| d.content_hash())
+                            .filter(|h| !h.is_empty())
+                        && let Ok(Some(bytes)) =
+                            crate::session::read_persistent_media_async(hash.to_vec()).await
+                    {
+                        local.push(std::sync::Arc::new(bytes));
+                    }
+                    let result = crate::hooks::media_queue::load_video(
+                        cx,
+                        local,
+                        key,
+                        dl,
+                        client,
+                        |cx, stage| {
+                            this.update(cx, |overlay, cx| {
+                                if !current(cx) {
+                                    return false;
+                                }
+                                let Some(player) = &mut overlay.video_player else {
+                                    return false;
+                                };
+                                player.set_load_stage(stage);
+                                cx.notify();
+                                true
+                            })
+                            .unwrap_or(false)
+                        },
+                    )
+                    .await;
                     let _ = this.update(cx, |overlay, cx| {
-                        if overlay.active_video_msg_id.as_deref() != Some(msg_id.as_str()) {
+                        if !current(cx) {
                             return;
                         }
-                        if let Some(ref mut vp) = overlay.video_player
-                            && vp.owns_preparation(&prep)
-                        {
-                            let mut decoder = match decoded {
-                                Ok(decoder) => decoder,
-                                Err(error) => {
-                                    vp.set_error(error.to_string());
-                                    cx.notify();
-                                    return;
+                        let Some(player) = &mut overlay.video_player else {
+                            return;
+                        };
+                        match result {
+                            Ok((mut decoder, _)) => {
+                                if let Some(audio) = decoder.take_audio() {
+                                    player.set_audio(audio);
                                 }
-                            };
-                            if let Some(audio) = decoder.take_audio() {
-                                vp.set_audio(audio);
+                                player.load(decoder);
+                                if let Some(poster) = player.poster() {
+                                    stores::timeline(cx)
+                                        .update(cx, |tl, cx| tl.apply_video_poster(id, poster, cx));
+                                }
                             }
-                            vp.load(decoder);
-                            if let Some(poster) = vp.poster() {
-                                let mid_p = msg_id.clone();
-                                stores::timeline(cx).update(cx, |tl, cx| {
-                                    tl.apply_video_poster(mid_p, poster, cx);
-                                });
+                            Err(error) => player.set_error(error.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }));
+            } else {
+                let downloaded = stores::timeline(cx).read(cx).downloaded_media_for(&id);
+                let inline =
+                    (!media.data_is_preview && !media.data.is_empty()).then(|| media.data.clone());
+                self.media_task = Some(cx.spawn(async move |this, cx| {
+                    let mut asset = None;
+                    for bytes in downloaded.into_iter().chain(inline) {
+                        asset = prepare_slide(cx, kind.clone(), bytes).await;
+                        if asset.is_some() {
+                            break;
+                        }
+                    }
+                    let mut rejected = None;
+                    if asset.is_none()
+                        && let (Some(client), Some(key)) = (&client, key)
+                        && let Ok(Ok(bytes)) = client
+                            .media_cache()
+                            .read_deferred(&key, crate::hooks::media_queue::MAX_VIDEO_BYTES)
+                            .await
+                    {
+                        asset = prepare_slide(cx, kind.clone(), bytes).await;
+                        if asset.is_none() && kind != MediaType::Audio {
+                            rejected = Some(key);
+                        }
+                    }
+                    if asset.is_none()
+                        && let Some(dl) = dl
+                    {
+                        let hash = dl.content_hash().to_vec();
+                        if !hash.is_empty()
+                            && let Ok(Some(bytes)) =
+                                crate::session::read_persistent_media_async(hash.clone()).await
+                        {
+                            asset =
+                                prepare_slide(cx, kind.clone(), std::sync::Arc::new(bytes)).await;
+                        }
+                        if asset.is_none()
+                            && cx.update(|cx| current(cx))
+                            && let Some(client) = client
+                            && let Ok(Ok(bytes)) =
+                                client.download_after_cache_read(dl, rejected).await
+                        {
+                            asset = prepare_slide(cx, kind.clone(), bytes.clone()).await;
+                            if asset.is_some() && !hash.is_empty() && cx.update(|cx| current(cx)) {
+                                crate::session::write_persistent_media_async(hash, bytes.to_vec());
                             }
+                        }
+                    }
+                    let _ = this.update(cx, |overlay, cx| {
+                        if current(cx) {
+                            overlay.asset = Some(asset.unwrap_or(SlideAsset::Failed));
                             cx.notify();
                         }
                     });
-                })
-                .detach();
+                }));
             }
         }
 
         let paused = self.playback_paused(viewer, cx);
+        if let Some(SlideAsset::Voice(prepared)) = &mut self.asset {
+            if paused || viewer.muted {
+                if self.audio_player.is_active() {
+                    self.audio_player.pause();
+                }
+            } else if !self.audio_player.is_active() && !self.audio_player.is_finished() {
+                if let Some(audio) = prepared.take() {
+                    if self.audio_player.play_prepared(audio).is_err() {
+                        self.asset = Some(SlideAsset::Failed);
+                        cx.notify();
+                        return;
+                    }
+                } else {
+                    self.audio_player.resume();
+                }
+                if viewer.progress_ms > 0 {
+                    self.audio_player
+                        .seek(viewer.progress_ms as f32 / viewer.duration_ms.max(1) as f32);
+                }
+            }
+        }
         if let Some(ref mut vp) = self.video_player {
             let should_play =
                 !paused && vp.has_frame() && !vp.is_completed() && !vp.state().is_error();
@@ -700,6 +826,93 @@ mod tests {
             v.video_player = Some(player);
             v.active_video_msg_id = Some(clip.id.clone());
             check(v, &clip, &mut viewer, cx);
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn inline_photo_survives_download_failure_and_closing_releases_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let mut msg = fixtures::message("photo", fixtures::PEER, "caption");
+        msg.timestamp = oxidezap_core::time::now_utc();
+        msg.media = Some(fixtures::image(
+            stores::generate_qr_png("status photo").unwrap(),
+        ));
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(STATUS_BROADCAST_JID, vec![msg.clone()], cx);
+                tl.fail_media_download(
+                    &msg.id,
+                    stores::timeline::DownloadFailure::Transient,
+                    tl.download_epoch(),
+                    cx,
+                );
+            });
+            stores::status(cx).update(cx, |s, cx| {
+                s.open_viewer(fixtures::PEER.into(), msg.id.clone(), 5000, false, cx)
+            });
+        });
+        overlay.update(cx, |v, cx| {
+            let viewer = stores::status(cx).read(cx).viewer().unwrap().clone();
+            v.sync_active_media(&msg, &viewer, cx);
+            assert!(!v.is_active_media_ready(&msg, cx));
+        });
+        cx.run_until_parked();
+        overlay.update(cx, |v, cx| {
+            assert!(v.photo().is_some());
+            assert!(!v.load_failed());
+            v.stop_viewer(cx);
+            assert!(v.photo().is_none());
+            assert!(v.media_task.is_none());
+        });
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[gpui::test]
+    fn local_status_video_plays_despite_a_previous_download_failure(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+        });
+        let overlay = cx.new(StatusOverlay::new);
+        let mut msg = fixtures::message("cached", fixtures::PEER, "");
+        msg.timestamp = oxidezap_core::time::now_utc();
+        msg.media = Some(fixtures::media(MediaType::Video));
+        cx.update(|cx| {
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.set_test_messages(STATUS_BROADCAST_JID, vec![msg.clone()], cx);
+                tl.apply_video_downloaded(
+                    msg.id.clone(),
+                    std::sync::Arc::new(crate::video::synthetic_video()),
+                    cx,
+                );
+                tl.fail_media_download(
+                    &msg.id,
+                    stores::timeline::DownloadFailure::Permanent,
+                    tl.download_epoch(),
+                    cx,
+                );
+            });
+            stores::status(cx).update(cx, |s, cx| {
+                s.open_viewer(fixtures::PEER.into(), msg.id.clone(), 5000, false, cx)
+            });
+        });
+        overlay.update(cx, |v, cx| {
+            let viewer = stores::status(cx).read(cx).viewer().unwrap().clone();
+            v.sync_active_media(&msg, &viewer, cx);
+        });
+        cx.run_until_parked();
+        overlay.update(cx, |v, cx| {
+            assert!(v.is_active_media_ready(&msg, cx));
+            let viewer = stores::status(cx).read(cx).viewer().unwrap().clone();
+            v.sync_active_media(&msg, &viewer, cx);
+            assert!(v.video_player.as_ref().unwrap().state().is_playing());
         });
     }
 
