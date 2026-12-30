@@ -161,6 +161,9 @@ impl StreamingVideoDecoder {
     /// goes, so a conversation full of clips does not hold one each.
     pub fn release(&mut self) {
         self.decoder = None;
+        // VideoPlayer keeps the displayed picture. Only output from the
+        // replacement session can complete a seek, even to the same rank.
+        self.current_frame = None;
         // A release is not a failure, and the next play is entitled to try.
         self.rebuild_failed = None;
         self.last_fed_index = -1;
