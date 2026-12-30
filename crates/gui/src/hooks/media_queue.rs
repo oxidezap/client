@@ -48,8 +48,8 @@ pub(crate) async fn decode_video_sources(
             Err(error) if crate::video::damaged_container(&error, &bytes) => rejected = Some(key),
             Err(error) => playback_error = Some(error),
         }
-        anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
     }
+    anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
     if let Some(bytes) = persistent().await {
         anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
         match crate::video::build_decoder(cx, bytes.clone()).await {
@@ -59,11 +59,14 @@ pub(crate) async fn decode_video_sources(
             }
             Err(_) => {}
         }
-        anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
     }
-    if let Some(error) = playback_error {
+    // A codec failure on a different copy cannot restore a known broken daemon entry.
+    if rejected.is_none()
+        && let Some(error) = playback_error
+    {
         return Err(error);
     }
+    anyhow::ensure!(progress(cx, LoadStage::Fetching), "viewer closed");
     let bytes = download(cx, rejected).await?;
     anyhow::ensure!(progress(cx, LoadStage::Decoding), "viewer closed");
     let decoder = crate::video::build_decoder(cx, bytes.clone()).await?;
@@ -541,6 +544,56 @@ mod tests {
             .await
             .unwrap();
             assert!(Arc::ptr_eq(&valid, &recovered));
+        }
+    }
+
+    #[gpui::test]
+    async fn a_damaged_daemon_copy_can_be_replaced_after_an_unsupported_disk_copy(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let valid = Arc::new(crate::video::synthetic_video());
+        let mut unsupported = valid.as_ref().clone();
+        let at = unsupported
+            .windows(4)
+            .rposition(|bytes| bytes == b"avc1")
+            .unwrap();
+        unsupported[at..at + 4].copy_from_slice(b"zzzz");
+        let (_, recovered) = decode_video_sources(
+            &mut cx.to_async(),
+            |_, _| true,
+            None,
+            async |_| Some(("broken".into(), Arc::new(valid[..20].to_vec()))),
+            async || Some(Arc::new(unsupported)),
+            async |_, rejected| {
+                assert_eq!(rejected.as_deref(), Some("broken"));
+                Ok(valid.clone())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&valid, &recovered));
+    }
+
+    #[gpui::test]
+    async fn a_cache_miss_after_closing_cannot_start_a_download(cx: &mut gpui::TestAppContext) {
+        for close_on_refill in [false, true] {
+            let closed = std::cell::Cell::new(false);
+            let result = decode_video_sources(
+                &mut cx.to_async(),
+                |_, _| !closed.get(),
+                None,
+                async |_| {
+                    closed.set(close_on_refill);
+                    None
+                },
+                async || {
+                    assert!(!closed.replace(true));
+                    None
+                },
+                async |_, _| panic!("downloaded after closing"),
+            )
+            .await;
+            assert!(result.is_err());
         }
     }
 

@@ -7161,7 +7161,7 @@ mod composer_tests {
             .unwrap();
             assert_eq!(downloads, 1);
             use crate::video::LoadStage::{Decoding, Fetching};
-            let expected = [Decoding, Fetching, Decoding, Fetching, Decoding];
+            let expected = [Decoding, Fetching, Decoding, Fetching, Fetching, Decoding];
             assert_eq!(stages, expected[usize::from(!eager)..]);
             assert!(std::sync::Arc::ptr_eq(&bytes, &valid));
             assert_eq!(decoder.current_frame().unwrap().index, 0);
