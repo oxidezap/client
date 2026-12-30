@@ -430,6 +430,7 @@ pub(super) fn modal(
                     )
                     .child(
                         Button::new("pack-send", crate::tr!(Send))
+                            .disabled(!stores::chats(cx).read(cx).can_post(&jid))
                             .primary()
                             .full_width()
                             .on_click(move |_, cx| {
@@ -524,7 +525,7 @@ impl ChatView {
         bytes: Arc<Vec<u8>>,
         cx: &mut Context<Self>,
     ) {
-        if !self.owns_composer(&jid, cx) {
+        if !self.owns_composer(&jid, cx) || !stores::chats(cx).read(cx).can_post(&jid) {
             return;
         }
         let Some(client) = stores::session(cx).read(cx).client_arc() else {

@@ -2,6 +2,8 @@
 //!
 //! Supports both track click-to-jump and smooth thumb dragging via GPUI drag payloads.
 
+use std::rc::Rc;
+
 use gpui::{
     App, AppContext as _, DragMoveEvent, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, RenderOnce, ScrollHandle, SharedString,
@@ -21,10 +23,13 @@ struct ScrollThumbDrag {
 
 /// Minimal translucent vertical scrollbar thumb overlaid on the right edge of a
 /// scrollable container using `.track_scroll(&handle)`.
+type ScrollCallback = Rc<dyn Fn(&mut App)>;
+
 #[derive(IntoElement)]
 pub struct CustomScrollbar {
     id: SharedString,
     handle: ScrollHandle,
+    on_scroll: Option<ScrollCallback>,
 }
 
 impl CustomScrollbar {
@@ -32,7 +37,13 @@ impl CustomScrollbar {
         Self {
             id: id.into(),
             handle,
+            on_scroll: None,
         }
+    }
+
+    pub fn on_scroll(mut self, callback: impl Fn(&mut App) + 'static) -> Self {
+        self.on_scroll = Some(Rc::new(callback));
+        self
     }
 }
 
@@ -58,6 +69,8 @@ impl RenderOnce for CustomScrollbar {
         let ratio = current_y / max_y;
         let thumb_top = ratio * travel;
 
+        let on_drag_scroll = self.on_scroll.clone();
+        let on_click_scroll = self.on_scroll;
         let handle_click = self.handle.clone();
         let handle_drag = self.handle;
         let thumb_bg = theme.muted_foreground.opacity(0.38);
@@ -75,22 +88,28 @@ impl RenderOnce for CustomScrollbar {
             .justify_center()
             .cursor_pointer()
             .on_drag_move::<ScrollThumbDrag>(
-                move |ev: &DragMoveEvent<ScrollThumbDrag>, window, _cx| {
-                    let drag = ev.drag(_cx);
+                move |ev: &DragMoveEvent<ScrollThumbDrag>, window, cx| {
+                    let drag = ev.drag(cx);
                     let delta_y = f32::from(ev.event.position.y) - drag.start_y;
                     let next_scroll = (drag.start_scroll_y + (delta_y / drag.travel) * drag.max_y)
                         .clamp(0.0, drag.max_y);
                     drag.handle
                         .set_offset(point(drag.handle.offset().x, Pixels::from(-next_scroll)));
+                    if let Some(notify) = &on_drag_scroll {
+                        notify(cx);
+                    }
                     window.refresh();
                 },
             )
-            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, _| {
+            .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
                 let bounds = handle_click.bounds();
                 let local_y = f32::from(ev.position.y - bounds.origin.y) - pad;
                 let click_ratio = (local_y / track_h).clamp(0.0, 1.0);
                 let target_y = -click_ratio * max_y;
                 handle_click.set_offset(point(handle_click.offset().x, Pixels::from(target_y)));
+                if let Some(notify) = &on_click_scroll {
+                    notify(cx);
+                }
                 window.refresh();
             })
             .child(

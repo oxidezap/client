@@ -9,6 +9,10 @@ pub fn visible(jid: &str, cx: &App) -> bool {
 }
 
 pub fn timeline_visible(jid: &str, cx: &App) -> bool {
+    !stores::nav(cx).read(cx).viewer_open() && chat_visible(jid, cx)
+}
+
+pub fn chat_visible(jid: &str, cx: &App) -> bool {
     let nav = stores::nav(cx);
     let nav = nav.read(cx);
     let status = stores::status(cx);
@@ -26,7 +30,6 @@ pub fn timeline_visible(jid: &str, cx: &App) -> bool {
         }
         && !stores::calls(cx).read(cx).calls.is_busy()
         && !nav.is_media_modal_open()
-        && !nav.viewer_open()
         && !stores::ui(cx).read(cx).is_app_locked()
         && status.viewer().is_none()
         && status.composer().is_none()
@@ -34,9 +37,7 @@ pub fn timeline_visible(jid: &str, cx: &App) -> bool {
 }
 
 pub fn read_visible(cx: &mut App) {
-    if let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) {
-        daemon_sync::mark_active_chat_read(&jid, None, cx);
-    }
+    cx.refresh_windows();
 }
 
 pub fn bring_forward(cx: &mut App) {

@@ -21,6 +21,7 @@ pub fn start_control_pump(mut events: Events, cx: &mut App) {
 }
 
 fn abandon_pages(cx: &mut App) {
+    stores::chats(cx).update(cx, |s, _| s.abandon_group_requests());
     stores::timeline(cx).update(cx, |t, cx| t.abandon_pages(cx));
     stores::status(cx).update(cx, |st, cx| st.lose_status_page(cx));
 }
@@ -54,6 +55,14 @@ fn handle_control_frame(msg: FromDaemon, cx: &mut App) {
             cx.global_mut::<HooksRuntime>().control_pump = None;
         }
         _ => {}
+    }
+}
+
+fn resume_roster_refresh(jid: &str, cx: &mut App) {
+    if stores::chats(cx).update(cx, |s, _| s.take_roster_refresh(jid))
+        && stores::chats(cx).read(cx).selected_jid() == Some(jid)
+    {
+        daemon_sync::refresh_group_roster(jid, cx);
     }
 }
 
@@ -200,13 +209,9 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
                 .map(|m| m.sender.clone())
                 .collect();
             let next_status_cursor = if is_status { next.clone() } else { None };
-            let jid_for_read = jid.clone();
             stores::timeline(cx).update(cx, |t, cx| {
                 t.apply_messages_page(jid, messages, next, cx);
             });
-            if !is_status && stores::chats(cx).read(cx).selected_jid() == Some(&jid_for_read) {
-                daemon_sync::mark_active_chat_read(&jid_for_read, None, cx);
-            }
             if is_status {
                 daemon_sync::sync_unresolved_lids(cx);
                 let loaded_count = stores::timeline(cx)
@@ -240,10 +245,13 @@ fn handle_account_frame(msg: FromDaemon, cx: &mut App) {
             stores::status(cx).update(cx, |st, cx| st.revert_watched(&ids, cx));
         }
         FromDaemon::Members(roster) => {
+            let jid = roster.jid.clone();
             stores::chats(cx).update(cx, |c, cx| c.apply_group_roster(roster, cx));
+            resume_roster_refresh(&jid, cx);
         }
         FromDaemon::MembersLost { jid } => {
             stores::chats(cx).update(cx, |c, _| c.clear_roster_request(&jid));
+            resume_roster_refresh(&jid, cx);
         }
         FromDaemon::PageLost {
             jid,
@@ -368,6 +376,9 @@ pub fn dispatch_ui_event(event: UiEvent, cx: &mut App) {
         | UiEvent::LabelsUpdated { .. }
         | UiEvent::ChatLabelsChanged { .. } => handle_messaging_event(event, cx),
 
+        UiEvent::GroupMetadataChanged { chat_jid } => {
+            daemon_sync::refresh_open_group(&chat_jid, cx)
+        }
         UiEvent::OutgoingCallStarted { placeholder_id, .. } => {
             daemon_sync::complete_dial(&placeholder_id, Ok(()), cx)
         }
@@ -455,8 +466,8 @@ fn handle_lifecycle_event(event: UiEvent, cx: &mut App) {
             daemon_sync::sync_unresolved_lids(cx);
             daemon_sync::sync_visible_chat_avatars(cx);
             daemon_sync::sync_status_data(cx);
-            if let Some(sel) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) {
-                daemon_sync::mark_active_chat_read(&sel, None, cx);
+            if let Some(jid) = stores::chats(cx).read(cx).selected_jid().map(str::to_owned) {
+                daemon_sync::refresh_open_group(&jid, cx);
             }
         }
         UiEvent::LoggedOut(message) => {
@@ -557,16 +568,8 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             if sender_name.is_some() {
                 message.sender_name = sender_name;
             }
-            let is_selected = super::attention::visible(&chat_jid, cx);
-            let incoming_id = message.is_unread_incoming().then(|| message.id.clone());
             stores::chats(cx).update(cx, |c, cx| {
-                c.apply_message_received(
-                    &chat_jid,
-                    &message,
-                    chat_name.as_deref(),
-                    is_selected,
-                    cx,
-                );
+                c.apply_message_received(&chat_jid, &message, chat_name.as_deref(), false, cx);
                 if let Some(archived) = notification_archived {
                     c.apply_alert_policy(&chat_jid, archived, chat_muted_until_ms);
                 }
@@ -581,9 +584,6 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             stores::timeline(cx).update(cx, |t, cx| {
                 t.apply_message_received(chat_jid.clone(), *message, cx);
             });
-            if is_selected && let Some(mid) = incoming_id {
-                daemon_sync::mark_active_chat_read(&chat_jid, Some(mid), cx);
-            }
         }
         UiEvent::MessageIdAssigned {
             chat_jid,

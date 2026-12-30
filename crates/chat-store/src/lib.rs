@@ -61,8 +61,8 @@ pub use types::{
     ArrivalCursor, AvatarDescriptor, ChannelFollowSnapshot, ChannelMuteSnapshot, ChatArchiveFilter,
     ChatCursor, ChatEntry, ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry,
     GroupHierarchyWrite, LabelEntry, MediaRef, MessageCoverage, MessageCursor, MessageKind,
-    MessageStatus, PinInChatWrite, ReactionEntry, ReceiptEntry, SharedMediaFilter, StoreChange,
-    StoredChannelPost, StoredMessage, StoredPollVote,
+    MessageStatus, PinInChatWrite, ReactionEntry, ReadBoundary, ReceiptEntry, SharedMediaFilter,
+    StoreChange, StoredChannelPost, StoredMessage, StoredPollVote, ViewportRead,
 };
 
 mod business;

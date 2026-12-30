@@ -225,7 +225,11 @@ impl Sender {
                 Err(Box::new(event))
             } else {
                 purge_expired(&mut state, self.inner.max_data_age, &mut recover);
-                if let Some(index) = coalesce_index(&state, &event, class) {
+                if matches!(event, UiEvent::GroupMetadataChanged { .. })
+                    && state.control.iter().any(|entry| entry.event == event)
+                {
+                    Ok(())
+                } else if let Some(index) = coalesce_index(&state, &event, class) {
                     let old_bytes = state.data[index].bytes;
                     if state.bytes - old_bytes + bytes <= self.inner.max_bytes {
                         let old = state.data.remove(index).expect("coalesced entry exists");
@@ -913,6 +917,7 @@ fn event_strings(event: &UiEvent) -> usize {
                 + string_bytes(sender)
                 + string_bytes(emoji)
         }
+        UiEvent::GroupMetadataChanged { chat_jid } => string_bytes(chat_jid),
         UiEvent::PresenceUpdated { jid, .. } => string_bytes(jid),
         UiEvent::MessageRevoked {
             chat_jid,
@@ -1064,6 +1069,21 @@ mod tests {
             max_data_age,
         );
         (sender, receiver, recovery)
+    }
+
+    #[test]
+    fn group_invalidations_survive_data_expiry_and_coalesce_in_control_lane() {
+        let (sender, mut receiver, _) = test_channel(4, 4, 512, std::time::Duration::ZERO);
+        let changed = UiEvent::GroupMetadataChanged {
+            chat_jid: "42@g.us".into(),
+        };
+        for _ in 0..8 {
+            sender.send(changed.clone()).unwrap();
+        }
+        sender.send(UiEvent::Connected).unwrap();
+        assert_eq!(receiver.try_recv(), Ok(changed));
+        assert_eq!(receiver.try_recv(), Ok(UiEvent::Connected));
+        assert_eq!(sender.stats().dropped_control, 0);
     }
 
     #[test]

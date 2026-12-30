@@ -142,6 +142,8 @@ struct StoredMessage {
     unread_live: bool,
     #[diesel(sql_type = Nullable<BigInt>)]
     seed_revoke_ms: Option<i64>,
+    #[diesel(sql_type = Bool)]
+    viewport_read: bool,
     #[diesel(sql_type = Nullable<Text>)]
     rendition_parent_id: Option<String>,
 }
@@ -183,6 +185,7 @@ pub(crate) fn merge_rows(
             dsl::unread_backfill,
             dsl::unread_live,
             dsl::seed_revoke_ms,
+            dsl::viewport_read,
             dsl::rendition_parent_id,
         ))
         .load(conn)?;
@@ -252,7 +255,9 @@ pub(crate) fn merge_rows(
     };
     let rendition = rows.iter().find_map(|r| r.rendition_parent_id.as_deref());
     let kind = content.or(positioned).unwrap_or(survivor).kind.as_str();
-    let retains_live = !tombstone
+    let viewport_read = rows.iter().any(|row| row.viewport_read);
+    let retains_live = !viewport_read
+        && !tombstone
         && rendition.is_none()
         && super::read_state::counts_incoming(kind)
         && rows.iter().any(|row| row.unread_live);
@@ -338,6 +343,7 @@ pub(crate) fn merge_rows(
             dsl::received_as_shared_history
                 .eq(rows.iter().all(|row| row.received_as_shared_history)),
             dsl::unread_live.eq(retains_live),
+            dsl::viewport_read.eq(viewport_read),
             dsl::seed_revoke_ms.eq(seed_revoke_ms),
             dsl::unread_backfill.eq(backfill),
         ))

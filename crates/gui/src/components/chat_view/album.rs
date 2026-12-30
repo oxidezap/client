@@ -1,13 +1,13 @@
-use std::sync::Arc;
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use gpui::{
     App, FontWeight, Hsla, ImageSource, InteractiveElement as _, IntoElement, MouseButton,
     ObjectFit, ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, svg,
+    Styled as _, StyledImage as _, Window, div, img, svg,
 };
 use oxidezap_core::{AlbumContent, ChatMessage, DownloadableMedia, MediaType};
 
-use super::bubble::{BubbleCallbacks, format_media_duration};
+use super::bubble::format_media_duration;
 use super::rich_text::render_rich_message_body;
 use crate::session::MediaCache;
 use crate::stores::TimelineStore;
@@ -92,6 +92,7 @@ impl State {
 
 struct Tile {
     id: String,
+    unread: Option<oxidezap_core::VisibleMessage>,
     image: Option<ImageSource>,
     state: State,
     video_label: Option<String>,
@@ -101,7 +102,13 @@ pub(super) struct Preview {
     layout: Layout,
     tiles: Vec<Tile>,
     captions: Vec<String>,
+    visible_reads: Option<VisibleAlbumReads>,
 }
+
+/// Filled in prepaint with the tiles that actually intersect the scroll clip.
+pub(super) type OpenTile = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+pub(super) type VisibleAlbumReads = Rc<RefCell<Vec<oxidezap_core::VisibleMessage>>>;
 
 pub(super) fn thumbnail(
     row: &ChatMessage,
@@ -194,6 +201,12 @@ pub(super) fn preview(
             }
             Some(Tile {
                 id: id.clone(),
+                unread: child
+                    .is_unread_incoming()
+                    .then(|| oxidezap_core::VisibleMessage {
+                        id: id.clone(),
+                        sender: child.sender.clone(),
+                    }),
                 image,
                 state,
                 video_label: video.then(|| {
@@ -210,17 +223,26 @@ pub(super) fn preview(
         layout: layout(album, children.len()),
         tiles,
         captions,
+        visible_reads: None,
     })
 }
 
 impl Preview {
+    pub(super) fn watch_unread(&mut self, reads: &VisibleAlbumReads) -> bool {
+        let unread = self.tiles.iter().any(|tile| tile.unread.is_some());
+        if unread {
+            self.visible_reads = Some(reads.clone());
+        }
+        unread
+    }
+
     pub(super) fn render(
         self,
         max_width: Pixels,
         from_me: bool,
         color: Hsla,
         selecting: bool,
-        cb: &BubbleCallbacks,
+        open: &OpenTile,
         cx: &App,
     ) -> gpui::AnyElement {
         let metrics = cx.product().metrics;
@@ -242,7 +264,15 @@ impl Preview {
             for _ in 0..columns {
                 slot += 1;
                 let more = if slot == 4 { self.layout.overflow } else { 0 };
-                row = row.child(render_tile(tiles.next(), slot, more, selecting, cb, cx));
+                row = row.child(render_tile(
+                    tiles.next(),
+                    slot,
+                    more,
+                    selecting,
+                    self.visible_reads.as_ref(),
+                    open,
+                    cx,
+                ));
             }
             grid = grid.child(row);
         }
@@ -260,7 +290,8 @@ fn render_tile(
     slot: usize,
     more: u64,
     selecting: bool,
-    cb: &BubbleCallbacks,
+    visible_reads: Option<&VisibleAlbumReads>,
+    open: &OpenTile,
     cx: &App,
 ) -> gpui::AnyElement {
     let theme = cx.theme();
@@ -316,6 +347,26 @@ fn render_tile(
     let Some(tile) = tile else {
         return frame.into_any_element();
     };
+    if let Some((reads, key)) = visible_reads.cloned().zip(tile.unread) {
+        frame = frame.child(
+            gpui::canvas(
+                move |bounds, window, _| {
+                    if bounds.intersects(&window.content_mask().bounds) {
+                        let mut displayed = reads.borrow_mut();
+                        if displayed.len() < oxidezap_core::MAX_VISIBLE_READ
+                            && !displayed.contains(&key)
+                        {
+                            displayed.push(key.clone());
+                        }
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        );
+    }
     if let Some(label) = tile.video_label {
         frame = frame.child(
             div()
@@ -371,7 +422,7 @@ fn render_tile(
     if !tile.state.opens(selecting) {
         return frame.into_any_element();
     }
-    let open = cb.on_open_media.clone();
+    let open = open.clone();
     frame
         .id(SharedString::from(format!("album-tile-{}", tile.id)))
         .cursor_pointer()
@@ -401,6 +452,57 @@ mod tests {
         });
         row.media = Some(fixtures::media(kind));
         row
+    }
+
+    #[gpui::test]
+    fn album_read_tracking_only_records_tiles_in_the_scroll_clip(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render, px, size};
+        struct Fixture(VisibleAlbumReads);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mut row = fixtures::message("album", fixtures::PEER, "");
+                row.album = Some(header(5, 0));
+                let children: Vec<_> = (0..5)
+                    .map(|number| child(&number.to_string(), "album", MediaType::Image))
+                    .collect();
+                let children: Vec<_> = children.iter().collect();
+                let mut view = preview(
+                    &row,
+                    &children,
+                    &TimelineStore::new(),
+                    None,
+                    false,
+                    &mut Vec::new(),
+                )
+                .unwrap();
+                assert!(view.watch_unread(&self.0));
+                let theme = cx.theme();
+                let open: OpenTile = Rc::new(|_, _, _| {});
+                div().size_full().overflow_hidden().child(view.render(
+                    px(300.),
+                    false,
+                    theme.foreground,
+                    false,
+                    &open,
+                    cx,
+                ))
+            }
+        }
+        cx.update(|cx| {
+            crate::theme::init(cx);
+            crate::platform::fonts(cx);
+        });
+        let reads = VisibleAlbumReads::default();
+        cx.open_window(size(px(350.), px(110.)), |_, _| Fixture(reads.clone()));
+        cx.run_until_parked();
+        assert_eq!(
+            reads
+                .borrow()
+                .iter()
+                .map(|id| id.id.as_str())
+                .collect::<Vec<_>>(),
+            ["0", "1"]
+        );
     }
 
     #[test]

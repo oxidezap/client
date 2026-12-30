@@ -260,6 +260,7 @@ pub struct ChatsStore {
     resolved_phones: HashMap<String, String>,
     rosters: HashMap<String, GroupRoster>,
     requested_rosters: HashSet<String>,
+    pending_roster_refresh: HashSet<String>,
     live_avatars: HashMap<String, Option<String>>,
     requested_lids: HashSet<String>,
     requested_avatars: HashSet<String>,
@@ -283,6 +284,7 @@ pub struct ChatsStore {
     availability: HashMap<String, oxidezap_core::Availability>,
     chat_info: HashMap<String, oxidezap_core::ChatInfo>,
     requested_chat_info: HashSet<String>,
+    pub(crate) pending_group_refresh: Option<String>,
     requested_pins: HashSet<String>,
     shared_media: HashMap<String, Vec<oxidezap_core::SharedMediaItem>>,
     requested_shared_media: HashMap<String, u64>,
@@ -332,6 +334,7 @@ impl ChatsStore {
             resolved_phones: HashMap::new(),
             rosters: HashMap::new(),
             requested_rosters: HashSet::new(),
+            pending_roster_refresh: HashSet::new(),
             live_avatars: HashMap::new(),
             requested_lids: HashSet::new(),
             requested_avatars: HashSet::new(),
@@ -355,6 +358,7 @@ impl ChatsStore {
             availability: HashMap::new(),
             chat_info: HashMap::new(),
             requested_chat_info: HashSet::new(),
+            pending_group_refresh: None,
             requested_pins: HashSet::new(),
             shared_media: HashMap::new(),
             requested_shared_media: HashMap::new(),
@@ -591,9 +595,18 @@ impl ChatsStore {
         self.availability.get(&bare_jid(jid))
     }
 
-    pub fn apply_chat_info(&mut self, info: oxidezap_core::ChatInfo, cx: &mut Context<Self>) {
+    pub fn apply_chat_info(&mut self, mut info: oxidezap_core::ChatInfo, cx: &mut Context<Self>) {
         let key = bare_jid(&info.jid);
         self.requested_chat_info.remove(&key);
+        // A routing-only reply during reconnect cannot lift a known restriction.
+        if info.group.is_none()
+            && key.ends_with("@g.us")
+            && let Some(previous) = self.chat_info.remove(&key)
+        {
+            info.group = previous.group;
+            info.description = info.description.or(previous.description);
+            info.participant_count = info.participant_count.or(previous.participant_count);
+        }
         self.chat_info.insert(key, info);
         cx.notify();
     }
@@ -604,11 +617,62 @@ impl ChatsStore {
 
     pub fn needs_chat_info(&self, jid: &str) -> bool {
         let key = bare_jid(jid);
-        !self.chat_info.contains_key(&key) && !self.requested_chat_info.contains(&key)
+        (key.ends_with("@g.us") || !self.chat_info.contains_key(&key))
+            && !self.requested_chat_info.contains(&key)
     }
 
     pub fn mark_chat_info_requested(&mut self, jid: &str) {
         self.requested_chat_info.insert(bare_jid(jid));
+    }
+
+    pub(crate) fn abandon_group_requests(&mut self) {
+        self.requested_rosters.clear();
+        self.pending_roster_refresh.clear();
+        self.requested_chat_info.clear();
+        self.pending_group_refresh = None;
+    }
+
+    pub(crate) fn finish_chat_info(&mut self, jid: &str, cx: &mut Context<Self>) {
+        if self.requested_chat_info.remove(&bare_jid(jid)) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn group_roster(&self, jid: &str) -> Option<&GroupRoster> {
+        self.rosters.get(jid)
+    }
+
+    pub(crate) fn can_post(&self, jid: &str) -> bool {
+        if jid.ends_with("@newsletter") {
+            return self.chat_by_jid(jid).is_some_and(|c| {
+                c.channel_info.as_ref().is_some_and(|i| {
+                    matches!(
+                        i.role,
+                        oxidezap_core::ChannelRole::Owner | oxidezap_core::ChannelRole::Admin
+                    )
+                })
+            });
+        }
+        if !jid.ends_with("@g.us") {
+            return true;
+        }
+        if let Some(group) = self
+            .chat_info
+            .get(jid)
+            .and_then(|info| info.group.as_deref())
+        {
+            return !group.announcement || group.own_admin;
+        }
+        !self.requested_chat_info.contains(jid)
+            && !self.chat_by_jid(jid).is_some_and(|chat| {
+                matches!(
+                    chat.group_hierarchy,
+                    Some(GroupHierarchy::Subgroup {
+                        kind: oxidezap_core::SubgroupKind::Announcement,
+                        ..
+                    })
+                )
+            })
     }
 
     pub fn needs_pins(&self, jid: &str) -> bool {
@@ -1209,13 +1273,24 @@ impl ChatsStore {
     }
 
     pub fn needs_roster(&self, jid: &str) -> bool {
-        self.chat_by_jid(jid).is_some_and(|c| c.is_group)
-            && !self.rosters.contains_key(jid)
-            && !self.requested_rosters.contains(jid)
+        self.chat_by_jid(jid).is_some_and(|c| c.is_group) && !self.requested_rosters.contains(jid)
     }
 
     pub fn mark_roster_requested(&mut self, jid: &str) {
         self.requested_rosters.insert(jid.to_string());
+    }
+
+    pub(crate) fn begin_roster_refresh(&mut self, jid: &str) -> bool {
+        if self.requested_rosters.insert(jid.to_owned()) {
+            true
+        } else {
+            self.pending_roster_refresh.insert(jid.to_owned());
+            false
+        }
+    }
+
+    pub(crate) fn take_roster_refresh(&mut self, jid: &str) -> bool {
+        self.pending_roster_refresh.remove(jid)
     }
 
     /// Short comma-separated member roster summary for the group header subtitle.
@@ -2189,6 +2264,7 @@ impl ChatsStore {
         self.presence.clear();
         self.availability.clear();
         self.chat_info.clear();
+        self.pending_group_refresh = None;
         self.requested_chat_info.clear();
         self.requested_pins.clear();
         self.shared_media.clear();
@@ -2197,6 +2273,7 @@ impl ChatsStore {
         self.resolved_phones.clear();
         self.rosters.clear();
         self.requested_rosters.clear();
+        self.pending_roster_refresh.clear();
         self.begin_avatar_session();
         self.requested_lids.clear();
         self.recent_searches.clear();
@@ -2266,6 +2343,22 @@ mod tests {
     use super::*;
     use gpui::AppContext as _;
     use oxidezap_core::fixtures;
+
+    #[test]
+    fn roster_refresh_is_retained_until_the_inflight_request_finishes() {
+        let mut chats = ChatsStore::new();
+        let jid = "42@g.us";
+        assert!(chats.begin_roster_refresh(jid));
+        assert!(!chats.begin_roster_refresh(jid));
+        assert!(!chats.begin_roster_refresh(jid));
+        chats.clear_roster_request(jid);
+        assert!(chats.take_roster_refresh(jid));
+        assert!(chats.begin_roster_refresh(jid));
+        assert!(!chats.take_roster_refresh(jid));
+        chats.begin_roster_refresh(jid);
+        chats.abandon_group_requests();
+        assert!(!chats.take_roster_refresh(jid));
+    }
 
     #[gpui::test]
     fn avatar_updates_survive_late_history_and_paging(cx: &mut gpui::TestAppContext) {

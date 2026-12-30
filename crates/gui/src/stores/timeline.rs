@@ -238,7 +238,11 @@ impl TimelineStore {
     }
 
     pub fn has_older(&self, jid: &str) -> bool {
-        self.cursors.get(jid).is_some_and(|cursor| cursor.is_some())
+        self.older_cursor(jid).is_some()
+    }
+
+    pub(crate) fn older_cursor(&self, jid: &str) -> Option<&PageCursor> {
+        self.cursors.get(jid).and_then(Option::as_ref)
     }
 
     pub fn is_loading(&self, jid: &str) -> bool {
@@ -855,23 +859,29 @@ impl TimelineStore {
             .map(|m| m.id.clone())
     }
 
-    pub fn mark_incoming_read(&mut self, chat_jid: &str, cx: &mut Context<Self>) -> bool {
-        let Some(bucket) = self.messages.get_mut(chat_jid) else {
-            return false;
+    pub fn acknowledge_visible_read(
+        &mut self,
+        jid: &str,
+        keys: &[oxidezap_core::VisibleMessage],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bucket) = self.messages.get_mut(jid) else {
+            return;
         };
         let mut changed = false;
-        for slot in bucket.iter_mut() {
-            if slot.is_unread_incoming() {
-                let mut updated = (**slot).clone();
-                updated.is_read = true;
-                *slot = Arc::new(updated);
+        for row in bucket {
+            if row.is_unread_incoming()
+                && keys
+                    .iter()
+                    .any(|key| key.id == row.id && key.sender == row.sender)
+            {
+                Arc::make_mut(row).is_read = true;
                 changed = true;
             }
         }
         if changed {
             cx.notify();
         }
-        changed
     }
 
     pub fn apply_event_responses(

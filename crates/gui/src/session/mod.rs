@@ -2380,6 +2380,19 @@ impl SessionHandle {
         }));
     }
 
+    pub fn mark_visible_read(
+        &self,
+        jid: String,
+        messages: Vec<oxidezap_core::VisibleMessage>,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::MarkVisibleRead { jid, messages },
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
     pub fn mark_sidebar_read(
         &self,
         jid: &str,

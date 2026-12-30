@@ -5,7 +5,7 @@
 //! - `MediaDocsLinks(MediaTab)`: `Media | Docs | Links` tabs + `"View all"` footer button
 //! - `Starred`: searchable starred messages list + `:` menu (`Unstar all`)
 //! - `Disappearing`: `Off / 24 hours / 7 days / 90 days` radio selector
-//! - `Permissions`: `Members can:` / `Admins can:` switches + `Edit group admins`
+//! - `Permissions`: server settings and administrator roles
 //! - `MemberChanges`: 60-day timeline of `SystemNotice::GroupMembership`/`GroupChanged` events
 //! - Modals: `SearchMembers` (alphabetical) & `EditAdmins` (removable chips + checklist)
 
@@ -25,7 +25,7 @@ use crate::components::media_modal::MediaTab;
 use crate::stores;
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
 use crate::widgets::{
-    Avatar, CustomScrollbar, Divider, IconButton, IconName, Switch, TextInput, TextInputState,
+    Avatar, CustomScrollbar, Divider, IconButton, IconName, TextInput, TextInputState,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -55,6 +55,51 @@ pub struct GroupMemberEntry {
     pub is_self: bool,
 }
 
+pub(super) fn members(
+    store: &stores::ChatsStore,
+    jid: &str,
+    pn: Option<&str>,
+    lid: Option<&str>,
+    cx: &App,
+) -> Vec<GroupMemberEntry> {
+    let Some(roster) = store.group_roster(jid) else {
+        return Vec::new();
+    };
+    let settings = store.chat_info_for(jid).and_then(|i| i.group.as_deref());
+    let mut members = roster
+        .members
+        .iter()
+        .map(|member| {
+            let bare = stores::chats::bare_jid(&member.jid);
+            let is_self = member.is_self
+                || [pn, lid]
+                    .into_iter()
+                    .flatten()
+                    .any(|j| stores::chats::bare_jid(j) == bare);
+            let (display_name, phone_display) = if is_self {
+                (crate::tr!(You).to_owned(), None)
+            } else {
+                store.sender_display_name(&member.jid, member.name.as_deref(), false, pn, lid)
+            };
+            GroupMemberEntry {
+                jid: member.jid.clone(),
+                display_name,
+                phone_display,
+                avatar: crate::hooks::resolve_avatar_image(
+                    store.avatar_key_for_sender(&member.jid).as_deref(),
+                    cx,
+                ),
+                is_admin: settings.is_some_and(|group| {
+                    group.admins.contains(&bare) || (is_self && group.own_admin)
+                }),
+                is_self,
+            }
+        })
+        .collect::<Vec<_>>();
+    members.sort_by_cached_key(|m| (!m.is_self, !m.is_admin, m.display_name.to_lowercase()));
+    members
+}
+
 pub struct GroupInfoProps {
     pub chat: Chat,
     pub display_name: String,
@@ -74,11 +119,7 @@ pub struct GroupInfoProps {
     pub member_search: Entity<TextInputState>,
     pub starred_search: Entity<TextInputState>,
     pub admin_search: Entity<TextInputState>,
-    pub perm_edit_settings: bool,
-    pub perm_send_messages: bool,
-    pub perm_add_members: bool,
-    pub perm_send_history: bool,
-    pub perm_approve_members: bool,
+    pub info: Option<oxidezap_core::ChatInfo>,
     pub scroll: ScrollHandle,
 }
 
@@ -96,7 +137,6 @@ pub struct GroupInfoCallbacks {
     pub on_set_ephemeral: Rc<dyn Fn(u32, &mut Window, &mut App)>,
     pub on_toggle_starred_menu: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_unstar_all: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_perm: Rc<dyn Fn(&'static str, bool, &mut Window, &mut App)>,
     pub on_jump_to_msg: Rc<dyn Fn(String, &mut Window, &mut App)>,
 }
 
@@ -353,15 +393,28 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
     let on_exit = cb.on_exit_group.clone();
     let on_comm = cb.on_open_community.clone();
 
-    let header = sub_header("gi-back", "Group info".to_string(), None, cx, on_close);
-
-    let subtitle = if is_announcement {
-        crate::tr!(Announcements).to_string()
-    } else if let Some((_, ref pname, _)) = props.parent_community {
-        format!("Group in {pname} · {} members", props.members.len())
+    let header = sub_header(
+        "gi-back",
+        crate::tr!(GroupInfoTitle).to_owned(),
+        None,
+        cx,
+        on_close,
+    );
+    let count = props
+        .info
+        .as_ref()
+        .and_then(|i| i.participant_count)
+        .or_else(|| (!props.members.is_empty()).then_some(props.members.len()));
+    let description = props.info.as_ref().and_then(|i| i.description.clone());
+    let label = if is_announcement {
+        crate::tr!(Announcements)
     } else {
-        format!("Group · {} members", props.members.len())
+        crate::tr!(Group)
     };
+    let subtitle = count.map_or_else(
+        || label.to_owned(),
+        |n| format!("{label} · {n} {}", crate::tr!(GroupMemberCount)),
+    );
 
     let hero_avatar = if let Some(src) = props.avatar.clone() {
         div()
@@ -537,7 +590,7 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
             )
     });
 
-    let member_section = (!is_announcement).then(|| {
+    let member_section = (!props.members.is_empty()).then(|| {
         let total = props.members.len();
         let shown: Vec<GroupMemberEntry> = props.members.iter().take(10).cloned().collect();
         let more_count = total.saturating_sub(shown.len());
@@ -561,7 +614,7 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
                             .text_size(metrics.text_small())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.muted_foreground)
-                            .child(format!("{total} members")),
+                            .child(format!("{total} {}", crate::tr!(GroupMemberCount))),
                     )
                     .child(
                         IconButton::new("gi-members-search-btn", IconName::Search)
@@ -643,7 +696,7 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
                                 .text_size(metrics.text_micro())
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.primary)
-                                .child("Group admin"),
+                                .child(crate::tr!(GroupAdminLabel)),
                         )
                     })
             }))
@@ -714,6 +767,19 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
                         .flex()
                         .flex_col()
                         .child(hero)
+                        .when_some(description, |el, text| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "group-description".into())
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .px(metrics.space_lg())
+                                    .pb(metrics.space_md())
+                                    .text_color(theme.foreground)
+                                    .text_size(metrics.text_body())
+                                    .child(text),
+                            )
+                        })
                         .when_some(parent_card, |el, c| el.child(c))
                         .child(Divider::new())
                         .child(info_row(
@@ -802,7 +868,7 @@ fn render_main(props: &GroupInfoProps, cb: &GroupInfoCallbacks, cx: &App) -> gpu
                         .child(info_row(
                             "gi-permissions",
                             IconName::Users,
-                            "Group permissions",
+                            crate::tr!(GroupPermissions),
                             None,
                             None,
                             false,
@@ -1495,55 +1561,17 @@ fn render_permissions(
     let theme = cx.theme();
     let metrics = cx.product().metrics;
     let on_back = cb.on_set_sub_page.clone();
-    let on_toggle = cb.on_toggle_perm.clone();
     let on_admins = cb.on_set_modal.clone();
-
-    let toggle_row = |id: &'static str,
-                      icon: IconName,
-                      title: &'static str,
-                      desc: Option<&'static str>,
-                      checked: bool,
-                      key: &'static str| {
-        let on_t = on_toggle.clone();
-        div()
-            .w_full()
-            .px(metrics.space_lg())
-            .py(metrics.space_md())
-            .flex()
-            .items_center()
-            .gap(metrics.space_md())
-            .child(
-                svg()
-                    .path(icon.path())
-                    .size(Pixels::from(f32::from(metrics.space_xl()).round()))
-                    .text_color(theme.muted_foreground),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(Pixels::ZERO)
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_size(metrics.text_body())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.foreground)
-                            .child(title),
-                    )
-                    .when_some(desc, |el, d| {
-                        el.child(
-                            div()
-                                .text_size(metrics.text_small())
-                                .text_color(theme.muted_foreground)
-                                .child(d),
-                        )
-                    }),
-            )
-            .child(Switch::new(id, checked).on_toggle(move |val, w, cx| {
-                on_t(key, val, w, cx);
-            }))
-    };
+    let settings = props.info.as_ref().and_then(|info| info.group.as_deref());
+    let permission =
+        |id: &'static str, icon: IconName, title: &'static str, allowed: Option<bool>| {
+            let answer = match allowed {
+                Some(true) => crate::tr!(GroupAllowed),
+                Some(false) => crate::tr!(GroupNotAllowed),
+                None => crate::tr!(Unavailable),
+            };
+            info_row(id, icon, title, None, Some(answer.into()), false, cx, None)
+        };
 
     let admin_names: String = props
         .members
@@ -1561,7 +1589,7 @@ fn render_permissions(
         .min_h(Pixels::ZERO)
         .child(sub_header(
             "gi-perms-back",
-            "Group permissions".to_string(),
+            crate::tr!(GroupPermissions).to_string(),
             None,
             cx,
             Rc::new(move |w, cx| on_back(GroupInfoSubPage::Main, w, cx)),
@@ -1582,39 +1610,31 @@ fn render_permissions(
                         .text_size(metrics.text_small())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Members can:"),
+                        .child(crate::tr!(MembersCan)),
                 )
-                .child(toggle_row(
+                .child(permission(
                     "gi-perm-edit",
                     IconName::Edit,
-                    "Edit group settings",
-                    Some("This includes the name, icon, description, and disappearing timer."),
-                    props.perm_edit_settings,
-                    "edit",
+                    crate::tr!(EditGroupSettings),
+                    settings.map(|g| !g.locked),
                 ))
-                .child(toggle_row(
+                .child(permission(
                     "gi-perm-send",
                     IconName::MessageSquare,
-                    "Send new messages",
-                    None,
-                    props.perm_send_messages,
-                    "send",
+                    crate::tr!(SendNewMessages),
+                    settings.map(|g| !g.announcement),
                 ))
-                .child(toggle_row(
+                .child(permission(
                     "gi-perm-add",
                     IconName::UserPlus,
-                    "Add other members",
-                    None,
-                    props.perm_add_members,
-                    "add",
+                    crate::tr!(AddOtherMembers),
+                    settings.and_then(|g| g.add_members),
                 ))
-                .child(toggle_row(
+                .child(permission(
                     "gi-perm-history",
                     IconName::Clock,
-                    "Send message history",
-                    Some("Past messages can be sent to new members."),
-                    props.perm_send_history,
-                    "history",
+                    crate::tr!(GroupMembersCanShareHistory),
+                    settings.and_then(|g| g.share_history),
                 ))
                 .child(Divider::new())
                 .child(
@@ -1625,15 +1645,13 @@ fn render_permissions(
                         .text_size(metrics.text_small())
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted_foreground)
-                        .child("Admins can:"),
+                        .child(crate::tr!(AdminsCan)),
                 )
-                .child(toggle_row(
+                .child(permission(
                     "gi-perm-approve",
                     IconName::UserCheck,
-                    "Approve new members",
-                    Some("When turned on, admins must approve anyone who wants to join."),
-                    props.perm_approve_members,
-                    "approve",
+                    crate::tr!(ApproveNewMembers),
+                    settings.map(|g| g.membership_approval),
                 ))
                 .child(Divider::new())
                 .child(
@@ -1902,7 +1920,7 @@ fn render_search_members_modal(
                                                 .bg(theme.primary_soft)
                                                 .text_size(metrics.text_micro())
                                                 .text_color(theme.primary)
-                                                .child("Group admin"),
+                                                .child(crate::tr!(GroupAdminLabel)),
                                         )
                                     })
                             }))

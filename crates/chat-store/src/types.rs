@@ -307,7 +307,18 @@ pub struct ChatNotificationMetadata {
 /// A missing chat has no notification policy. A revoked row must stay hidden.
 pub enum MessagePublication {
     Revoked,
-    Visible(Option<ChatNotificationMetadata>),
+    Visible {
+        metadata: Option<ChatNotificationMetadata>,
+        viewport_read: bool,
+    },
+}
+
+pub type ReadBoundary = (i64, Vec<(String, bool, Option<String>)>);
+
+#[derive(Default)]
+pub struct ViewportRead {
+    pub receipts: Vec<oxidezap_core::VisibleMessage>,
+    pub sync_boundary: Option<ReadBoundary>,
 }
 
 /// A stored message. `message` is the decoded proto when the row has one and

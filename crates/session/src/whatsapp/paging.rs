@@ -78,7 +78,7 @@ pub(super) fn parse_chat_cursor(token: &str) -> Option<oxidezap_chat_store::Chat
     })
 }
 
-pub type ReadBoundary = (i64, Vec<(String, bool, Option<String>)>);
+pub use oxidezap_chat_store::ReadBoundary;
 
 pub(super) fn participant_keyed_chat(jid: &Jid) -> bool {
     jid.is_group() || jid.is_broadcast_list() || jid.is_status_broadcast()

@@ -37,7 +37,8 @@ use gpui::{
     Window, anchored, deferred, div, point, prelude::FluentBuilder as _, svg,
 };
 use oxidezap_core::{
-    Availability, ChannelRole, MediaType, MessageStatus, QuotedKind, QuotedMessage,
+    AccountId, Availability, ChannelRole, MediaType, MessageStatus, QuotedKind, QuotedMessage,
+    VisibleMessage,
 };
 
 use self::bubble::{
@@ -153,6 +154,7 @@ fn voice_download<T>(
 
 pub struct ChatView {
     composer_input: Entity<TextInputState>,
+    composer_writable: bool,
     composer_owner: Option<(oxidezap_core::AccountId, String)>,
     rec_encode_task: Option<Task<()>>,
     search_input: Entity<TextInputState>,
@@ -252,11 +254,6 @@ pub struct ChatView {
     group_member_search: Entity<TextInputState>,
     group_starred_search: Entity<TextInputState>,
     group_admin_search: Entity<TextInputState>,
-    group_perm_edit_settings: bool,
-    group_perm_send_messages: bool,
-    group_perm_add_members: bool,
-    group_perm_send_history: bool,
-    group_perm_approve_members: bool,
     reaction_popup: Option<reactions::ReactionPopup>,
     react_menu: Option<(String, Point<Pixels>, u64)>,
     msg_menu: Option<(String, Point<Pixels>, u64)>,
@@ -268,7 +265,14 @@ pub struct ChatView {
     pinned_to_bottom: bool,
     last_max_scroll_y: f32,
     last_chat_jid: Option<String>,
+    last_chat_account: AccountId,
     history_start: Option<history_scroll::HistoryStart>,
+    resume_reading: bool,
+    resume_requested_from: Option<oxidezap_ipc::PageCursor>,
+    viewport_read_task: Option<Task<()>>,
+    viewport_read_retries: u8,
+    gallery_reads: Vec<VisibleMessage>,
+
     last_msg_count: usize,
     last_tail_len: usize,
 }
@@ -431,6 +435,7 @@ impl ChatView {
         Self {
             composer_input,
             composer_owner: None,
+            composer_writable: false,
             rec_encode_task: None,
             search_input,
             search_open: false,
@@ -529,11 +534,6 @@ impl ChatView {
             group_member_search,
             group_starred_search,
             group_admin_search,
-            group_perm_edit_settings: false,
-            group_perm_send_messages: true,
-            group_perm_add_members: false,
-            group_perm_send_history: true,
-            group_perm_approve_members: false,
             reaction_popup: None,
             react_menu: None,
             msg_menu: None,
@@ -545,7 +545,14 @@ impl ChatView {
             pinned_to_bottom: true,
             last_max_scroll_y: 0.0,
             last_chat_jid: None,
+            last_chat_account: session.read(cx).active_account(),
             history_start: None,
+            resume_reading: true,
+            resume_requested_from: None,
+            viewport_read_task: None,
+            viewport_read_retries: 0,
+            gallery_reads: Vec::new(),
+
             last_msg_count: 0,
             last_tail_len: 0,
         }
@@ -564,6 +571,7 @@ impl ChatView {
         let owner = self.composer_owner.as_ref().map(|(a, j)| (*a, j.as_str()));
         let changed = owner != selected.map(|jid| (account, jid));
         if changed {
+            self.composer_writable = false;
             self.business_dialog = None;
             self.document = None;
             self.business_pending = None;
@@ -610,6 +618,7 @@ impl ChatView {
             || self.sticker_pack_msg_id.is_some()
             || (self.media_viewer_msg_id.is_some() && !self.video_pip)
             || !self.owns_composer(&jid, cx)
+            || !stores::chats(cx).read(cx).can_post(&jid)
             || text.trim().is_empty()
             || input.read(cx).value() != text
         {
@@ -1240,6 +1249,8 @@ impl ChatView {
         self.contact_info_jid = Some(jid.clone());
         self.contact_info_seq = self.contact_info_seq.wrapping_add(1);
         self.contact_edit_mode = false;
+        self.group_info_sub = group_info::GroupInfoSubPage::Main;
+        self.group_info_modal = None;
         self.channel_info_sub = channel_info::ChannelInfoSubPage::Main;
         self.channel_modal = None;
         self.channel_editing_name = false;
@@ -1265,7 +1276,9 @@ impl ChatView {
                 );
             }
         } else {
-            crate::hooks::load_chat_info(jid.clone(), cx);
+            if !jid.ends_with("@g.us") || stores::chats(cx).read(cx).needs_chat_info(&jid) {
+                crate::hooks::load_chat_info(jid.clone(), cx);
+            }
             crate::hooks::load_shared_media(jid, cx);
         }
         cx.notify();
@@ -1608,6 +1621,120 @@ impl ChatView {
         }
     }
 
+    fn read_viewport(
+        &mut self,
+        jid: String,
+        candidates: Vec<(usize, std::sync::Arc<oxidezap_core::ChatMessage>)>,
+        visible_tiles: album::VisibleAlbumReads,
+        cx: &mut Context<Self>,
+    ) {
+        if !crate::hooks::attention::timeline_visible(&jid, cx) {
+            return;
+        }
+        let visible =
+            history_scroll::visible_items(&self.scroll, candidates.iter().map(|(index, _)| *index));
+        let mut messages: Vec<VisibleMessage> = candidates
+            .iter()
+            .filter(|(index, _)| visible.contains(index))
+            .map(|(_, row)| VisibleMessage {
+                id: row.id.clone(),
+                sender: row.sender.clone(),
+            })
+            .collect();
+        let remaining = oxidezap_core::MAX_VISIBLE_READ.saturating_sub(messages.len());
+        messages.extend(visible_tiles.take().into_iter().take(remaining));
+        let manually_unread = stores::chats(cx)
+            .read(cx)
+            .chat_by_jid(&jid)
+            .is_some_and(|chat| chat.manually_unread);
+        self.submit_visible_reads(jid, messages, manually_unread, cx);
+    }
+
+    fn submit_visible_reads(
+        &mut self,
+        jid: String,
+        timeline: Vec<VisibleMessage>,
+        manually_unread: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.viewport_read_task.is_some()
+            || !crate::hooks::attention::chat_visible(&jid, cx)
+            || self.business_dialog.is_some()
+            || self.document.is_some()
+            || self.event_responses_id.is_some()
+            || self.sticker_pack_msg_id.is_some()
+        {
+            return;
+        }
+        let session = stores::session(cx);
+        if !matches!(
+            session.read(cx).app_state(),
+            oxidezap_core::AppState::Connected
+        ) {
+            return;
+        }
+        let Some(client) = session.read(cx).client_arc() else {
+            return;
+        };
+        let messages: Vec<_> = self
+            .gallery_reads
+            .iter()
+            .cloned()
+            .chain(
+                timeline
+                    .into_iter()
+                    .filter(|key| !self.gallery_reads.contains(key)),
+            )
+            .take(oxidezap_core::MAX_VISIBLE_READ)
+            .collect();
+        if messages.is_empty() && !manually_unread {
+            return;
+        }
+        let rx = client.mark_visible_read(jid.clone(), messages.clone());
+        let retries = self.viewport_read_retries;
+        self.viewport_read_task = Some(cx.spawn(async move |view, cx| {
+            let result = rx.await;
+            let retry = retries < 3 && matches!(&result, Ok(Err(error)) if error.retryable);
+            if retry {
+                crate::platform::sleep(Duration::from_millis(250 << retries)).await;
+            }
+            let _ = view.update(cx, |v, cx| {
+                v.viewport_read_task = None;
+                if !stores::session(cx)
+                    .read(cx)
+                    .client_arc()
+                    .is_some_and(|current| std::sync::Arc::ptr_eq(&client, &current))
+                {
+                    return;
+                }
+                if matches!(result, Ok(Ok(()))) {
+                    v.viewport_read_retries = 0;
+                    v.gallery_reads.retain(|key| !messages.contains(key));
+                    stores::timeline(cx).update(cx, |tl, cx| {
+                        tl.acknowledge_visible_read(&jid, &messages, cx)
+                    });
+                    if !v.gallery_reads.is_empty() {
+                        cx.notify();
+                    }
+                } else if retry && crate::hooks::attention::chat_visible(&jid, cx) {
+                    v.viewport_read_retries = retries + 1;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn timeline_scrolled(&mut self, jid: &str, cx: &mut Context<Self>) {
+        self.resume_reading = false;
+        self.viewport_read_retries = 0;
+        let maximum = f32::from(self.scroll.max_offset().y).max(0.);
+        let position = (-f32::from(self.scroll.offset().y)).max(0.);
+        self.pinned_to_bottom = (maximum - position) <= 1.;
+        self.last_max_scroll_y = maximum;
+        crate::hooks::message_sync::maybe_load_older_on_scroll(jid, position, maximum, cx);
+        cx.notify();
+    }
+
     pub fn page_history(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
         let Some(jid) = self.last_chat_jid.as_deref() else {
             return false;
@@ -1799,6 +1926,7 @@ impl Render for ChatView {
 
         let selected_jid = stores::chats(cx).read(cx).selected_jid().map(str::to_owned);
         let Some(jid) = selected_jid else {
+            self.last_chat_jid = None;
             return div()
                 .id("chat-view-empty")
                 .flex_1()
@@ -1853,6 +1981,7 @@ impl Render for ChatView {
             )
         };
 
+        let writable = stores::chats(cx).read(cx).can_post(&jid);
         let is_channel = chat.jid.ends_with("@newsletter");
         let is_channel_admin = is_channel
             && chat
@@ -1953,7 +2082,9 @@ impl Render for ChatView {
         let show_scroll_bottom = max_y_before > f32::from(metrics.space_xxl())
             && dist_from_bottom > f32::from(metrics.chat_row_height());
 
-        let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str());
+        let account = stores::session(cx).read(cx).active_account();
+        let chat_changed = self.last_chat_jid.as_deref() != Some(jid.as_str())
+            || self.last_chat_account != account;
         let first = messages.iter().find(|m| !album::is_grouped(m));
         // The first bubble follows its day divider and, when present, the load button.
         let first_index = 1 + usize::from(has_older);
@@ -1976,9 +2107,15 @@ impl Render for ChatView {
         let tail_grew =
             !chat_changed && messages.len() == self.last_msg_count && tail_len > self.last_tail_len;
         if chat_changed {
+            self.resume_reading = true;
+            self.resume_requested_from = None;
+            self.viewport_read_task = None;
+            self.viewport_read_retries = 0;
+            self.gallery_reads.clear();
             self.sync_composer(cx);
             self.scroll = ScrollHandle::new();
             self.last_chat_jid = Some(jid.clone());
+            self.last_chat_account = account;
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
             self.pinned_to_bottom = true;
@@ -2014,11 +2151,10 @@ impl Render for ChatView {
             self.poll_votes_msg_id = None;
             self.select_mode = false;
             self.selected_msg_ids.clear();
-            self.scroll.scroll_to_bottom();
         } else if grew || tail_grew {
             self.last_msg_count = messages.len();
             self.last_tail_len = tail_len;
-            if self.pinned_to_bottom || (!show_scroll_bottom && previous_start.is_none()) {
+            if self.pinned_to_bottom {
                 self.scroll.scroll_to_bottom();
             }
         } else if self.pinned_to_bottom && max_y_before > self.last_max_scroll_y + 1.0 {
@@ -2026,13 +2162,35 @@ impl Render for ChatView {
             self.last_max_scroll_y = max_y_before;
         }
 
-        if !messages.is_empty()
-            && let Some(target_id) =
-                stores::timeline(cx).update(cx, |tl, _| tl.take_pending_jump(&jid))
-            && let Some(idx) = messages.iter().position(|m| m.id == target_id)
-        {
-            self.pinned_to_bottom = false;
-            self.scroll.scroll_to_item(idx);
+        let jump_target = if messages.is_empty() {
+            None
+        } else {
+            stores::timeline(cx).update(cx, |tl, _| tl.take_pending_jump(&jid))
+        };
+
+        if self.composer_writable != writable {
+            self.composer_writable = writable;
+            let handle = gpui::Focusable::focus_handle(self.composer_input.read(cx), cx);
+            if !writable {
+                self.discard_voice_recording(cx);
+                self.picker_open = false;
+                self.attach_menu_open = false;
+                if handle.is_focused(window) {
+                    window.blur(cx);
+                }
+            } else if !self.search_open
+                && self.contact_info_jid.is_none()
+                && !self.has_popover()
+                && self.media_viewer_msg_id.is_none()
+                && !stores::ui(cx).read(cx).is_app_locked()
+                && !stores::calls(cx).read(cx).calls.is_busy()
+                && !stores::nav(cx).read(cx).is_media_modal_open()
+                && stores::status(cx).read(cx).viewer().is_none()
+                && stores::status(cx).read(cx).composer().is_none()
+                && stores::status(cx).read(cx).privacy_picker_mode().is_none()
+            {
+                handle.focus(window, cx);
+            }
         }
 
         let this = cx.entity();
@@ -2267,6 +2425,12 @@ impl Render for ChatView {
         let q = self.search_query.trim().to_lowercase();
         let today = oxidezap_core::time::now_utc().date_naive();
         let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let mut unread_items = Vec::new();
+        let mut unread_start = None;
+        let mut unread_album = false;
+        let visible_tiles = album::VisibleAlbumReads::default();
+        let mut jump_item = None;
+
         let mut last_date = None;
         let mut last_sender: Option<(String, bool)> = None;
 
@@ -2524,6 +2688,14 @@ impl Render for ChatView {
                         window,
                     );
                 }
+                let index = items.len() + usize::from(has_older);
+                if jump_target.as_deref() == Some(&msg.id) {
+                    jump_item = Some(index);
+                }
+                if msg.is_unread_incoming() {
+                    unread_start.get_or_insert(index);
+                    unread_items.push((index, msg.clone()));
+                }
                 if let Some(notice) = &msg.system {
                     last_sender = None;
                     items.push(render_system_notice(notice, cx));
@@ -2633,7 +2805,7 @@ impl Render for ChatView {
                     }
                 }
 
-                let album = album::preview(
+                let mut album = album::preview(
                     msg,
                     album_children
                         .get(msg.id.as_str())
@@ -2643,6 +2815,14 @@ impl Render for ChatView {
                     recent,
                     &mut auto_downloads,
                 );
+
+                if album
+                    .as_mut()
+                    .is_some_and(|album| album.watch_unread(&visible_tiles))
+                {
+                    unread_start.get_or_insert(index);
+                    unread_album = true;
+                }
 
                 let poll_voter_avatars: Vec<Vec<ImageSource>> = msg
                     .poll
@@ -2780,6 +2960,58 @@ impl Render for ChatView {
             .saturating_duration_since(t_loop_start)
             .as_secs_f64()
             * 1000.0;
+        let older_unread = has_older
+            && chat.unread_count as usize
+                > messages.iter().filter(|m| m.is_unread_incoming()).count();
+        if let Some(index) = jump_item {
+            self.resume_reading = false;
+            self.pinned_to_bottom = false;
+            self.scroll.scroll_to_item(index);
+        } else if self.resume_reading && !messages.is_empty() && !is_loading {
+            let next = stores::timeline(cx).read(cx).older_cursor(&jid).cloned();
+            if older_unread
+                && stores::session(cx).read(cx).client_arc().is_some()
+                && let Some(next) = next
+                && self.resume_requested_from.as_ref() != Some(&next)
+            {
+                // The cursor can advance through a page consisting entirely
+                // of album children. A refused page leaves it unchanged.
+                self.resume_requested_from = Some(next);
+                let jid = jid.clone();
+                window.on_next_frame(move |_, cx| {
+                    if stores::chats(cx).read(cx).selected_jid() == Some(&jid) {
+                        crate::hooks::load_older_messages(jid, cx);
+                    }
+                });
+            } else {
+                self.resume_reading = false;
+                if let Some(index) = unread_start {
+                    self.pinned_to_bottom = false;
+                    self.scroll.scroll_to_top_of_item(index);
+                } else {
+                    self.scroll.scroll_to_bottom();
+                }
+            }
+        }
+        if (!self.resume_reading || (!is_loading && messages.is_empty()))
+            && (!unread_items.is_empty()
+                || unread_album
+                || chat.manually_unread
+                || !self.gallery_reads.is_empty())
+            && self.viewport_read_task.is_none()
+            && crate::hooks::attention::timeline_visible(&jid, cx)
+            && !(is_narrow && (self.contact_info_jid.is_some() || self.search_open))
+        {
+            let target = this.downgrade();
+            let jid = jid.clone();
+            window.on_next_frame(move |_, cx| {
+                let _ = target.update(cx, |view, cx| {
+                    if stores::session(cx).read(cx).active_account() == account {
+                        view.read_viewport(jid, unread_items, visible_tiles, cx);
+                    }
+                });
+            });
+        }
         let msg_rendered_count = items.len();
         for (mid, dl) in auto_downloads {
             crate::hooks::ensure_message_media_downloaded(mid, dl, cx);
@@ -3031,35 +3263,38 @@ impl Render for ChatView {
                         },
                     ))
                 })
-                .child(menu_row(
-                    "mm-reply",
-                    IconName::Reply,
-                    crate::tr!(Reply),
-                    false,
-                    cx,
-                    move |window, cx| {
-                        let quoted = QuotedMessage {
-                            remote_jid: None,
-                            message_id: q_mid.clone(),
-                            sender: q_sender.clone(),
-                            sender_name: q_sender_name.clone(),
-                            preview: q_preview.clone(),
-                            kind: q_kind,
-                            thumbnail: None,
-                            duration_secs: None,
-                            is_animated: false,
-                        };
-                        stores::timeline(cx).update(cx, |t, cx| {
-                            t.set_reply_target(&jid_r, quoted, cx);
-                        });
-                        e_reply.update(cx, |v, cx| {
-                            v.msg_menu = None;
-                            let fh = gpui::Focusable::focus_handle(v.composer_input.read(cx), cx);
-                            fh.focus(window, cx);
-                            cx.notify();
-                        });
-                    },
-                ))
+                .when(writable, |el| {
+                    el.child(menu_row(
+                        "mm-reply",
+                        IconName::Reply,
+                        crate::tr!(Reply),
+                        false,
+                        cx,
+                        move |window, cx| {
+                            let quoted = QuotedMessage {
+                                remote_jid: None,
+                                message_id: q_mid.clone(),
+                                sender: q_sender.clone(),
+                                sender_name: q_sender_name.clone(),
+                                preview: q_preview.clone(),
+                                kind: q_kind,
+                                thumbnail: None,
+                                duration_secs: None,
+                                is_animated: false,
+                            };
+                            stores::timeline(cx).update(cx, |t, cx| {
+                                t.set_reply_target(&jid_r, quoted, cx);
+                            });
+                            e_reply.update(cx, |v, cx| {
+                                v.msg_menu = None;
+                                let fh =
+                                    gpui::Focusable::focus_handle(v.composer_input.read(cx), cx);
+                                fh.focus(window, cx);
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
                 .when(!from_me && is_group, |el| {
                     let msg_target_label =
                         format!("{} {}", crate::tr!(MessageSenderPrefix), sender_label);
@@ -3544,6 +3779,7 @@ impl Render for ChatView {
                             .child(
                                 div()
                                     .id("chat-bg-menu-panel")
+                                    .debug_selector(|| "chat-bg-menu-panel".into())
                                     .min_w(metrics.gallery_col_date())
                                     .p(metrics.space_xs())
                                     .rounded(theme.radius_lg)
@@ -3787,8 +4023,28 @@ impl Render for ChatView {
         let jid_older = jid.clone();
         let jid_scroll_prefetch = jid.clone();
 
+        // Deferred changes paint order only. Anchor both layers to the window
+        // so a viewport-sized hit target cannot consume the timeline's flex space.
+        let header_backdrop = |id: &'static str| {
+            let view = this.clone();
+            deferred(
+                anchored()
+                    .position(point(Pixels::ZERO, Pixels::ZERO))
+                    .child(
+                        div()
+                            .id(id)
+                            .w(viewport.width)
+                            .h(viewport.height)
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                view.update(cx, |v, cx| v.dismiss_popovers(cx));
+                            }),
+                    ),
+            )
+        };
+
         let chat_more_overlay = self.chat_more_menu.map(|(anchor, _seq)| {
-            let e_close_bg = this.clone();
             let e_info = this.clone();
             let e_search = this.clone();
             let e_select = this.clone();
@@ -3826,6 +4082,7 @@ impl Render for ChatView {
 
             let mut panel_div = div()
                 .id("chat-hdr-more-panel")
+                .debug_selector(|| "chat-hdr-more-panel".into())
                 .relative()
                 .w(menu_w)
                 .p(metrics.space_xs())
@@ -3961,6 +4218,7 @@ impl Render for ChatView {
                 panel_div = panel_div.child(
                     div()
                         .id("chat-menu-mute-sub")
+                        .debug_selector(|| "chat-menu-mute-sub".into())
                         .w_full()
                         .px(metrics.space_md())
                         .py(metrics.space_sm())
@@ -4182,6 +4440,7 @@ impl Render for ChatView {
                     let ea = this.clone();
                     div()
                         .id("chat-menu-mute-panel")
+                        .debug_selector(|| "chat-menu-mute-panel".into())
                         .absolute()
                         .top(metrics.space_xxl() + metrics.space_xxl())
                         .right(sub_offset_x)
@@ -4325,22 +4584,9 @@ impl Render for ChatView {
                     .child(wrapped),
             )
             .with_priority(32);
-
-            deferred(
-                div()
-                    .id("chat-hdr-more-backdrop")
-                    .w(viewport.width)
-                    .h(viewport.height)
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        e_close_bg.update(cx, |v, cx| {
-                            v.chat_more_menu = None;
-                            v.chat_more_submenu = None;
-                            cx.notify();
-                        });
-                    })
-                    .child(panel),
-            )
-            .with_priority(31)
+            div()
+                .child(header_backdrop("chat-hdr-more-backdrop").with_priority(31))
+                .child(panel)
         });
 
         let community_switcher_overlay = self.community_switcher_menu.and_then(|(anchor, _seq)| {
@@ -4368,7 +4614,6 @@ impl Render for ChatView {
                     .collect::<Vec<_>>();
                 (pn, list)
             };
-            let e_bg = this.clone();
             let e_x = this.clone();
             let e_add = this.clone();
             let e_view = this.clone();
@@ -4382,6 +4627,7 @@ impl Render for ChatView {
                     .child(
                         div()
                             .id("comm-switcher-panel")
+                            .debug_selector(|| "comm-switcher-panel".into())
                             .w(metrics.sidebar_width_min())
                             .p(metrics.space_sm())
                             .rounded(theme.radius_lg)
@@ -4518,27 +4764,14 @@ impl Render for ChatView {
                     ),
             )
             .with_priority(32);
-
             Some(
-                deferred(
-                    div()
-                        .id("comm-switcher-backdrop")
-                        .w(viewport.width)
-                        .h(viewport.height)
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            e_bg.update(cx, |v, cx| {
-                                v.community_switcher_menu = None;
-                                cx.notify();
-                            });
-                        })
-                        .child(panel),
-                )
-                .with_priority(31),
+                div()
+                    .child(header_backdrop("comm-switcher-backdrop").with_priority(31))
+                    .child(panel),
             )
         });
 
         let channel_more_overlay = self.channel_more_menu.map(|(anchor, _seq)| {
-            let e_close = this.clone();
             let e_info = this.clone();
             let e_search = this.clone();
             let e_settings = this.clone();
@@ -4669,30 +4902,11 @@ impl Render for ChatView {
             )
             .with_priority(22);
             div()
-                .child(
-                    deferred(
-                        anchored()
-                            .position(point(Pixels::ZERO, Pixels::ZERO))
-                            .child(
-                                div()
-                                    .id("ch-hdr-more-backdrop")
-                                    .w(viewport.width)
-                                    .h(viewport.height)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        e_close.update(cx, |v, cx| {
-                                            v.channel_more_menu = None;
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    )
-                    .with_priority(20),
-                )
+                .child(header_backdrop("ch-hdr-more-backdrop").with_priority(20))
                 .child(panel)
         });
 
         let channel_status_overlay = self.channel_status_menu.map(|(anchor, _seq)| {
-            let e_close = this.clone();
             let e_media = this.clone();
             let e_text = this.clone();
             let ch_for_media = jid.clone();
@@ -4766,25 +4980,7 @@ impl Render for ChatView {
             )
             .with_priority(22);
             div()
-                .child(
-                    deferred(
-                        anchored()
-                            .position(point(Pixels::ZERO, Pixels::ZERO))
-                            .child(
-                                div()
-                                    .id("ch-hdr-status-backdrop")
-                                    .w(viewport.width)
-                                    .h(viewport.height)
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        e_close.update(cx, |v, cx| {
-                                            v.channel_status_menu = None;
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    )
-                    .with_priority(20),
-                )
+                .child(header_backdrop("ch-hdr-status-backdrop").with_priority(20))
                 .child(panel)
         });
 
@@ -5116,45 +5312,8 @@ impl Render for ChatView {
                             }),
                         _ => None,
                     };
-                    let mut members: Vec<group_info::GroupMemberEntry> = gchat
-                        .participants
-                        .iter()
-                        .map(|(pjid, role)| {
-                            let is_self_m = own_jid.as_deref() == Some(pjid.as_str())
-                                || own_lid.as_deref() == Some(pjid.as_str());
-                            let is_admin = role.eq_ignore_ascii_case("admin")
-                                || role.eq_ignore_ascii_case("superadmin");
-                            let (mname, mphone) = if is_self_m {
-                                ("You".to_string(), None)
-                            } else {
-                                store.sender_display_name(
-                                    pjid,
-                                    None,
-                                    false,
-                                    own_jid.as_deref(),
-                                    own_lid.as_deref(),
-                                )
-                            };
-                            let mav = crate::hooks::resolve_avatar_image(
-                                store.avatar_key_for_sender(pjid).as_deref(),
-                                cx,
-                            );
-                            group_info::GroupMemberEntry {
-                                jid: pjid.clone(),
-                                display_name: mname,
-                                phone_display: mphone,
-                                avatar: mav,
-                                is_admin,
-                                is_self: is_self_m,
-                            }
-                        })
-                        .collect();
-                    members.sort_by(|a, b| {
-                        b.is_self
-                            .cmp(&a.is_self)
-                            .then_with(|| b.is_admin.cmp(&a.is_admin))
-                            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
-                    });
+                    let members = group_info::members(store, &gjid, own_jid.as_deref(), own_lid.as_deref(), cx);
+                    let name = store.chat_info_for(&gjid).and_then(|info|info.group.as_deref()).and_then(|g|g.subject.clone()).unwrap_or(name);
                     (name, av, parent, members)
                 };
                 let g_msgs = stores::timeline(cx).read(cx).messages_for(&gjid);
@@ -5195,13 +5354,15 @@ impl Render for ChatView {
                     oxidezap_core::time::now_utc(),
                 );
                 let is_fav_g = gchat.is_favorite;
-                let eph_secs = gchat.ephemeral_expiration.unwrap_or(0);
+                let info = stores::chats(cx).read(cx).chat_info_for(&gjid).cloned();
+                let eph_secs = info.as_ref().and_then(|i|i.ephemeral_expiration).or(gchat.ephemeral_expiration).unwrap_or(0);
                 let g_export_name = g_display.clone();
                 let g_export_msgs = g_msgs.clone();
                 let g_exp_own_jid = own_jid.clone();
                 let g_exp_own_lid = own_lid.clone();
 
                 let gi_props = group_info::GroupInfoProps {
+                    info,
                     chat: gchat,
                     display_name: g_display,
                     avatar: g_avatar,
@@ -5220,11 +5381,6 @@ impl Render for ChatView {
                     member_search: self.group_member_search.clone(),
                     starred_search: self.group_starred_search.clone(),
                     admin_search: self.group_admin_search.clone(),
-                    perm_edit_settings: self.group_perm_edit_settings,
-                    perm_send_messages: self.group_perm_send_messages,
-                    perm_add_members: self.group_perm_add_members,
-                    perm_send_history: self.group_perm_send_history,
-                    perm_approve_members: self.group_perm_approve_members,
                     scroll: self.contact_info_scroll.clone(),
                 };
                 let gi_cb = group_info::GroupInfoCallbacks {
@@ -5325,22 +5481,6 @@ impl Render for ChatView {
                         Rc::new(move |_, cx| {
                             e.update(cx, |v, cx| {
                                 v.group_starred_menu_open = false;
-                                cx.notify();
-                            });
-                        })
-                    },
-                    on_toggle_perm: {
-                        let e = this.clone();
-                        Rc::new(move |key, val, _, cx| {
-                            e.update(cx, |v, cx| {
-                                match key {
-                                    "edit" => v.group_perm_edit_settings = val,
-                                    "send" => v.group_perm_send_messages = val,
-                                    "add" => v.group_perm_add_members = val,
-                                    "history" => v.group_perm_send_history = val,
-                                    "approve" => v.group_perm_approve_members = val,
-                                    _ => {}
-                                }
                                 cx.notify();
                             });
                         })
@@ -5683,6 +5823,7 @@ impl Render for ChatView {
         let wallpaper_el =
             wallpaper::render_chat_wallpaper(stores::ui(cx).read(cx).chat_wallpaper_photo(), cx);
 
+        let mut displayed_album_child = None;
         let media_viewer_overlay = self.media_viewer_msg_id.clone().and_then(|active_id| {
             if let Some(modal) = self.render_reveal_modal(window, cx) {
                 return Some(modal);
@@ -5743,6 +5884,14 @@ impl Render for ChatView {
             } else {
                 poster
             };
+            displayed_album_child = (display_media.is_some()
+                && album::is_grouped(&active_msg)
+                && active_msg.is_unread_incoming())
+            .then(|| VisibleMessage {
+                id: active_msg.id.clone(),
+                sender: active_msg.sender.clone(),
+            })
+            .filter(|key| !self.gallery_reads.contains(key));
 
             let caption = active_media
                 .caption
@@ -5923,6 +6072,9 @@ impl Render for ChatView {
                 }),
                 on_go_to_message: None,
                 on_reply: Rc::new(move |_, cx| {
+                    if !stores::chats(cx).read(cx).can_post(&jid_reply) {
+                        return;
+                    }
                     let quoted = QuotedMessage {
                         remote_jid: None,
                         message_id: active_msg.id.clone(),
@@ -6052,7 +6204,7 @@ impl Render for ChatView {
             .bg(theme.canvas)
             .flex()
             .flex_col()
-            .drag_over::<gpui::ExternalPaths>(|s, _, _, cx| {
+            .when(writable, |pane| pane.drag_over::<gpui::ExternalPaths>(|s, _, _, cx| {
                 s.border_2().border_color(cx.theme().primary)
             })
             .on_drop::<gpui::ExternalPaths>(move |paths, _, cx| {
@@ -6071,7 +6223,7 @@ impl Render for ChatView {
                     }
                 })
                 .detach();
-            })
+            }))
             .child(header)
             .when_some(select_bar, |el, bar| el.child(bar))
             .child(
@@ -6088,18 +6240,7 @@ impl Render for ChatView {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .on_scroll(cx.listener(move |this, _, _, cx| {
-                                let max_y = f32::from(this.scroll.max_offset().y).max(0.0);
-                                let scroll_y = (-f32::from(this.scroll.offset().y)).max(0.0);
-                                this.pinned_to_bottom = max_y <= 1.0
-                                    || (max_y - scroll_y) <= f32::from(metrics.chat_row_height());
-                                this.last_max_scroll_y = max_y;
-                                crate::hooks::message_sync::maybe_load_older_on_scroll(
-                                    &jid_scroll_prefetch,
-                                    scroll_y,
-                                    max_y,
-                                    cx,
-                                );
-                                cx.notify();
+                                this.timeline_scrolled(&jid_scroll_prefetch, cx);
                             }))
                             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                                 e_bg_rclick.update(cx, |v, cx| {
@@ -6288,10 +6429,12 @@ impl Render for ChatView {
                             })
                             .children(items),
                     )
-                    .child(CustomScrollbar::vertical(
-                        "chat-timeline-scrollbar",
-                        self.scroll.clone(),
-                    ))
+                    .child({
+                        let view = this.clone();
+                        let jid = jid.clone();
+                        CustomScrollbar::vertical("chat-timeline-scrollbar",self.scroll.clone())
+                            .on_scroll(move |cx|view.update(cx, |v,cx|v.timeline_scrolled(&jid,cx)))
+                    })
                     .when(show_scroll_bottom, |el| {
                         el.child(
                             div()
@@ -6308,7 +6451,11 @@ impl Render for ChatView {
                                 .hover(|s| s.bg(theme.list_hover))
                                 .on_click(move |_, _, cx| {
                                     scroll_bottom_btn.scroll_to_bottom();
-                                    scroll_bottom_notify.update(cx, |_, cx| cx.notify());
+                                    scroll_bottom_notify.update(cx, |v, cx| {
+                                        v.resume_reading = false;
+                                        v.pinned_to_bottom = true;
+                                        cx.notify();
+                                    });
                                 })
                                 .flex()
                                 .items_center()
@@ -6322,9 +6469,10 @@ impl Render for ChatView {
                         )
                     }),
             )
-            .when(!is_channel || is_channel_admin, |el| {
+            .when(writable, |el| {
                 el.child(
                     div()
+                        .debug_selector(|| "chat-composer".into())
                         .relative()
                         .flex_shrink_0()
                         .w_full()
@@ -6458,6 +6606,12 @@ impl Render for ChatView {
                             cx,
                         )),
                 )
+            })
+            .when(!writable && chat.is_group && !is_channel, |el| {
+                let pending = stores::chats(cx).read(cx).chat_info_for(&jid).is_none();
+                el.child(div().w_full().flex_shrink_0().text_center()
+                    .text_color(theme.muted_foreground).text_size(metrics.text_secondary()).py(metrics.space_md())
+                    .child(if pending { crate::tr!(Loading) } else { crate::tr!(AdminsOnlyPosting) }))
             })
             .when_some(self.voice_error.clone(), |el, error| {
                 let dismiss = this.clone();
@@ -6833,6 +6987,29 @@ impl Render for ChatView {
             .when_some(toast_overlay, |el, ov| el.child(ov))
             .when_some(media_viewer_overlay, |el, ov| el.child(ov))
             .into_any_element();
+        if (displayed_album_child.is_some()
+            || (self.media_viewer_msg_id.is_some()
+                && self.viewport_read_task.is_none()
+                && !self.gallery_reads.is_empty()))
+            && crate::hooks::attention::chat_visible(&jid, cx)
+        {
+            let target = this.downgrade();
+            cx.defer(move |cx| {
+                let _ = target.update(cx, |view, cx| {
+                    if stores::session(cx).read(cx).active_account() != account
+                        || !crate::hooks::attention::chat_visible(&jid, cx)
+                    {
+                        return;
+                    }
+                    if let Some(key) = displayed_album_child
+                        && !view.gallery_reads.contains(&key)
+                    {
+                        view.gallery_reads.push(key);
+                    }
+                    view.submit_visible_reads(jid, Vec::new(), false, cx);
+                });
+            });
+        }
         let t_end = wacore::time::Instant::now();
         let total_ms = t_end
             .saturating_duration_since(t_render_start)
@@ -6855,6 +7032,112 @@ impl Render for ChatView {
 mod composer_tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn album_gallery_reads_only_the_displayed_child(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        use oxidezap_ipc::{ClientRequest, Request};
+        use std::io::{BufRead as _, BufReader};
+
+        let path = std::env::temp_dir().join(format!("oxi-album-read-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let endpoint = oxidezap_ipc::Endpoint::connect_at(&path).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let (_, writer) = endpoint.split().unwrap();
+        let jid = fixtures::PEER;
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::session(cx).update(cx, |s, cx| {
+                s.set_client(Some(
+                    crate::session::Session::with_test_writer(writer).into(),
+                ));
+                s.set_app_state(oxidezap_core::AppState::Connected, cx);
+            });
+            stores::chats(cx).update(cx, |s, cx| {
+                s.set_test_chats(vec![fixtures::chat(jid, 6)], cx);
+                s.select_chat(Some(jid.into()), cx);
+            });
+            let mut header = fixtures::message("album", jid, "");
+            header.is_read = true;
+            header.album = Some(oxidezap_core::AlbumContent {
+                parent_album_id: None,
+                expected_image_count: 6,
+                expected_video_count: 0,
+            });
+            let rows = ["one", "two", "three", "four", "five", "six"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, id)| {
+                    let mut row = fixtures::message(id, jid, "");
+                    row.timestamp = fixtures::at(index as i64 + 1);
+                    let bytes = stores::generate_qr_png(id).unwrap();
+                    crate::utils::predecode_photo_buffer_sync(&bytes);
+                    row.media = Some(fixtures::image(bytes));
+                    row.album = Some(oxidezap_core::AlbumContent {
+                        parent_album_id: Some("album".into()),
+                        expected_image_count: 0,
+                        expected_video_count: 0,
+                    });
+                    row
+                })
+                .collect::<Vec<_>>();
+            let rows = std::iter::once(header).chain(rows).collect();
+            stores::timeline(cx).update(cx, |s, cx| s.set_test_messages(jid, rows, cx));
+        });
+        let window = cx.open_window(size(px(717.), px(786.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, cx| {
+                cx.global_mut::<crate::hooks::HooksRuntime>().focused = true;
+                v.open_media_viewer("five".into(), cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut reader = BufReader::new(peer);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("displayed album read");
+        let request: Request = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            request.request,
+            ClientRequest::MarkVisibleRead {
+                jid: jid.into(),
+                messages: vec![oxidezap_core::VisibleMessage {
+                    id: "five".into(),
+                    sender: jid.into(),
+                }],
+            }
+        );
+        window
+            .update(cx, |v, _, cx| {
+                assert!(v.step_gallery(media_viewer::GalleryStep::Next, cx));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, _| {
+                assert!(v.viewport_read_task.is_some());
+                assert_eq!(
+                    v.gallery_reads
+                        .iter()
+                        .map(|key| key.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["five", "six"]
+                );
+            })
+            .unwrap();
+        line.clear();
+        assert_eq!(
+            reader.read_line(&mut line).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[gpui::test]
     fn chat_gallery_arrows_skip_revoked_rows_and_stop_at_album_edges(
@@ -6992,6 +7275,70 @@ mod composer_tests {
                 assert!(colored > 10, "{emoji} was blank in context={context}");
             }
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn conversation_menus_preserve_timeline_bounds(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let jid = fixtures::GROUP;
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                let mut subgroup = fixtures::chat(jid, 0);
+                subgroup.group_hierarchy = Some(oxidezap_core::GroupHierarchy::Subgroup {
+                    parent_jid: "100@g.us".into(),
+                    kind: oxidezap_core::SubgroupKind::Regular,
+                });
+                let mut parent = fixtures::chat("100@g.us", 0);
+                parent.group_hierarchy = Some(oxidezap_core::GroupHierarchy::Community);
+                c.set_test_chats(vec![parent, subgroup], cx);
+                c.select_chat(Some(jid.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| {
+                tl.open_chat(jid.into(), cx);
+                tl.set_test_messages(jid, vec![fixtures::message("a", jid, "hi")], cx);
+            });
+        });
+        let handle = cx.open_window(size(px(717.), px(786.)), |_, cx| ChatView::new(cx));
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+        visual.run_until_parked();
+        let scroll = handle
+            .update(&mut visual, |v, _, _| v.scroll.clone())
+            .unwrap();
+        let before = scroll.bounds().size;
+        assert!(before.height > px(400.));
+        let trigger = visual.debug_bounds("chat-hdr-more").unwrap();
+        visual.simulate_click(trigger.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-hdr-more-panel").is_some());
+        assert_eq!(scroll.bounds().size, before);
+        let mute = visual.debug_bounds("chat-menu-mute-sub").unwrap();
+        visual.simulate_click(mute.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-menu-mute-panel").is_some());
+        assert_eq!(scroll.bounds().size, before);
+        visual.simulate_click(point(px(30.), px(300.)), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-hdr-more-panel").is_none());
+        assert_eq!(scroll.bounds().size, before);
+        let switcher = visual.debug_bounds("chat-hdr-comm-switcher").unwrap();
+        visual.simulate_click(switcher.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("comm-switcher-panel").is_some());
+        assert_eq!(scroll.bounds().size, before);
+        visual.simulate_click(point(px(30.), px(300.)), gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("comm-switcher-panel").is_none());
+        let point = scroll.bounds().center();
+        visual.simulate_mouse_down(point, MouseButton::Right, gpui::Modifiers::default());
+        visual.simulate_mouse_up(point, MouseButton::Right, gpui::Modifiers::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-bg-menu-panel").is_some());
+        assert_eq!(scroll.bounds().size, before);
     }
 
     #[cfg(debug_assertions)]
@@ -7807,6 +8154,45 @@ mod composer_tests {
     }
 
     #[gpui::test]
+    fn conversation_opens_at_the_unread_boundary(cx: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let jid = fixtures::PEER;
+        let rows = (0..32)
+            .map(|index| {
+                let mut row = fixtures::message(
+                    &format!("row-{index}"),
+                    jid,
+                    "A visible row in the timeline",
+                );
+                row.timestamp = fixtures::at(index);
+                row.is_read = index < 8;
+                row
+            })
+            .collect();
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            stores::chats(cx).update(cx, |c, cx| {
+                c.set_test_chats(vec![fixtures::chat(jid, 24)], cx);
+                c.select_chat(Some(jid.into()), cx);
+            });
+            stores::timeline(cx).update(cx, |tl, cx| tl.set_test_messages(jid, rows, cx));
+        });
+        let window = cx.open_window(size(px(717.), px(786.)), |_, cx| ChatView::new(cx));
+        cx.run_until_parked();
+        window
+            .update(cx, |v, _, _| {
+                let shown = history_scroll::visible_items(&v.scroll, 1..=32);
+                assert_eq!(shown.first().copied(), Some(9));
+                assert!(!shown.contains(&32));
+                assert!(!v.pinned_to_bottom);
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     fn page_keys_follow_the_visible_timeline_and_respect_dialogs(cx: &mut gpui::TestAppContext) {
         let jid = "123@newsletter";
         cx.update(|cx| {
@@ -7863,6 +8249,146 @@ mod composer_tests {
                     .messages_for(fixtures::PEER)
                     .is_empty()
             );
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn composer_follows_selection_and_group_permissions_without_stealing_focus(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{px, size};
+        use oxidezap_core::{ChatInfo, GroupSettings};
+        cx.update(|cx| {
+            crate::platform::fonts(cx);
+            crate::theme::init(cx);
+            stores::init(cx);
+            crate::hooks::init(cx);
+            let mut group = fixtures::chat(fixtures::GROUP, 0);
+            group.is_group = true;
+            stores::chats(cx).update(cx, |chats, cx| {
+                chats.set_test_chats(vec![fixtures::chat(fixtures::PEER, 0), group], cx);
+                chats.select_chat(Some(fixtures::PEER.into()), cx);
+            });
+        });
+        let window = cx.open_window(size(px(1050.), px(750.)), |_, cx| ChatView::new(cx));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |v, w, cx| {
+                assert!(v.composer_input.read(cx).is_focused(w));
+                w.blur(cx);
+                cx.notify();
+            })
+            .unwrap();
+        visual.run_until_parked();
+        window
+            .update(&mut visual, |v, w, cx| {
+                assert!(!v.composer_input.read(cx).is_focused(w));
+                stores::chats(cx).update(cx, |s, cx| {
+                    s.apply_chat_info(
+                        ChatInfo {
+                            jid: fixtures::GROUP.into(),
+                            group: Some(Box::new(GroupSettings {
+                                announcement: true,
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                    s.select_chat(Some(fixtures::GROUP.into()), cx);
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-composer").is_none());
+        window
+            .update(&mut visual, |v, w, cx| {
+                assert!(!v.composer_input.read(cx).is_focused(w));
+                v.composer_input
+                    .update(cx, |i, cx| i.set_value("draft", cx));
+                v.submit_text("draft".into(), v.composer_input.clone(), cx);
+                assert_eq!(v.composer_input.read(cx).value(), "draft");
+                assert!(
+                    stores::timeline(cx)
+                        .read(cx)
+                        .messages_for(fixtures::GROUP)
+                        .is_empty()
+                );
+                stores::chats(cx).update(cx, |s, cx| {
+                    s.apply_chat_info(
+                        ChatInfo {
+                            jid: fixtures::GROUP.into(),
+                            group: Some(Box::new(GroupSettings {
+                                announcement: true,
+                                own_admin: true,
+                                ..Default::default()
+                            })),
+                            ..Default::default()
+                        },
+                        cx,
+                    )
+                });
+            })
+            .unwrap();
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("chat-composer").is_some());
+        window
+            .update(&mut visual, |v, w, cx| {
+                assert!(v.composer_input.read(cx).is_focused(w))
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn group_info_uses_the_roster_and_metadata_not_recent_sender_labels(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use oxidezap_core::{ChatInfo, GroupMember, GroupRoster, GroupSettings};
+        cx.update(|cx| {
+            stores::init(cx);
+            crate::hooks::init(cx);
+            let chats = stores::chats(cx);
+            chats.update(cx, |s, cx| {
+                let mut chat = fixtures::chat(fixtures::GROUP, 0);
+                chat.is_group = true;
+                chat.participants.insert("444@lid".into(), "admin".into());
+                s.set_test_chats(vec![chat], cx);
+                let members = [("123@lid", true), ("222@lid", false)]
+                    .into_iter()
+                    .map(|(jid, is_self)| GroupMember {
+                        jid: jid.into(),
+                        name: Some("Taylor".into()),
+                        is_self,
+                    })
+                    .collect();
+                s.apply_group_roster(
+                    GroupRoster {
+                        jid: fixtures::GROUP.into(),
+                        members,
+                    },
+                    cx,
+                );
+                s.apply_chat_info(
+                    ChatInfo {
+                        jid: fixtures::GROUP.into(),
+                        participant_count: Some(30),
+                        description: Some("Group description".into()),
+                        group: Some(Box::new(GroupSettings {
+                            admins: ["222@lid".to_string()].into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            });
+            let members = group_info::members(chats.read(cx), fixtures::GROUP, None, None, cx);
+            assert_eq!(members.len(), 2);
+            assert!(members[0].is_self && !members[0].is_admin);
+            assert!(members[1].is_admin && !members[1].is_self);
+            assert_eq!(members[1].display_name, "~ Taylor");
         });
     }
 

@@ -215,9 +215,25 @@ pub struct ChatInfoGroup {
     pub participant_count: Option<usize>,
 }
 
+/// Group policy from a metadata response. The routing cache knows the roster
+/// but does not contain administration rights or sending restrictions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupSettings {
+    pub subject: Option<String>,
+    pub announcement: bool,
+    pub own_admin: bool,
+    pub admins: std::collections::BTreeSet<String>,
+    pub locked: bool,
+    pub add_members: Option<bool>,
+    pub share_history: Option<bool>,
+    pub membership_approval: bool,
+}
+
 /// Detailed metadata for the right-side Chat / Group Info drawer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Box<GroupSettings>>,
     pub jid: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phone: Option<String>,

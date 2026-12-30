@@ -561,6 +561,13 @@ catalog! {
     Disappearing24h => ("24 hours", "24 horas", "24 horas");
     Disappearing7d => ("7 days", "7 dias", "7 días");
     Disappearing90d => ("90 days", "90 dias", "90 días");
+    GroupInfoTitle => ("Group info", "Dados do grupo", "Info. del grupo");
+    AdminsOnlyPosting => ("Only admins can send messages", "Só admins podem enviar mensagens", "Solo los administradores pueden enviar mensajes");
+    GroupMemberCount => ("members", "membros", "miembros");
+    GroupAdminLabel => ("Group admin", "Admin do grupo", "Administrador del grupo");
+    GroupMembersCanShareHistory => ("Send message history", "Enviar histórico de mensagens", "Enviar historial de mensajes");
+    GroupAllowed => ("Allowed", "Permitido", "Permitido");
+    GroupNotAllowed => ("Not allowed", "Não permitido", "No permitido");
     GroupPermissions => ("Group permissions", "Permissões do grupo", "Permisos del grupo");
     MembersCan => ("Members can:", "Os membros podem:", "Los miembros pueden:");
     EditGroupSettings => ("Edit group settings", "Editar configurações do grupo", "Editar ajustes del grupo");

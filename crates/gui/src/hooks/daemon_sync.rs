@@ -356,52 +356,10 @@ pub fn pair_again(cx: &mut App) {
     }
 }
 
-/// Send a WhatsApp read receipt for the active conversation when it has unread
-/// messages (or an explicit newly arrived message id) and clear local unread state.
-pub fn mark_active_chat_read(jid: &str, through_override: Option<String>, cx: &mut App) {
-    if !super::attention::visible(jid, cx) {
-        return;
-    }
-    if jid.ends_with("@newsletter") || jid == oxidezap_core::STATUS_BROADCAST_JID {
-        return;
-    }
-    let (is_connected, client) = {
-        let sess = stores::session(cx);
-        let s = sess.read(cx);
-        (matches!(s.app_state(), AppState::Connected), s.client_arc())
-    };
-    if !is_connected {
-        return;
-    }
-    let Some(client) = client else {
-        return;
-    };
-    let chat_unread = stores::chats(cx)
-        .read(cx)
-        .chat_by_jid(jid)
-        .is_some_and(|c| c.unread_count > 0 || c.manually_unread);
-    let tl_unread = stores::timeline(cx).read(cx).has_unread_incoming(jid);
-    if through_override.is_none() && !chat_unread && !tl_unread {
-        return;
-    }
-    let through = through_override.or_else(|| stores::timeline(cx).read(cx).newest_message_id(jid));
-    client.mark_chat_read(jid, through);
-    stores::chats(cx).update(cx, |c, cx| c.clear_unread(jid, cx));
-    stores::timeline(cx).update(cx, |tl, cx| {
-        tl.mark_incoming_read(jid, cx);
-    });
-}
-
-/// Select a conversation, request its first message page if needed, and mark read.
+/// Select a conversation and request its first message page if needed.
 #[allow(dead_code)]
 pub fn select_chat(jid: Option<String>, cx: &mut App) {
     stores::status(cx).update(cx, |s, _| s.pending_avatar = None);
-    let has_unread = jid.as_deref().is_some_and(|id| {
-        stores::chats(cx)
-            .read(cx)
-            .chat_by_jid(id)
-            .is_some_and(|c| c.unread_count > 0 || c.manually_unread)
-    });
     stores::chats(cx).update(cx, |chats, cx| {
         chats.select_chat(jid.clone(), cx);
     });
@@ -442,9 +400,6 @@ pub fn select_chat(jid: Option<String>, cx: &mut App) {
     if needs_roster {
         client.load_group_members(jid.clone());
     }
-    if !needs_load || has_unread {
-        mark_active_chat_read(&jid, None, cx);
-    }
     if needs_pins {
         load_pinned_messages(jid.clone(), cx);
     }
@@ -460,6 +415,9 @@ pub fn send_text(
     quoted: Option<oxidezap_core::QuotedMessage>,
     cx: &mut App,
 ) {
+    if !stores::chats(cx).read(cx).can_post(&chat_jid) {
+        return;
+    }
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return;
@@ -483,6 +441,9 @@ pub fn send_picked_files(
     quoted: Option<oxidezap_core::QuotedMessage>,
     cx: &mut App,
 ) {
+    if !stores::chats(cx).read(cx).can_post(&chat_jid) {
+        return;
+    }
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
@@ -512,6 +473,9 @@ pub fn send_voice_note(
     quoted: Option<oxidezap_core::QuotedMessage>,
     cx: &mut App,
 ) {
+    if !stores::chats(cx).read(cx).can_post(&chat_jid) {
+        return;
+    }
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
@@ -605,6 +569,9 @@ pub fn request_sticker_preview(item: &oxidezap_core::PickerSticker, cx: &mut App
 
 /// Reuse and send a sticker from the account's favorite or recent sticker library.
 pub fn send_picker_sticker(chat_jid: String, sticker: oxidezap_core::PickerSticker, cx: &mut App) {
+    if !stores::chats(cx).read(cx).can_post(&chat_jid) {
+        return;
+    }
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
@@ -874,18 +841,61 @@ pub fn load_pinned_messages(jid: String, cx: &mut App) {
     .detach();
 }
 
+pub(super) fn refresh_open_group(jid: &str, cx: &mut App) {
+    if !jid.ends_with("@g.us") || stores::chats(cx).read(cx).selected_jid() != Some(jid) {
+        return;
+    }
+    refresh_group_roster(jid, cx);
+    let refresh = stores::chats(cx).update(cx, |s, _| {
+        if !s.needs_chat_info(jid) {
+            s.pending_group_refresh = Some(jid.to_owned());
+            return false;
+        }
+        true
+    });
+    if refresh {
+        load_chat_info(jid.to_owned(), cx);
+    }
+}
+
+pub(super) fn refresh_group_roster(jid: &str, cx: &mut App) {
+    if let Some(client) = stores::session(cx).read(cx).client_arc()
+        && stores::chats(cx).update(cx, |s, _| s.begin_roster_refresh(jid))
+    {
+        client.load_group_members(jid.to_owned());
+    }
+}
+
 /// Fetch detailed chat/contact metadata (including `is_business`) for `jid`.
 pub fn load_chat_info(jid: String, cx: &mut App) {
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
-    let rx = client.load_chat_info(jid);
+    stores::chats(cx).update(cx, |s, _| s.mark_chat_info_requested(&jid));
+    let rx = client.load_chat_info(jid.clone());
     cx.spawn(async move |cx| {
-        if let Ok(Ok(info)) = rx.await {
-            cx.update(|cx| {
-                stores::chats(cx).update(cx, |c, cx| c.apply_chat_info(info, cx));
+        let result = rx.await;
+        cx.update(|cx| {
+            if !stores::session(cx)
+                .read(cx)
+                .client_arc()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&current, &client))
+            {
+                return;
+            }
+            let refresh = stores::chats(cx).update(cx, |c, cx| {
+                c.finish_chat_info(&jid, cx);
+                if let Ok(Ok(info)) = result {
+                    c.apply_chat_info(info, cx);
+                }
+                c.pending_group_refresh
+                    .take_if(|pending| *pending == jid)
+                    .is_some()
             });
-        }
+            if refresh && stores::chats(cx).read(cx).selected_jid() == Some(&jid) {
+                load_chat_info(jid, cx);
+            }
+        });
     })
     .detach();
 }

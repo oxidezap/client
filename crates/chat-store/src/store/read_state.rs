@@ -74,6 +74,7 @@ pub(crate) fn unread_candidate() -> _ {
     incoming_content()
         .and(m::revoked.eq(false))
         .and(m::unread_backfill.eq(false))
+        .and(m::viewport_read.eq(false))
 }
 
 #[diesel::dsl::auto_type]
@@ -351,6 +352,7 @@ pub(super) fn assign_history_unread(
         .filter(m::chat_jid.eq(chat))
         .filter(incoming_content())
         .filter(m::unread_backfill.eq(false))
+        .filter(m::viewport_read.eq(false))
         .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
         .filter(m::timestamp_ms.gt(state.watermark_ms))
         .select((m::id, m::msg_id, m::unread_live, m::revoked))
@@ -382,6 +384,7 @@ pub(super) fn assign_history_unread(
             .filter(m::chat_jid.eq(chat))
             .filter(incoming_content())
             .filter(m::unread_live.eq(false))
+            .filter(m::viewport_read.eq(false))
             .filter(m::revoked.eq(false).or(m::seed_revoke_ms.ge(frontier_ms)))
             .filter(m::timestamp_ms.gt(state.watermark_ms))
             // Edit envelopes can carry millisecond precision inside a
@@ -550,6 +553,130 @@ pub(super) fn remove_badge_before_revoke(
     } else {
         RemovedBadge::Local
     }))
+}
+
+pub(super) fn mark_visible_read(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    messages: &[oxidezap_core::VisibleMessage],
+    syncable: bool,
+) -> QueryResult<(crate::ViewportRead, Vec<String>)> {
+    use schema::chats as c;
+    let aliases = crate::lid::chat_key_candidates(conn, device, chat)?;
+    let mut result = crate::ViewportRead::default();
+    let mut changed = Vec::new();
+    let mut changes = ChangeSet::default();
+    let mut had_badge = false;
+    let mut cleared_marker = false;
+    for key in &aliases {
+        let mut touched = false;
+        let state = read_state(conn, device, key)?;
+        let count = chat_row(device, key)
+            .select(c::unread_count)
+            .first::<i32>(conn)
+            .optional()?
+            .unwrap_or_default();
+        had_badge |= count != 0;
+        for target in messages {
+            let mut was_unread = false;
+            for row in super::message_identity::matching_rows(
+                conn,
+                device,
+                key,
+                &target.id,
+                false,
+                &target.sender,
+            )? {
+                let candidate = m::table.filter(m::id.eq(row.id)).filter(unread_candidate());
+                let Some(timestamp) = candidate
+                    .clone()
+                    .select(m::timestamp_ms)
+                    .first::<i64>(conn)
+                    .optional()?
+                else {
+                    continue;
+                };
+                remove_row_badge(conn, device, key, row.id)?;
+                touched |= diesel::update(candidate)
+                    .set(m::viewport_read.eq(true))
+                    .execute(conn)?
+                    != 0;
+                was_unread |= !state.covers(timestamp, &target.id);
+            }
+            if was_unread && !result.receipts.contains(target) {
+                result.receipts.push(target.clone());
+            }
+        }
+        changes.chats = false;
+        if count == UNREAD_MARKER {
+            clear_unread_marker(conn, device, key, &mut changes)?;
+            cleared_marker |= changes.chats;
+        }
+        if touched || changes.chats {
+            changed.push(key.clone());
+        }
+    }
+    if syncable
+        && had_badge
+        && !changed.is_empty()
+        && !diesel::select(diesel::dsl::exists(
+            c::table
+                .filter(c::device_id.eq(device))
+                .filter(c::jid.eq_any(&aliases))
+                .filter(c::unread_count.ne(0)),
+        ))
+        .get_result::<bool>(conn)?
+    {
+        result.sync_boundary = completed_viewport_boundary(conn, device, &aliases, cleared_marker)?;
+    }
+    Ok((result, changed))
+}
+
+fn completed_viewport_boundary(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chats: &[String],
+    cleared_marker: bool,
+) -> QueryResult<Option<crate::ReadBoundary>> {
+    const MAX_SYNC_KEYS: i64 = 512;
+    let now = wacore::time::now_millis();
+    let rows = || {
+        let rows = m::table
+            .filter(m::device_id.eq(device))
+            .filter(m::chat_jid.eq_any(chats))
+            .filter(m::rendition_parent_id.is_null())
+            .filter(m::received_as_shared_history.eq(false))
+            .filter(m::local_revoke_placeholder.eq(false))
+            .filter(crate::queries::phone_history_anchor())
+            .filter(m::kind.ne("history_notice").and(m::kind.ne("system")))
+            .filter(m::timestamp_ms.between(1000, now))
+            .into_boxed();
+        if cleared_marker {
+            rows
+        } else {
+            rows.filter(m::viewport_read.eq(true))
+        }
+    };
+    // The cutoff comes from this transaction. A later lookup could include
+    // arrivals that were never part of the completed read.
+    let Some(newest) = rows()
+        .order(m::timestamp_ms.desc())
+        .select(m::timestamp_ms)
+        .first::<i64>(conn)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let second = newest / 1000;
+    let start = second * 1000;
+    let keys = rows()
+        .filter(m::timestamp_ms.between(start, start.saturating_add(999)))
+        .select((m::msg_id, m::from_me, m::sender_jid.nullable()))
+        .distinct()
+        .limit(MAX_SYNC_KEYS + 1)
+        .load::<(String, bool, Option<String>)>(conn)?;
+    Ok(((keys.len() as i64) <= MAX_SYNC_KEYS).then_some((second, keys)))
 }
 
 /// Incoming rows not covered by the read state.

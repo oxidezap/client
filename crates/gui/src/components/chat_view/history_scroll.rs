@@ -49,6 +49,25 @@ pub(super) fn preserve_position(scroll: &ScrollHandle, old: usize, new: usize, w
     });
 }
 
+pub(super) fn visible_items(
+    scroll: &ScrollHandle,
+    items: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let viewport = scroll.bounds();
+    let offset = scroll.offset();
+    items
+        .into_iter()
+        .filter(|&index| {
+            scroll.bounds_for_item(index).is_some_and(|mut row| {
+                row.origin += offset;
+                let visible = viewport.intersect(&row);
+                visible.size.width > Pixels::ZERO && visible.size.height > Pixels::ZERO
+            })
+        })
+        .take(oxidezap_core::MAX_VISIBLE_READ)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,5 +132,41 @@ mod tests {
                 assert_eq!(first + view.handle.offset().y, px(-11.));
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::*;
+    use gpui::{Context, Render, div, prelude::*, px, size};
+
+    struct Reading(ScrollHandle);
+    impl Render for Reading {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("reading-test")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.0)
+                .flex()
+                .flex_col()
+                .children((0..5).map(|_| div().h(px(80.)).flex_shrink_0()))
+        }
+    }
+
+    #[gpui::test]
+    fn read_candidates_must_intersect_the_laid_out_viewport(cx: &mut gpui::TestAppContext) {
+        let scroll = ScrollHandle::new();
+        let window = cx.open_window(size(px(200.), px(150.)), |_, _| Reading(scroll.clone()));
+        cx.run_until_parked();
+        assert_eq!(visible_items(&scroll, [0, 1, 2, 3, 4]), [0, 1]);
+        window
+            .update(cx, |_, window, _| {
+                scroll.scroll_to_top_of_item(2);
+                window.refresh();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(visible_items(&scroll, [0, 1, 2, 3, 4]), [2, 3]);
     }
 }
