@@ -1811,17 +1811,11 @@ impl SessionHandle {
 
     pub fn reuse_composer_media(
         &self,
-        source: Option<String>,
-        message_id: String,
-        target: String,
+        media: oxidezap_core::ComposerMediaRequest,
     ) -> oneshot::Receiver<Result<(), Failure>> {
         let (tx, rx) = oneshot::channel();
         self.ask(
-            ClientRequest::ReuseComposerMedia {
-                source,
-                message_id,
-                target,
-            },
+            ClientRequest::ReuseComposerMedia(Box::new(media)),
             Awaiting::Mutation(tx),
         );
         rx

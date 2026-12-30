@@ -56,6 +56,7 @@ mod cpal_output {
         position: AtomicUsize,
         is_playing: AtomicBool,
         finished: AtomicBool,
+        failure: std::sync::OnceLock<String>,
         started: PlaybackStart,
         completion: Mutex<Option<oneshot::Sender<()>>>,
     }
@@ -66,14 +67,22 @@ mod cpal_output {
                 position: AtomicUsize::new(0),
                 is_playing: AtomicBool::new(false),
                 finished: AtomicBool::new(false),
+                failure: std::sync::OnceLock::new(),
                 started: PlaybackStart::default(),
                 completion: Mutex::new(completion),
             })
         }
 
+        fn fail(&self, detail: String) {
+            if !self.finished.load(Ordering::Acquire) {
+                let _ = self.failure.set(detail);
+                self.finish();
+            }
+        }
+
         fn finish(&self) {
-            if self.is_playing.swap(false, Ordering::Relaxed) {
-                self.finished.store(true, Ordering::Relaxed);
+            if !self.finished.swap(true, Ordering::AcqRel) {
+                self.is_playing.store(false, Ordering::Release);
                 if let Ok(mut guard) = self.completion.lock()
                     && let Some(tx) = guard.take()
                 {
@@ -195,6 +204,13 @@ mod cpal_output {
     }
 
     #[test]
+    fn opus_trims_across_multiple_packets_on_the_final_page() {
+        let packets = vec![vec![0xf8, 0xff, 0xfe]; 3];
+        let ogg = crate::ogg_opus::package(packets, 500).unwrap();
+        assert_eq!(decode_ogg(&ogg).unwrap().len(), 1500);
+    }
+
+    #[test]
     fn muted_voice_offsets_follow_decoded_time() {
         let voice = VoiceClip(vec![0.0; 96000].into());
         assert_eq!(voice.duration().as_millis(), 2000);
@@ -233,6 +249,10 @@ mod cpal_output {
             };
         }
 
+        pub fn voice_rate_requires_restart(&self) -> bool {
+            true
+        }
+
         pub fn speed(&self) -> f32 {
             self.speed
         }
@@ -249,8 +269,12 @@ mod cpal_output {
             self.track.started.take(self.stream.is_some())
         }
 
+        pub fn output_suspended(&self) -> bool {
+            false
+        }
+
         pub fn is_playing(&self) -> bool {
-            self.track.is_playing.load(Ordering::Relaxed)
+            self.track.is_playing.load(Ordering::Acquire)
         }
 
         /// Never here: this decoder is synchronous, so `play` returns with the
@@ -308,9 +332,12 @@ mod cpal_output {
             true
         }
 
-        /// Whether the loaded clip played to its end.
+        pub fn playback_error(&self) -> Option<String> {
+            self.track.failure.get().cloned()
+        }
+
         pub fn is_finished(&self) -> bool {
-            self.track.finished.load(Ordering::Relaxed)
+            self.track.finished.load(Ordering::Acquire)
         }
 
         /// Interleaved samples in one second of output.
@@ -525,7 +552,7 @@ mod cpal_output {
             if let Some(ref stream) = self.stream {
                 match stream.pause() {
                     Ok(()) => self.track.is_playing.store(false, Ordering::Relaxed),
-                    Err(e) => error!("Audio pause failed: {e}"),
+                    Err(e) => self.track.fail(format!("Audio pause failed: {e}")),
                 }
             }
         }
@@ -536,7 +563,7 @@ mod cpal_output {
             if let Some(ref stream) = self.stream {
                 match stream.play() {
                     Ok(()) => self.track.is_playing.store(true, Ordering::Relaxed),
-                    Err(e) => error!("Audio resume failed: {e}"),
+                    Err(e) => self.track.fail(format!("Audio resume failed: {e}")),
                 }
             }
         }
@@ -664,7 +691,7 @@ mod cpal_output {
                     // A dead stream produces no further callbacks, so
                     // settling the completion here is the only thing that
                     // keeps a waiter from hanging on audio that stopped.
-                    err_track.finish();
+                    err_track.fail(PlayerError::StreamError(err.to_string()).to_string());
                 },
                 None,
             )
@@ -679,12 +706,17 @@ mod cpal_output {
         let mut decoder: Option<OpusDecoder> = None;
         let mut channel_count = 1usize;
         let mut pre_skip = 0usize;
+        let mut stream = None;
+        let mut page_start = 0;
 
         while let Some(packet) = packet_reader
             .read_packet()
             .map_err(|e| PlayerError::DecodeError(format!("OGG read error: {}", e)))?
         {
             packet_count += 1;
+            if packet.first_in_page() {
+                page_start = all_samples.len();
+            }
 
             // Header packets are identified by signature, not by ordinal
             // position. Skipping packets 1 and 2 unconditionally would eat the
@@ -695,6 +727,7 @@ mod cpal_output {
                     let channels = packet.data[9];
                     // 48kHz priming samples the decoder must discard before real audio
                     pre_skip = u16::from_le_bytes([packet.data[10], packet.data[11]]) as usize;
+                    stream = Some((packet.stream_serial(), all_samples.len(), pre_skip));
                     channel_count = if channels > 1 { 2 } else { 1 };
                     let opus_channels = if channel_count == 2 {
                         Channels::Stereo
@@ -742,6 +775,18 @@ mod cpal_output {
                     let skip = pre_skip.min(mono.len());
                     pre_skip -= skip;
                     all_samples.extend_from_slice(&mono[skip..]);
+                    // Opus end granules include the initial decoder delay but
+                    // can trim multiple packets on the final page.
+                    if packet.last_in_stream()
+                        && let Some((serial, base, delay)) = stream
+                        && serial == packet.stream_serial()
+                        && let Ok(granule) = usize::try_from(packet.absgp_page())
+                        && let Some(end) =
+                            granule.checked_sub(delay).and_then(|n| base.checked_add(n))
+                        && end >= page_start
+                    {
+                        all_samples.truncate(end);
+                    }
                 }
                 Err(e) => warn!("Opus decode error (packet {}): {}", packet_count, e),
             }
@@ -964,8 +1009,35 @@ mod cpal_output {
             assert_eq!(player.elapsed_secs(), 0.0);
         }
 
-        /// The old track's callback running late writes only its own
-        /// state: the new track neither advances nor finishes.
+        #[test]
+        fn a_paused_output_error_wakes_the_completion_observer() {
+            let (tx, mut rx) = oneshot::channel();
+            let track = TrackState::new(Some(tx));
+            assert!(!track.is_playing.load(Ordering::Acquire));
+            track.fail("device removed".into());
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert_eq!(
+                track.failure.get().map(String::as_str),
+                Some("device removed")
+            );
+        }
+
+        #[test]
+        fn an_output_error_belongs_only_to_the_failed_track() {
+            let mut player = AudioPlayer::new();
+            let old = player.track.clone();
+            old.is_playing.store(true, Ordering::Relaxed);
+            old.fail("device disconnected".to_owned());
+            assert!(player.is_finished());
+            assert_eq!(
+                player.playback_error().as_deref(),
+                Some("device disconnected")
+            );
+            player.stop();
+            old.fail("stale callback".to_owned());
+            assert!(player.playback_error().is_none());
+        }
+
         #[test]
         fn a_late_callback_from_the_old_track_cannot_touch_the_new_one() {
             let mut player = AudioPlayer::new();

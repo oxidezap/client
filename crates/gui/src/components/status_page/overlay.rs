@@ -56,30 +56,35 @@ enum SlideDecoder {
     Voice(oxidezap_audio::VoiceDecoder),
 }
 
+enum SourceMiss {
+    Corrupt,
+    Unsupported,
+}
+
 fn voice_result(
     result: Result<oxidezap_audio::VoiceClip, oxidezap_audio::PlayerError>,
-) -> Option<SlideAsset> {
+) -> Result<SlideAsset, SourceMiss> {
     use oxidezap_audio::PlayerError;
     match result {
-        Ok(clip) => Some(SlideAsset::Voice(clip)),
-        Err(PlayerError::EmptyAudio | PlayerError::DecodeError(_)) => None,
-        Err(_) => Some(SlideAsset::Failed),
+        Ok(clip) => Ok(SlideAsset::Voice(clip)),
+        Err(PlayerError::EmptyAudio | PlayerError::DecodeError(_)) => Err(SourceMiss::Corrupt),
+        Err(PlayerError::NoSupportedConfig) => Err(SourceMiss::Unsupported),
+        Err(_) => Ok(SlideAsset::Failed),
     }
 }
 
 impl SlideDecoder {
-    // None authorizes trying another copy. A device failure ends this request
-    // without invalidating the bytes or requesting the same audio again.
     async fn prepare(
         &self,
         cx: &mut gpui::AsyncApp,
         bytes: std::sync::Arc<Vec<u8>>,
-    ) -> Option<SlideAsset> {
+    ) -> Result<SlideAsset, SourceMiss> {
         match self {
             Self::Photo => cx
                 .background_spawn(async move { crate::utils::status_photo(&bytes) })
                 .await
-                .map(SlideAsset::Photo),
+                .map(SlideAsset::Photo)
+                .ok_or(SourceMiss::Corrupt),
             Self::Voice(decoder) => {
                 let prepared = cx
                     .background_spawn(async move { oxidezap_audio::VoiceDecoder::prepare(bytes) })
@@ -91,6 +96,13 @@ impl SlideDecoder {
             }
         }
     }
+}
+
+// Native playback starts a slice at the unmute offset. Web Audio keeps
+// the entire clip. Both clocks agree on how much audio remains.
+fn voice_position_ms(duration_ms: u64, total: f32, elapsed: f32) -> u64 {
+    let remaining = ((total - elapsed).max(0.0) * 1000.0).round() as u64;
+    duration_ms.saturating_sub(remaining)
 }
 
 pub struct StatusOverlay {
@@ -160,6 +172,10 @@ impl StatusOverlay {
                     this.stop_viewer(cx);
                     return;
                 };
+                // Resume in the opening gesture, before any download or decode.
+                if st.read(cx).viewer().is_some_and(|v| !v.muted) {
+                    this.unlock_audio();
+                }
                 if st.read(cx).viewer().is_some_and(|v| v.viewing_mine) {
                     crate::hooks::load_status_viewers(msg.id, cx);
                 }
@@ -311,9 +327,7 @@ impl StatusOverlay {
                 true
             }
             "space" => {
-                stores::status(cx).update(cx, |st, cx| {
-                    st.update_viewer(|v| v.paused = !v.paused, cx);
-                });
+                self.toggle_playback(cx);
                 true
             }
             _ => false,
@@ -442,6 +456,17 @@ impl StatusOverlay {
         self.audio_player.unlock();
     }
 
+    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if stores::status(cx)
+            .read(cx)
+            .viewer()
+            .is_some_and(|v| v.paused && !v.muted)
+        {
+            self.unlock_audio();
+        }
+        stores::status(cx).update(cx, |st, cx| st.update_viewer(|v| v.paused = !v.paused, cx));
+    }
+
     fn playback_paused(&self, viewer: &StatusViewerState, cx: &App) -> bool {
         viewer.paused
             || viewer.menu_open
@@ -449,6 +474,13 @@ impl StatusOverlay {
             || viewer.caption_expanded
             || viewer.viewers_sheet_open
             || !self.viewer_reply_input.read(cx).value().is_empty()
+    }
+
+    fn voice_finished(&self, viewer: &StatusViewerState) -> bool {
+        // Pausing after the last full buffer drops the stream before it can
+        // report completion. An active player still owns its final samples.
+        self.audio_player.is_finished()
+            || (!self.audio_player.is_active() && viewer.progress_ms >= viewer.duration_ms)
     }
 
     fn advance_video(&mut self, msg: &ChatMessage, cx: &mut Context<Self>) -> bool {
@@ -533,11 +565,37 @@ impl StatusOverlay {
                         cx.notify();
                         return 1u8;
                     }
-                    let next_ms = v.progress_ms.saturating_add(dt_ms);
-                    if next_ms >= v.duration_ms {
-                        overlay.step_viewer(true, cx);
-                        return 0u8;
-                    }
+                    let next_ms = if !v.muted && matches!(overlay.asset, Some(SlideAsset::Voice(_)))
+                    {
+                        let player = &overlay.audio_player;
+                        if player.playback_error().is_some() {
+                            overlay.audio_player.stop();
+                            overlay.asset = Some(SlideAsset::Failed);
+                            cx.notify();
+                            return 1u8;
+                        }
+                        if overlay.voice_finished(&v) {
+                            overlay.step_viewer(true, cx);
+                            return 0u8;
+                        }
+                        if !player.is_playing() {
+                            return 1u8;
+                        }
+                        if player.output_suspended() {
+                            overlay.audio_player.stop();
+                            stores::status(cx)
+                                .update(cx, |st, cx| st.update_viewer(|v| v.paused = true, cx));
+                            return 1u8;
+                        }
+                        voice_position_ms(v.duration_ms, player.total_secs(), player.elapsed_secs())
+                    } else {
+                        let next = v.progress_ms.saturating_add(dt_ms);
+                        if next >= v.duration_ms {
+                            overlay.step_viewer(true, cx);
+                            return 0u8;
+                        }
+                        next
+                    };
                     stores::status(cx).update(cx, |st, cx| {
                         st.update_viewer(
                             |state| {
@@ -654,15 +712,17 @@ impl StatusOverlay {
                 let inline =
                     (!media.data_is_preview && !media.data.is_empty()).then(|| media.data.clone());
                 self.media_task = Some(cx.spawn(async move |this, cx| {
-                    let mut asset = None;
+                    let mut asset = Err(SourceMiss::Corrupt);
+                    let mut unsupported = false;
                     for bytes in downloaded.into_iter().chain(inline) {
                         asset = decoder.prepare(cx, bytes).await;
-                        if asset.is_some() {
+                        unsupported |= matches!(asset, Err(SourceMiss::Unsupported));
+                        if asset.is_ok() {
                             break;
                         }
                     }
                     let mut rejected = None;
-                    if asset.is_none()
+                    if asset.is_err()
                         && let (Some(client), Some(key)) = (&client, key)
                         && let Ok(Ok(bytes)) = client
                             .media_cache()
@@ -670,11 +730,13 @@ impl StatusOverlay {
                             .await
                     {
                         asset = decoder.prepare(cx, bytes).await;
-                        if asset.is_none() {
-                            rejected = Some(key);
+                        match asset {
+                            Err(SourceMiss::Corrupt) => rejected = Some(key),
+                            Err(SourceMiss::Unsupported) => unsupported = true,
+                            Ok(_) => {}
                         }
                     }
-                    if asset.is_none()
+                    if asset.is_err()
                         && let Some(dl) = dl
                     {
                         let hash = dl.content_hash().to_vec();
@@ -684,14 +746,16 @@ impl StatusOverlay {
                         {
                             asset = decoder.prepare(cx, std::sync::Arc::new(bytes)).await;
                         }
-                        if asset.is_none()
+                        if asset.is_err()
+                            && (rejected.is_some()
+                                || (!unsupported && !matches!(asset, Err(SourceMiss::Unsupported))))
                             && cx.update(|cx| current(cx))
                             && let Some(client) = client
                             && let Ok(Ok(bytes)) =
                                 client.download_after_cache_read(dl, rejected).await
                         {
                             asset = decoder.prepare(cx, bytes.clone()).await;
-                            if matches!(asset, Some(SlideAsset::Photo(_) | SlideAsset::Voice(_)))
+                            if matches!(asset, Ok(SlideAsset::Photo(_) | SlideAsset::Voice(_)))
                                 && !hash.is_empty()
                                 && cx.update(|cx| current(cx))
                             {
@@ -701,7 +765,7 @@ impl StatusOverlay {
                     }
                     let _ = this.update(cx, |overlay, cx| {
                         if current(cx) {
-                            if let Some(SlideAsset::Voice(clip)) = &asset {
+                            if let Ok(SlideAsset::Voice(clip)) = &asset {
                                 let duration_ms = (clip.duration().as_millis() as u64).max(1);
                                 stores::status(cx).update(cx, |st, cx| {
                                     st.update_viewer(|v| v.duration_ms = duration_ms, cx);
@@ -723,7 +787,7 @@ impl StatusOverlay {
                     self.audio_player.stop();
                 }
             } else if !self.audio_player.is_active()
-                && !self.audio_player.is_finished()
+                && !self.voice_finished(viewer)
                 && elapsed < clip.duration()
                 && clip.play_from(&mut self.audio_player, elapsed).is_err()
             {
@@ -861,21 +925,35 @@ mod tests {
     }
 
     #[test]
+    fn unmuted_voice_progress_follows_playback_not_the_poll_interval() {
+        assert_eq!(voice_position_ms(2000, 2.0, 0.0), 0);
+        assert_eq!(voice_position_ms(2000, 2.0, 1.95), 1950);
+        assert_eq!(voice_position_ms(2000, 0.5, 0.45), 1950);
+    }
+
+    #[test]
+    fn unsupported_voice_keeps_other_sources_eligible() {
+        assert!(matches!(
+            voice_result(Err(oxidezap_audio::PlayerError::NoSupportedConfig)),
+            Err(SourceMiss::Unsupported)
+        ));
+    }
+
+    #[test]
     fn only_unreadable_voice_data_allows_cache_replacement() {
         use oxidezap_audio::PlayerError;
         for error in [
             PlayerError::EmptyAudio,
             PlayerError::DecodeError("corrupt".into()),
         ] {
-            assert!(voice_result(Err(error)).is_none());
+            assert!(matches!(voice_result(Err(error)), Err(SourceMiss::Corrupt)));
         }
         for error in [
             PlayerError::NoOutputDevice,
-            PlayerError::NoSupportedConfig,
             PlayerError::DeviceError("offline".into()),
             PlayerError::StreamError("stream".into()),
         ] {
-            assert!(matches!(voice_result(Err(error)), Some(SlideAsset::Failed)));
+            assert!(matches!(voice_result(Err(error)), Ok(SlideAsset::Failed)));
         }
     }
 
@@ -920,8 +998,16 @@ mod tests {
         overlay.update(cx, |v, cx| {
             assert!(v.is_active_media_ready(&msg, cx));
             let duration = stores::status(cx).read(cx).viewer().unwrap().duration_ms;
-            assert!((1950..=2050).contains(&duration), "{duration}");
+            assert_eq!(duration, 2000);
             assert!(!v.audio_player.is_active());
+            let mut resumed = stores::status(cx).read(cx).viewer().unwrap().clone();
+            resumed.muted = false;
+            resumed.progress_ms = duration - 1;
+            assert!(!v.voice_finished(&resumed));
+            resumed.progress_ms = duration;
+            v.audio_player.stop();
+            v.sync_active_media(&msg, &resumed, cx);
+            assert!(v.voice_finished(&resumed));
             v.stop_viewer(cx);
         });
     }

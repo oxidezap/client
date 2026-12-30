@@ -619,3 +619,38 @@ async fn outgoing_channel_posts_are_not_statuses() {
     assert_eq!(statuses.len(), 1);
     assert_eq!(statuses[0].1.id, "STATUS");
 }
+
+#[tokio::test]
+async fn revoking_a_live_status_retires_its_badge_without_owing_chat_receipts() {
+    let (_, store) = test_store().await;
+    let status = jid(STATUS_BROADCAST);
+    feed(
+        &store,
+        [message_event(
+            wa::Message::text("update"),
+            incoming_info(STATUS_BROADCAST, PEER, "post", 100),
+        )],
+    )
+    .await;
+    let (rows, tail) = store.page_with_unread(&status, None, 10).await.unwrap();
+    assert!(!rows[0].is_unread_candidate());
+    assert_eq!(store.chat(&status).await.unwrap().unwrap().unread_count, 1);
+    feed(
+        &store,
+        [message_event(
+            revoke("post"),
+            incoming_info(STATUS_BROADCAST, PEER, "revoke", 101),
+        )],
+    )
+    .await;
+    assert!(
+        store
+            .message(&status, "post")
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert_eq!(store.chat(&status).await.unwrap().unwrap().unread_count, 0);
+    assert_eq!(tail, 0);
+}

@@ -67,7 +67,11 @@ impl VoiceDecoder {
                     .as_deref()
                     == Some("EncodingError")
                 {
-                    PlayerError::DecodeError(format!("{e:?}"))
+                    if crate::ogg_opus::damaged_voice(&bytes) {
+                        PlayerError::DecodeError(format!("{e:?}"))
+                    } else {
+                        PlayerError::NoSupportedConfig
+                    }
                 } else {
                     PlayerError::DeviceError(format!("{e:?}"))
                 }
@@ -92,10 +96,11 @@ impl VoiceClip {
         elapsed: std::time::Duration,
     ) -> Result<(), PlayerError> {
         let context = player.context()?;
-        player.stop();
+        let completion = player.replace_clip();
         let _ = context.resume();
         {
             let mut state = player.state.borrow_mut();
+            state.completion = completion;
             state.duration = self.0.duration();
             state.buffer = Some(self.0.clone());
             state.follows_speed = false;
@@ -155,6 +160,7 @@ struct Playing {
     duration: f64,
     is_playing: bool,
     finished: bool,
+    failure: Option<String>,
     playback_start: PlaybackStart,
     /// Where a seek asked to be while the clip was still decoding, as a
     /// fraction — the duration is not known until the buffer is.
@@ -200,6 +206,7 @@ impl Default for Playing {
             duration: 0.0,
             is_playing: false,
             finished: false,
+            failure: None,
             playback_start: PlaybackStart::default(),
             pending_seek: None,
             pending_pause: false,
@@ -223,7 +230,15 @@ pub struct AudioPlayer {
     /// One context, resumed on the first play, is what a browser expects.
     context: Option<AudioContext>,
     state: Rc<RefCell<Playing>>,
+    next_completion: Option<oneshot::Sender<()>>,
     speed: f32,
+}
+
+impl Drop for AudioPlayer {
+    fn drop(&mut self) {
+        // A pending browser promise can outlive the player and still hold Playing.
+        self.stop();
+    }
 }
 
 impl Default for AudioPlayer {
@@ -238,6 +253,7 @@ impl AudioPlayer {
         Self {
             context: None,
             state: Rc::new(RefCell::new(Playing::default())),
+            next_completion: None,
             speed: 1.0,
         }
     }
@@ -280,6 +296,10 @@ impl AudioPlayer {
     }
 
     #[must_use]
+    pub fn voice_rate_requires_restart(&self) -> bool {
+        false
+    }
+
     pub fn speed(&self) -> f32 {
         self.speed
     }
@@ -293,11 +313,18 @@ impl AudioPlayer {
         }
     }
 
-    /// A receiver that fires when the clip runs to its end.
+    /// Completion for the next clip. Stopping a clip cancels its receiver.
     pub fn on_complete(&mut self) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        self.state.borrow_mut().completion = Some(tx);
+        self.next_completion = Some(tx);
         rx
+    }
+
+    #[must_use]
+    pub fn output_suspended(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(|ctx| ctx.state() != web_sys::AudioContextState::Running)
     }
 
     #[must_use]
@@ -326,6 +353,11 @@ impl AudioPlayer {
     #[must_use]
     pub fn is_loading(&self) -> bool {
         self.state.borrow().is_loading()
+    }
+
+    #[must_use]
+    pub fn playback_error(&self) -> Option<String> {
+        self.state.borrow().failure.clone()
     }
 
     #[must_use]
@@ -459,7 +491,7 @@ impl AudioPlayer {
             return Err(PlayerError::EmptyAudio);
         }
         let context = self.context()?;
-        self.stop();
+        let completion = self.replace_clip();
 
         // A page that has not been clicked yet has a suspended context, and a
         // node started on one makes no sound and never fires `ended`.
@@ -471,7 +503,11 @@ impl AudioPlayer {
             .map_err(|e| PlayerError::DecodeError(format!("{e:?}")))?;
 
         // After `stop` above, which cleared it: this run is the one decoding.
-        self.state.borrow_mut().decoding = true;
+        {
+            let mut state = self.state.borrow_mut();
+            state.completion = completion;
+            state.decoding = true;
+        }
 
         let state = Rc::clone(&self.state);
         let context = context.clone();
@@ -489,8 +525,10 @@ impl AudioPlayer {
                         return;
                     }
                     let Ok(buffer) = decoded.dyn_into::<AudioBuffer>() else {
-                        warn!("the browser decoded something that is not an audio buffer");
-                        give_up(&state);
+                        give_up(
+                            &state,
+                            PlayerError::DecodeError("Expected an audio buffer".into()),
+                        );
                         return;
                     };
                     info!("decoded {:.1}s of audio", buffer.duration());
@@ -518,17 +556,13 @@ impl AudioPlayer {
                         let state = state.borrow();
                         state.chosen
                     };
-                    start(&context, &buffer, &state, speed, offset);
                     if stay_paused {
-                        // Started and stopped rather than never started: the
-                        // node is what carries the position, and a pause is
-                        // "here, not playing" rather than "nowhere".
-                        stop_node(&state);
                         state.borrow_mut().offset = offset;
+                    } else {
+                        start(&context, &buffer, &state, speed, offset);
                     }
                 }
                 Err(e) => {
-                    warn!("the browser could not decode this clip: {e:?}");
                     // The same check the success path makes, and for a
                     // sharper reason: `give_up` finishes the run and takes
                     // the completion sender, so an abandoned clip's failure
@@ -538,7 +572,16 @@ impl AudioPlayer {
                         log::debug!("dropping a failed decode the user moved on from");
                         return;
                     }
-                    give_up(&state);
+                    let field = |name: &str| {
+                        js_sys::Reflect::get(&e, &name.into())
+                            .ok()
+                            .and_then(|v| v.as_string())
+                    };
+                    let detail = match (field("name"), field("message")) {
+                        (Some(name), Some(message)) => format!("{name}: {message}"),
+                        _ => format!("{e:?}"),
+                    };
+                    give_up(&state, PlayerError::DecodeError(detail));
                 }
             }
         });
@@ -590,7 +633,7 @@ impl AudioPlayer {
             return Err(PlayerError::EmptyAudio);
         }
         let context = self.context()?;
-        self.stop();
+        let completion = self.replace_clip();
         let _ = context.resume();
 
         let frames = u32::try_from(samples.len()).unwrap_or(u32::MAX);
@@ -607,6 +650,7 @@ impl AudioPlayer {
 
         {
             let mut state = self.state.borrow_mut();
+            state.completion = completion;
             state.duration = buffer.duration();
             state.offset = 0.0;
             state.finished = false;
@@ -625,10 +669,18 @@ impl AudioPlayer {
         Ok(())
     }
 
+    fn replace_clip(&mut self) -> Option<oneshot::Sender<()>> {
+        let next = self.next_completion.take();
+        self.stop();
+        next
+    }
+
     /// Stop and forget the clip.
     pub fn stop(&mut self) {
+        self.next_completion = None;
         stop_node(&self.state);
         let mut state = self.state.borrow_mut();
+        state.completion = None;
         // Anything still decoding was for the clip being forgotten.
         state.generation = state.generation.wrapping_add(1);
         state.decoding = false;
@@ -636,6 +688,7 @@ impl AudioPlayer {
         state.offset = 0.0;
         state.duration = 0.0;
         state.finished = false;
+        state.failure = None;
         state.playback_start = PlaybackStart::default();
         state.pending_seek = None;
         state.pending_pause = false;
@@ -728,12 +781,14 @@ impl AudioPlayer {
 /// unresolved and the player with no buffer, so every later tap called
 /// `resume`, which does nothing, and the note stayed stuck until something
 /// else was selected. Firing completion is what releases it.
-fn give_up(state: &Rc<RefCell<Playing>>) {
+fn give_up(state: &Rc<RefCell<Playing>>, error: PlayerError) {
+    warn!("{error}");
     let completion = {
         let mut state = state.borrow_mut();
         state.is_playing = false;
         state.decoding = false;
         state.finished = true;
+        state.failure = Some(error.to_string());
         state.buffer = None;
         state.pending_seek = None;
         state.pending_pause = false;
@@ -758,20 +813,24 @@ fn start(
     // Logging and returning left that receiver unresolved and the player with
     // no node, so every later tap called `resume`, which does nothing, and
     // the note stayed stuck until something else was selected.
-    let Ok(node) = context.create_buffer_source() else {
-        warn!("the browser refused a source node");
-        give_up(state);
-        return;
+    let node = match context.create_buffer_source() {
+        Ok(node) => node,
+        Err(e) => {
+            give_up(
+                state,
+                PlayerError::StreamError(format!("Audio source creation failed: {e:?}")),
+            );
+            return;
+        }
     };
     node.set_buffer(Some(buffer));
     node.playback_rate().set_value(speed);
     state.borrow_mut().rate = f64::from(speed);
-    if node
-        .connect_with_audio_node(&context.destination())
-        .is_err()
-    {
-        warn!("the browser refused to connect the source node");
-        give_up(state);
+    if let Err(e) = node.connect_with_audio_node(&context.destination()) {
+        give_up(
+            state,
+            PlayerError::StreamError(format!("Audio connection failed: {e:?}")),
+        );
         return;
     }
 
@@ -817,18 +876,19 @@ fn start(
     // only thing that fires completion for a run that plays to its end, so
     // starting without it makes a clip that sounds correct and leaves the UI
     // showing it as playing for good — which is worse than not playing it.
-    if node
-        .add_event_listener_with_callback("ended", ended.as_ref().unchecked_ref())
-        .is_err()
-    {
-        warn!("the browser refused an ended listener");
-        give_up(state);
+    if let Err(e) = node.add_event_listener_with_callback("ended", ended.as_ref().unchecked_ref()) {
+        give_up(
+            state,
+            PlayerError::StreamError(format!("Audio completion listener failed: {e:?}")),
+        );
         return;
     }
 
     if let Err(e) = node.start_with_when_and_grain_offset(0.0, offset) {
-        warn!("the browser refused to start playback: {e:?}");
-        give_up(state);
+        give_up(
+            state,
+            PlayerError::StreamError(format!("Audio playback failed: {e:?}")),
+        );
         return;
     }
 

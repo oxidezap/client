@@ -155,6 +155,43 @@ fn video_rate_survives_seek_and_is_independent_of_voice_speed() {
     );
 }
 
+#[wasm_bindgen(inline_js = r#"
+export function suspendedVoiceContext() {
+    const state = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state');
+    const resume = AudioContext.prototype.resume;
+    let calls = 0;
+    Object.defineProperty(BaseAudioContext.prototype, 'state', {
+        ...state, get() { return calls > 1 ? "running" : "suspended"; }
+    });
+    AudioContext.prototype.resume = function() { calls++; return Promise.resolve(); };
+    return () => {
+        Object.defineProperty(BaseAudioContext.prototype, 'state', state);
+        AudioContext.prototype.resume = resume;
+        return calls;
+    };
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(js_name = suspendedVoiceContext)]
+    fn suspended_voice_context() -> js_sys::Function;
+}
+
+#[wasm_bindgen_test]
+fn a_blocked_voice_context_can_be_unlocked_by_the_next_gesture() {
+    let restore = suspended_voice_context();
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    player.unlock();
+    let blocked = player.output_suspended();
+    player.unlock();
+    let resumed = !player.output_suspended();
+    let calls = restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(
+        blocked && resumed,
+        "blocked={blocked} resumed={resumed} calls={calls:?}"
+    );
+    assert_eq!(calls.as_f64(), Some(2.0));
+}
+
 #[wasm_bindgen_test]
 async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     use oxidezap_audio::{AudioPlayer, PlayerError, VoiceDecoder};
@@ -167,6 +204,59 @@ async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     ));
     assert!(!player.is_active());
 
+    let unsupported = VoiceDecoder::prepare(std::sync::Arc::new(
+        b"fLaCexample-unrecognized-format".to_vec(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        decoder.finish(unsupported).await,
+        Err(PlayerError::NoSupportedConfig)
+    ));
+    let wav = silent_wave();
+    let prepared = VoiceDecoder::prepare(std::sync::Arc::new(wav)).unwrap();
+    let clip = decoder.finish(prepared).await.unwrap();
+    assert_eq!(clip.duration().as_millis(), 2000);
+    assert!(!player.is_active());
+}
+
+#[wasm_bindgen_test]
+async fn a_late_voice_decode_failure_belongs_only_to_the_failed_clip() {
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    let completed = player.on_complete();
+    player.play(vec![1, 2, 3]).unwrap();
+    assert!(player.is_loading());
+    completed.await.unwrap();
+    assert!(player.is_finished());
+    assert!(
+        player
+            .playback_error()
+            .is_some_and(|detail| detail.contains("EncodingError"))
+    );
+    player.stop();
+    assert!(player.playback_error().is_none());
+}
+
+#[wasm_bindgen_test]
+fn stop_releases_the_voice_observer_even_before_decoding_finishes() {
+    use tokio::sync::oneshot::error::TryRecvError;
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    let mut old = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Empty)));
+    player.stop();
+    assert!(matches!(old.try_recv(), Err(TryRecvError::Closed)));
+    let mut next = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(next.try_recv(), Err(TryRecvError::Empty)));
+    let mut replacement = player.on_complete();
+    player.play(silent_wave()).unwrap();
+    assert!(matches!(next.try_recv(), Err(TryRecvError::Closed)));
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Empty)));
+    drop(player);
+    assert!(matches!(replacement.try_recv(), Err(TryRecvError::Closed)));
+}
+
+fn silent_wave() -> Vec<u8> {
     // Two seconds of mono PCM silence at 8 kHz.
     let mut wav = b"RIFF".to_vec();
     wav.extend_from_slice(&32036u32.to_le_bytes());
@@ -181,10 +271,31 @@ async fn voice_slide_waits_for_real_browser_decode_without_starting_sound() {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&32000u32.to_le_bytes());
     wav.resize(32044, 0);
-    let prepared = VoiceDecoder::prepare(std::sync::Arc::new(wav)).unwrap();
-    let clip = decoder.finish(prepared).await.unwrap();
-    assert_eq!(clip.duration().as_millis(), 2000);
-    assert!(!player.is_active());
+    wav
+}
+
+#[wasm_bindgen_test]
+async fn voice_paused_during_a_rate_change_never_starts_until_resume() {
+    let mut player = oxidezap_audio::AudioPlayer::new();
+    assert!(!player.voice_rate_requires_restart());
+    let restore = record_rates();
+    player.play(silent_wave()).unwrap();
+    player.set_speed(1.5);
+    player.pause();
+    for _ in 0..20 {
+        if !player.is_loading() {
+            break;
+        }
+        settle().await;
+    }
+    let paused = !player.is_loading() && !player.is_active();
+    player.resume();
+    player.stop();
+    let calls = restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(paused);
+    let rates = js_sys::Array::from(&calls);
+    assert_eq!(rates.length(), 1);
+    assert_eq!(rates.get(0).as_f64(), Some(1.5));
 }
 
 struct Logger;

@@ -606,7 +606,8 @@ pub fn send_picker_sticker(chat_jid: String, sticker: oxidezap_core::PickerStick
     let Some(client) = stores::session(cx).read(cx).client_arc() else {
         return;
     };
-    let rx = client.reuse_composer_media(sticker.source, sticker.id, chat_jid);
+    let library = stores::stickers(cx);
+    let rx = client.reuse_composer_media(library.read(cx).send_request(sticker, chat_jid));
     cx.spawn(async move |_| {
         if let Ok(Err(err)) = rx.await {
             log::warn!("[stickers] send picker sticker failed: {err}");

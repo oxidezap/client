@@ -71,11 +71,7 @@ pub(crate) fn counts_incoming(kind: &str) -> bool {
 /// incoming content. The cursor and explicitly covered ids apply separately.
 #[diesel::dsl::auto_type(no_type_alias)]
 pub(crate) fn unread_candidate() -> _ {
-    let broadcast: &'static str = oxidezap_core::STATUS_BROADCAST_JID;
-    let posts: &'static str = super::status_posts::POSTS;
     incoming_content()
-        .and(m::chat_jid.ne(broadcast))
-        .and(m::chat_jid.ne(posts))
         .and(m::revoked.eq(false))
         .and(m::unread_backfill.eq(false))
 }

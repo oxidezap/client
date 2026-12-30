@@ -726,6 +726,9 @@ fn call_is_ours(
     own: &[Jid],
     party: &Jid,
 ) -> QueryResult<Option<bool>> {
+    if own.is_empty() {
+        return Ok(None);
+    }
     let mut comparable = false;
     for key in crate::lid::chat_key_candidates(conn, device_id, &party.to_non_ad_string())? {
         let Ok(alias) = key.parse::<Jid>() else {
@@ -764,7 +767,7 @@ fn apply_call_log_record(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut own = if direction.is_none() || (direction == Some(true) && group.is_none()) {
+    let mut own = if direction != Some(true) || group.is_none() {
         super::message_identity::own_participant_jids(conn, device_id)?
             .into_iter()
             .filter_map(|s| s.parse::<Jid>().ok())
@@ -772,14 +775,15 @@ fn apply_call_log_record(
     } else {
         Vec::new()
     };
-    let from_me = match direction {
-        Some(known) => known,
-        None => {
-            let Some(ours) = call_is_ours(conn, device_id, &own, &creator)? else {
-                return Ok(());
-            };
-            ours
-        }
+    // A negative SDK snapshot may only have compared one of the two
+    // account identities. A stored alias can still prove this is our call.
+    let from_me = if direction == Some(true) {
+        true
+    } else {
+        let Some(ours) = call_is_ours(conn, device_id, &own, &creator)?.or(direction) else {
+            return Ok(());
+        };
+        ours
     };
     let raw_chat = if let Some(group) = group {
         let Some(jid) = group
@@ -855,6 +859,11 @@ fn apply_call_log_record(
     };
     let msg_id = format!("call:{call_id}");
     super::chat_rows::ensure_preference_chat(conn, device_id, &chat)?;
+    // Fold prior identities before applying the current call result. The
+    // generic merge deliberately favors older rows when content ties.
+    if from_me {
+        reconcile_outgoing_call(conn, device_id, &chat, &sender, &msg_id, is_group, cs)?;
+    }
     super::message_rows::insert_with_source(
         conn,
         device_id,
@@ -881,5 +890,57 @@ fn apply_call_log_record(
     super::chat_rows::advance_chat_activity_to_newest(conn, device_id, &chat)?;
     cs.chats = true;
     cs.message_chats.insert(chat);
+    Ok(())
+}
+
+// A previous sync may have seen only the creator's unmapped LID and filed
+// this call as incoming. Only synthetic call rows can change direction.
+fn reconcile_outgoing_call(
+    conn: &mut SqliteConnection,
+    device: i32,
+    chat: &str,
+    sender: &str,
+    id: &str,
+    group: bool,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::messages as m;
+    let creators = crate::lid::chat_key_candidates(conn, device, sender)?;
+    let old_chats = if group {
+        vec![chat.to_owned()]
+    } else {
+        creators.clone()
+    };
+    let old = m::table
+        .filter(m::device_id.eq(device))
+        .filter(m::chat_jid.eq_any(&old_chats))
+        .filter(m::msg_id.eq(id))
+        .filter(m::kind.eq("call"))
+        .filter(m::proto.is_null())
+        .filter(m::from_me.eq(false))
+        .filter(m::sender_jid.eq_any(creators))
+        .select((m::id, m::chat_jid, m::timestamp_ms))
+        .load::<(i64, String, i64)>(conn)?;
+    if old.is_empty() {
+        return Ok(());
+    }
+    let outgoing = message_row(device, chat, id)
+        .filter(m::from_me.eq(true))
+        .filter(m::kind.eq("call"))
+        .filter(m::proto.is_null())
+        .select(m::id)
+        .first::<i64>(conn)
+        .optional()?;
+    let ids: Vec<_> = outgoing
+        .into_iter()
+        .chain(old.iter().map(|row| row.0))
+        .collect();
+    super::message_identity::merge_rows(conn, device, id, chat, &ids, true)?;
+    for (_, previous, timestamp) in old {
+        if previous != chat {
+            super::renditions::repair_chat(conn, device, &previous, timestamp, 0)?;
+            cs.message_chats.insert(previous);
+        }
+    }
     Ok(())
 }

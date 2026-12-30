@@ -52,6 +52,44 @@ pub(super) async fn delete_and_record<T, E: std::fmt::Display>(
     Ok(())
 }
 
+pub(super) async fn resolve_composer_media<'a>(
+    store: &oxidezap_chat_store::ChatStore,
+    stickers: &super::sticker_sync::StickerSync,
+    request: &'a oxidezap_core::ComposerMediaRequest,
+) -> Result<(wa::Message, Option<&'a str>), String> {
+    let synced = if request.source.is_none() {
+        Some(request.message_id.as_str())
+    } else {
+        request.favorite_id.as_deref()
+    };
+    if let Some(id) = synced
+        && let Some(message) = stickers.message(id)
+    {
+        return Ok((message, Some(id)));
+    }
+    for (source, message_id) in request.local_sources() {
+        let source: Jid = source
+            .parse()
+            .map_err(|_| "not a chat address".to_string())?;
+        if !(source.is_pn() || source.is_lid() || source.is_group()) {
+            return Err("that chat is unable to supply reusable media".into());
+        }
+        let candidate = match store.message(&source, message_id).await {
+            Ok(row) => row,
+            Err(oxidezap_chat_store::ChatStoreError::AmbiguousMessageId) => continue,
+            Err(error) => return Err(format!("could not read that media: {error}")),
+        };
+        let message = candidate
+            .filter(|message| !message.revoked)
+            .and_then(|message| message.message)
+            .and_then(|stored| reusable_composer_media(&stored));
+        if let Some(message) = message {
+            return Ok((message, None));
+        }
+    }
+    Err("that sticker or GIF is no longer available".into())
+}
+
 fn reusable_composer_media(original: &wa::Message) -> Option<wa::Message> {
     use whatsapp_rust::wacore::proto_helpers::MessageExt as _;
 
@@ -449,9 +487,25 @@ impl WhatsAppClient {
         message_id: String,
         target_chat_jid: String,
     ) -> Task<Result<(), String>> {
+        self.send_composer_media(oxidezap_core::ComposerMediaRequest {
+            source: source_chat_jid,
+            message_id,
+            target: target_chat_jid,
+            favorite_id: None,
+            fallbacks: Vec::new(),
+        })
+    }
+
+    // Resolve all sources before sending. Retrying a send whose acknowledgement
+    // was lost could duplicate the sticker.
+    pub fn send_composer_media(
+        &self,
+        request: oxidezap_core::ComposerMediaRequest,
+    ) -> Task<Result<(), String>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
-            let target: Jid = target_chat_jid
+            let target: Jid = request
+                .target
                 .parse()
                 .map_err(|_| "not a chat address".to_string())?;
             if !(target.is_pn() || target.is_lid() || target.is_group()) {
@@ -462,28 +516,10 @@ impl WhatsAppClient {
             let Some(live) = session.lock().await.clone() else {
                 return Err("no session yet".into());
             };
-            let mut message = if let Some(source) = source_chat_jid.as_deref() {
-                let source: Jid = source
-                    .parse()
-                    .map_err(|_| "not a chat address".to_string())?;
-                if !(source.is_pn() || source.is_lid() || source.is_group()) {
-                    return Err("that chat is unable to supply reusable media".into());
-                }
-                let stored = live
-                    .chat_store
-                    .message(&source, &message_id)
-                    .await
-                    .map_err(|error| format!("could not read that media: {error}"))?
-                    .filter(|message| !message.revoked)
-                    .and_then(|message| message.message)
-                    .ok_or_else(|| "that sticker or GIF is no longer available".to_string())?;
-                reusable_composer_media(&stored)
-            } else {
-                live.stickers.message(&message_id)
-            }
-            .ok_or_else(|| "that sticker or GIF is no longer available".to_string())?;
+            let (mut message, synced_id) =
+                resolve_composer_media(&live.chat_store, &live.stickers, &request).await?;
             let client = &live.client;
-            if source_chat_jid.is_none()
+            if let Some(synced_id) = synced_id
                 && let Some(sticker) = message.sticker_message.as_option_mut()
                 && sticker.is_animated.is_none()
                 && let Ok(bytes) = client
@@ -492,8 +528,7 @@ impl WhatsAppClient {
                 && let Ok(animated) = super::outgoing::image_has_animation(&bytes)
             {
                 if let Some(hash) = &sticker.file_enc_sha256 {
-                    live.stickers
-                        .remember_animation(&message_id, hash, animated);
+                    live.stickers.remember_animation(synced_id, hash, animated);
                 }
                 sticker.is_animated = Some(animated);
             }

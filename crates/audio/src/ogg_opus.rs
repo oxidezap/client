@@ -122,6 +122,25 @@ fn comment_header() -> Vec<u8> {
     header
 }
 
+// Browser EncodingError covers both unsupported codecs and corrupt data.
+// Only reject a cached voice note when its container provides evidence.
+#[cfg(any(test, target_family = "wasm"))]
+pub(crate) fn damaged_voice(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return true;
+    }
+    if !bytes.starts_with(b"OggS") {
+        return false;
+    }
+    let mut packets = ogg::reading::PacketReader::new(Cursor::new(bytes));
+    while let Ok(Some(packet)) = packets.read_packet() {
+        if packet.last_in_stream() {
+            return false;
+        }
+    }
+    true
+}
+
 fn rand_serial() -> u32 {
     let seed = wacore::time::now_millis() as u32;
     seed.wrapping_mul(1_103_515_245).wrapping_add(12345)
@@ -130,6 +149,14 @@ fn rand_serial() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_decode_failure_alone_does_not_prove_corruption() {
+        let valid = package(vec![vec![0xf8, 0xff, 0xfe]], 160).unwrap();
+        assert!(!damaged_voice(&valid));
+        assert!(damaged_voice(&valid[..valid.len() - 1]));
+        assert!(!damaged_voice(b"other audio format"));
+    }
 
     /// The identification header is 16 kHz mono with the pre-skip a decoder
     /// trims by; a recipient reads these bytes, so they are worth pinning.

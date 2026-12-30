@@ -43,9 +43,7 @@ pub enum Action {
     },
     ReuseComposerMedia {
         id: RequestId,
-        source: Option<String>,
-        message_id: String,
-        target: String,
+        media: Box<oxidezap_core::ComposerMediaRequest>,
         answer_to: Outbox,
     },
     ForwardMessages {
