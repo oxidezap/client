@@ -53,8 +53,8 @@ print_stderr = "deny"
 # Mirrored from the library workspace: the chat store was authored against
 # these exact feature sets, and default-features would pull in backends it
 # deliberately avoids.
-anyhow = "1.0.104"
-async-trait = "0.1.92"
+anyhow = "1.0.105"
+async-trait = "0.1.95"
 # `wasmbind` reads the clock from the browser's `Date` instead of
 # `SystemTime`, which on `wasm32-unknown-unknown` is the std function that
 # panics with "time not implemented on this platform" — and `Utc::now()` is
@@ -65,22 +65,22 @@ async-trait = "0.1.92"
 # ask for a clock are the same ones on both sides, and chrono declares
 # `wasm-bindgen`/`js-sys` under a wasm-only target table, so a native build
 # picks up nothing from it.
-chrono = { version = "0.4.45", default-features = false, features = ["wasmbind"] }
-diesel = { version = "2.3.14", default-features = false, features = ["sqlite", "r2d2", "32-column-tables"] }
-diesel_migrations = { version = "2.3.2", default-features = false, features = ["sqlite"] }
-flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
+chrono = { version = "0.4.46", default-features = false, features = ["wasmbind"] }
+diesel = { version = "2.4.1", default-features = false, features = ["sqlite", "r2d2", "32-column-tables"] }
+diesel_migrations = { version = "2.4.0", default-features = false, features = ["sqlite"] }
+flate2 = { version = "1.2.0", default-features = false, features = ["zlib-rs"] }
 # Wasm has no OS entropy source of its own: `getrandom` refuses to build for
 # `wasm32-unknown-unknown` unless a backend is named, and everything under
 # `wacore` that signs, pads or generates an id reaches for it. Declared here so
 # the one crate every other one depends on can turn the backend on for the
 # whole graph — features are additive, so naming it once is naming it
 # everywhere.
-getrandom = { version = "0.4.3", default-features = false, features = ["wasm_js"] }
+getrandom = { version = "0.4.4", default-features = false, features = ["wasm_js"] }
 # The same problem one major behind. Both are in the graph — 0.4 under
 # `wacore`, 0.2 under an older transitive dependency — and each refuses to
 # build for the web until its own backend is named, so both have to be.
 getrandom_02 = { package = "getrandom", version = "0.2.17", default-features = false, features = ["js"] }
-log = "0.4.34"
+log = "0.4.35"
 oxidezap-audio = { path = "crates/audio" }
 oxidezap-chat-store = { path = "crates/chat-store" }
 oxidezap-core = { path = "crates/core" }
@@ -94,15 +94,15 @@ oxidezap-session = { path = "crates/session" }
 oxidezap-video = { path = "crates/video" }
 oxidezap-wire = { path = "crates/wire" }
 portable-atomic = { version = "1.15.0", default-features = false, features = ["fallback"] }
-usage-rs = { version = "7.1.3", default-features = false, features = ["spec", "help", "diagnostics", "completions"] }
+usage-rs = { version = "8.0.0", default-features = false, features = ["spec", "help", "diagnostics", "completions"] }
 # The Unix syscalls the daemon and the IPC crate need (flock, getuid, kill),
 # as safe wrappers. Already in the tree transitively; declared because both
 # crates import it directly, and it replaces hand-written `extern "C"` blocks.
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "net", "process"] }
-serde = { version = "1.0.229", default-features = false, features = ["derive"] }
-serde_json = { version = "1.0.154", default-features = false }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", default-features = false }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "net", "process"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive"] }
+serde_json = { version = "1.0.157", default-features = false }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", default-features = false }
 wacore = { git = "https://github.com/oxidezap/whatsapp-rust", branch = "main" }
 wacore-binary = { git = "https://github.com/oxidezap/whatsapp-rust", branch = "main" }
 waproto = { git = "https://github.com/oxidezap/whatsapp-rust", branch = "main" }
@@ -249,27 +249,13 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.resvg]
 opt-level = "z"
-[profile.release.package.rustybuzz]
-opt-level = "z"
 [profile.release.package.tiny-skia]
 opt-level = "z"
 [profile.release.package.regex-automata]
 opt-level = "z"
 [profile.release.package.regex]
 opt-level = "z"
-[profile.release.package.markdown]
-opt-level = "z"
-[profile.release.package.html5ever]
-opt-level = "z"
-[profile.release.package.markup5ever]
-opt-level = "z"
-[profile.release.package.markup5ever_rcdom]
-opt-level = "z"
-# The charset tables, which two cold things reach: `html5ever`, on a path that
-# begins with pasting HTML into a message, and `xim-ctext`, which converts the
-# X11 input method's compound text when a composition is committed. 130 KiB of
-# Big5, GBK, JIS and KSX ideograph maps in `.rodata` alone, and neither caller
-# is in a frame.
+# Charset conversion runs on incoming messages and X11 input.
 [profile.release.package.encoding_rs]
 opt-level = "z"
 
@@ -312,13 +298,9 @@ opt-level = "z"
 # Path tessellation for the SVG icons, beside the `usvg`/`resvg`/`tiny-skia`
 # entries above that were already here: it runs when an icon is first
 # rasterized and never again.
-[profile.release.package.lyon_tessellation]
-opt-level = "z"
 [profile.release.package.lyon_path]
 opt-level = "z"
 [profile.release.package.lyon_geom]
-opt-level = "z"
-[profile.release.package.lyon_algorithms]
 opt-level = "z"
 
 # Finding the fonts. `fontconfig-parser` reads the system configuration at
@@ -335,9 +317,9 @@ opt-level = "z"
 # work, on the platform where a Wayland session does none of it.
 [profile.release.package.zed-xim]
 opt-level = "z"
-[profile.release.package.xim-ctext]
+[profile.release.package.zed-xim-ctext]
 opt-level = "z"
-[profile.release.package.xim-parser]
+[profile.release.package.zed-xim-parser]
 opt-level = "z"
 
 # The tray, which is one icon and a menu of three items, redrawn when the

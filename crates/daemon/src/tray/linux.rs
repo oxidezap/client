@@ -97,7 +97,7 @@ impl KsniTray for Item {
     /// there is not. The daemon has no window, so both are requests — see
     /// `crate::window::Toggle`, which is also what keeps a double click,
     /// which arrives as two of these, from hiding and then reopening.
-    fn activate(&mut self, _x: i32, _y: i32) {
+    fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
         self.click.click_every(self.hub.hubs());
     }
 
@@ -137,7 +137,7 @@ impl KsniTray for Item {
                 // A request, like Open: the daemon owns no window, and the
                 // front end decides what going away means for it. See
                 // `crate::window::hide`.
-                activate: Box::new(|item: &mut Self| {
+                activate: Box::new(|item: &mut Self, _xdg_token| {
                     item.hub.hide();
                 }),
                 ..Default::default()
@@ -149,7 +149,7 @@ impl KsniTray for Item {
                 // through to whoever has one — and a front end started for it
                 // when nobody is attached, which is the state the tray is
                 // most often clicked in. See `crate::window::show`.
-                activate: Box::new(|item: &mut Self| {
+                activate: Box::new(|item: &mut Self, _xdg_token| {
                     item.hub.show();
                 }),
                 ..Default::default()
@@ -163,7 +163,7 @@ impl KsniTray for Item {
                 // The daemon owns shutdown, so the menu asks rather than
                 // exits: tearing the process down from a D-Bus callback would
                 // skip the session teardown.
-                activate: Box::new(|_: &mut Self| {
+                activate: Box::new(|_: &mut Self, _xdg_token| {
                     // Asks; `main` is what acts. Stopping the process from a
                     // D-Bus callback would skip the session teardown.
                     crate::shutdown::request("tray menu");

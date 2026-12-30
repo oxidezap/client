@@ -88,7 +88,7 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
         };
         crate::platform::window_identity::apply(&mut options, cx);
 
-        if let Err(error) = cx.open_window(options, |window, cx| {
+        let opening = cx.open_window(options, |window, cx| {
             crate::theme::sync_window_appearance(window.appearance(), cx);
             window
                 .observe_window_appearance(|window, cx| {
@@ -124,7 +124,7 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
             let handle = window.window_handle();
             cx.global_mut::<hooks::HooksRuntime>().window = Some(handle);
             cx.on_system_notification_response(move |response, cx| {
-                cx.dismiss_system_notification(&response.tag);
+                cx.dismiss_system_notification(&response.tag).detach();
                 hooks::attention::activate(&response.tag, cx);
             });
             cx.spawn(async move |cx| {
@@ -151,12 +151,15 @@ fn open_the_window(launch_intent: Option<oxidezap_core::SendIntent>) {
                 .detach();
                 AppRoot::new(cx)
             })
-        }) {
-            log::error!("Failed to open main window: {error}");
-            cx.quit();
-        } else {
-            cx.activate(true);
-        }
+        });
+        cx.spawn(async move |cx| match opening.await {
+            Ok(_) => cx.update(|cx| cx.activate(true)),
+            Err(error) => {
+                log::error!("Failed to open main window: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     };
 
     assets::log_nav_icon_diagnostics();

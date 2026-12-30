@@ -12,7 +12,7 @@ repository.workspace = true
 # Racing a future against a timer, which is the whole of `with_timeout` and
 # the only executor-free combinator this crate needs. The same crate the
 # session, the plugin host and the window already race with.
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 # The desktop's executor *and* its clock: `spawn` is `tokio::spawn` and
 # `sleep` is the wheel a runtime already carries. `rt` rather than
 # `rt-multi-thread` — nothing here builds a runtime, it only reaches the one
@@ -29,10 +29,10 @@ tokio = { workspace = true, features = ["rt", "time"] }
 [target.'cfg(target_family = "wasm")'.dependencies]
 futures-channel = "0.3.34"
 log = { workspace = true }
-js-sys = "0.3.106"
-wasm-bindgen = "0.2.129"
-wasm-bindgen-futures = "0.4.79"
-web-sys = { version = "0.3.106", features = ["Window", "WorkerGlobalScope"] }
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3.108", features = ["Window", "WorkerGlobalScope"] }
 
 [lints]
 workspace = true

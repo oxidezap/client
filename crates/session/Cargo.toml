@@ -15,7 +15,7 @@ test-support = ["whatsapp-rust/test-support"]
 anyhow = { workspace = true }
 # `buffer_unordered`, for resolving a status audience a few lookups at a time.
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-base64 = "0.22.1"
+base64 = "0.23.1"
 async-channel = "2.5.0"
 async-trait = { workspace = true }
 # What an outgoing picture says about itself: its dimensions, and the small
@@ -114,16 +114,16 @@ whatsapp-rust-sqlite-storage = { workspace = true, default-features = false }
 # The browser, bound from Rust: the WebSocket, `fetch` and `setTimeout` that
 # stand in for the transport, the HTTP client and the runtime the defaults
 # would have supplied.
-bytes = "1.12.1"
+bytes = "1.12.2"
 futures-channel = "0.3.34"
 # `or`, for racing a future against its own cancellation.
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 getrandom = { workspace = true }
 getrandom_02 = { workspace = true }
-js-sys = "0.3.106"
-wasm-bindgen = "0.2.129"
-wasm-bindgen-futures = "0.4.79"
-web-sys = { version = "0.3.106", features = [
+js-sys = "0.3.108"
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3.108", features = [
     "BinaryType",
     "CloseEvent",
     "Event",
@@ -160,11 +160,12 @@ web-sys = { version = "0.3.106", features = [
 # and `sqlite-wasm-vfs` is where the durable one lives. See `src/store/`.
 # VFS 0.3 removes relaxed_idb, which holds existing browser databases.
 # Keep its matching callback ABI until IndexedDB data has a migration path.
+# Diesel 2.4 requires <0.7. The last VFS with IndexedDB requires 0.5.
 sqlite-wasm-rs = { version = "0.5.5", default-features = false }
 sqlite-wasm-vfs = "0.2.0"
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
-wasm-bindgen-test = "0.3.79"
+wasm-bindgen-test = "0.3.81"
 
 # The cancellation semantics `net::abort_requested` decides are the same on
 # both targets — a `oneshot` and nothing else — so the test that pins them
@@ -173,7 +174,7 @@ wasm-bindgen-test = "0.3.79"
 [dev-dependencies]
 diesel = { workspace = true }
 futures-channel = "0.3.34"
-futures-lite = "2.6.1"
+futures-lite = "2.7.0"
 
 [lints]
 workspace = true

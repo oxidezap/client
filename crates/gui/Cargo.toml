@@ -33,14 +33,14 @@ anyhow = { workspace = true }
 chrono = { workspace = true, features = ["std", "clock"] }
 # Unicode sequences, searchable names, shortcodes and skin-tone variants.
 emojis = "0.9.1"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 
 # GPUI backend.
-gpui = { package = "gpui-fast", version = "0.1.13" }
+gpui = { package = "gpui-fast", version = "0.1.25" }
 
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 # Ordered maps for deterministic cache eviction
-indexmap = "2.14.2"
+indexmap = "2.15.0"
 log = { workspace = true }
 
 oxidezap-audio = { workspace = true }
@@ -56,22 +56,22 @@ portable-atomic = { workspace = true }
 # file has never asked for — an SVG one and a `pic`/troff one — and the whole
 # use of it is `render::<image::Luma<u8>>()` in `features/pairing.rs`, which is
 # the `image` feature.
-qrcode = { version = "0.14.1", default-features = false, features = ["image"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["image"] }
 # `include-exclude` is not a default feature, and the icon set is selected
 # with `#[include]`. It resolves on the host through another crate in the
 # graph turning it on, and nothing does that for the web — where the same
 # attributes then fail to compile rather than being quietly ignored.
-rust-embed = { version = "8.13.0", features = ["include-exclude", "interpolate-folder-path"] }
+rust-embed = { version = "8.14.0", features = ["include-exclude", "interpolate-folder-path"] }
 # theme.json: the palette is data, so it needs a schema and a parser.
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
-smallvec = "1.16.4"
+smallvec = "1.16.7"
 # Verify same-origin script-font assets before parsing or caching their bytes.
-sha2 = { version = "0.11.1", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
 # Racing two futures, and nothing else. The executor-free half of `smol`,
 # which is all the window ever used it for besides timers — and the only half
 # that builds for a page, since `smol`'s timer is an epoll loop.
-futures-lite = { version = "2.6.1", default-features = false, features = ["std"] }
+futures-lite = { version = "2.7.0", default-features = false, features = ["std"] }
 # Channels only. The session runs in another process now, so nothing here
 # needs a runtime to drive it.
 tokio = { workspace = true, features = ["sync"] }
@@ -84,14 +84,14 @@ wacore = { workspace = true }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 # Timers, on a platform that has a reactor to run them on.
 smol = "2.0.2"
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.13", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
-openh264 = "0.9.9" # H.264 software decoder
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.25", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
+openh264 = "0.9.10" # H.264 software decoder
 
 # The one Win32 constant the daemon spawn names (`CREATE_NO_WINDOW`), and
 # nothing else: process creation flags are std, and the value itself belongs
 # to the OS rather than to a literal in the call.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_System_Threading", "Win32_System_ProcessStatus"] }
+windows-sys = { version = "0.101.0", features = ["Win32_System_Threading", "Win32_System_ProcessStatus"] }
 
 # Native notification authorization and the process-level active state. GPUI
 # already uses this objc2 family internally; declared because this crate calls
@@ -123,11 +123,11 @@ getrandom = { workspace = true }
 oxidezap-platform = { workspace = true }
 # The oneshot behind "wait for the file dialog to end"; see `platform/plugins.rs`.
 futures-channel = "0.3.34"
-js-sys = "0.3.106"
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.13" }
-wasm-bindgen = "0.2.129"
-wasm-bindgen-futures = "0.4.79"
-web-sys = { version = "0.3.106", features = [
+js-sys = "0.3.108"
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.25" }
+wasm-bindgen = "0.2.131"
+wasm-bindgen-futures = "0.4.81"
+web-sys = { version = "0.3.108", features = [
     "console",
     "Navigator",
     "Notification",
@@ -196,8 +196,8 @@ web-sys = { version = "0.3.106", features = [
 # hold a browser-only failure under `cargo test` by building the same thing —
 # the crate is already in the graph on every platform, and this only names it.
 [dev-dependencies]
-gpui = { package = "gpui-fast", version = "0.1.13", features = ["test-support"] }
-gpui_wgpu = { package = "gpui-fast-wgpu", version = "0.1.13", features = ["test-support"] }
+gpui = { package = "gpui-fast", version = "0.1.25", features = ["test-support"] }
+gpui_wgpu = { package = "gpui-fast-wgpu", version = "0.1.25", features = ["test-support"] }
 # The same synthetic chats and messages every crate above core tests against.
 oxidezap-core = { workspace = true, features = ["fixtures"] }
 

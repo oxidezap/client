@@ -1,16 +1,15 @@
 # Modified by Longbridge for gpui-fast publication.
 [package]
 name = "gpui-fast-web"
-version = "0.1.13"
+version = "0.1.25"
 publish = ["crates-io"]
 edition = "2024"
 license = "Apache-2.0"
-autoexamples = false
+description = "gpui_platform_web: GPUI with gpui-fast rendering and layout optimizations"
 repository = "https://github.com/longbridge/gpui-fast"
-homepage = "https://github.com/longbridge/gpui-fast"
 readme = "README.md"
-documentation = "https://docs.rs/gpui-fast-web/0.1.13/gpui_web/"
-description = "gpui_web: GPUI with gpui-fast rendering and layout optimizations"
+autoexamples = false
+documentation = "https://docs.rs/gpui-fast-web/0.1.25/gpui_platform_web/"
 autobenches = false
 autotests = false
 authors = ["Longbridge"]
@@ -18,15 +17,15 @@ include = ["/src/**", "/resources/**", "/build.rs", "/Cargo.toml", "/README.md",
 
 [features]
 default = ["multithreaded"]
-multithreaded = ["dep:wasm_thread", "scheduler/wasm-threads"]
+multithreaded = ["dep:wasm_thread", "gpui_scheduler/wasm-threads"]
 
 [lib]
-path = "src/gpui_web.rs"
+path = "src/gpui_platform_web.rs"
 doctest = false
-name = "gpui_web"
+name = "gpui_platform_web"
 
 [dependencies]
-unicode-properties = "=0.1.3"
+unicode-properties = "0.1.3"
 
 [dependencies.unicode-script]
 version = "0.5.7"
@@ -37,25 +36,30 @@ version = "1.10"
 [target."cfg(target_family = \"wasm\")".dependencies.gpui]
 default-features = false
 package = "gpui-fast"
-version = "^0.1.13"
+version = "^0.1.25"
 path = "../gpui"
 
-[target."cfg(target_family = \"wasm\")".dependencies.scheduler]
-package = "gpui-pre-scheduler"
-version = "=0.3.11"
+[target."cfg(target_family = \"wasm\")".dependencies.gpui_util]
+package = "gpui_util"
+version = "=0.3.0"
+
+[target."cfg(target_family = \"wasm\")".dependencies.gpui_scheduler]
+package = "gpui-fast-scheduler"
+version = "^0.1.25"
+path = "../gpui_scheduler"
 
 [target."cfg(target_family = \"wasm\")".dependencies.parking_lot]
 version = "0.12.1"
 features = ["nightly"]
 
-[target."cfg(target_family = \"wasm\")".dependencies.gpui_wgpu]
+[target."cfg(target_family = \"wasm\")".dependencies.gpui_renderer_wgpu]
 package = "gpui-fast-wgpu"
-version = "^0.1.13"
-path = "../gpui_wgpu"
+version = "^0.1.25"
+path = "../gpui_renderer_wgpu"
 
 [target."cfg(target_family = \"wasm\")".dependencies.http_client]
-package = "gpui-pre-http-client"
-version = "=0.3.11"
+package = "gpui_http_client"
+version = "=0.3.0"
 
 [target."cfg(target_family = \"wasm\")".dependencies.anyhow]
 version = "1.0.86"
@@ -105,7 +109,7 @@ optional = true
 
 [target."cfg(target_family = \"wasm\")".dependencies.web-sys]
 version = "0.3"
-features = ["console", "Blob", "Clipboard", "ClipboardEvent", "ClipboardItem", "CompositionEvent", "CssStyleDeclaration", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DomRect", "DragEvent", "Element", "EventTarget", "File", "FocusOptions", "HtmlCanvasElement", "HtmlElement", "HtmlTextAreaElement", "IdleDeadline", "IdleRequestOptions", "ImageData", "InputEvent", "KeyboardEvent", "Location", "MediaQueryList", "MouseEvent", "Navigator", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "PointerEvent", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamReadResult", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverSize", "ResizeObserverOptions", "Screen", "Storage", "TextMetrics", "VisualViewport", "Headers", "Request", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "WheelEvent", "Window"]
+features = ["console", "AbortController", "AbortSignal", "Blob", "Clipboard", "ClipboardEvent", "ClipboardItem", "CompositionEvent", "CssStyleDeclaration", "DataTransfer", "DataTransferItem", "DataTransferItemList", "Document", "DomRect", "DragEvent", "Element", "EventTarget", "File", "FocusOptions", "HtmlCanvasElement", "HtmlElement", "HtmlTextAreaElement", "IdleDeadline", "IdleRequestOptions", "ImageData", "InputEvent", "KeyboardEvent", "Location", "MediaQueryList", "MouseEvent", "Navigator", "OffscreenCanvas", "OffscreenCanvasRenderingContext2d", "Performance", "PointerEvent", "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamReadResult", "ResizeObserver", "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverSize", "ResizeObserverOptions", "Screen", "Storage", "TextMetrics", "VisualViewport", "Headers", "Request", "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "WheelEvent", "Window"]
 
 [lints.rust.unexpected_cfgs]
 level = "allow"
