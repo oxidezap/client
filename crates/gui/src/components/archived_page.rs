@@ -2,8 +2,6 @@
 //! matches the main Chats list (avatars, status rings, disappearing badges,
 //! unread counters, delivery ticks, previews, and right-click context menu).
 
-use std::marker::PhantomData;
-
 use gpui::{
     App, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Point, Render, ScrollHandle, SharedString,
@@ -166,13 +164,12 @@ impl Render for ArchivedPage {
                         community_parent: None,
                         parent_avatar_key: None,
                         presence,
-                        preview_sticker: None,
+                        show_sticker: false,
                         status_ring: None,
                         selected: is_selected,
                         multi_select: false,
                         checked: false,
                         now,
-                        _marker: PhantomData,
                     },
                     move |_, cx| {
                         crate::hooks::select_chat(Some(jid_sel.clone()), cx);

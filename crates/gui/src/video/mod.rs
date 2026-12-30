@@ -25,6 +25,7 @@ mod audio;
 mod call;
 /// Getting H.264 out of an MP4, for whichever decoder reads it.
 mod demux;
+pub(crate) use demux::damaged_container;
 /// What every decoded picture obeys, whichever decoder produced it.
 mod geometry;
 mod player;
@@ -54,7 +55,7 @@ pub use call::{CallFrame, CallVideo, FrameSink, LatestFrames};
 pub use recovery::RecoverySink;
 
 // Video player state machine
-pub use player::{VideoPlayer, VideoPlayerState};
+pub use player::{LoadStage, VideoPlayer, VideoPlayerState};
 pub use texture::video_image;
 
 /// Return a decoder with the opening picture ready for playback and poster caching.

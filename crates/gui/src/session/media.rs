@@ -1110,6 +1110,18 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_recovered_download_replaces_the_broken_persistent_copy() {
+        let dir = scratch("repair");
+        let path = dir.join("content.bin");
+        persistent_imp::replace(&path, b"truncated");
+        persistent_imp::replace(&path, b"complete video");
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete video");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The front end can be the one that creates the cache — it stages a
     /// recording before the account has ever cached a download — and
     /// `create_dir_all` made it at the umask's mode. Nothing on this side
@@ -1281,7 +1293,7 @@ pub(crate) fn read_persistent_media_async(
     persistent_imp::read_async(content_hash)
 }
 
-pub(crate) fn write_persistent_media_async(content_hash: Vec<u8>, bytes: Vec<u8>) {
+pub(crate) fn write_persistent_media_async(content_hash: Vec<u8>, bytes: Arc<Vec<u8>>) {
     persistent_imp::write_async(content_hash, bytes);
 }
 
@@ -1319,7 +1331,7 @@ mod persistent_imp {
         rx
     }
 
-    pub(super) fn write_async(hash: Vec<u8>, bytes: Vec<u8>) {
+    pub(super) fn write_async(hash: Vec<u8>, bytes: std::sync::Arc<Vec<u8>>) {
         if hash.is_empty() || bytes.is_empty() || bytes.len() > MAX_PERSISTENT_BYTES {
             return;
         }
@@ -1327,20 +1339,24 @@ mod persistent_imp {
             let Some(path) = cache_path(&hash) else {
                 return;
             };
-            if path.exists() {
-                return;
-            }
-            let Some(dir) = path.parent() else {
-                return;
-            };
-            if std::fs::create_dir_all(dir).is_err() {
-                return;
-            }
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            replace(&path, &bytes);
         });
+    }
+
+    pub(super) fn replace(path: &std::path::Path, bytes: &[u8]) {
+        let Some(dir) = path.parent() else { return };
+        if super::make_private(dir).is_err() {
+            return;
+        }
+        static NEXT_WRITE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let id = NEXT_WRITE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), id));
+        if super::write_new(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -1352,5 +1368,5 @@ mod persistent_imp {
         rx
     }
 
-    pub(super) fn write_async(_hash: Vec<u8>, _bytes: Vec<u8>) {}
+    pub(super) fn write_async(_hash: Vec<u8>, _bytes: std::sync::Arc<Vec<u8>>) {}
 }

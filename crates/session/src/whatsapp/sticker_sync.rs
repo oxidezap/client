@@ -5,7 +5,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+};
 use oxidezap_core::{DownloadableMedia, PickerSticker};
 use whatsapp_rust::{
     AppStateResyncMode, WAPatchName,
@@ -64,6 +67,7 @@ impl EventHandler for StickerSync {
                     .filter(|hash| hash.len() == 32)?;
                 let file_sha256 = STANDARD
                     .decode(&update.filehash)
+                    .or_else(|_| STANDARD_NO_PAD.decode(&update.filehash))
                     .ok()
                     .filter(|hash| hash.len() == 32)?;
                 Some(DownloadableMedia {
@@ -209,15 +213,28 @@ impl WhatsAppClient {
             let sync = &live.stickers;
             let mut loaded = sync.loaded.lock().await;
             if !*loaded {
-                let report = live
+                let snapshot = live
                     .client
                     .resync_app_state([WAPatchName::RegularLow], AppStateResyncMode::Snapshot)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if !report.synced.contains(&WAPatchName::RegularLow) {
-                    return Err("WhatsApp did not provide a sticker sync snapshot".into());
+                    .await;
+                *loaded = snapshot
+                    .as_ref()
+                    .is_ok_and(|report| report.synced.contains(&WAPatchName::RegularLow));
+                // Pairing can already have delivered favorites before an explicit
+                // refresh fails. Keep them available and allow a later retry.
+                if !*loaded
+                    && !sync
+                        .entries
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .any(|entry| entry.media.is_some())
+                {
+                    return Err(snapshot.err().map_or_else(
+                        || "WhatsApp did not provide a sticker sync snapshot".to_owned(),
+                        |error| error.to_string(),
+                    ));
                 }
-                *loaded = true;
             }
             let entries = sync
                 .entries
@@ -326,6 +343,35 @@ impl WhatsAppClient {
 mod tests {
     use super::*;
     use whatsapp_rust::wacore::types::events::FavoriteStickerUpdate;
+
+    #[test]
+    fn unpadded_favorite_identity_keeps_the_original_lookup_id() {
+        let sync = StickerSync::default();
+        let hash = STANDARD.encode([3; 32]).trim_end_matches('=').to_owned();
+        let mut action = wa::sync_action_value::StickerAction::default();
+        action.is_favorite = Some(true);
+        action.direct_path = Some("/sticker".into());
+        action.media_key = Some(vec![5; 32]);
+        action.file_enc_sha256 = Some(vec![7; 32]);
+        sync.handle_event(Arc::new(Event::FavoriteStickerUpdate(
+            FavoriteStickerUpdate::builder()
+                .filehash(hash.clone())
+                .timestamp(whatsapp_rust::wacore::time::from_millis_or_now(
+                    1_700_000_000_000,
+                ))
+                .action(Box::new(action))
+                .sync_origin(wacore::types::events::AppStateSyncOrigin::FullSync)
+                .build(),
+        )));
+        assert_eq!(
+            sync.message(&hash)
+                .unwrap()
+                .sticker_message
+                .file_sha256
+                .as_deref(),
+            Some([3; 32].as_slice())
+        );
+    }
 
     #[test]
     fn favorites_keep_the_latest_account_event() {

@@ -359,6 +359,11 @@ mod tests {
             }
         }
 
+        if cfg!(debug_assertions) {
+            assert!(visual.debug_bounds("profile-name").is_some());
+            assert!(visual.debug_bounds("profile-phone").is_some());
+        }
+
         // Select the group chat and populate a rich timeline (roster, pin, quote, reaction, notice).
         visual.update(|_, cx| {
             let group_jid = oxidezap_core::fixtures::GROUP.to_string();

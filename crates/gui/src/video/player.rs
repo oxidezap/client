@@ -12,6 +12,12 @@ use super::demux::StreamingFrame;
 use super::platform::StreamingVideoDecoder;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    Fetching,
+    Decoding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPlayerState {
     Idle,
     Downloading,
@@ -108,8 +114,11 @@ impl VideoPlayer {
         Arc::ptr_eq(&self.preparation, preparation)
     }
 
-    pub fn set_decoding(&mut self) {
-        self.state = VideoPlayerState::Decoding;
+    pub fn set_load_stage(&mut self, stage: LoadStage) {
+        self.state = match stage {
+            LoadStage::Fetching => VideoPlayerState::Downloading,
+            LoadStage::Decoding => VideoPlayerState::Decoding,
+        };
     }
 
     pub fn load(&mut self, mut decoder: StreamingVideoDecoder) {
@@ -518,7 +527,7 @@ mod tests {
     fn hidden_preparation_cannot_replace_a_reopened_player() {
         let mut player = VideoPlayer::new();
         let old = player.set_downloading();
-        player.set_decoding();
+        player.set_load_stage(LoadStage::Decoding);
         player.stop_hidden();
         assert_eq!(player.state(), VideoPlayerState::Idle);
         assert!(!player.owns_preparation(&old));

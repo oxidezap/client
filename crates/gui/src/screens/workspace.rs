@@ -13,7 +13,7 @@ use oxidezap_core::AppState;
 use crate::components::{
     ArchivedPage, CallsPage, ChannelsPage, ChatListColumn, ChatView, CommunitiesPage, MediaModal,
     NavRail, StatusOverlay, StatusPage, render_archived_detail, render_calls_detail,
-    render_channels_detail, render_communities_detail, render_full_page, render_status_detail,
+    render_channels_detail, render_communities_detail, render_profile, render_status_detail,
 };
 use crate::stores::{self, NavPage};
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
@@ -485,7 +485,7 @@ impl Render for WorkspaceScreen {
                         .into_any_element()
                 }
             }
-            NavPage::Profile => render_full_page(active_page, cx).into_any_element(),
+            NavPage::Profile => render_profile(profile_photo.clone(), cx).into_any_element(),
         };
 
         let unlock_input_btn = self.unlock_input.clone();

@@ -93,7 +93,9 @@ pub(super) fn render_status_viewer(
     };
 
     let media_src = if !is_text {
-        resolve_status_media_source(&msg, cx)
+        overlay
+            .photo()
+            .or_else(|| resolve_status_media_source(&msg, cx))
     } else {
         None
     };
@@ -287,7 +289,14 @@ pub(super) fn render_status_viewer(
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
-                                        .on_click(cx.listener(|_, _, _, cx| {
+                                        .on_click(cx.listener(|overlay, _, _, cx| {
+                                            if stores::status(cx)
+                                                .read(cx)
+                                                .viewer()
+                                                .is_some_and(|v| v.muted)
+                                            {
+                                                overlay.unlock_audio();
+                                            }
                                             stores::status(cx).update(cx, |st, cx| {
                                                 st.update_viewer(|v| v.muted = !v.muted, cx);
                                             });
@@ -469,22 +478,38 @@ pub(super) fn render_status_viewer(
                 ),
             ))
             .into_any_element()
-    } else if !media_ready
-        && stores::timeline(cx).read(cx).media_failed(&msg.id)
-        && let Some(media) = msg.media.as_ref().and_then(|m| m.downloadable.clone())
-    {
-        let id = msg.id.clone();
+    } else if !media_ready && overlay.load_failed() {
+        let slide = viewer.slide_seq;
+        let target = cx.entity();
         div()
             .flex_1()
             .flex()
+            .flex_col()
+            .gap(metrics.space_md())
             .items_center()
             .justify_center()
+            .child(Text::new(if is_video {
+                crate::tr!(CouldNotDownloadThatVideo)
+            } else if is_audible {
+                crate::tr!(CouldNotDownloadThatAudio)
+            } else {
+                crate::tr!(CouldNotDownloadThatImage)
+            }))
             .child(
                 crate::widgets::Button::new("status-retry", crate::tr!(TryAgain))
                     .primary()
                     .on_click(move |_, cx| {
                         cx.stop_propagation();
-                        crate::hooks::enqueue_media_priority(id.clone(), media.clone(), cx);
+                        if stores::status(cx)
+                            .read(cx)
+                            .viewer()
+                            .is_some_and(|v| v.slide_seq == slide)
+                        {
+                            target.update(cx, |overlay, cx| {
+                                overlay.release_media(cx);
+                                cx.notify();
+                            });
+                        }
                     }),
             )
             .into_any_element()
@@ -1129,14 +1154,13 @@ fn resolve_status_media_source(msg: &ChatMessage, cx: &App) -> Option<gpui::Imag
     if let Some(poster) = stores::timeline(cx).read(cx).video_poster_for(&msg.id) {
         return Some(poster);
     }
-    if let Some(bytes) = stores::timeline(cx).read(cx).downloaded_media_for(&msg.id) {
-        return crate::utils::decode_photo_buffer_hd(&bytes);
-    }
     let media = msg.media.as_ref()?;
-    let key = media
-        .preview_cache_key
-        .as_deref()
-        .or(media.cache_key.as_deref())?;
+    if media.data_is_preview
+        && let Some(image) = crate::utils::decode_photo_buffer(&media.data)
+    {
+        return Some(image);
+    }
+    let key = media.preview_cache_key.as_deref()?;
     stores::session(cx)
         .read(cx)
         .client_arc()

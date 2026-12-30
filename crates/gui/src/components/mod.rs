@@ -24,7 +24,7 @@ pub use chat_list::ChatListColumn;
 pub use chat_view::ChatView;
 pub use communities_page::{CommunitiesPage, render_communities_detail};
 pub use media_modal::MediaModal;
-pub use nav_pages::render_full_page;
+pub use nav_pages::render_profile;
 pub use nav_rail::NavRail;
 pub use pairing_card::PairingCard;
 pub use quick_prefs::QuickPrefsBar;

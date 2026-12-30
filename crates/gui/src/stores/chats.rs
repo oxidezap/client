@@ -180,7 +180,7 @@ pub fn is_bot_jid(jid: &str) -> bool {
     is_meta_ai_jid(jid) || jid.ends_with("@bot")
 }
 
-fn format_pn_jid(pn: &str) -> String {
+pub(crate) fn format_pn_jid(pn: &str) -> String {
     let bare = bare_jid(pn);
     let user = bare.split('@').next().unwrap_or(&bare);
     if !user.is_empty() && user.chars().all(|c| c.is_ascii_digit()) {

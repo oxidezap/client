@@ -130,7 +130,7 @@ pub(crate) enum PosterPriority {
 
 struct VideoPoster {
     image: gpui::ImageSource,
-    verified: Option<std::sync::Weak<Vec<u8>>>,
+    verified: smallvec::SmallVec<[std::sync::Weak<Vec<u8>>; 2]>,
     validation: Option<gpui::Task<()>>,
 }
 
@@ -332,49 +332,74 @@ impl TimelineStore {
     ) {
         self.videos.requests.remove(&message_id);
         self.videos.posters.shift_remove(&message_id);
-        let mut poster = VideoPoster {
-            image,
-            verified: None,
-            validation: None,
-        };
-        // A cold preview is an alternative only after decoding succeeds. Tie
-        // the proof to the bytes, so replacements cannot inherit it.
-        if let Some(bytes) = self
-            .active_jid
-            .as_deref()
-            .and_then(|jid| self.media_message(jid, &message_id))
-            .and_then(|row| row.media.as_ref())
-            .map(|media| &media.data)
-            .filter(|bytes| crate::platform::picker::previewable_image_mime(bytes).is_some())
-        {
-            let weak = Arc::downgrade(bytes);
-            if crate::utils::cached_photo_buffer(bytes).is_some() {
-                poster.verified = Some(weak);
-            } else {
-                let id = message_id.clone();
-                poster.validation = Some(cx.spawn(async move |this, cx| {
-                    let source = weak.clone();
-                    let valid = cx
-                        .background_spawn(async move {
-                            source
-                                .upgrade()
-                                .is_some_and(|bytes| crate::utils::decodable_preview(&bytes))
-                        })
-                        .await;
-                    if valid {
-                        let _ = this.update(cx, |tl, cx| {
-                            if let Some(entry) = tl.videos.posters.get_mut(&id) {
-                                entry.verified = Some(weak);
-                                cx.notify();
-                            }
-                        });
-                    }
-                }));
-            }
-        }
-        self.videos.posters.insert(message_id, poster);
+        self.videos.posters.insert(
+            message_id.clone(),
+            VideoPoster {
+                image,
+                verified: Default::default(),
+                validation: None,
+            },
+        );
+        self.validate_poster_previews(&message_id, cx);
         self.trim_video_posters(MAX_VIDEO_POSTERS);
         cx.notify();
+    }
+
+    fn validate_poster_previews(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.videos.posters.contains_key(id) {
+            return;
+        }
+        let inline = self
+            .active_jid
+            .as_deref()
+            .and_then(|jid| self.media_message(jid, id))
+            .and_then(|row| row.media.as_ref())
+            .map(|m| &m.data);
+        let mut verified = smallvec::SmallVec::<[std::sync::Weak<Vec<u8>>; 2]>::new();
+        let mut cold = smallvec::SmallVec::<[std::sync::Weak<Vec<u8>>; 2]>::new();
+        for bytes in [self.downloaded_media.get(id), inline]
+            .into_iter()
+            .flatten()
+        {
+            if crate::platform::picker::previewable_image_mime(bytes).is_none() {
+                continue;
+            }
+            let weak = Arc::downgrade(bytes);
+            if crate::utils::cached_photo_buffer(bytes).is_some()
+                || self.videos.posters[id]
+                    .verified
+                    .iter()
+                    .any(|w| w.ptr_eq(&weak))
+            {
+                verified.push(weak);
+            } else {
+                cold.push(weak);
+            }
+        }
+        let poster = self.videos.posters.get_mut(id).unwrap();
+        poster.verified = verified;
+        let id = id.to_owned();
+        poster.validation = (!cold.is_empty()).then(|| {
+            cx.spawn(async move |this, cx| {
+                let valid = cx
+                    .background_spawn(async move {
+                        cold.retain(|w| {
+                            w.upgrade()
+                                .is_some_and(|bytes| crate::utils::decodable_preview(&bytes))
+                        });
+                        cold
+                    })
+                    .await;
+                if !valid.is_empty() {
+                    let _ = this.update(cx, |tl, cx| {
+                        if let Some(poster) = tl.videos.posters.get_mut(&id) {
+                            poster.verified.extend(valid);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+        });
     }
 
     pub fn note_video_opened(&mut self, id: &str) {
@@ -407,17 +432,20 @@ impl TimelineStore {
         );
         if alternate.is_some() {
             PosterPriority::Replaceable
-        } else if self
-            .videos
-            .posters
-            .get(&row.id)
-            .and_then(|poster| poster.verified.as_ref())
-            .is_some_and(|proof| {
-                row.media
-                    .as_ref()
-                    .is_some_and(|media| proof.as_ptr() == Arc::as_ptr(&media.data))
+        } else if self.videos.posters.get(&row.id).is_some_and(|poster| {
+            [
+                self.downloaded_media.get(&row.id),
+                row.media.as_ref().map(|m| &m.data),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|bytes| {
+                poster
+                    .verified
+                    .iter()
+                    .any(|proof| proof.as_ptr() == Arc::as_ptr(bytes))
             })
-        {
+        }) {
             PosterPriority::Verified
         } else if viewed {
             PosterPriority::Viewed
@@ -589,7 +617,8 @@ impl TimelineStore {
         self.downloaded_media.shift_remove(&message_id);
         self.settle_download(&message_id, DownloadOutcome::Loaded);
         cx.emit(PreviewChanged);
-        self.downloaded_media.insert(message_id, bytes);
+        self.downloaded_media.insert(message_id.clone(), bytes);
+        self.validate_poster_previews(&message_id, cx);
         evict_byte_map(
             &mut self.downloaded_media,
             MAX_DOWNLOADED_MEDIA_BYTES,
@@ -1471,6 +1500,25 @@ mod tests {
             assert!(tl.video_poster_for("0").is_some());
             #[cfg(not(target_family = "wasm"))]
             assert!(!crate::utils::photo_decode_started(&preview));
+        });
+    }
+
+    #[gpui::test]
+    fn downloaded_thumbnail_remains_verified_after_the_image_cache_releases_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TimelineStore::new());
+        let preview = Arc::new(crate::stores::generate_qr_png("downloaded cold").unwrap());
+        store.update(cx, |tl, cx| {
+            tl.open_chat(fixtures::PEER.into(), cx);
+            tl.set_test_messages(fixtures::PEER, poster_rows(), cx);
+            tl.apply_video_poster("1".into(), gpui::ImageSource::from("video"), cx);
+            tl.apply_media_downloaded("1".into(), preview, cx);
+        });
+        cx.run_until_parked();
+        store.read_with(cx, |tl, _| {
+            let row = tl.media_message(fixtures::PEER, "1").unwrap();
+            assert!(tl.poster_priority(row) == PosterPriority::Verified);
         });
     }
 
