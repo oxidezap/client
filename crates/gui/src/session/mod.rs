@@ -3015,8 +3015,12 @@ fn write_or_queue(conn: &Conn, id: Option<RequestId>, frame: Vec<u8>) -> Result<
     match ready {
         Some(ready) => write_ready(&conn.wire, ready, &conn.pending),
         None => {
-            if let Some(id) = id {
-                claim_write(&conn.pending, id);
+            if let Some(id) = id
+                && !claim_write(&conn.pending, id)
+            {
+                // Already answered by the connection's end: writing now
+                // would act on a request the window reported retryable.
+                return Ok(());
             }
             conn.wire.send_line(&frame).map_err(|e| Unwritten {
                 lost: id.into_iter().collect(),

@@ -174,6 +174,15 @@ pub(super) fn apply_reveal(
         if updated == 0 {
             continue;
         }
+        // The reveal is authoritative posted content: it outranks a
+        // failed-post verdict that left the row `Error`.
+        diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(row_id))
+                .filter(dsl::status.eq(crate::types::MessageStatus::Error as i32)),
+        )
+        .set(dsl::status.eq(crate::types::MessageStatus::ServerAck as i32))
+        .execute(conn)?;
         // The message becomes visible now, at its scheduled time: bump the
         // chat like its first arrival would have, badging a peer's message
         // the read state has not covered. The pending weeks it spent sealed

@@ -2133,11 +2133,16 @@ impl WhatsAppClient {
                         );
                         let _ = live.chat_store.flush().await;
                     }
-                    return Err(if may_have_delivered {
-                        ScheduleFailure::Unknown(format!("{err}; it may still take effect"))
-                    } else {
-                        ScheduleFailure::Refused(err.to_string())
-                    });
+                    if may_have_delivered {
+                        // The retained row is possibly live: publish it
+                        // so the open conversation can show and cancel
+                        // it, exactly as an accepted schedule would.
+                        live.emit_outgoing_live_message(&chat, &msg_id).await;
+                        return Err(ScheduleFailure::Unknown(format!(
+                            "{err}; it may still take effect"
+                        )));
+                    }
+                    return Err(ScheduleFailure::Refused(err.to_string()));
                 }
             };
             let ack = format!("{:?}", res.acknowledgement);

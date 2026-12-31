@@ -316,6 +316,12 @@ pub(super) fn insert_with_source(
             changes.chats |=
                 super::read_state::remove_row_badge(conn, device_id, new.chat_jid, existing.id)?;
         }
+        // Authoritative posted content completing a scheduled row also
+        // reconciles its delivery status: a failed-post verdict left the
+        // row `Error`, and the copy that proves it posted outranks that.
+        // Unrelated rows keep the terminal-error guard above.
+        let completes_scheduled = old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE
+            && new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE;
         let refreshed = diesel::update(
             dsl::messages
                 .filter(dsl::id.eq(existing.id))
@@ -333,6 +339,23 @@ pub(super) fn insert_with_source(
             dsl::scheduled_at_ms.eq(effective_scheduled_at_ms),
         ))
         .execute(conn)?;
+        if refreshed > 0 && completes_scheduled {
+            let status = new
+                .history_status
+                .filter(|status| {
+                    (waproto::whatsapp::web_message_info::Status::SERVER_ACK as i32
+                        ..=waproto::whatsapp::web_message_info::Status::PLAYED as i32)
+                        .contains(status)
+                })
+                .unwrap_or(waproto::whatsapp::web_message_info::Status::SERVER_ACK as i32);
+            diesel::update(
+                dsl::messages.filter(dsl::id.eq(existing.id)).filter(
+                    dsl::status.eq(waproto::whatsapp::web_message_info::Status::ERROR as i32),
+                ),
+            )
+            .set(dsl::status.eq(status))
+            .execute(conn)?;
+        }
         if refreshed > 0 && hidden_rendition {
             super::renditions::repair_chat(conn, device_id, new.chat_jid, old_ts, 0)?;
             changes.chats = true;

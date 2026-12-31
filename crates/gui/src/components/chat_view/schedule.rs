@@ -22,12 +22,31 @@ use crate::widgets::{Modal, TextInput};
 pub(super) struct Picker {
     jid: String,
     text: String,
+    /// The in-flight request's identity, so its answer settles only
+    /// this picker — never a newer one for the same chat and text.
+    request: Option<u64>,
     pub(super) pending: bool,
     /// The last attempt's outcome is unknown — it may already be
     /// scheduled — so confirming again could post a second copy. The
     /// picker can still be dismissed; it just cannot resubmit.
     pub(super) uncertain: bool,
     pub(super) error: Option<String>,
+}
+
+/// An unresolved schedule outcome, kept outside the picker so dismissing
+/// and reopening it cannot quietly re-arm the same submission. Scoped to
+/// the account and draft it belongs to; cleared by a success for that
+/// draft or by explicitly scheduling anyway.
+pub(super) struct Uncertain {
+    account: AccountId,
+    jid: String,
+    text: String,
+}
+
+impl Uncertain {
+    fn matches(&self, account: AccountId, jid: &str, text: &str) -> bool {
+        self.account == account && self.jid == jid && self.text == text
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,12 +123,18 @@ impl ChatView {
             .update(cx, |i, cx| i.set_value(date, cx));
         self.schedule_time_input
             .update(cx, |i, cx| i.set_value(time, cx));
+        let account = stores::session(cx).read(cx).active_account();
+        let uncertain = self
+            .schedule_uncertain
+            .as_ref()
+            .is_some_and(|held| held.matches(account, &jid, &text));
         self.schedule = Some(Picker {
             jid,
             text,
+            request: None,
             pending: false,
-            uncertain: false,
-            error: None,
+            uncertain,
+            error: uncertain.then(|| crate::tr!(ScheduleOutcomeUnknown).to_string()),
         });
         self.attach_menu_open = false;
         self.picker_open = false;
@@ -128,8 +153,14 @@ impl ChatView {
         let Some(picker) = self.schedule.as_mut() else {
             return;
         };
-        if picker.pending || picker.uncertain {
+        if picker.pending {
             return;
+        }
+        if picker.uncertain {
+            // Confirming an uncertain picker is the explicit
+            // acknowledgement: schedule anyway, duplicate risk accepted.
+            picker.uncertain = false;
+            self.schedule_uncertain = None;
         }
         let now_secs = oxidezap_core::time::now_utc().timestamp();
         let send_at = parse_local(
@@ -158,6 +189,9 @@ impl ChatView {
         };
         let jid = picker.jid.clone();
         let text = picker.text.clone();
+        self.schedule_seq = self.schedule_seq.wrapping_add(1);
+        let request = self.schedule_seq;
+        picker.request = Some(request);
         picker.pending = true;
         picker.error = None;
         cx.notify();
@@ -167,6 +201,7 @@ impl ChatView {
         else {
             if let Some(picker) = self.schedule.as_mut() {
                 picker.pending = false;
+                picker.request = None;
                 picker.error = Some(crate::tr!(ScheduleMessageFailed).to_string());
             }
             self.show_copied_toast(crate::tr!(ScheduleMessageFailed).to_string(), cx);
@@ -182,11 +217,17 @@ impl ChatView {
                 let matching = v
                     .schedule
                     .as_ref()
-                    .is_some_and(|p| p.jid == jid && p.text == text);
+                    .is_some_and(|p| p.request == Some(request));
                 match result {
                     Ok(Ok(())) => {
                         if matching {
                             v.schedule = None;
+                        }
+                        if v.schedule_uncertain
+                            .as_ref()
+                            .is_some_and(|held| held.matches(account, &jid, &text))
+                        {
+                            v.schedule_uncertain = None;
                         }
                         // The draft goes only now that WhatsApp holds the
                         // schedule, and only the draft that was scheduled:
@@ -220,8 +261,16 @@ impl ChatView {
                         } else {
                             format!("{label}: {detail}")
                         };
+                        if failure.outcome_unknown {
+                            v.schedule_uncertain = Some(Uncertain {
+                                account,
+                                jid: jid.clone(),
+                                text: text.clone(),
+                            });
+                        }
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
+                            picker.request = None;
                             picker.uncertain = failure.outcome_unknown;
                             picker.error = Some(message.clone());
                         }
@@ -230,10 +279,16 @@ impl ChatView {
                     Err(_) => {
                         // The answer channel itself is gone: whether the
                         // schedule was accepted is unknown.
+                        v.schedule_uncertain = Some(Uncertain {
+                            account,
+                            jid: jid.clone(),
+                            text: text.clone(),
+                        });
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
+                            picker.request = None;
                             picker.uncertain = true;
-                            picker.error = Some(crate::tr!(ScheduleMessageFailed).to_string());
+                            picker.error = Some(crate::tr!(ScheduleOutcomeUnknown).to_string());
                         }
                         v.show_copied_toast(crate::tr!(ScheduleMessageFailed).to_string(), cx);
                     }
@@ -308,7 +363,7 @@ impl ChatView {
                         .scale(TextScale::Meta)
                         .relevancy(Relevancy::Secondary),
                 )
-                .child(TextInput::new(id, input).disabled(pending || uncertain))
+                .child(TextInput::new(id, input).disabled(pending))
         };
 
         let e_close = this.clone();
@@ -376,12 +431,14 @@ impl ChatView {
                             "schedule-confirm",
                             if pending {
                                 crate::tr!(Scheduling)
+                            } else if uncertain {
+                                crate::tr!(ScheduleAnyway)
                             } else {
                                 crate::tr!(ScheduleMessage)
                             },
                         )
                         .primary()
-                        .disabled(pending || uncertain)
+                        .disabled(pending)
                         .on_click(move |_, cx| {
                             e_confirm.update(cx, |v, cx| v.confirm_schedule(cx));
                         }),

@@ -1186,14 +1186,21 @@ impl TimelineStore {
                 continue;
             }
             let scoped = RowKey::scoped(&chat.jid);
+            let mut bucket_changed = false;
             for message in &chat.messages {
                 if let Some(existing) = bucket.iter_mut().find(|m| {
                     m.id == message.id
                         && RowKey::author(scoped, m) == RowKey::author(scoped, message)
                 }) {
                     merge_row(existing, message.clone(), &mut self.videos);
-                    changed = true;
+                    bucket_changed = true;
                 }
+            }
+            if bucket_changed {
+                // A reveal moves its row to the reveal time; the bucket
+                // keeps the order every other path maintains.
+                bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+                changed = true;
             }
         }
         if changed {

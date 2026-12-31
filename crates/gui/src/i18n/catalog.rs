@@ -627,6 +627,8 @@ catalog! {
     ScheduleMessageFailed => ("Could not schedule that message", "Não foi possível agendar a mensagem", "No se pudo programar el mensaje");
     CancelScheduledMessageFailed => ("Could not cancel that scheduled message", "Não foi possível cancelar a mensagem agendada", "No se pudo cancelar el mensaje programado");
     Scheduling => ("Scheduling…", "Agendando…", "Programando…");
+    ScheduleAnyway => ("Schedule anyway", "Agendar mesmo assim", "Programar de todos modos");
+    ScheduleOutcomeUnknown => ("That schedule may already be accepted. Scheduling again could post a second copy.", "Esse agendamento já pode ter sido aceito. Agendar de novo pode postar uma segunda cópia.", "Esa programación ya puede haber sido aceptada. Programar de nuevo podría publicar una segunda copia.");
     ScheduleDate => ("Date", "Data", "Fecha");
     ScheduleTime => ("Time", "Horário", "Hora");
     ScheduleWindowHint => ("Between 10 minutes and 14 days from now.", "Entre 10 minutos e 14 dias a partir de agora.", "Entre 10 minutos y 14 días a partir de ahora.");

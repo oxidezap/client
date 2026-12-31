@@ -829,6 +829,19 @@ async fn a_failed_scheduled_post_leaves_the_pending_state() {
     assert_eq!(row.scheduled_at_ms, None);
     assert_eq!(row.text.as_deref(), Some("hey"));
     assert!(!row.revoked);
+
+    // Authoritative posted content outranks the verdict: the history
+    // copy that proves it posted clears the error with the envelope.
+    let mut posted = history_envelope(true, false);
+    posted.key.get_or_insert_default().id = Some("SCHED-OWN-POST".into());
+    let mut message: wa::Message = Default::default();
+    message.conversation = Some("hey".into());
+    posted.message = MessageField::from_box(Box::new(message));
+    posted.message_timestamp = Some(AT as u64);
+    feed(&chat_store, [history_with(posted)]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_ne!(row.status, MessageStatus::Error);
 }
 
 #[tokio::test]

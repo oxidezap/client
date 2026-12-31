@@ -4569,6 +4569,11 @@ async fn a_named_row_rides_the_reload_even_outside_the_newest_page() {
         ids.contains(&"OLD-SCHEDULED"),
         "named row missing from reload: {ids:?}"
     );
+    assert_eq!(
+        ids.last(),
+        Some(&"NEWEST"),
+        "the named row must not displace the newest: {ids:?}"
+    );
 }
 
 #[tokio::test]
