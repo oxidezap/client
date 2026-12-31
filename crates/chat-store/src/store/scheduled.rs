@@ -52,6 +52,8 @@ pub(super) fn scheduled_projection(
     })
 }
 
+type PostedRow = (i64, String, String, Option<Vec<u8>>, i32);
+
 type PendingRow = (
     i64,
     String,
@@ -223,7 +225,7 @@ pub(super) fn apply_posted(
     if posted.was_posted() {
         return Ok(());
     }
-    let rows: Vec<(i64, String, String, Option<Vec<u8>>, i32)> = dsl::messages
+    let rows: Vec<PostedRow> = dsl::messages
         .filter(
             dsl::device_id
                 .eq(device_id)
