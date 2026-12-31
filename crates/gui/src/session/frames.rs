@@ -23,12 +23,13 @@ use oxidezap_ipc::{
 
 use super::media::MediaCache;
 use super::sink::ReaderSink;
-use super::{Awaiting, Failure, Fault, FromDaemon, Pending, StorageUsage};
+use super::{Awaiting, Failure, Fault, FromDaemon, Pending, Sending, Slot, StorageUsage};
 
 /// The reader's state, between frames.
 pub(super) struct Frames<'a> {
     events: &'a ReaderSink,
     pending: &'a Pending,
+    outbox: &'a Sending,
     media: &'a dyn MediaCache,
     /// How far the state this side holds has been carried.
     ///
@@ -59,6 +60,7 @@ impl<'a> Frames<'a> {
     pub(super) fn new(
         events: &'a ReaderSink,
         pending: &'a Pending,
+        outbox: &'a Sending,
         media: &'a dyn MediaCache,
         pictures: &crate::video::LatestFrames,
         recover: crate::video::RecoverySink,
@@ -66,6 +68,7 @@ impl<'a> Frames<'a> {
         Self {
             events,
             pending,
+            outbox,
             media,
             applied: StateVersion::INITIAL,
             reason: None,
@@ -769,20 +772,33 @@ impl<'a> Frames<'a> {
     pub(super) fn finish(mut self) {
         self.retire_video();
         info!("daemon connection closed");
-        let abandoned: Vec<Awaiting> = self
+        let abandoned: Vec<(RequestId, Awaiting)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, waiting)| waiting)
             .collect();
-        for waiting in abandoned {
+        // Frames still queued behind a staged send never left this
+        // process, whatever ended the connection: their requests are
+        // retryable, not unknown outcomes.
+        let queued: std::collections::HashSet<RequestId> = self
+            .outbox
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .slots
+            .iter()
+            .filter_map(|slot| match slot {
+                Slot::Ready(Some(id), _) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for (id, waiting) in abandoned {
             // The connection, not the request: the app reconnects, and
             // what was asked for here can be asked for again — except a
             // schedule, whose answer this connection was carrying: it
             // may already be accepted, and asking again would post a
             // second copy.
-            let failure = if matches!(waiting, Awaiting::Schedule(_)) {
+            let failure = if matches!(waiting, Awaiting::Schedule(_)) && !queued.contains(&id) {
                 Failure::unknown_outcome(
                     "the daemon connection closed before the schedule was answered; \
                      it may still take effect",
@@ -1536,8 +1552,16 @@ mod tests {
         };
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &Cache, &pictures, Arc::new(|_, _| true));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &Cache,
+            &pictures,
+            Arc::new(|_, _| true),
+        );
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         pending.lock().unwrap().insert(7, Awaiting::SharedMedia(tx));
@@ -1638,6 +1662,7 @@ mod tests {
             Some(media)
         };
         let pending = Pending::default();
+        let outbox = Sending::default();
         let mut message = oxidezap_core::ChatMessage::new_incoming(
             "m1".into(),
             "peer@example.invalid".into(),
@@ -1704,8 +1729,16 @@ mod tests {
         let missing = oxidezap_core::AccountId::new(3).unwrap();
         let (sink, mut events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let _ = frames.apply(DaemonMessage::Error {
             id: None,
             error: ProtocolError::AccountUnavailable {
@@ -1728,12 +1761,57 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_queued_behind_a_staged_send_stays_retryable_when_the_connection_ends() {
+        let (sink, _events) = super::super::sink::channel();
+        let pending = Pending::default();
+        let outbox = Sending::default();
+        let pictures = crate::video::LatestFrames::default();
+        let frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
+        let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel();
+        pending
+            .lock()
+            .unwrap()
+            .insert(1, Awaiting::Schedule(queued_tx));
+        pending
+            .lock()
+            .unwrap()
+            .insert(2, Awaiting::Schedule(sent_tx));
+        // Request 1's frame is still in the outbox: it never left.
+        outbox
+            .lock()
+            .unwrap()
+            .slots
+            .push_back(Slot::Ready(Some(1), b"{}".to_vec()));
+        frames.finish();
+        let queued = queued_rx.try_recv().unwrap().unwrap_err();
+        assert!(queued.retryable && !queued.outcome_unknown, "{queued:?}");
+        let sent = sent_rx.try_recv().unwrap().unwrap_err();
+        assert!(!sent.retryable && sent.outcome_unknown, "{sent:?}");
+    }
+
+    #[test]
     fn edit_confirmation_is_correlated_and_refusals_and_disconnects_release_waiters() {
         use oxidezap_ipc::ProtocolError;
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let (accepted, mut accepted_rx) = tokio::sync::oneshot::channel();
         let (refused, mut refused_rx) = tokio::sync::oneshot::channel();
         let (lost, mut lost_rx) = tokio::sync::oneshot::channel();
@@ -1820,11 +1898,13 @@ mod tests {
             }
             let (sink, _events) = super::super::sink::channel();
             let pending = Pending::default();
+            let outbox = Sending::default();
             let pictures = crate::video::LatestFrames::default();
             let (requests, requested) = std::sync::mpsc::channel();
             let mut frames = Frames::new(
                 &sink,
                 &pending,
+                &outbox,
                 &NoMedia,
                 &pictures,
                 Arc::new(move |id, stream| {
@@ -1955,12 +2035,14 @@ mod tests {
             let disabled = if healthy == Local { Remote } else { Local };
             let (sink, _events) = super::super::sink::channel();
             let pending = Pending::default();
+            let outbox = Sending::default();
             let pictures = crate::video::LatestFrames::default();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let received = requests.clone();
             let mut frames = Frames::new(
                 &sink,
                 &pending,
+                &outbox,
                 &NoMedia,
                 &pictures,
                 Arc::new(move |_, stream| {
@@ -2060,9 +2142,16 @@ mod tests {
                 oxidezap_core::AccountId::LEGACY,
             );
             let pending = Pending::default();
+            let outbox = Sending::default();
             let pictures = client.call_frames().clone();
-            let mut frames =
-                Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+            let mut frames = Frames::new(
+                &sink,
+                &pending,
+                &outbox,
+                &NoMedia,
+                &pictures,
+                Arc::new(|_, _| false),
+            );
             let enabled = video_call("current");
             let mut ui = enabled.clone();
             ui.set_video(&"current".into(), VideoStream::Remote, false);
@@ -2144,9 +2233,16 @@ mod tests {
             let healthy = if disabled == Local { Remote } else { Local };
             let (sink, _events) = super::super::sink::channel();
             let pending = Pending::default();
+            let outbox = Sending::default();
             let pictures = crate::video::LatestFrames::default();
-            let mut frames =
-                Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+            let mut frames = Frames::new(
+                &sink,
+                &pending,
+                &outbox,
+                &NoMedia,
+                &pictures,
+                Arc::new(|_, _| false),
+            );
             let mut calls = video_call("current");
             calls.set_video(&"current".into(), Local, true);
             frames.follow_calls(&calls);
@@ -2185,8 +2281,16 @@ mod tests {
         use oxidezap_core::VideoStream::{Local, Remote};
         let (sink, mut events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         for stream in [Local, Remote, Local, Remote] {
             (frames.decoder_sink())(picture("current", stream));
         }
@@ -2226,8 +2330,16 @@ mod tests {
     fn decoded_output_in_flight_cannot_repopulate_a_retired_call() {
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let mut snapshot = snapshot_of(Vec::new());
         snapshot.calls = video_call("ended");
         assert!(
@@ -2258,8 +2370,16 @@ mod tests {
     fn teardown_then_late_keyframe_must_not_recreate_decoders() {
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let mut snapshot = snapshot_of(Vec::new());
         snapshot.calls = video_call("ended");
         assert!(
@@ -2293,8 +2413,16 @@ mod tests {
     fn frames_without_an_authorized_camera_never_create_decoders() {
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         assert!(frames.apply(keyframe("unknown")).is_continue());
         assert!(
             frames.video.iter().all(Option::is_none),
@@ -2331,8 +2459,16 @@ mod tests {
         use oxidezap_core::VideoStream::Remote;
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let mut calls = video_call("current");
         let mut snapshot = snapshot_of(Vec::new());
         snapshot.calls = calls.clone();
@@ -2395,8 +2531,16 @@ mod tests {
     fn covered_call_updates_do_not_retire_the_hello_camera() {
         let (sink, _events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
-        let mut frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let mut frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            &NoMedia,
+            &pictures,
+            Arc::new(|_, _| false),
+        );
         let mut snapshot = snapshot_of(Vec::new());
         snapshot.version = StateVersion::INITIAL.next();
         snapshot.calls = video_call("current");
@@ -2678,6 +2822,7 @@ mod tests {
         // Also test through Frames::apply
         let (sink, mut events) = super::super::sink::channel();
         let pending = Pending::default();
+        let outbox = Sending::default();
         let pictures = crate::video::LatestFrames::default();
 
         let key2 = "a-unit-test-avatar-key-456";
@@ -2688,6 +2833,7 @@ mod tests {
         let mut frames = Frames::new(
             &sink,
             &pending,
+            &outbox,
             &mock_cache2,
             &pictures,
             Arc::new(|_, _| false),

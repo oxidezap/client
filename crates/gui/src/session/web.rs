@@ -129,6 +129,7 @@ async fn connect_scoped(
         events,
         sink,
         pending,
+        outbox,
         pictures,
         recover,
     } = if control {
@@ -138,7 +139,14 @@ async fn connect_scoped(
     };
 
     spawn_local(async move {
-        let frames = Frames::new(&sink, &pending, fetched.as_ref(), &pictures, recover);
+        let frames = Frames::new(
+            &sink,
+            &pending,
+            &outbox,
+            fetched.as_ref(),
+            &pictures,
+            recover,
+        );
         attach::read_frames(
             frames,
             async || {

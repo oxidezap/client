@@ -603,7 +603,15 @@ impl Bridge {
                                 None => Ok(DaemonMessage::Accepted { id: Some(id) }),
                             }
                         }
-                        Ok(Err(detail)) => Err(ProtocolError::Refused { detail }),
+                        Ok(Err(oxidezap_session::ScheduleFailure::Refused(detail))) => {
+                            Err(ProtocolError::Refused { detail })
+                        }
+                        Ok(Err(oxidezap_session::ScheduleFailure::Unknown(detail))) => {
+                            Err(ProtocolError::Failed {
+                                detail,
+                                retryable: false,
+                            })
+                        }
                         // Not NoSession: the publish may already have
                         // reached WhatsApp, so the outcome is unknown and
                         // asking again could schedule a second copy.
@@ -2556,6 +2564,21 @@ impl Bridge {
             WireRequest::ScheduleMessage { to, text, send_at } => {
                 let chat_jid = to.clone();
                 let task = client.schedule_message(to, text, send_at);
+                // An unknown outcome is a timeout, not an internal error:
+                // the publish may still deliver, and a caller told
+                // otherwise could schedule a second copy.
+                let task = async move {
+                    match task.await {
+                        Ok(Ok(value)) => Ok(Ok(value)),
+                        Ok(Err(oxidezap_session::ScheduleFailure::Unknown(detail))) => {
+                            Ok(Err(ApiError::timeout(detail)))
+                        }
+                        Ok(Err(oxidezap_session::ScheduleFailure::Refused(detail))) => {
+                            Ok(Err(ApiError::invalid_argument(detail)))
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
                 run_wire_checked(
                     answer_to.clone(),
                     id,
@@ -2581,6 +2604,7 @@ impl Bridge {
                             acknowledgement,
                         })
                     },
+                    |error| error,
                 );
             }
             WireRequest::UnscheduleMessage {
@@ -2607,6 +2631,7 @@ impl Bridge {
                             enqueued: false,
                         })
                     },
+                    ApiError::internal,
                 );
             }
             WireRequest::SendStatus {
@@ -4619,25 +4644,34 @@ fn run_wire<T>(
     + 'static,
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
 ) {
-    run_wire_checked(answer_to, id, reply, permit, task, |value| Ok(ok(value)));
+    run_wire_checked(
+        answer_to,
+        id,
+        reply,
+        permit,
+        task,
+        |value| Ok(ok(value)),
+        ApiError::internal,
+    );
 }
 
 /// [`run_wire`], for answers the value itself can refuse: a session call
 /// that returns `Ok` carrying a rejection is not a success to report.
-fn run_wire_checked<T>(
+fn run_wire_checked<T, E>(
     answer_to: Outbox,
     id: u64,
     reply: tokio::sync::oneshot::Sender<CommandOutcome>,
     permit: OwnedSemaphorePermit,
-    task: impl std::future::Future<Output = Result<Result<T, String>, impl std::fmt::Display>>
+    task: impl std::future::Future<Output = Result<Result<T, E>, impl std::fmt::Display>>
     + Send
     + 'static,
     ok: impl FnOnce(T) -> Result<DaemonResponse, ApiError> + Send + 'static,
+    err: impl FnOnce(E) -> ApiError + Send + 'static,
 ) {
     spawn_reply(async move {
         let result = match task.await {
             Ok(Ok(value)) => ok(value),
-            Ok(Err(e)) => Err(ApiError::internal(e)),
+            Ok(Err(e)) => Err(err(e)),
             Err(e) => Err(ApiError::not_connected(e.to_string())),
         };
         send_wire_result(&answer_to, id, result);
@@ -4799,9 +4833,15 @@ fn run_wire_opt<T>(
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
     missing: &'static str,
 ) {
-    run_wire_checked(answer_to, id, reply, permit, task, move |value| {
-        value.map(ok).ok_or_else(|| ApiError::not_found(missing))
-    });
+    run_wire_checked(
+        answer_to,
+        id,
+        reply,
+        permit,
+        task,
+        move |value| value.map(ok).ok_or_else(|| ApiError::not_found(missing)),
+        ApiError::internal,
+    );
 }
 
 /// A session contact view as the protocol's contact.

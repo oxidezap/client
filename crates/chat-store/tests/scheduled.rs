@@ -854,4 +854,29 @@ async fn a_posted_history_copy_repairs_a_row_whose_reveal_was_missed() {
     assert_eq!(row.kind, MessageKind::Text);
     assert_eq!(row.text.as_deref(), Some("hey"));
     assert_eq!(row.scheduled_at_ms, None);
+    // Visible again, not just stored: search quotes the posted text.
+    assert_eq!(
+        chat_store.search_messages("hey", 10).await.unwrap().len(),
+        1,
+        "the repaired row is searchable"
+    );
+}
+
+#[tokio::test]
+async fn a_posted_history_copy_does_not_resurrect_a_cancelled_row() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(true, false))]).await;
+    feed(&chat_store, [history_with(history_cancel("HIST-SCHED"))]).await;
+    assert!(only_row(&chat_store).await.revoked);
+
+    let mut posted = history_envelope(true, false);
+    let mut message: wa::Message = Default::default();
+    message.conversation = Some("hey".into());
+    posted.message = MessageField::from_box(Box::new(message));
+    posted.message_timestamp = Some(AT as u64);
+    feed(&chat_store, [history_with(posted)]).await;
+
+    let row = only_row(&chat_store).await;
+    assert!(row.revoked, "posted copy resurrected a tombstone: {row:?}");
+    assert!(row.text.is_none());
 }

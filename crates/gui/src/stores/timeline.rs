@@ -1167,6 +1167,40 @@ impl TimelineStore {
         cx.notify();
     }
 
+    /// Fold a history reload's rows into timelines already loaded.
+    ///
+    /// A store change (a scheduled post failing, a reveal, a cancel)
+    /// reaches the front end as a reload carrying each chat's newest
+    /// rows; without this, a bubble already on screen keeps the state
+    /// it was drawn with until the chat is reopened. Only rows already
+    /// loaded are merged — the reload's attach floor is not a page,
+    /// and inserting it would invent timeline the person never asked
+    /// for and disturb its cursor.
+    pub fn apply_history_refresh(&mut self, chats: &[oxidezap_core::Chat], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for chat in chats {
+            let Some(bucket) = self.messages.get_mut(&chat.jid) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            let scoped = RowKey::scoped(&chat.jid);
+            for message in &chat.messages {
+                if let Some(existing) = bucket.iter_mut().find(|m| {
+                    m.id == message.id
+                        && RowKey::author(scoped, m) == RowKey::author(scoped, message)
+                }) {
+                    merge_row(existing, message.clone(), &mut self.videos);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn apply_message_received(
         &mut self,
         chat_jid: String,
@@ -1489,6 +1523,36 @@ mod tests {
             let snapshot = tl.all_messages_snapshot();
             assert_eq!(snapshot.len(), 1);
             assert_eq!(snapshot[0].message.id, "posted");
+        });
+    }
+
+    #[gpui::test]
+    fn a_history_refresh_updates_loaded_rows_without_inserting_new_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            let mut pending = fixtures::outgoing("sched", "later");
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            tl.set_test_messages(jid, vec![pending], cx);
+
+            // The store's verdict arrives as a reload row: failed, no
+            // longer scheduled. The loaded bubble must take it, and
+            // the reload's other rows must not join the timeline.
+            let mut failed = fixtures::outgoing("sched", "later");
+            failed.status = MessageStatus::Failed;
+            let mut chat = oxidezap_core::Chat::new(jid.into());
+            chat.messages = vec![failed, fixtures::message("other", jid, "hi")];
+            tl.apply_history_refresh(&[chat], cx);
+
+            let rows = tl.messages_for(jid);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].scheduled.is_none());
+            assert_eq!(rows[0].status, MessageStatus::Failed);
         });
     }
 

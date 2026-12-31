@@ -107,7 +107,7 @@ pub use groups::{
 pub use ops::{
     BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView, ContactCheckView,
     ContactView, HistoryCoverage, MessageReceiptView, MessageReceiptsView, PollTallyView, PollView,
-    PrivacySettingsView, ReactionView, StatusItemView, StatusMusicView,
+    PrivacySettingsView, ReactionView, ScheduleFailure, StatusItemView, StatusMusicView,
 };
 pub use outgoing::OutgoingFile;
 pub use paging::ReadBoundary;
