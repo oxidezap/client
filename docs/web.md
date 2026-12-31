@@ -162,6 +162,16 @@ one does. The root pads itself by the occluded strips
 keyboard instead of sitting underneath it, and content stays out of
 the notch.
 
+**A touch long-press is a right-click, and the page never selects.**
+The canvas is the whole interface, so the browser's own long-press
+machinery — text selection over the loading notice, the iOS callout,
+Android's context menu arriving before GPUI's long-press deadline —
+is cancelled at the touch stream and document level, and a stationary
+hold releases as a cancellation rather than the primary click GPUI
+would otherwise synthesize for an unclaimed long-press. What a hold
+does is therefore exactly what a right-click does at that point,
+including nothing, and a short tap and a pan are untouched.
+
 **Media crosses the bridge in both directions.** The daemon's web endpoint
 served media and nothing else, so a page attached to an `oxidezapd` could read
 a photo and hand it nothing: `MediaCache::stage` refused, and a voice note

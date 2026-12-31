@@ -72,10 +72,12 @@ pub fn secondary_press(
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
+    use std::time::Duration;
+
     use gpui::{
-        InteractiveElement as _, IntoElement, LongPressEvent, MouseButton, ParentElement as _,
-        PlatformInput, Point, Render, StatefulInteractiveElement as _, Styled as _, TouchPhase,
-        div, point, px, size,
+        GestureTuning, InteractiveElement as _, IntoElement, LongPressEvent, MouseButton,
+        ParentElement as _, PlatformInput, Point, Render, StatefulInteractiveElement as _,
+        Styled as _, TouchEvent, TouchId, TouchPhase, div, point, px, size,
     };
 
     use super::secondary_press;
@@ -170,6 +172,50 @@ mod tests {
         log.borrow_mut().clear();
         long_press(&mut visual, TouchPhase::Started, outside);
         assert_eq!(&*log.borrow(), &[("outer", outside)]);
+    }
+
+    fn touch(
+        visual: &mut gpui::VisualTestContext,
+        phase: TouchPhase,
+        position: Point<gpui::Pixels>,
+    ) {
+        visual.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Touch(TouchEvent {
+                    id: TouchId(1),
+                    phase,
+                    position,
+                    predicted_position: None,
+                    force: None,
+                    timestamp: None,
+                }),
+                cx,
+            );
+        });
+        visual.run_until_parked();
+    }
+
+    /// Through the real recognizer, not a synthetic `LongPressEvent`:
+    /// a stationary hold past the deadline opens the secondary action
+    /// once and its release is not also a primary click, while a
+    /// short tap still clicks.
+    #[gpui::test]
+    fn held_touch_fires_secondary_once_and_never_clicks(cx: &mut gpui::TestAppContext) {
+        let (log, mut visual) = open(cx);
+        let inside = point(px(60.), px(40.));
+
+        touch(&mut visual, TouchPhase::Started, inside);
+        visual
+            .executor()
+            .advance_clock(GestureTuning::default().long_press_duration + Duration::from_millis(1));
+        visual.run_until_parked();
+        touch(&mut visual, TouchPhase::Ended, inside);
+        assert_eq!(&*log.borrow(), &[("inner", inside)]);
+
+        log.borrow_mut().clear();
+        touch(&mut visual, TouchPhase::Started, inside);
+        touch(&mut visual, TouchPhase::Ended, inside);
+        assert_eq!(&*log.borrow(), &[("click", inside)]);
     }
 
     #[gpui::test]

@@ -171,6 +171,13 @@
         color: #aebac1;
         font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
         overflow: hidden;
+        /* The canvas is the whole interface; the only DOM text is the
+           loading notice under it. A touch long-press must reach the
+           app as a secondary press, not start selecting that notice
+           (or summon the iOS callout) over the window. */
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-touch-callout: none;
       }
 
       canvas {
@@ -188,6 +195,7 @@
         outline: none;
         -webkit-user-select: none;
         user-select: none;
+        -webkit-touch-callout: none;
       }
 
       /* What a visitor reads while the module downloads, and what they are

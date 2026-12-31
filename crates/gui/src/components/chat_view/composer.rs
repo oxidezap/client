@@ -15,7 +15,7 @@ use gpui::{
 use oxidezap_core::QuotedMessage;
 
 use crate::theme::{ActiveProductTheme as _, ActiveTheme as _};
-use crate::widgets::{IconButton, IconName, TextInput, TextInputState};
+use crate::widgets::{IconButton, IconName, TextInput, TextInputState, secondary_press};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VoiceRecordMode {
@@ -301,16 +301,17 @@ pub fn render_composer(
                 .child(
                     div()
                         .id("composer-attach-wrap")
-                        .on_mouse_down(MouseButton::Right, move |_, w, cx| {
-                            cx.stop_propagation();
-                            on_toggle_attach_ctx(w, cx);
-                        })
+                        .relative()
                         .child(
                             IconButton::new("composer-attach", IconName::Paperclip)
                                 .circular()
                                 .active(attach_open)
                                 .on_click(move |w, cx| on_toggle_attach(w, cx)),
-                        ),
+                        )
+                        // Right-click and touch long-press alike.
+                        .child(secondary_press(move |_, w, cx| {
+                            on_toggle_attach_ctx(w, cx);
+                        })),
                 )
                 .child(
                     IconButton::new("composer-emoji", IconName::Smile)
