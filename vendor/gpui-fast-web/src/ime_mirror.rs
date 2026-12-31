@@ -104,6 +104,9 @@ impl ImeMirror {
         style.set_property("width", "1px").ok();
         style.set_property("height", "1px").ok();
         style.set_property("opacity", "0").ok();
+        // Programmatic focus only: a long-press must never land on the
+        // mirror and select its text instead of reaching the canvas.
+        style.set_property("pointer-events", "none").ok();
         // Android Chrome zooms the visual viewport onto a focused text input
         // whose font is smaller than 16px; with page zoom disabled the user
         // can never zoom back out, so keep the hidden IME input at 16px.
@@ -176,6 +179,15 @@ impl ImeMirror {
             Some(hint) => element.set_attribute("enterkeyhint", hint).ok(),
             None => element.remove_attribute("enterkeyhint").ok(),
         };
+    }
+
+    /// Whether a DOM event was aimed at the mirror itself, which keeps
+    /// its native selection and context-menu behaviour for IME edits.
+    pub(crate) fn is_event_target(&self, event: &web_sys::Event) -> bool {
+        let element: &web_sys::Element = self.element.as_ref();
+        event
+            .target()
+            .is_some_and(|target| target.as_ref() == element.as_ref())
     }
 
     pub(crate) fn event_target(&self) -> &web_sys::EventTarget {

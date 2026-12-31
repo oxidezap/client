@@ -117,6 +117,46 @@ impl TouchIds {
     }
 }
 
+/// One active touch, remembered so its release can be told apart from
+/// a tap. A stationary hold past GPUI's long-press duration is a
+/// secondary press: the recognizer offers it at the deadline, and if
+/// nothing claims it the touch is still `Pending`, so an ordinary
+/// `Ended` would synthesize a primary click on release. Cancelling
+/// that release is what makes hold-to-right-click hold everywhere,
+/// including surfaces with no secondary-press handler. A hold that
+/// travelled beyond touch slop is a pan and ends normally, fling and
+/// all; a browser `contextmenu` during the touch (Android fires it
+/// before GPUI's deadline) marks the same conclusion early.
+pub(crate) struct TouchHold {
+    started_ms: f64,
+    start_position: Point<Pixels>,
+    context_menu: bool,
+}
+
+impl TouchHold {
+    fn new(started_ms: f64, start_position: Point<Pixels>) -> Self {
+        Self {
+            started_ms,
+            start_position,
+            context_menu: false,
+        }
+    }
+
+    fn release_phase(&self, ended_ms: f64, position: Point<Pixels>) -> TouchPhase {
+        let tuning = GestureTuning::default();
+        let held_ms = ended_ms - self.started_ms;
+        let stationary =
+            (position - self.start_position).magnitude() <= f64::from(tuning.touch_slop);
+        if stationary
+            && (self.context_menu || held_ms >= tuning.long_press_duration.as_millis() as f64)
+        {
+            TouchPhase::Cancelled
+        } else {
+            TouchPhase::Ended
+        }
+    }
+}
+
 impl Default for ClickState {
     fn default() -> Self {
         Self {
@@ -151,11 +191,11 @@ impl WebWindowInner {
             self.register_pointer_down(),
             self.register_pointer_up(),
             self.register_pointer_cancel(),
-            self.register_touch_end(),
             self.register_pointer_move(),
             self.register_pointer_leave(),
             self.register_wheel(),
             self.register_context_menu(),
+            self.register_select_start(),
             self.register_dragover(),
             self.register_drop(),
             self.register_key_down(),
@@ -170,6 +210,7 @@ impl WebWindowInner {
             self.register_blur(),
             self.register_pointer_enter(),
         ];
+        handles.extend(self.register_touch_defaults());
         handles.extend(self.register_selection_change());
         handles.extend(self.register_visibility_change());
         handles.extend(self.register_appearance_change());
@@ -266,6 +307,10 @@ impl WebWindowInner {
                     return;
                 };
                 this.state.borrow_mut().mouse_position = position;
+                this.touch_holds.borrow_mut().insert(
+                    event.pointer_id(),
+                    TouchHold::new(event.time_stamp(), position),
+                );
                 if this.touch_tap_candidate.get().is_none() {
                     this.touch_tap_candidate
                         .set(Some((event.pointer_id(), position)));
@@ -331,22 +376,40 @@ impl WebWindowInner {
 
             if event.pointer_type() == "touch" {
                 let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
+                    this.touch_holds.borrow_mut().remove(&event.pointer_id());
                     return;
                 };
                 this.state.borrow_mut().mouse_position = position;
-                let completes_tap = match this.touch_tap_candidate.get() {
-                    Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
-                        this.touch_tap_candidate.set(None);
-                        true
-                    }
-                    _ => false,
-                };
+                // A stationary long hold is a secondary press, never a
+                // tap: cancel the release so GPUI cannot synthesize a
+                // primary click from it (see `TouchHold`).
+                let release_phase = this
+                    .touch_holds
+                    .borrow_mut()
+                    .remove(&event.pointer_id())
+                    .map_or(TouchPhase::Ended, |hold| {
+                        hold.release_phase(event.time_stamp(), position)
+                    });
+                let completes_tap = release_phase == TouchPhase::Ended
+                    && match this.touch_tap_candidate.get() {
+                        Some((pointer_id, _)) if pointer_id == event.pointer_id() => {
+                            this.touch_tap_candidate.set(None);
+                            true
+                        }
+                        _ => false,
+                    };
+                if release_phase == TouchPhase::Cancelled
+                    && let Some((pointer_id, _)) = this.touch_tap_candidate.get()
+                    && pointer_id == event.pointer_id()
+                {
+                    this.touch_tap_candidate.set(None);
+                }
                 // A recognized tap is dispatched synchronously inside this
                 // call, so the text-input check below sees the state the tap
                 // produced.
                 let dispatch_result = this.dispatch_input(PlatformInput::Touch(TouchEvent {
                     id: touch_id,
-                    phase: TouchPhase::Ended,
+                    phase: release_phase,
                     position,
                     predicted_position: None,
                     force: None,
@@ -453,6 +516,7 @@ impl WebWindowInner {
         self.listen("pointercancel", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             if event.pointer_type() == "touch" {
+                this.touch_holds.borrow_mut().remove(&event.pointer_id());
                 let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
                     return;
                 };
@@ -475,16 +539,31 @@ impl WebWindowInner {
         })
     }
 
-    /// Cancels touch default handling separately because iOS does not consistently
-    /// transfer pointer-event cancellation to the corresponding touch event.
-    /// During native scrolling, touchend may be non-cancelable.
-    fn register_touch_end(self: &Rc<Self>) -> EventListenerHandle {
-        self.listen_non_passive("touchend", move |event: JsValue| {
-            let event: web_sys::Event = event.unchecked_into();
-            if event.cancelable() {
-                event.prevent_default();
-            }
-        })
+    /// Cancels the browser's own touch gestures on the canvas.
+    ///
+    /// Pointer events alone do not stop them: cancelling `pointerdown`
+    /// suppresses compatibility mouse events, but selection and the
+    /// iOS callout key off the touch stream, so a long-press selected
+    /// the page (the loading notice under the canvas) instead of
+    /// reaching the app as a secondary press. Non-passive listeners
+    /// on the canvas are the lever that stops that initiation on both
+    /// Android and iOS; GPUI's own tap/pan/long-press synthesis runs
+    /// on pointer events and is unaffected, and keyboard summoning is
+    /// a programmatic `focus()` in the pointerup handler. During
+    /// native scrolling a touch event may be non-cancelable, hence
+    /// the `cancelable` check.
+    fn register_touch_defaults(self: &Rc<Self>) -> Vec<EventListenerHandle> {
+        ["touchstart", "touchmove", "touchend"]
+            .into_iter()
+            .map(|event_name| {
+                self.listen_non_passive(event_name, move |event: JsValue| {
+                    let event: web_sys::Event = event.unchecked_into();
+                    if event.cancelable() {
+                        event.prevent_default();
+                    }
+                })
+            })
+            .collect()
     }
 
     /// See [`ImeMirror::schedule_sync`].
@@ -688,10 +767,49 @@ impl WebWindowInner {
         })
     }
 
+    /// The browser's context menu and text selection are the app's to
+    /// answer: a desktop right-click and a touch long-press both land
+    /// on GPUI elements, never on DOM text. Listened for on the
+    /// document, not the canvas, because the selectable targets are
+    /// the loading notice and body around it. The IME mirror keeps
+    /// its native behaviour — its selection is how edits are read.
+    ///
+    /// A `contextmenu` during an active touch is Android's long-press
+    /// signal arriving before GPUI's deadline; remembering it makes
+    /// the release cancel instead of clicking (see `TouchHold`).
     fn register_context_menu(self: &Rc<Self>) -> EventListenerHandle {
-        self.listen("contextmenu", move |event: JsValue| {
+        let this = Rc::clone(self);
+        let Some(document) = self.browser_window.document() else {
+            return self.listen("contextmenu", move |event: JsValue| {
+                let event: web_sys::Event = event.unchecked_into();
+                event.prevent_default();
+            });
+        };
+        EventListenerHandle::add(document.as_ref(), "contextmenu", move |event: JsValue| {
             let event: web_sys::Event = event.unchecked_into();
+            if this.ime_mirror.is_event_target(&event) {
+                return;
+            }
             event.prevent_default();
+            for hold in this.touch_holds.borrow_mut().values_mut() {
+                hold.context_menu = true;
+            }
+        })
+    }
+
+    fn register_select_start(self: &Rc<Self>) -> EventListenerHandle {
+        let this = Rc::clone(self);
+        let Some(document) = self.browser_window.document() else {
+            return self.listen("selectstart", move |event: JsValue| {
+                let event: web_sys::Event = event.unchecked_into();
+                event.prevent_default();
+            });
+        };
+        EventListenerHandle::add(document.as_ref(), "selectstart", move |event: JsValue| {
+            let event: web_sys::Event = event.unchecked_into();
+            if !this.ime_mirror.is_event_target(&event) {
+                event.prevent_default();
+            }
         })
     }
 
@@ -1519,6 +1637,29 @@ mod tests {
         let reused = touch_ids.start(7).expect("reused pointer touch id");
         assert_ne!(reused, first);
         assert_ne!(reused, concurrent);
+    }
+
+    #[test]
+    fn stationary_long_hold_release_cancels_instead_of_tapping() {
+        let start = point(px(40.), px(40.));
+        let hold = TouchHold::new(1_000., start);
+        // Short tap: an ordinary release.
+        assert_eq!(hold.release_phase(1_200., start), TouchPhase::Ended);
+        // Held past the long-press deadline, still stationary.
+        assert_eq!(hold.release_phase(1_600., start), TouchPhase::Cancelled);
+        // Held long but travelled: a pan, which must end (and fling).
+        assert_eq!(
+            hold.release_phase(1_600., point(px(40.), px(140.))),
+            TouchPhase::Ended
+        );
+    }
+
+    #[test]
+    fn browser_context_menu_marks_the_hold_before_the_deadline() {
+        let start = point(px(40.), px(40.));
+        let mut hold = TouchHold::new(1_000., start);
+        hold.context_menu = true;
+        assert_eq!(hold.release_phase(1_400., start), TouchPhase::Cancelled);
     }
 
     #[test]

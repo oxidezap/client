@@ -29,3 +29,18 @@ when the published backend supports the binding, reserves zero or distinguishes
 Canvas glyph IDs, and checks emoji coverage. Run the workspace
 `canvas_emoji` integration test and a shared-memory GUI build. The test uses
 the vendored backend with deterministic Canvas measurements and pixels.
+
+## Touch long-press is a secondary press, not page selection
+
+`src/events.rs` cancels the browser's touch defaults on the canvas
+(`touchstart`/`touchmove`/`touchend`, non-passive) and `contextmenu` /
+`selectstart` on the document (the IME mirror exempt), because
+cancelling `pointerdown` alone left Android/iOS long-press selecting
+the page instead of reaching GPUI. A stationary touch held past the
+long-press duration — or one the browser fired `contextmenu` for —
+releases as `TouchPhase::Cancelled`, so an unclaimed long-press can
+never synthesize a primary click; pans still end normally. The IME
+mirror (`src/ime_mirror.rs`) is `pointer-events: none` so a press
+cannot land on it. When updating GPUI, check whether upstream web
+input already suppresses browser selection/callout and long-hold tap
+synthesis before dropping this.
