@@ -783,3 +783,75 @@ async fn record_unschedule_retires_own_pending_envelope() {
     );
     assert_ne!(row.text.as_deref(), Some("hey"));
 }
+
+fn posted_event(status: &str) -> Event {
+    Event::ScheduledMessagePosted(
+        wacore::types::events::ScheduledMessagePosted::builder()
+            .reveal_key_id("vector-key".into())
+            .status(status.into())
+            .build(),
+    )
+}
+
+#[tokio::test]
+async fn a_failed_scheduled_post_leaves_the_pending_state() {
+    let (_store, chat_store) = test_store().await;
+    assert!(
+        chat_store
+            .handler()
+            .interest()
+            .wants(EventKind::ScheduledMessagePosted)
+    );
+    let mut info = incoming_info(PEER, PEER, "SCHED-OWN-POST", T0);
+    info.source.is_from_me = true;
+    info.meta_info = Some(Box::new(wacore::types::message::MsgMetaInfo {
+        scheduled: Some(Box::new(ScheduledMessageMetadata::new(
+            "vector-key",
+            AT as u64,
+            reveal_key(),
+        ))),
+        ..Default::default()
+    }));
+    feed(&chat_store, [message_event(envelope(), info)]).await;
+
+    // SUCCESS completes nothing by itself: the reveal (or a posted
+    // history copy) is what posts the row.
+    feed(&chat_store, [posted_event("SUCCESS")]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
+
+    // A non-SUCCESS verdict is terminal: failed, no longer pending, and
+    // the sender's text stays on the row it failed to deliver.
+    feed(&chat_store, [posted_event("FAILED")]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.status, MessageStatus::Error);
+    assert_eq!(row.scheduled_at_ms, None);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert!(!row.revoked);
+}
+
+#[tokio::test]
+async fn a_posted_history_copy_repairs_a_row_whose_reveal_was_missed() {
+    let (_store, chat_store) = test_store().await;
+    feed(&chat_store, [history_with(history_envelope(false, false))]).await;
+    assert_eq!(
+        only_row(&chat_store).await.kind,
+        MessageKind::ScheduledMessage
+    );
+
+    // Offline for the reveal; the next history copy is the posted
+    // message itself, an ordinary kind with a proto, and it must
+    // replace the sealed row rather than be skipped as stale history.
+    let mut posted = history_envelope(false, false);
+    let mut message: wa::Message = Default::default();
+    message.conversation = Some("hey".into());
+    posted.message = MessageField::from_box(Box::new(message));
+    posted.message_timestamp = Some(AT as u64);
+    feed(&chat_store, [history_with(posted)]).await;
+
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, None);
+}

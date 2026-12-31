@@ -314,7 +314,9 @@ impl<'a> Frames<'a> {
                 // For most requests this only releases the entry. For the few
                 // whose whole answer is that they were done, it is the answer.
                 match take_pending(self.pending, id) {
-                    Some(Awaiting::Mutation(tx)) | Some(Awaiting::StagedMutation { tx, .. }) => {
+                    Some(Awaiting::Mutation(tx))
+                    | Some(Awaiting::Schedule(tx))
+                    | Some(Awaiting::StagedMutation { tx, .. }) => {
                         let _ = tx.send(Ok(()));
                     }
                     Some(Awaiting::Acted(tx)) => {
@@ -341,7 +343,25 @@ impl<'a> Frames<'a> {
             }
             DaemonMessage::Error { id, error } => {
                 match id.and_then(|id| take_pending(self.pending, id)) {
-                    Some(waiting) => self.fail(waiting, &Failure::from(&error)),
+                    Some(waiting) => {
+                        let mut failure = Failure::from(&error);
+                        // For a schedule, the daemon's non-retryable
+                        // failure is its indeterminate verdict: the
+                        // publish may still take effect, which is an
+                        // unknown outcome, not a refusal to retry past.
+                        if matches!(waiting, Awaiting::Schedule(_))
+                            && matches!(
+                                error,
+                                oxidezap_ipc::ProtocolError::Failed {
+                                    retryable: false,
+                                    ..
+                                }
+                            )
+                        {
+                            failure.outcome_unknown = true;
+                        }
+                        self.fail(waiting, &failure)
+                    }
                     // A refusal for nothing in particular: a malformed frame,
                     // or a request sent without an id. Two of them end the
                     // connection that follows, and the daemon closes right
@@ -758,11 +778,19 @@ impl<'a> Frames<'a> {
             .collect();
         for waiting in abandoned {
             // The connection, not the request: the app reconnects, and
-            // what was asked for here can be asked for again.
-            self.fail(
-                waiting,
-                &Failure::worth_retrying("the daemon connection closed"),
-            );
+            // what was asked for here can be asked for again — except a
+            // schedule, whose answer this connection was carrying: it
+            // may already be accepted, and asking again would post a
+            // second copy.
+            let failure = if matches!(waiting, Awaiting::Schedule(_)) {
+                Failure::unknown_outcome(
+                    "the daemon connection closed before the schedule was answered; \
+                     it may still take effect",
+                )
+            } else {
+                Failure::worth_retrying("the daemon connection closed")
+            };
+            self.fail(waiting, &failure);
         }
         let _ =
             self.events

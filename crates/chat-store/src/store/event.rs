@@ -119,6 +119,9 @@ pub(super) fn apply_event(
         Event::ScheduledMessageRevealed(revealed) => {
             super::scheduled::apply_reveal(conn, device_id, revealed, cs)
         }
+        Event::ScheduledMessagePosted(posted) => {
+            super::scheduled::apply_posted(conn, device_id, posted, cs)
+        }
         Event::ContactUpdate(update) => {
             clear_contact_removal_tombstones(conn, device_id, &update.jid.to_string())?;
             upsert_contact_names(

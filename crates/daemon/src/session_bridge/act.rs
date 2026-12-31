@@ -584,6 +584,10 @@ impl Bridge {
                     return None;
                 };
                 let task = client.schedule_message(request.jid, request.text, request.send_at_secs);
+                // Accepted now, answered later: the connection that asked
+                // is held in `handle_request` until this reply, and the
+                // correlated answer below is the one the picker waits on.
+                let _ = reply.send(CommandOutcome::Accepted);
                 spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok((msg_id, reveal_key_id, _scheduled_at, acknowledgement))) => {
@@ -600,14 +604,18 @@ impl Bridge {
                             }
                         }
                         Ok(Err(detail)) => Err(ProtocolError::Refused { detail }),
-                        Err(error) => Err(ProtocolError::NoSession {
+                        // Not NoSession: the publish may already have
+                        // reached WhatsApp, so the outcome is unknown and
+                        // asking again could schedule a second copy.
+                        Err(error) => Err(ProtocolError::Failed {
                             detail: format!(
-                                "session stopped before the schedule finished: {error}"
+                                "session stopped before the schedule finished: {error}; \
+                                 it may still take effect"
                             ),
+                            retryable: false,
                         }),
                     };
                     answer_now(&answer_to, answered(id, result));
-                    let _ = reply.send(CommandOutcome::Accepted);
                     drop(permit);
                 });
                 None
@@ -626,6 +634,7 @@ impl Bridge {
                     request.message_id,
                     request.reveal_key_id,
                 );
+                let _ = reply.send(CommandOutcome::Accepted);
                 spawn_reply(async move {
                     let result = match task.await {
                         Ok(Ok((sent_id, acknowledgement))) => {
@@ -645,7 +654,6 @@ impl Bridge {
                         }),
                     };
                     answer_now(&answer_to, answered(id, result));
-                    let _ = reply.send(CommandOutcome::Accepted);
                     drop(permit);
                 });
                 None

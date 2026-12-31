@@ -23,6 +23,10 @@ pub(super) struct Picker {
     jid: String,
     text: String,
     pub(super) pending: bool,
+    /// The last attempt's outcome is unknown — it may already be
+    /// scheduled — so confirming again could post a second copy. The
+    /// picker can still be dismissed; it just cannot resubmit.
+    pub(super) uncertain: bool,
     pub(super) error: Option<String>,
 }
 
@@ -104,6 +108,7 @@ impl ChatView {
             jid,
             text,
             pending: false,
+            uncertain: false,
             error: None,
         });
         self.attach_menu_open = false;
@@ -123,7 +128,7 @@ impl ChatView {
         let Some(picker) = self.schedule.as_mut() else {
             return;
         };
-        if picker.pending {
+        if picker.pending || picker.uncertain {
             return;
         }
         let now_secs = oxidezap_core::time::now_utc().timestamp();
@@ -157,6 +162,7 @@ impl ChatView {
         picker.error = None;
         cx.notify();
 
+        let account = stores::session(cx).read(cx).active_account();
         let Some(rx) = crate::hooks::schedule_text(jid.clone(), text.clone(), send_at_secs, cx)
         else {
             if let Some(picker) = self.schedule.as_mut() {
@@ -186,12 +192,19 @@ impl ChatView {
                         // schedule, and only the draft that was scheduled:
                         // text typed since, in this chat or another, is
                         // not this request's to clear.
-                        stores::timeline(cx).update(cx, |t, cx| {
-                            if t.draft_for(&jid).trim() == text {
-                                t.set_draft(&jid, String::new(), cx);
-                            }
-                        });
-                        if v.owns_composer(&jid, cx)
+                        // Only the account that scheduled has its draft
+                        // cleared: after a switch, an identical draft in
+                        // the same chat belongs to the new account.
+                        let same_account = stores::session(cx).read(cx).active_account() == account;
+                        if same_account {
+                            stores::timeline(cx).update(cx, |t, cx| {
+                                if t.draft_for(&jid).trim() == text {
+                                    t.set_draft(&jid, String::new(), cx);
+                                }
+                            });
+                        }
+                        if same_account
+                            && v.owns_composer(&jid, cx)
                             && v.composer_input.read(cx).value().trim() == text
                         {
                             let input = v.composer_input.clone();
@@ -209,13 +222,17 @@ impl ChatView {
                         };
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
+                            picker.uncertain = failure.outcome_unknown;
                             picker.error = Some(message.clone());
                         }
                         v.show_copied_toast(message, cx);
                     }
                     Err(_) => {
+                        // The answer channel itself is gone: whether the
+                        // schedule was accepted is unknown.
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
+                            picker.uncertain = true;
                             picker.error = Some(crate::tr!(ScheduleMessageFailed).to_string());
                         }
                         v.show_copied_toast(crate::tr!(ScheduleMessageFailed).to_string(), cx);
@@ -277,6 +294,7 @@ impl ChatView {
         let theme = cx.theme();
         let this = cx.entity();
         let pending = picker.pending;
+        let uncertain = picker.uncertain;
 
         let field = |label: &'static str, input: Entity<TextInputState>, id: &'static str| {
             div()
@@ -290,7 +308,7 @@ impl ChatView {
                         .scale(TextScale::Meta)
                         .relevancy(Relevancy::Secondary),
                 )
-                .child(TextInput::new(id, input).disabled(pending))
+                .child(TextInput::new(id, input).disabled(pending || uncertain))
         };
 
         let e_close = this.clone();
@@ -363,7 +381,7 @@ impl ChatView {
                             },
                         )
                         .primary()
-                        .disabled(pending)
+                        .disabled(pending || uncertain)
                         .on_click(move |_, cx| {
                             e_confirm.update(cx, |v, cx| v.confirm_schedule(cx));
                         }),

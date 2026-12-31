@@ -278,6 +278,11 @@ pub struct Failure {
     /// Whether the same request, sent again, could succeed.
     pub retryable: bool,
     pub partial_forwarded: Option<usize>,
+    /// The request may already have taken effect — its answer was lost
+    /// after transmission, or the daemon reported an indeterminate
+    /// outcome. Distinct from a refusal: asking again could duplicate
+    /// the effect, so a schedule picker must not offer resubmission.
+    pub outcome_unknown: bool,
 }
 
 impl Failure {
@@ -288,6 +293,7 @@ impl Failure {
             detail: detail.into(),
             retryable: true,
             partial_forwarded: None,
+            outcome_unknown: false,
         }
     }
 
@@ -297,6 +303,18 @@ impl Failure {
             detail: detail.into(),
             retryable: false,
             partial_forwarded: None,
+            outcome_unknown: false,
+        }
+    }
+
+    /// The request left and its answer never came back, so it may have
+    /// taken effect. Never retryable: a second ask could duplicate it.
+    pub fn unknown_outcome(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            retryable: false,
+            partial_forwarded: None,
+            outcome_unknown: true,
         }
     }
 }
@@ -336,6 +354,7 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
                     detail: detail.clone(),
                     retryable: true,
                     partial_forwarded: Some(*sent),
+                    outcome_unknown: false,
                 };
             }
             E::TooManyClients { .. } | E::AccountUnavailable { .. } => (error.to_string(), true),
@@ -345,6 +364,7 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
             detail,
             retryable,
             partial_forwarded: None,
+            outcome_unknown: false,
         }
     }
 }
@@ -398,6 +418,11 @@ enum Awaiting {
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
+    /// A schedule, kept apart from [`Awaiting::Mutation`]: it is not
+    /// idempotent, so an answer lost after transmission is an unknown
+    /// outcome, never a retryable failure. A request that never left
+    /// still fails retryable through `fail_reserved`.
+    Schedule(oneshot::Sender<Result<(), Failure>>),
     /// A mutation whose payload was staged through the media cache: a photo
     /// or video status. Carries the key for the reason a send does, since a
     /// request that never runs would otherwise leave the bytes behind.
@@ -479,7 +504,7 @@ impl Awaiting {
     fn is_abandoned(&self) -> bool {
         match self {
             Self::Account(tx) => tx.is_closed(),
-            Self::Mutation(tx) => tx.is_closed(),
+            Self::Mutation(tx) | Self::Schedule(tx) => tx.is_closed(),
             Self::StagedMutation { tx, .. } => tx.is_closed(),
             Self::SavedStickerPacks(tx) => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
@@ -577,7 +602,7 @@ impl Awaiting {
             Self::SharedMedia(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
-            Self::Mutation(tx) => {
+            Self::Mutation(tx) | Self::Schedule(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::StagedMutation { tx, .. } => {
@@ -1178,6 +1203,13 @@ impl Session {
     }
 }
 
+/// A request's debug spelling, cut for a log line. The cut lands on a
+/// character boundary: a fixed byte offset panics when it splits a
+/// multi-byte character in somebody's message text.
+fn debug_summary(summary: &str) -> &str {
+    &summary[..summary.floor_char_boundary(summary.len().min(240))]
+}
+
 impl SessionHandle {
     /// The newest decoded picture of each direction of the live call.
     ///
@@ -1208,12 +1240,7 @@ impl SessionHandle {
     /// per-action recovery for the caller to perform.
     fn tell(&self, request: ClientRequest) {
         let summary = format!("{request:?}");
-        let summary = if summary.len() > 240 {
-            &summary[..240]
-        } else {
-            &summary
-        };
-        log::debug!("ipc tell -> {summary}");
+        log::debug!("ipc tell -> {}", debug_summary(&summary));
         if let Err(e) = self.send(request) {
             error!("could not reach the daemon: {e}");
         }
@@ -1223,12 +1250,7 @@ impl SessionHandle {
     fn ask(&self, request: ClientRequest, waiting: Awaiting) -> RequestId {
         let id = self.reserve(waiting);
         let summary = format!("{request:?}");
-        let summary = if summary.len() > 240 {
-            &summary[..240]
-        } else {
-            &summary
-        };
-        log::debug!("ipc ask #{id} -> {summary}");
+        log::debug!("ipc ask #{id} -> {}", debug_summary(&summary));
         deliver(&self.conn, id, request, Delivery::Ordinary);
         id
     }
@@ -2363,7 +2385,7 @@ impl SessionHandle {
                 text,
                 send_at_secs,
             }),
-            Awaiting::Mutation(tx),
+            Awaiting::Schedule(tx),
         );
         rx
     }
@@ -3209,6 +3231,18 @@ fn sanitize(id: &str) -> String {
 mod tests {
     use super::*;
     use oxidezap_core::MediaContent;
+
+    #[test]
+    fn a_debug_summary_cut_never_splits_a_character() {
+        // Byte 240 falls inside an emoji here; the old fixed slice
+        // panicked before the request was even delivered.
+        let summary = format!("x{}", "🙂".repeat(100));
+        let cut = debug_summary(&summary);
+        assert!(cut.len() <= 240);
+        assert!(summary.starts_with(cut));
+        assert_eq!(debug_summary("short"), "short");
+        assert_eq!(debug_summary(&"a".repeat(300)).len(), 240);
+    }
 
     /// What a flush would write, in order. The reservation ids the slots
     /// carry are how a flush drops what has already been failed; the order is

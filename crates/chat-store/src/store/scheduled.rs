@@ -7,7 +7,7 @@
 use diesel::prelude::*;
 use log::warn;
 use wacore::scheduled::{ScheduledMessage, ScheduledRevealKey};
-use wacore::types::events::ScheduledMessageRevealed;
+use wacore::types::events::{ScheduledMessagePosted, ScheduledMessageRevealed};
 use wacore_binary::JidExt as _;
 use waproto::whatsapp as wa;
 
@@ -198,6 +198,71 @@ pub(super) fn apply_reveal(
             )?;
             cs.chats = true;
         }
+        cs.message_chats.insert(chat);
+    }
+    Ok(())
+}
+
+/// Record the server's verdict on an own scheduled post. A non-SUCCESS
+/// outcome means the message will never post: the row leaves the pending
+/// state for the failed one every other undelivered own message wears, so
+/// it stops offering a cancel for a schedule that no longer exists and
+/// says it was not delivered. The kind and envelope stay — the text is
+/// the sender's own projection, and a later posted history copy can still
+/// replace the row in place. SUCCESS changes nothing here: completing the
+/// row is the reveal's (or that history copy's) work, and this event
+/// carries no key to open the envelope with.
+pub(super) fn apply_posted(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    posted: &ScheduledMessagePosted,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::messages::dsl;
+    if posted.was_posted() {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String, Option<Vec<u8>>, i32)> = dsl::messages
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::kind.eq(KIND_SCHEDULED_MESSAGE))
+                .and(dsl::from_me.eq(true))
+                .and(dsl::revoked.eq(false))
+                .and(dsl::proto.is_not_null()),
+        )
+        .order(dsl::id.asc())
+        .select((dsl::id, dsl::chat_jid, dsl::proto, dsl::proto_codec))
+        .load(conn)?;
+    for (row_id, chat, proto, codec) in rows {
+        let Some(proto) = proto else {
+            continue;
+        };
+        let Ok(decoded) = crate::storage_proto::decode_storage_proto(&proto, codec) else {
+            continue;
+        };
+        let Some(envelope) = ScheduledMessage::from_message(&decoded) else {
+            continue;
+        };
+        if envelope.reveal_key_id() != posted.reveal_key_id.as_str() {
+            continue;
+        }
+        let updated = diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(row_id))
+                .filter(dsl::revoked.eq(false))
+                .filter(dsl::kind.eq(KIND_SCHEDULED_MESSAGE)),
+        )
+        .set((
+            dsl::status.eq(crate::types::MessageStatus::Error as i32),
+            dsl::scheduled_at_ms.eq(None::<i64>),
+        ))
+        .execute(conn)?;
+        if updated == 0 {
+            continue;
+        }
+        recompute_chat_preview(conn, device_id, &chat)?;
+        cs.chats = true;
         cs.message_chats.insert(chat);
     }
     Ok(())

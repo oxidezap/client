@@ -235,18 +235,22 @@ pub(super) fn insert_with_source(
             && !recovers_view_once
             && !(old_kind == crate::materialize::KIND_UNDECRYPTABLE
                 && new.rendition_parent_id.is_some())
-            // A keyed history copy carries the pending row's projection
-            // (inner text, reveal time) the refresh below writes in place,
-            // still sealed; the revoked and edited guards under it still
-            // refuse a tombstone or a newer edit. Only a copy carrying a
-            // projection qualifies: a keyless copy knows no more than the
-            // sealed row, and a failed redelivery is an undecryptable
-            // placeholder with no proto, and letting either through would
-            // clear what the reveal still needs.
+            // Two copies may refresh a pending row in place; the revoked
+            // and edited guards under this still refuse a tombstone or a
+            // newer edit. A keyed history copy carries the projection
+            // (inner text, reveal time) and stays sealed. A posted copy —
+            // an ordinary kind with a proto — is the reveal this device
+            // missed while offline, and history is the only repair left.
+            // A keyless copy knows no more than the sealed row, and a
+            // failed redelivery is an undecryptable placeholder with no
+            // proto; letting either through would clear what the reveal
+            // still needs.
             && !(old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE
-                && new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE
                 && new.proto.is_some()
-                && (new.text.is_some() || new.scheduled_at_ms.is_some()))
+                && ((new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE
+                    && (new.text.is_some() || new.scheduled_at_ms.is_some()))
+                    || (new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE
+                        && new.kind != crate::materialize::KIND_UNDECRYPTABLE)))
         {
             // History is a stale copy: live rows and placeholders win.
             return Ok(StoredRow::Skipped);

@@ -499,6 +499,7 @@ impl EventHandler for ChatStoreHandler {
             EventKind::DeleteMessageForMeUpdate,
             EventKind::GroupUpdate,
             EventKind::ScheduledMessageRevealed,
+            EventKind::ScheduledMessagePosted,
             EventKind::CallLogSync,
             EventKind::CallLogHistory,
         ])

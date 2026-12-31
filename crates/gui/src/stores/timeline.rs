@@ -242,7 +242,12 @@ impl TimelineStore {
         for (chat_jid, list) in &self.messages {
             for message in list
                 .iter()
-                .filter(|m| m.view_once.is_none() && (m.is_from_me || m.scheduled.is_none()))
+                // Pending scheduled rows stay out whoever sent them: the
+                // media hub copies raw content into searchable link and
+                // caption text, which would quote a message that has not
+                // posted. `messages_for` keeps own pending rows, where
+                // cancelling them is the point.
+                .filter(|m| m.view_once.is_none() && m.scheduled.is_none())
             {
                 all.push(MediaHubEntry {
                     chat_jid: chat_jid.clone(),
@@ -1462,6 +1467,30 @@ impl Default for TimelineStore {
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn the_media_hub_snapshot_excludes_own_pending_scheduled_rows(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            let mut pending = fixtures::message("sched", jid, "https://example.com later");
+            pending.is_from_me = true;
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            let posted = fixtures::message("posted", jid, "https://example.com now");
+            tl.set_test_messages(jid, vec![pending, posted], cx);
+            // Own pending rows stay in the conversation, where they can
+            // be cancelled…
+            assert_eq!(tl.messages_for(jid).len(), 2);
+            // …but the media hub must not copy their text into its
+            // searchable links before they post.
+            let snapshot = tl.all_messages_snapshot();
+            assert_eq!(snapshot.len(), 1);
+            assert_eq!(snapshot[0].message.id, "posted");
+        });
+    }
 
     #[gpui::test]
     fn delayed_revocations_invalidate_video_work_but_keep_surviving_rows(
