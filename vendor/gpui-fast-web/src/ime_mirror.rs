@@ -185,9 +185,11 @@ impl ImeMirror {
     /// its native selection and context-menu behaviour for IME edits.
     pub(crate) fn is_event_target(&self, event: &web_sys::Event) -> bool {
         let element: &web_sys::Element = self.element.as_ref();
-        event
-            .target()
-            .is_some_and(|target| target.as_ref() == element.as_ref())
+        event.target().is_some_and(|target| {
+            let target: &wasm_bindgen::JsValue = target.as_ref();
+            let element: &wasm_bindgen::JsValue = element.as_ref();
+            target == element
+        })
     }
 
     pub(crate) fn event_target(&self) -> &web_sys::EventTarget {
