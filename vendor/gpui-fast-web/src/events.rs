@@ -131,6 +131,9 @@ pub(crate) struct TouchHold {
     started_ms: f64,
     start_position: Point<Pixels>,
     context_menu: bool,
+    /// Crossed touch slop at any point: a pan that wanders back near
+    /// its start is still a pan, not a stationary hold.
+    travelled: bool,
 }
 
 impl TouchHold {
@@ -139,14 +142,23 @@ impl TouchHold {
             started_ms,
             start_position,
             context_menu: false,
+            travelled: false,
+        }
+    }
+
+    fn observe_move(&mut self, position: Point<Pixels>) {
+        if (position - self.start_position).magnitude()
+            > f64::from(GestureTuning::default().touch_slop)
+        {
+            self.travelled = true;
         }
     }
 
     fn release_phase(&self, ended_ms: f64, position: Point<Pixels>) -> TouchPhase {
         let tuning = GestureTuning::default();
         let held_ms = ended_ms - self.started_ms;
-        let stationary =
-            (position - self.start_position).magnitude() <= f64::from(tuning.touch_slop);
+        let stationary = !self.travelled
+            && (position - self.start_position).magnitude() <= f64::from(tuning.touch_slop);
         if stationary
             && (self.context_menu || held_ms >= tuning.long_press_duration.as_millis() as f64)
         {
@@ -668,6 +680,9 @@ impl WebWindowInner {
                 // to; this platform-side shadow exists because the keyboard
                 // decision must be made synchronously inside the browser's
                 // pointerup handler.
+                if let Some(hold) = this.touch_holds.borrow_mut().get_mut(&event.pointer_id()) {
+                    hold.observe_move(position);
+                }
                 if let Some((pointer_id, start_position)) = this.touch_tap_candidate.get()
                     && pointer_id == event.pointer_id()
                     && (position - start_position).magnitude()
@@ -791,8 +806,21 @@ impl WebWindowInner {
                 return;
             }
             event.prevent_default();
-            for hold in this.touch_holds.borrow_mut().values_mut() {
-                hold.context_menu = true;
+            // Only the touch this menu belongs to: on a hybrid device a
+            // mouse right-click can land while an unrelated touch is
+            // down, and that touch must still tap on release.
+            if let Ok(menu) = event.dyn_into::<web_sys::MouseEvent>() {
+                let rect = this.canvas.get_bounding_client_rect();
+                let position = point(
+                    px(menu.client_x() as f32 - rect.left() as f32),
+                    px(menu.client_y() as f32 - rect.top() as f32),
+                );
+                let slop = f64::from(GestureTuning::default().touch_slop);
+                for hold in this.touch_holds.borrow_mut().values_mut() {
+                    if (position - hold.start_position).magnitude() <= slop {
+                        hold.context_menu = true;
+                    }
+                }
             }
         })
     }
@@ -1652,6 +1680,14 @@ mod tests {
             hold.release_phase(1_600., point(px(40.), px(140.))),
             TouchPhase::Ended
         );
+    }
+
+    #[test]
+    fn a_pan_that_returns_near_its_start_still_ends() {
+        let start = point(px(40.), px(40.));
+        let mut hold = TouchHold::new(1_000., start);
+        hold.observe_move(point(px(40.), px(140.)));
+        assert_eq!(hold.release_phase(1_600., start), TouchPhase::Ended);
     }
 
     #[test]
