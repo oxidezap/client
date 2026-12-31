@@ -1557,6 +1557,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_repaired_peer_scheduled_row_becomes_visible(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            // A peer's pending envelope: sealed, so not drawn.
+            let mut pending = fixtures::message("sched", jid, "");
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: None,
+            });
+            tl.set_test_messages(jid, vec![pending], cx);
+            assert!(tl.messages_for(jid).is_empty());
+
+            // The posted history copy repairs the row in the store; the
+            // reload carries it back with its text and no schedule.
+            let posted = fixtures::message("sched", jid, "hey");
+            let mut chat = oxidezap_core::Chat::new(jid.into());
+            chat.messages = vec![posted];
+            tl.apply_history_refresh(&[chat], cx);
+
+            let rows = tl.messages_for(jid);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].content, "hey");
+            assert!(rows[0].scheduled.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn delayed_revocations_invalidate_video_work_but_keep_surviving_rows(
         cx: &mut gpui::TestAppContext,
     ) {

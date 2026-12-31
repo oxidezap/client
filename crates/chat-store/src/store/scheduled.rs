@@ -198,6 +198,7 @@ pub(super) fn apply_reveal(
             )?;
             cs.chats = true;
         }
+        cs.message_rows.insert((chat.clone(), msg_id));
         cs.message_chats.insert(chat);
     }
     Ok(())
@@ -222,7 +223,7 @@ pub(super) fn apply_posted(
     if posted.was_posted() {
         return Ok(());
     }
-    let rows: Vec<(i64, String, Option<Vec<u8>>, i32)> = dsl::messages
+    let rows: Vec<(i64, String, String, Option<Vec<u8>>, i32)> = dsl::messages
         .filter(
             dsl::device_id
                 .eq(device_id)
@@ -232,9 +233,15 @@ pub(super) fn apply_posted(
                 .and(dsl::proto.is_not_null()),
         )
         .order(dsl::id.asc())
-        .select((dsl::id, dsl::chat_jid, dsl::proto, dsl::proto_codec))
+        .select((
+            dsl::id,
+            dsl::chat_jid,
+            dsl::msg_id,
+            dsl::proto,
+            dsl::proto_codec,
+        ))
         .load(conn)?;
-    for (row_id, chat, proto, codec) in rows {
+    for (row_id, chat, msg_id, proto, codec) in rows {
         let Some(proto) = proto else {
             continue;
         };
@@ -263,6 +270,7 @@ pub(super) fn apply_posted(
         }
         recompute_chat_preview(conn, device_id, &chat)?;
         cs.chats = true;
+        cs.message_rows.insert((chat.clone(), msg_id));
         cs.message_chats.insert(chat);
     }
     Ok(())
@@ -338,6 +346,9 @@ pub(super) fn apply_unschedule(
         // The envelope never badged and may have been the preview head:
         // re-derive the preview from whatever row precedes it now.
         recompute_chat_preview(conn, device_id, chat)?;
+        changes
+            .message_rows
+            .insert((chat.to_owned(), target_id.to_owned()));
         return Ok(true);
     }
 

@@ -760,7 +760,28 @@ impl Wire {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<RequestId, Awaiting>>>;
+/// One reserved request and whether its frame was claimed for the wire.
+///
+/// The claim is the point of no return a schedule's outcome hangs on:
+/// claimed, it may already be accepted and must not be asked again;
+/// unclaimed, it never left and asking again is safe. Claiming and the
+/// connection-end drain take the pending lock, so the two cannot split
+/// the difference.
+struct Reservation {
+    waiting: Awaiting,
+    transmitted: bool,
+}
+
+impl From<Awaiting> for Reservation {
+    fn from(waiting: Awaiting) -> Self {
+        Self {
+            waiting,
+            transmitted: false,
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<RequestId, Reservation>>>;
 
 /// Frames waiting for a staged payload ahead of them.
 ///
@@ -1279,7 +1300,8 @@ impl SessionHandle {
             // thirty-two megabyte module would have sat until the account was
             // wiped.
             let mut abandoned = Vec::new();
-            pending.retain(|_, waiting| {
+            pending.retain(|_, reservation| {
+                let waiting = &reservation.waiting;
                 if !waiting.is_abandoned() {
                     return true;
                 }
@@ -1288,7 +1310,7 @@ impl SessionHandle {
                 }
                 false
             });
-            pending.insert(id, waiting);
+            pending.insert(id, waiting.into());
             abandoned
         };
         // Outside the lock: a discard is a file removal on one transport and
@@ -2992,10 +3014,15 @@ fn write_or_queue(conn: &Conn, id: Option<RequestId>, frame: Vec<u8>) -> Result<
     };
     match ready {
         Some(ready) => write_ready(&conn.wire, ready, &conn.pending),
-        None => conn.wire.send_line(&frame).map_err(|e| Unwritten {
-            lost: id.into_iter().collect(),
-            reason: e,
-        }),
+        None => {
+            if let Some(id) = id {
+                claim_write(&conn.pending, id);
+            }
+            conn.wire.send_line(&frame).map_err(|e| Unwritten {
+                lost: id.into_iter().collect(),
+                reason: e,
+            })
+        }
     }
 }
 
@@ -3019,7 +3046,9 @@ fn write_ready(
 ) -> Result<(), Unwritten> {
     let mut ready = ready.into_iter();
     while let Some((id, frame)) = ready.next() {
-        if !worth_writing(id, pending) {
+        if let Some(id) = id
+            && !claim_write(pending, id)
+        {
             continue;
         }
         if let Err(e) = wire.send_line(&frame) {
@@ -3045,18 +3074,25 @@ struct Unwritten {
     reason: std::io::Error,
 }
 
-/// Whether a queued frame is still worth writing.
+/// Claim a frame for the wire, if its reservation is still ours to write.
 ///
-/// A frame with no id is fire-and-forget and nothing is waiting on it. One
-/// naming a reservation that has gone is a send the window has already drawn
-/// as failed, and writing it would have the daemon act on it anyway.
-fn worth_writing(id: Option<RequestId>, pending: &Pending) -> bool {
-    id.is_none_or(|id| {
-        pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&id)
-    })
+/// A reservation that has gone is a send the window has already drawn as
+/// failed, and writing it would have the daemon act on it anyway. The
+/// claim and `Frames::finish`'s drain take the same lock: claimed first,
+/// the frame is written and its outcome is the daemon's; drained first,
+/// the claim fails and the frame is dropped unwritten.
+fn claim_write(pending: &Pending, id: RequestId) -> bool {
+    match pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&id)
+    {
+        Some(reservation) => {
+            reservation.transmitted = true;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Fill a staged send's place in the outbox, and write what that unblocks.
@@ -3148,6 +3184,7 @@ fn fail_reserved(conn: &Conn, id: RequestId, detail: String) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
+        .map(|reservation| reservation.waiting)
     else {
         return;
     };
@@ -3364,7 +3401,8 @@ mod tests {
                 chat_jid: "someone@s.whatsapp.net".to_string(),
                 local_id: "local-7".to_string(),
                 staged: None,
-            },
+            }
+            .into(),
         );
 
         let mut outbox = Outbox::default();
@@ -3379,7 +3417,7 @@ mod tests {
         let kept: Vec<Vec<u8>> = outbox
             .drain_ready()
             .into_iter()
-            .filter(|(id, _)| worth_writing(*id, &pending))
+            .filter(|(id, _)| id.is_none_or(|id| claim_write(&pending, id)))
             .map(|(_, frame)| frame)
             .collect();
         assert_eq!(
@@ -3387,6 +3425,36 @@ mod tests {
             vec![b"kept".to_vec(), b"bare".to_vec()],
             "the reservation that was failed is the only one dropped"
         );
+    }
+
+    /// The claim and the connection-end drain cannot split a schedule.
+    ///
+    /// A schedule released from the outbox as the connection ends is
+    /// either claimed before the drain — written, outcome unknown — or
+    /// drained first, when the claim fails and the frame is dropped
+    /// unwritten, so the retryable answer `finish` gave stands.
+    #[test]
+    fn a_schedule_claim_and_the_connection_end_drain_are_atomic() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let pending: Pending = Pending::default();
+        pending
+            .lock()
+            .expect("fresh lock")
+            .insert(1, Awaiting::Schedule(tx).into());
+        // Drained first: the released frame's claim fails.
+        let drained: Vec<_> = pending.lock().expect("fresh lock").drain().collect();
+        assert!(!drained[0].1.transmitted);
+        assert!(!claim_write(&pending, 1));
+
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        pending
+            .lock()
+            .expect("fresh lock")
+            .insert(2, Awaiting::Schedule(tx).into());
+        // Claimed first: the drain sees the claim.
+        assert!(claim_write(&pending, 2));
+        let drained: Vec<_> = pending.lock().expect("fresh lock").drain().collect();
+        assert!(drained[0].1.transmitted);
     }
 
     /// The recording's key is a local id, which the front end composes; it

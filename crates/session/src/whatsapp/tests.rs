@@ -4512,6 +4512,66 @@ async fn offline_phone_delivery_hydrates_two_ticks_in_a_scoped_reload() {
 }
 
 #[tokio::test]
+async fn a_named_row_rides_the_reload_even_outside_the_newest_page() {
+    use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (store, client) = test_session("named-row-outside-page").await;
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    let handler = store.handler();
+    // An old row and a newer one; the reload page below holds only the
+    // newest, as an attach page does when a scheduled outcome lands on
+    // a row drawn long before the rest of the conversation.
+    for (id, secs) in [("OLD-SCHEDULED", 1_700_000_000), ("NEWEST", 1_700_100_000)] {
+        handler.handle_event(Arc::new(Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from([InboundMessage::builder()
+                    .message(Arc::new(wa::Message::text("synthetic")))
+                    .info(Arc::new(MessageInfo {
+                        source: MessageSource {
+                            chat: chat.clone(),
+                            sender: chat.clone(),
+                            is_from_me: true,
+                            ..Default::default()
+                        },
+                        id: id.into(),
+                        timestamp: whatsapp_rust::wacore::time::from_secs(secs).unwrap(),
+                        ..Default::default()
+                    }))
+                    .build()]))
+                .origin(BatchOrigin::Live)
+                .build(),
+        )));
+    }
+    store.flush().await.unwrap();
+    let mut scope = ReloadScope::empty();
+    scope.widen(Some(&StoreChange::Message {
+        chat: chat.clone(),
+        id: "OLD-SCHEDULED".into(),
+    }));
+    let loaded = WhatsAppClient::load_history_for_scope(
+        &store,
+        &client,
+        &scope,
+        &NameBook::new(Some(store.clone())),
+        100,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.chats.len(), 1);
+    let ids: Vec<&str> = loaded.chats[0]
+        .messages
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert!(
+        ids.contains(&"OLD-SCHEDULED"),
+        "named row missing from reload: {ids:?}"
+    );
+}
+
+#[tokio::test]
 /// A blocked handler cannot prevent control-lane overflow recovery.
 async fn a_saturated_control_lane_triggers_recovery_without_waiting_for_its_handler() {
     let (store, client) = test_session("saturated-control-lane").await;

@@ -25,7 +25,7 @@ use oxidezap_ipc::{ClientRequest, ClientScope, Link, PROTOCOL_VERSION};
 
 use super::media::MediaCache;
 use super::sink::{self, Events, ReaderSink};
-use super::{Pending, Sending, Session};
+use super::{Pending, Session};
 
 /// A connection, with everything its reader is going to need.
 ///
@@ -44,9 +44,6 @@ pub(super) struct Attached {
     pub sink: ReaderSink,
     /// The request table, so the reader can answer what this side asked.
     pub pending: Pending,
-    /// Frames not yet written, so the reader's ending can tell a request
-    /// that never left from one whose answer was lost.
-    pub outbox: Sending,
     /// Where a decoded call picture goes.
     pub pictures: crate::video::LatestFrames,
     pub recover: crate::video::RecoverySink,
@@ -155,7 +152,6 @@ fn begin_scoped(
         call_video,
     })?;
     let pending = Arc::clone(&session.conn.pending);
-    let outbox = Arc::clone(&session.conn.outbox);
     let pictures = session.call_frames().clone();
     let recover = super::recovery::sink(session.conn.wire.clone())?;
     Ok(Attached {
@@ -163,7 +159,6 @@ fn begin_scoped(
         events,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
     })

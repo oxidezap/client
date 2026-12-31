@@ -83,6 +83,9 @@ pub(super) struct ReloadScope {
     everything: bool,
     /// Chats named by per-chat changes in the window, kept even when it widens.
     chats: HashSet<String>,
+    /// Rows named by per-row changes: carried by id alongside the page,
+    /// because the page is only the newest rows and these may be older.
+    rows: HashSet<(String, String)>,
 }
 
 impl ReloadScope {
@@ -102,6 +105,10 @@ impl ReloadScope {
             }
             Some(StoreChange::Messages { chat }) => {
                 self.chats.insert(chat.to_non_ad_string());
+            }
+            Some(StoreChange::Message { chat, id }) => {
+                self.chats.insert(chat.to_non_ad_string());
+                self.rows.insert((chat.to_non_ad_string(), id.clone()));
             }
         }
     }
@@ -479,6 +486,31 @@ impl WhatsAppClient {
                         warn!("failed to reload named chats after a coalesced invalidation: {e}")
                     }
                 }
+            }
+        }
+        // Rows the store named individually ride along even when the page
+        // above stopped short of them: a scheduled outcome lands on a row
+        // drawn weeks ago, and a front end still holding that bubble has
+        // no other way to learn it failed, revealed, or was cancelled.
+        for (chat, id) in &scope.rows {
+            let Ok(parsed) = chat.parse::<Jid>() else {
+                continue;
+            };
+            let canonical = names.identity(client, &parsed).await.canonical_jid.clone();
+            let Some(target) = loaded.chats.iter_mut().find(|c| c.jid == canonical) else {
+                continue;
+            };
+            if target.messages.iter().any(|m| &m.id == id) {
+                continue;
+            }
+            match chat_store.message(&parsed, id).await {
+                Ok(Some(row)) => {
+                    if let Some(message) = stored_with_unread_tail(vec![row], 0).pop() {
+                        target.messages.push(message);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("failed to reload named row {id}: {e}"),
             }
         }
         Ok(loaded)

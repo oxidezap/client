@@ -103,7 +103,6 @@ async fn connect_scoped(
         events,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
     } = if control {
@@ -122,7 +121,7 @@ async fn connect_scoped(
 
     spawn_local(async move {
         let cache = InProcess;
-        let frames = Frames::new(&sink, &pending, &outbox, &cache, &pictures, recover);
+        let frames = Frames::new(&sink, &pending, &cache, &pictures, recover);
         let mut lines = BufReader::new(reader).lines();
         attach::read_frames(
             frames,

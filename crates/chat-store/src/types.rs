@@ -787,6 +787,11 @@ pub enum StoreChange {
     /// scoped load that fetches the chat by JID, so it reaches one that has
     /// fallen past the first page.
     Messages { chat: Jid },
+    /// One named row changed in a way a front end holding it must see even
+    /// when it has fallen outside the reload's newest page — a scheduled
+    /// message's outcome, which lands weeks after the row was drawn. The
+    /// reloader carries that row by id alongside the page.
+    Message { chat: Jid, id: String },
     /// Contact naming changed.
     Contacts,
 }

@@ -42,6 +42,7 @@ pub(crate) struct ChangeSet {
     pub(crate) chats: bool,
     pub(crate) contacts: bool,
     pub(crate) message_chats: BTreeSet<String>,
+    pub(crate) message_rows: BTreeSet<(String, String)>,
     pub(crate) retained_offline_receipts: bool,
     pub(crate) pending_receipt_chats: BTreeSet<String>,
     pub(crate) pending_audio_chats: BTreeSet<String>,
@@ -408,6 +409,11 @@ fn emit_changes(changes: &broadcast::Sender<StoreChange>, cs: ChangeSet) {
     for chat in cs.message_chats {
         if let Ok(jid) = Jid::from_str(&chat) {
             let _ = changes.send(StoreChange::Messages { chat: jid });
+        }
+    }
+    for (chat, id) in cs.message_rows {
+        if let Ok(jid) = Jid::from_str(&chat) {
+            let _ = changes.send(StoreChange::Message { chat: jid, id });
         }
     }
 }

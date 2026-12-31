@@ -57,7 +57,6 @@ pub(super) fn connect_control() -> std::io::Result<(Session, Events)> {
         events,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
     } = attach::begin_control(Link::over_stream(writer), Arc::new(Directory))?;
@@ -65,7 +64,6 @@ pub(super) fn connect_control() -> std::io::Result<(Session, Events)> {
         reader,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
         hangup,
@@ -210,7 +208,6 @@ fn connect_over_account(
         events,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
     } = attach::begin_for_account(
@@ -228,7 +225,6 @@ fn connect_over_account(
         reader,
         sink,
         pending,
-        outbox,
         pictures,
         recover,
         hangup,
@@ -256,7 +252,6 @@ fn start_reader(
     reader: oxidezap_ipc::Reader,
     sink: ReaderSink,
     pending: Pending,
-    outbox: super::Sending,
     pictures: crate::video::LatestFrames,
     recover: crate::video::RecoverySink,
     hangup: oxidezap_ipc::Hangup,
@@ -270,7 +265,7 @@ fn start_reader(
         .name("oxidezap-ipc".to_string())
         .spawn(move || {
             let _alive = alive;
-            read_frames(reader, &sink, &pending, &outbox, &pictures, recover);
+            read_frames(reader, &sink, &pending, &pictures, recover);
         })?;
 
     session.ends_with(Teardown::new(move || {
@@ -309,12 +304,11 @@ fn read_frames(
     stream: oxidezap_ipc::Reader,
     events: &ReaderSink,
     pending: &Pending,
-    outbox: &super::Sending,
     pictures: &crate::video::LatestFrames,
     recover: crate::video::RecoverySink,
 ) {
     let cache = Directory;
-    let mut frames = Frames::new(events, pending, outbox, &cache, pictures, recover);
+    let mut frames = Frames::new(events, pending, &cache, pictures, recover);
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         read_loop(stream, &mut frames);
     }))
