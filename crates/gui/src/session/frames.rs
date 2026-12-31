@@ -1111,6 +1111,14 @@ fn placeholder_chat(summary: &ChatSummary) -> Chat {
         }
     });
     chat.group_hierarchy = summary.group_hierarchy.clone();
+    // The archived flag travels in the summary; dropping it here put an
+    // archived conversation back in the inbox on the next attachment.
+    chat.archived = summary.archived;
+    chat.is_saved_contact = summary.is_saved_contact;
+    chat.is_favorite = summary.is_favorite;
+    chat.label_ids = summary.label_ids.clone();
+    chat.ephemeral_expiration = summary.ephemeral_expiration;
+    chat.channel_info = summary.channel_info.clone();
     if let Some(preview) = &summary.last_message {
         chat.preview_kind = preview.kind;
         chat.last_message = Some(preview.text.clone());
@@ -2769,6 +2777,13 @@ mod tests {
             Ok(FromDaemon::AvatarFailed { jid, retryable: false }) if jid == "missing@s.whatsapp.net"
         ));
     }
+    #[test]
+    fn snapshot_placeholder_keeps_an_archived_chat_archived() {
+        let mut entry = summary("559900000001@s.whatsapp.net", "Alguém", 0);
+        entry.archived = true;
+        assert!(placeholder_chat(&entry).archived);
+    }
+
     #[test]
     fn snapshot_placeholder_keeps_an_indefinite_mute_and_unread_count() {
         let mut entry = summary("120363000000000002@newsletter", "Example", 4);

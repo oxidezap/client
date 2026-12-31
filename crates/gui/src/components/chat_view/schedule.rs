@@ -49,6 +49,25 @@ impl Uncertain {
     }
 }
 
+/// Every unresolved draft is held, not just the latest: a second unknown
+/// outcome must not quietly re-arm the first draft.
+fn remember_uncertain(held: &mut Vec<Uncertain>, outcome: Uncertain) {
+    if !held
+        .iter()
+        .any(|h| h.matches(outcome.account, &outcome.jid, &outcome.text))
+    {
+        held.push(outcome);
+    }
+}
+
+fn is_uncertain(held: &[Uncertain], account: AccountId, jid: &str, text: &str) -> bool {
+    held.iter().any(|h| h.matches(account, jid, text))
+}
+
+fn forget_uncertain(held: &mut Vec<Uncertain>, account: AccountId, jid: &str, text: &str) {
+    held.retain(|h| !h.matches(account, jid, text));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowError {
     TooSoon,
@@ -124,10 +143,7 @@ impl ChatView {
         self.schedule_time_input
             .update(cx, |i, cx| i.set_value(time, cx));
         let account = stores::session(cx).read(cx).active_account();
-        let uncertain = self
-            .schedule_uncertain
-            .as_ref()
-            .is_some_and(|held| held.matches(account, &jid, &text));
+        let uncertain = is_uncertain(&self.schedule_uncertain, account, &jid, &text);
         self.schedule = Some(Picker {
             jid,
             text,
@@ -160,7 +176,13 @@ impl ChatView {
             // Confirming an uncertain picker is the explicit
             // acknowledgement: schedule anyway, duplicate risk accepted.
             picker.uncertain = false;
-            self.schedule_uncertain = None;
+            let account = stores::session(cx).read(cx).active_account();
+            forget_uncertain(
+                &mut self.schedule_uncertain,
+                account,
+                &picker.jid.clone(),
+                &picker.text.clone(),
+            );
         }
         let now_secs = oxidezap_core::time::now_utc().timestamp();
         let send_at = parse_local(
@@ -223,12 +245,7 @@ impl ChatView {
                         if matching {
                             v.schedule = None;
                         }
-                        if v.schedule_uncertain
-                            .as_ref()
-                            .is_some_and(|held| held.matches(account, &jid, &text))
-                        {
-                            v.schedule_uncertain = None;
-                        }
+                        forget_uncertain(&mut v.schedule_uncertain, account, &jid, &text);
                         // The draft goes only now that WhatsApp holds the
                         // schedule, and only the draft that was scheduled:
                         // text typed since, in this chat or another, is
@@ -262,11 +279,14 @@ impl ChatView {
                             format!("{label}: {detail}")
                         };
                         if failure.outcome_unknown {
-                            v.schedule_uncertain = Some(Uncertain {
-                                account,
-                                jid: jid.clone(),
-                                text: text.clone(),
-                            });
+                            remember_uncertain(
+                                &mut v.schedule_uncertain,
+                                Uncertain {
+                                    account,
+                                    jid: jid.clone(),
+                                    text: text.clone(),
+                                },
+                            );
                         }
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
@@ -279,11 +299,14 @@ impl ChatView {
                     Err(_) => {
                         // The answer channel itself is gone: whether the
                         // schedule was accepted is unknown.
-                        v.schedule_uncertain = Some(Uncertain {
-                            account,
-                            jid: jid.clone(),
-                            text: text.clone(),
-                        });
+                        remember_uncertain(
+                            &mut v.schedule_uncertain,
+                            Uncertain {
+                                account,
+                                jid: jid.clone(),
+                                text: text.clone(),
+                            },
+                        );
                         if matching && let Some(picker) = v.schedule.as_mut() {
                             picker.pending = false;
                             picker.request = None;
@@ -494,6 +517,42 @@ mod tests {
         assert_eq!(parse_local("2030-01-02", "25:04"), None);
         assert_eq!(parse_local("", ""), None);
         assert_eq!(parse_local("tomorrow", "03:04"), None);
+    }
+
+    #[test]
+    fn two_unresolved_drafts_are_both_held() {
+        let account = AccountId::LEGACY;
+        let mut held = Vec::new();
+        for text in ["first", "second"] {
+            remember_uncertain(
+                &mut held,
+                Uncertain {
+                    account,
+                    jid: "peer@s.whatsapp.net".into(),
+                    text: text.into(),
+                },
+            );
+        }
+        assert!(is_uncertain(&held, account, "peer@s.whatsapp.net", "first"));
+        assert!(is_uncertain(
+            &held,
+            account,
+            "peer@s.whatsapp.net",
+            "second"
+        ));
+        forget_uncertain(&mut held, account, "peer@s.whatsapp.net", "first");
+        assert!(!is_uncertain(
+            &held,
+            account,
+            "peer@s.whatsapp.net",
+            "first"
+        ));
+        assert!(is_uncertain(
+            &held,
+            account,
+            "peer@s.whatsapp.net",
+            "second"
+        ));
     }
 
     #[test]

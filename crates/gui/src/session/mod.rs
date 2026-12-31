@@ -3461,6 +3461,44 @@ mod tests {
         assert!(drained[0].1.transmitted);
     }
 
+    /// A direct frame whose reservation the connection's end already
+    /// drained is dropped, not written: the window answered it
+    /// retryable, and writing would act on it anyway. The empty wire
+    /// distinguishes the paths — a claimed frame reaches it and fails,
+    /// a dropped one returns `Ok` without touching it.
+    #[test]
+    fn a_direct_frame_whose_reservation_was_drained_is_not_written() {
+        struct NoMedia;
+        impl MediaCache for NoMedia {
+            fn read(&self, _: &str) -> Result<std::sync::Arc<Vec<u8>>, String> {
+                panic!("no media in this test")
+            }
+            fn stage(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                panic!("no media in this test")
+            }
+            fn discard(&self, _: &str) {}
+        }
+        let (sink, _events) = super::sink::channel();
+        let conn = Conn {
+            account: AccountId::LEGACY,
+            wire: Wire::default(),
+            pending: Pending::default(),
+            outbox: Sending::default(),
+            next_id: Arc::new(AtomicU64::new(0)),
+            media: Arc::new(NoMedia),
+            events: sink.ui(),
+        };
+        // No reservation: drained by `Frames::finish`, so dropped.
+        assert!(write_or_queue(&conn, Some(1), b"{}".to_vec()).is_ok());
+        // A live reservation is claimed and reaches the (empty) wire.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        conn.pending
+            .lock()
+            .expect("fresh lock")
+            .insert(2, Awaiting::Schedule(tx).into());
+        assert!(write_or_queue(&conn, Some(2), b"{}".to_vec()).is_err());
+    }
+
     /// The recording's key is a local id, which the front end composes; it
     /// still has to be a plain file name.
     #[test]
