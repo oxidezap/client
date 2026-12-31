@@ -349,7 +349,12 @@ use std::path::PathBuf;
 /// ignore the rejected key and return the same bytes on retry.
 /// Version 57 carries rich bodies, live revocations, event responses and interactive replies.
 /// Version 58 accepts exact incoming message identities for viewport reads.
-pub const PROTOCOL_VERSION: u32 = 58;
+/// Version 59 adds `ClientRequest::ScheduleMessage` and
+/// `ClientRequest::UnscheduleMessage`, answered under the request's id, and
+/// `scheduled.scheduled_at_ms` on message frames. A v58 daemon refuses both
+/// requests as malformed, and a v58 front end would draw a pending schedule
+/// as an ordinary bubble with no reveal time or cancel handle.
+pub const PROTOCOL_VERSION: u32 = 59;
 
 /// Where the daemon's web bridge listens when nobody says otherwise.
 ///

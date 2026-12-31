@@ -8,7 +8,7 @@
 mod common;
 
 use common::*;
-use wacore::scheduled::ScheduledRevealKey;
+use wacore::scheduled::{ScheduledMessageMetadata, ScheduledRevealKey};
 use wacore::types::events::{EventKind, ScheduledMessageRevealed};
 
 const T0: i64 = 1_700_000_000;
@@ -111,6 +111,38 @@ async fn pending_envelope_is_stored_not_unknown_and_never_badges() {
     assert!(row.text.is_none());
     assert!(!row.revoked);
     assert_eq!(unread(&chat_store).await, 0);
+}
+
+#[tokio::test]
+async fn live_own_inline_key_stays_pending_with_its_projection() {
+    let (_store, chat_store) = test_store().await;
+    let mut info = incoming_info(PEER, PEER, "SCHED-OWN-LIVE", T0);
+    info.source.is_from_me = true;
+    info.meta_info = Some(Box::new(wacore::types::message::MsgMetaInfo {
+        scheduled: Some(Box::new(ScheduledMessageMetadata::new(
+            "vector-key",
+            AT as u64,
+            reveal_key(),
+        ))),
+        ..Default::default()
+    }));
+    feed(&chat_store, [message_event(envelope(), info)]).await;
+
+    let row = only_row(&chat_store).await;
+    assert!(row.from_me);
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
+    assert_eq!(unread(&chat_store).await, 0);
+
+    // A keyless redelivery of the same envelope keeps the projection.
+    let mut info = incoming_info(PEER, PEER, "SCHED-OWN-LIVE", T0);
+    info.source.is_from_me = true;
+    feed(&chat_store, [message_event(envelope(), info)]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
 }
 
 #[tokio::test]
@@ -358,14 +390,53 @@ fn history_envelope(from_me: bool, inline_key: bool) -> wa::WebMessageInfo {
 }
 
 #[tokio::test]
-async fn history_inline_key_opens_the_envelope_immediately() {
+async fn history_inline_key_keeps_the_envelope_pending_with_its_projection() {
     let (_store, chat_store) = test_store().await;
     feed(&chat_store, [history_with(history_envelope(true, true))]).await;
 
+    // Own pending row: still sealed and cancellable, with the inner text
+    // and reveal time as the sender's projection — not a posted message.
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
+    assert_eq!(row.timestamp, ts(T0));
+    assert!(
+        row.message
+            .as_deref()
+            .is_some_and(|proto| proto.conditional_reveal_message.is_set()),
+        "the envelope proto is retained for the reveal: {row:?}"
+    );
+    // The projection is not posted content: neither the chat-list preview
+    // nor full-text search may quote it before its time.
+    let chats = chat_store.chats(false, 10).await.unwrap();
+    assert!(
+        chats
+            .iter()
+            .all(|chat| chat.last_message_preview.as_deref() != Some("hey")),
+        "preview leaked the pending text: {chats:?}"
+    );
+    assert!(
+        chat_store
+            .search_messages("hey", 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "search leaked the pending text"
+    );
+
+    // The reveal posts it in place and clears the pending facts.
+    feed(&chat_store, [reveal_event("vector-key", Some(AT))]).await;
     let row = only_row(&chat_store).await;
     assert_eq!(row.kind, MessageKind::Text);
     assert_eq!(row.text.as_deref(), Some("hey"));
-    assert_eq!(row.timestamp, ts(T0));
+    assert_eq!(row.scheduled_at_ms, None);
+    assert_eq!(row.timestamp, ts(AT));
+    assert_eq!(
+        chat_store.search_messages("hey", 10).await.unwrap().len(),
+        1,
+        "revealed text is searchable"
+    );
 }
 
 fn history_cancel(target_id: &str) -> wa::WebMessageInfo {
@@ -391,12 +462,20 @@ async fn keyed_history_upgrades_a_row_keyless_history_sealed() {
         MessageKind::ScheduledMessage
     );
 
-    // The keyed copy opens the envelope, but history inserts with
-    // overwrite:false, so the sealed row must be upgraded in place.
+    // The keyed copy carries the projection, but history inserts with
+    // overwrite:false, so the sealed row must be upgraded in place —
+    // still pending, now with its text and reveal time.
     feed(&chat_store, [history_with(history_envelope(true, true))]).await;
     let row = only_row(&chat_store).await;
-    assert_eq!(row.kind, MessageKind::Text);
+    assert_eq!(row.kind, MessageKind::ScheduledMessage);
     assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
+
+    // A keyless copy afterwards must not erase the projection.
+    feed(&chat_store, [history_with(history_envelope(true, false))]).await;
+    let row = only_row(&chat_store).await;
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
 }
 
 #[tokio::test]
@@ -663,12 +742,28 @@ async fn record_unschedule_retires_own_pending_envelope() {
     let (_store, chat_store) = test_store().await;
     // The envelope persisted before publishing, under its reserved id.
     chat_store
-        .record_outgoing(&jid(PEER), "SCHED-OWN", &envelope(), ts(T0))
+        .record_scheduled_outgoing(
+            &jid(PEER),
+            "SCHED-OWN",
+            &envelope(),
+            "hey",
+            AT * 1000,
+            ts(T0),
+        )
         .unwrap();
     chat_store.flush().await.unwrap();
     let row = only_row(&chat_store).await;
     assert_eq!(row.kind, MessageKind::ScheduledMessage);
+    assert_eq!(row.text.as_deref(), Some("hey"));
+    assert_eq!(row.scheduled_at_ms, Some(AT * 1000));
     assert!(!row.revoked);
+    let chats = chat_store.chats(false, 10).await.unwrap();
+    assert!(
+        chats
+            .iter()
+            .all(|chat| chat.last_message_preview.as_deref() != Some("hey")),
+        "preview leaked the pending text: {chats:?}"
+    );
 
     // The accepted cancel (or a conclusive publish rejection) retires it:
     // revoked, never a failed pending schedule, and the reveal cannot

@@ -1044,6 +1044,74 @@ async fn gui_edit_and_delete_reach_the_session_without_an_early_ack() {
     }
 }
 
+/// Scheduling is addressed like an edit: only the session's ack may answer,
+/// and an unaddressed request is refused before anything is dispatched.
+#[tokio::test]
+async fn schedule_and_unschedule_reach_the_session_without_an_early_ack() {
+    let hub = connected_hub();
+    let plugins = no_plugins();
+    for request in [
+        ClientRequest::ScheduleMessage(oxidezap_ipc::ScheduleMessage {
+            jid: "a@s.whatsapp.net".into(),
+            text: "depois".into(),
+            send_at_secs: 1_700_003_600,
+        }),
+        ClientRequest::UnscheduleMessage(oxidezap_ipc::UnscheduleMessage {
+            jid: "a@s.whatsapp.net".into(),
+            message_id: "SCHED-1".into(),
+            reveal_key_id: "key-1".into(),
+        }),
+    ] {
+        let (commands, taken) = bridge(CommandOutcome::Accepted);
+        let refused = handle_request(
+            Request {
+                id: None,
+                request: request.clone(),
+            },
+            &hub,
+            &plugins,
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(
+            refused.frame.is_some(),
+            "an unaddressed schedule is refused"
+        );
+
+        let answer = handle_request(
+            Request {
+                id: Some(43),
+                request,
+            },
+            &hub,
+            &plugins,
+            &commands,
+            &outbox(),
+        )
+        .await;
+        assert!(
+            answer.frame.is_none(),
+            "the bridge has not completed the schedule"
+        );
+        let action = taken.await.unwrap().unwrap();
+        assert!(action.needs_network());
+        match action {
+            Action::ScheduleMessage { id, request, .. } => {
+                assert_eq!(id, 43);
+                assert_eq!(request.text, "depois");
+                assert_eq!(request.send_at_secs, 1_700_003_600);
+            }
+            Action::UnscheduleMessage { id, request, .. } => {
+                assert_eq!(id, 43);
+                assert_eq!(request.message_id, "SCHED-1");
+                assert_eq!(request.reveal_key_id, "key-1");
+            }
+            action => panic!("unexpected action: {action:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn status_post_keeps_its_explicit_audience_until_the_session_confirms() {
     let hub = connected_hub();

@@ -19,6 +19,7 @@ pub(crate) mod media_viewer;
 mod picker_popover;
 mod reactions;
 pub(crate) mod rich_text;
+mod schedule;
 mod search_messages;
 mod sticker_pack_modal;
 mod sticker_sound;
@@ -85,7 +86,7 @@ fn export_chat_transcript(
                 .sender_display_name(&m.sender, None, false, own_jid, own_lid)
                 .0
         };
-        let body = if m.view_once.is_some() {
+        let body = if m.view_once.is_some() || m.scheduled.is_some() {
             m.preview_text()
         } else if !m.content.trim().is_empty() {
             m.content.clone()
@@ -192,6 +193,9 @@ pub struct ChatView {
     info_msg_id: Option<String>,
     event_responses_id: Option<String>,
     document: Option<document::Dialog>,
+    schedule: Option<schedule::Picker>,
+    schedule_date_input: Entity<TextInputState>,
+    schedule_time_input: Entity<TextInputState>,
     business_dialog: Option<interactive_modals::Dialog>,
     business_pending: Option<u64>,
     poll_votes_msg_id: Option<String>,
@@ -340,6 +344,20 @@ impl ChatView {
         let picker_search_input = cx.new(|cx| TextInputState::new("Search emoji", cx));
         cx.subscribe(&picker_search_input, |_, _, _, cx| cx.notify())
             .detach();
+        let schedule_date_input = cx.new(|cx| TextInputState::new("YYYY-MM-DD", cx));
+        let schedule_time_input = cx.new(|cx| TextInputState::new("HH:MM", cx));
+        for input in [&schedule_date_input, &schedule_time_input] {
+            cx.subscribe(input, |this, _, event: &InputEvent, cx| match event {
+                InputEvent::Submit(_) => this.confirm_schedule(cx),
+                InputEvent::Change(_) => {
+                    if let Some(picker) = this.schedule.as_mut() {
+                        picker.error = None;
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         cx.observe(&chats, |v, _, cx| {
             v.sync_composer(cx);
             cx.notify();
@@ -472,6 +490,9 @@ impl ChatView {
             info_msg_id: None,
             event_responses_id: None,
             document: None,
+            schedule: None,
+            schedule_date_input,
+            schedule_time_input,
             business_dialog: None,
             business_pending: None,
             poll_votes_msg_id: None,
@@ -574,6 +595,7 @@ impl ChatView {
             self.composer_writable = false;
             self.business_dialog = None;
             self.document = None;
+            self.schedule = None;
             self.business_pending = None;
             self.sticker_pack_msg_id = None;
             self.composer_owner = selected.map(|jid| (account, jid.to_owned()));
@@ -613,6 +635,7 @@ impl ChatView {
         };
         if stores::calls(cx).read(cx).calls.is_busy()
             || self.business_dialog.is_some()
+            || self.schedule.is_some()
             || self.document.is_some()
             || self.event_responses_id.is_some()
             || self.sticker_pack_msg_id.is_some()
@@ -1781,6 +1804,12 @@ impl ChatView {
     }
 
     pub fn handle_escape(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.schedule.is_some() {
+            if !self.schedule.as_ref().is_some_and(|p| p.pending) {
+                self.close_schedule_picker(cx);
+            }
+            return true;
+        }
         if self.media_viewer_msg_id.is_some() {
             if self.caption_expanded {
                 self.caption_expanded = false;
@@ -3146,6 +3175,12 @@ impl Render for ChatView {
         let msg_overlay = self.msg_menu.clone().and_then(|(mid, anchor, seq)| {
             let msg = messages.iter().find(|m| m.id == mid)?.clone();
             let from_me = msg.is_from_me;
+            // A pending scheduled message has not been sent: nothing that
+            // acts on a sent message — reply, react, pin, star, forward,
+            // select, delete — applies to it. Cancelling it, with the
+            // envelope's reveal key, is the one action it has.
+            let pending_scheduled = msg.scheduled.is_some();
+            let reveal_key_id = msg.scheduled.as_ref().and_then(|s| s.reveal_key_id.clone());
             let is_group = chat.is_group;
             let is_pinned = chat.pinned_messages.iter().any(|p| p.message_id == mid);
             let is_starred = msg.starred;
@@ -3167,12 +3202,14 @@ impl Render for ChatView {
             let e_star = this.clone();
             let e_select = this.clone();
             let e_del = this.clone();
+            let e_cancel_sched = this.clone();
             let e_react = this.clone();
 
             let jid_r = jid.clone();
             let jid_p = jid.clone();
             let jid_s = jid.clone();
             let jid_d = jid.clone();
+            let jid_cancel_sched = jid.clone();
             let jid_rx = jid.clone();
             let jid_priv_origin = jid.clone();
             let sender_priv = msg.sender.clone();
@@ -3204,49 +3241,52 @@ impl Render for ChatView {
             let mid_star = mid.clone();
             let mid_sel = mid.clone();
             let mid_del = mid.clone();
+            let mid_cancel_sched = mid.clone();
 
-            let reaction_bar = div()
-                .px(metrics.space_xs())
-                .py(metrics.space_xxs())
-                .rounded_full()
-                .bg(theme.elevated)
-                .border_1()
-                .border_color(theme.border)
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .flex()
-                .items_center()
-                .children(QUICK_REACTIONS.into_iter().map(|emoji| {
-                    let m = mid.clone();
-                    let j = jid_rx.clone();
-                    let ep = e_react.clone();
-                    div()
-                        .id(SharedString::from(format!("ctx-qr-{emoji}")))
-                        .size(metrics.avatar_inline())
-                        .rounded_full()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_click(move |_, _, cx| {
-                            crate::hooks::send_reaction(
-                                j.clone(),
-                                m.clone(),
+            let reaction_bar = (!pending_scheduled).then(|| {
+                div()
+                    .px(metrics.space_xs())
+                    .py(metrics.space_xxs())
+                    .rounded_full()
+                    .bg(theme.elevated)
+                    .border_1()
+                    .border_color(theme.border)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .flex()
+                    .items_center()
+                    .children(QUICK_REACTIONS.into_iter().map(|emoji| {
+                        let m = mid.clone();
+                        let j = jid_rx.clone();
+                        let ep = e_react.clone();
+                        div()
+                            .id(SharedString::from(format!("ctx-qr-{emoji}")))
+                            .size(metrics.avatar_inline())
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_click(move |_, _, cx| {
+                                crate::hooks::send_reaction(
+                                    j.clone(),
+                                    m.clone(),
+                                    emoji.to_string(),
+                                    cx,
+                                );
+                                ep.update(cx, |v, cx| {
+                                    v.msg_menu = None;
+                                    cx.notify();
+                                });
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(crate::emoji::render_inline_text(
                                 emoji.to_string(),
-                                cx,
-                            );
-                            ep.update(cx, |v, cx| {
-                                v.msg_menu = None;
-                                cx.notify();
-                            });
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(crate::emoji::render_inline_text(
-                            emoji.to_string(),
-                            metrics.text_body(),
-                        ))
-                }))
-                .child(reactions::picker_trigger(this.clone(), mid.clone(), anchor));
+                                metrics.text_body(),
+                            ))
+                    }))
+                    .child(reactions::picker_trigger(this.clone(), mid.clone(), anchor))
+            });
 
             let menu_card = div()
                 .id("msg-menu-panel")
@@ -3277,7 +3317,7 @@ impl Render for ChatView {
                         },
                     ))
                 })
-                .when(writable, |el| {
+                .when(writable && !pending_scheduled, |el| {
                     el.child(menu_row(
                         "mm-reply",
                         IconName::Reply,
@@ -3309,7 +3349,7 @@ impl Render for ChatView {
                         },
                     ))
                 })
-                .when(!from_me && is_group, |el| {
+                .when(!from_me && is_group && !pending_scheduled, |el| {
                     let msg_target_label =
                         format!("{} {}", crate::tr!(MessageSenderPrefix), sender_label);
                     el.child(menu_row(
@@ -3374,92 +3414,125 @@ impl Render for ChatView {
                         },
                     ))
                 })
-                .child(menu_row(
-                    "mm-forward",
-                    IconName::Forward,
-                    crate::tr!(Forward),
-                    false,
-                    cx,
-                    |_, _| {},
-                ))
-                .child(menu_row(
-                    "mm-pin",
-                    IconName::Pin,
-                    if is_pinned {
-                        crate::tr!(Unpin)
-                    } else {
-                        crate::tr!(PinMessage)
-                    },
-                    false,
-                    cx,
-                    move |_, cx| {
-                        crate::hooks::pin_message(
-                            jid_p.clone(),
-                            mid_pin.clone(),
-                            !is_pinned,
-                            Some(604_800),
-                            cx,
-                        );
-                        e_pin.update(cx, |v, cx| {
-                            v.msg_menu = None;
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(menu_row(
-                    "mm-star",
-                    IconName::Star,
-                    if is_starred {
-                        crate::tr!(UnstarMessage)
-                    } else {
-                        crate::tr!(StarMessage)
-                    },
-                    false,
-                    cx,
-                    move |_, cx| {
-                        crate::hooks::star_message(
-                            jid_s.clone(),
-                            mid_star.clone(),
-                            !is_starred,
-                            cx,
-                        );
-                        e_star.update(cx, |v, cx| {
-                            v.msg_menu = None;
-                            cx.notify();
-                        });
-                    },
-                ))
+                .when(!pending_scheduled, |el| {
+                    el.child(menu_row(
+                        "mm-forward",
+                        IconName::Forward,
+                        crate::tr!(Forward),
+                        false,
+                        cx,
+                        |_, _| {},
+                    ))
+                    .child(menu_row(
+                        "mm-pin",
+                        IconName::Pin,
+                        if is_pinned {
+                            crate::tr!(Unpin)
+                        } else {
+                            crate::tr!(PinMessage)
+                        },
+                        false,
+                        cx,
+                        move |_, cx| {
+                            crate::hooks::pin_message(
+                                jid_p.clone(),
+                                mid_pin.clone(),
+                                !is_pinned,
+                                Some(604_800),
+                                cx,
+                            );
+                            e_pin.update(cx, |v, cx| {
+                                v.msg_menu = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(menu_row(
+                        "mm-star",
+                        IconName::Star,
+                        if is_starred {
+                            crate::tr!(UnstarMessage)
+                        } else {
+                            crate::tr!(StarMessage)
+                        },
+                        false,
+                        cx,
+                        move |_, cx| {
+                            crate::hooks::star_message(
+                                jid_s.clone(),
+                                mid_star.clone(),
+                                !is_starred,
+                                cx,
+                            );
+                            e_star.update(cx, |v, cx| {
+                                v.msg_menu = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                    .child(div().py(metrics.space_xxs()).child(Divider::new()))
+                    .child(menu_row(
+                        "mm-select",
+                        IconName::CheckSquare,
+                        crate::tr!(SelectMessages),
+                        false,
+                        cx,
+                        move |_, cx| {
+                            e_select.update(cx, |v, cx| {
+                                v.msg_menu = None;
+                                v.select_mode = true;
+                                v.selected_msg_ids.insert(mid_sel.clone());
+                                cx.notify();
+                            });
+                        },
+                    ))
+                })
                 .child(div().py(metrics.space_xxs()).child(Divider::new()))
-                .child(menu_row(
-                    "mm-select",
-                    IconName::CheckSquare,
-                    crate::tr!(SelectMessages),
-                    false,
-                    cx,
-                    move |_, cx| {
-                        e_select.update(cx, |v, cx| {
-                            v.msg_menu = None;
-                            v.select_mode = true;
-                            v.selected_msg_ids.insert(mid_sel.clone());
-                            cx.notify();
-                        });
+                .when_some(
+                    pending_scheduled.then_some(reveal_key_id).flatten(),
+                    |el, reveal_key_id| {
+                        el.child(menu_row(
+                            "mm-cancel-scheduled",
+                            IconName::Clock,
+                            crate::tr!(CancelScheduledMessage),
+                            true,
+                            cx,
+                            move |_, cx| {
+                                e_cancel_sched.update(cx, |v, cx| {
+                                    v.msg_menu = None;
+                                    v.cancel_scheduled(
+                                        jid_cancel_sched.clone(),
+                                        mid_cancel_sched.clone(),
+                                        reveal_key_id.clone(),
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            },
+                        ))
                     },
-                ))
-                .child(div().py(metrics.space_xxs()).child(Divider::new()))
-                .child(menu_row(
-                    "mm-delete",
-                    IconName::Trash,
-                    crate::tr!(DeleteMessage),
-                    true,
-                    cx,
-                    move |_, cx| {
-                        crate::hooks::revoke_message(jid_d.clone(), mid_del.clone(), from_me, cx);
-                        e_del.update(cx, |v, cx| {
-                            v.msg_menu = None;
-                            cx.notify();
-                        });
-                    },
-                ));
+                )
+                .when(!pending_scheduled, |el| {
+                    el.child(menu_row(
+                        "mm-delete",
+                        IconName::Trash,
+                        crate::tr!(DeleteMessage),
+                        true,
+                        cx,
+                        move |_, cx| {
+                            crate::hooks::revoke_message(
+                                jid_d.clone(),
+                                mid_del.clone(),
+                                from_me,
+                                cx,
+                            );
+                            e_del.update(cx, |v, cx| {
+                                v.msg_menu = None;
+                                cx.notify();
+                            });
+                        },
+                    ))
+                });
 
             Some(
                 div()
@@ -3493,7 +3566,7 @@ impl Render for ChatView {
                                         .flex_col()
                                         .items_center()
                                         .gap(metrics.space_xs())
-                                        .child(reaction_bar)
+                                        .when_some(reaction_bar, |el, bar| el.child(bar))
                                         .child(menu_card)
                                         .with_animation(
                                             SharedString::from(format!("mm-open-{seq}")),
@@ -3607,6 +3680,12 @@ impl Render for ChatView {
                         let val = input.read(cx).value().to_string();
                         v.submit_text(val, input, cx);
                     });
+                })
+            },
+            on_schedule: {
+                let e = this.clone();
+                Rc::new(move |window, cx| {
+                    e.update(cx, |v, cx| v.open_schedule_picker(window, cx));
                 })
             },
             on_clear_reply: {
@@ -6619,6 +6698,7 @@ impl Render for ChatView {
                         .child(render_composer(
                             self.composer_input.clone(),
                             has_text,
+                            self.can_schedule(&jid, cx),
                             reply_target.as_ref(),
                             self.attach_menu_open,
                             self.picker_open,
@@ -6735,6 +6815,7 @@ impl Render for ChatView {
             .when_some(business_overlay, |el, ov| el.child(ov))
             .when_some(poll_votes_overlay, |el, ov| el.child(ov))
             .when_some(sticker_pack_overlay, |el, ov| el.child(ov))
+            .when_some(self.render_schedule_modal(cx), |el, ov| el.child(ov))
             .with_animation(
                 SharedString::from(format!("chat-enter-{}", self.chat_enter_seq)),
                 Animation::new(Duration::from_millis(NORMAL_MS)).with_easing(ease_out_cubic),
@@ -6755,7 +6836,11 @@ impl Render for ChatView {
                 let c_store = stores::chats(cx);
                 let store = c_store.read(cx);
                 for m in messages.iter().rev() {
-                    if m.revoked || m.view_once.is_some() || m.system.is_some() {
+                    if m.revoked
+                        || m.view_once.is_some()
+                        || m.system.is_some()
+                        || m.scheduled.is_some()
+                    {
                         continue;
                     }
                     let msg_date = m.timestamp.with_timezone(&Local).date_naive();

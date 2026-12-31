@@ -105,6 +105,16 @@ pub enum Action {
         request: oxidezap_ipc::RevokeMessage,
         answer_to: Outbox,
     },
+    ScheduleMessage {
+        id: RequestId,
+        request: oxidezap_ipc::ScheduleMessage,
+        answer_to: Outbox,
+    },
+    UnscheduleMessage {
+        id: RequestId,
+        request: oxidezap_ipc::UnscheduleMessage,
+        answer_to: Outbox,
+    },
     SendAudio(oxidezap_ipc::SendAudio),
     SendMedia(oxidezap_ipc::SendMedia),
     SendReaction(oxidezap_ipc::SendReaction),

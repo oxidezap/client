@@ -46,6 +46,7 @@ pub(super) fn apply(
             history_status: None,
             starred: false,
             overwrite: false,
+            scheduled_at_ms: None,
         },
         changes,
     )?;

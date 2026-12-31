@@ -219,14 +219,31 @@ impl TimelineStore {
     }
 
     pub fn messages_for(&self, jid: &str) -> Vec<Arc<ChatMessage>> {
-        self.messages.get(jid).cloned().unwrap_or_default()
+        // A peer's pending scheduled envelope is not a message yet: its
+        // content is sealed, its reveal time is the sender's and the
+        // server's to know, and nothing about it is this side's to draw,
+        // search, or export. Our own pending rows stay — showing and
+        // cancelling them is the point of keeping them. The row itself
+        // remains stored either way, so the reveal finds it in place.
+        self.messages
+            .get(jid)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|m| m.is_from_me || m.scheduled.is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Return all loaded messages across every chat, sorted newest first.
     pub fn all_messages_snapshot(&self) -> Vec<MediaHubEntry> {
         let mut all = Vec::new();
         for (chat_jid, list) in &self.messages {
-            for message in list.iter().filter(|m| m.view_once.is_none()) {
+            for message in list
+                .iter()
+                .filter(|m| m.view_once.is_none() && (m.is_from_me || m.scheduled.is_none()))
+            {
                 all.push(MediaHubEntry {
                     chat_jid: chat_jid.clone(),
                     message: message.clone(),
@@ -1873,6 +1890,31 @@ mod tests {
             );
             assert!(!t.open_chat(jid.into(), cx));
             assert_eq!(t.messages_for(jid).len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn a_peers_pending_scheduled_message_is_not_drawn_but_ours_is(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |t, cx| {
+            let jid = fixtures::PEER;
+            let mut peer = fixtures::message("peer-pending", jid, "");
+            peer.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("peer-key".into()),
+                scheduled_at_ms: None,
+            });
+            let mut own = fixtures::outgoing("own-pending", "later");
+            own.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("own-key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            t.set_test_messages(
+                jid,
+                vec![fixtures::message("plain", jid, "hello"), peer, own],
+                cx,
+            );
+            let ids: Vec<_> = t.messages_for(jid).iter().map(|m| m.id.clone()).collect();
+            assert_eq!(ids, ["plain", "own-pending"]);
         });
     }
 

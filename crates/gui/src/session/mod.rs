@@ -102,7 +102,8 @@ use oxidezap_ipc::{CallAction, ClientRequest, Link, PageCursor, Request, Request
 // request's own payload, built here and moved onto the wire unchanged.
 use oxidezap_ipc::{
     Download, EditMessage, LoadChats, LoadMessages, MarkRead, MarkStatusWatched, RevokeMessage,
-    SendAudio, SendMedia, SendReaction, SendText, Typing, VotePoll,
+    ScheduleMessage, SendAudio, SendMedia, SendReaction, SendText, Typing, UnscheduleMessage,
+    VotePoll,
 };
 use portable_atomic::AtomicU64;
 use tokio::sync::oneshot;
@@ -2338,6 +2339,50 @@ impl SessionHandle {
                 jid,
                 message_id,
                 new_text,
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Schedule a text message for later delivery and await the daemon's
+    /// answer under the request's id. An accepted schedule is a pending row
+    /// the daemon announces as an event, not a sent message, so there is no
+    /// optimistic bubble to rename: the caller keeps its draft until this
+    /// resolves `Ok`, and a refusal leaves the draft where it was.
+    pub fn schedule_message(
+        &self,
+        jid: String,
+        text: String,
+        send_at_secs: u64,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ScheduleMessage(ScheduleMessage {
+                jid,
+                text,
+                send_at_secs,
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
+    /// Cancel a pending scheduled message before its reveal, awaited the
+    /// same way: only an accepted cancel retires the pending row, and the
+    /// row's disappearance arrives as the daemon's event.
+    pub fn unschedule_message(
+        &self,
+        jid: String,
+        message_id: String,
+        reveal_key_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::UnscheduleMessage(UnscheduleMessage {
+                jid,
+                message_id,
+                reveal_key_id,
             }),
             Awaiting::Mutation(tx),
         );

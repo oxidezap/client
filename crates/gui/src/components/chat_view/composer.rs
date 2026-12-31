@@ -47,6 +47,10 @@ pub struct VoiceBarProps<'a> {
 
 pub struct ComposerCallbacks {
     pub on_send: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Open the schedule picker for the current draft: the clock beside
+    /// send, and a secondary press (right-click / touch long-press) on
+    /// send itself, which is where WhatsApp puts it.
+    pub on_schedule: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_clear_reply: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_attach: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_attach_action: Rc<dyn Fn(AttachAction, &mut Window, &mut App)>,
@@ -211,6 +215,7 @@ pub fn render_attach_menu(
 pub fn render_composer(
     input: Entity<TextInputState>,
     has_text: bool,
+    can_schedule: bool,
     reply_target: Option<&QuotedMessage>,
     attach_open: bool,
     picker_open: bool,
@@ -284,6 +289,8 @@ pub fn render_composer(
             let on_toggle_attach_ctx = on_toggle_attach.clone();
             let on_toggle_picker = cb.on_toggle_picker;
             let on_send = cb.on_send;
+            let on_schedule = cb.on_schedule;
+            let on_schedule_press = on_schedule.clone();
             let on_start_rec = cb.on_start_record;
 
             div()
@@ -325,25 +332,42 @@ pub fn render_composer(
                         .min_w(Pixels::ZERO)
                         .child(TextInput::new("composer-text-input", input).borderless()),
                 )
+                .when(has_text && can_schedule, |el| {
+                    el.child(
+                        IconButton::new("composer-schedule", IconName::Clock)
+                            .circular()
+                            .on_click(move |w, cx| on_schedule(w, cx)),
+                    )
+                })
                 .child(if has_text {
                     div()
-                        .id("composer-send-btn")
-                        .size(metrics.avatar_header())
+                        .id("composer-send-wrap")
+                        .relative()
                         .flex_shrink_0()
-                        .rounded_full()
-                        .bg(theme.primary)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .on_click(move |_, w, cx| on_send(w, cx))
-                        .flex()
-                        .items_center()
-                        .justify_center()
                         .child(
-                            svg()
-                                .path(IconName::Forward.path())
-                                .size(icon_md)
-                                .text_color(theme.primary_foreground),
+                            div()
+                                .id("composer-send-btn")
+                                .size(metrics.avatar_header())
+                                .rounded_full()
+                                .bg(theme.primary)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(move |_, w, cx| on_send(w, cx))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path(IconName::Forward.path())
+                                        .size(icon_md)
+                                        .text_color(theme.primary_foreground),
+                                ),
                         )
+                        .when(can_schedule, |el| {
+                            el.child(secondary_press(move |_, w, cx| {
+                                on_schedule_press(w, cx);
+                            }))
+                        })
                         .into_any_element()
                 } else {
                     IconButton::new("composer-mic", IconName::Mic)

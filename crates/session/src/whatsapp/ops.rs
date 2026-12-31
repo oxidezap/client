@@ -2078,8 +2078,12 @@ impl WhatsAppClient {
             // reveal opens and the cancel names. If it cannot be made
             // durable, do not publish an unrecoverable schedule.
             let now = oxidezap_core::time::now_utc();
+            let scheduled_at_ms = i64::try_from(send_at)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1000))
+                .ok_or_else(|| "scheduled time is out of range".to_string())?;
             live.chat_store
-                .record_outgoing(&chat, &msg_id, &envelope, now)
+                .record_scheduled_outgoing(&chat, &msg_id, &envelope, body, scheduled_at_ms, now)
                 .map_err(|e| format!("scheduled envelope could not be persisted: {e}"))?;
             live.chat_store
                 .flush()

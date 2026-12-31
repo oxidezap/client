@@ -39,6 +39,9 @@ pub(super) struct NewMessage<'a> {
     /// Explicit WebMessageInfo status, never a placeholder insertion default.
     pub(super) history_status: Option<i32>,
     pub(super) starred: bool,
+    /// Reveal time of a pending scheduled envelope; `None` for every
+    /// other kind, and for a peer envelope whose time is unknown here.
+    pub(super) scheduled_at_ms: Option<i64>,
     /// Live redeliveries refresh content in place (PDO recovery replaces an
     /// `undecryptable` placeholder); history-sync copies never clobber live rows.
     pub(super) overwrite: bool,
@@ -232,23 +235,30 @@ pub(super) fn insert_with_source(
             && !recovers_view_once
             && !(old_kind == crate::materialize::KIND_UNDECRYPTABLE
                 && new.rendition_parent_id.is_some())
-            // A keyed history copy opens a sealed row the refresh below
-            // rewrites in place; the revoked and edited guards under it
-            // still refuse a tombstone or a newer edit. An already-opened
-            // row keeps the live copy, because this branch only upgrades
-            // rows that are still sealed. Only a copy carrying opened
-            // content qualifies: a failed redelivery is an undecryptable
-            // placeholder with no proto, and letting it through would
-            // clear the saved envelope the reveal still needs.
+            // A keyed history copy carries the pending row's projection
+            // (inner text, reveal time) the refresh below writes in place,
+            // still sealed; the revoked and edited guards under it still
+            // refuse a tombstone or a newer edit. Only a copy carrying a
+            // projection qualifies: a keyless copy knows no more than the
+            // sealed row, and a failed redelivery is an undecryptable
+            // placeholder with no proto, and letting either through would
+            // clear what the reveal still needs.
             && !(old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE
-                && new.kind != crate::materialize::KIND_SCHEDULED_MESSAGE
-                && new.kind != crate::materialize::KIND_UNDECRYPTABLE
-                && new.proto.is_some())
+                && new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE
+                && new.proto.is_some()
+                && (new.text.is_some() || new.scheduled_at_ms.is_some()))
         {
             // History is a stale copy: live rows and placeholders win.
             return Ok(StoredRow::Skipped);
         }
-        type ExistingMessage = (bool, Option<String>, Option<Vec<u8>>, i32, Option<i64>);
+        type ExistingMessage = (
+            bool,
+            Option<String>,
+            Option<Vec<u8>>,
+            i32,
+            Option<i64>,
+            Option<i64>,
+        );
         let existing_content: ExistingMessage = dsl::messages
             .filter(dsl::id.eq(existing.id))
             .select((
@@ -257,16 +267,33 @@ pub(super) fn insert_with_source(
                 dsl::proto,
                 dsl::proto_codec,
                 dsl::edited_at_ms,
+                dsl::scheduled_at_ms,
             ))
             .first(conn)?;
-        let (revoked, text, proto, codec, edited_at_ms) = existing_content;
+        let (revoked, text, proto, codec, edited_at_ms, scheduled_at_ms) = existing_content;
+        // A pending projection only ever gains facts: a keyless redelivery
+        // of the same envelope must not erase the inner text or reveal time
+        // a keyed copy (or the local schedule) already recorded. Any other
+        // kind carries no reveal time, so leaving pending clears it.
+        let pending = new.kind == crate::materialize::KIND_SCHEDULED_MESSAGE;
+        let effective_text = if pending && old_kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+            new.text.or(text.as_deref())
+        } else {
+            new.text
+        };
+        let effective_scheduled_at_ms = if pending {
+            new.scheduled_at_ms.or(scheduled_at_ms)
+        } else {
+            None
+        };
         if revoked
             || (old_kind == "view_once" && (new.kind != "view_once" || new.proto.is_none()))
             || (recovers_view_once && proto.is_some())
             || edited_at_ms.is_some()
-            || (text.as_deref() == new.text
+            || (text.as_deref() == effective_text
                 && proto.as_deref() == new.proto
-                && codec == new.proto_codec)
+                && codec == new.proto_codec
+                && scheduled_at_ms == effective_scheduled_at_ms)
         {
             return Ok(StoredRow::Skipped);
         }
@@ -295,10 +322,11 @@ pub(super) fn insert_with_source(
         )
         .set((
             dsl::kind.eq(new.kind),
-            dsl::text_content.eq(new.text),
+            dsl::text_content.eq(effective_text),
             dsl::proto.eq(new.proto),
             dsl::proto_codec.eq(new.proto_codec),
             dsl::rendition_parent_id.eq(new.rendition_parent_id),
+            dsl::scheduled_at_ms.eq(effective_scheduled_at_ms),
         ))
         .execute(conn)?;
         if refreshed > 0 && hidden_rendition {
@@ -330,6 +358,7 @@ pub(super) fn insert_with_source(
             dsl::received_as_shared_history.eq(source == RowSource::SharedHistory),
             dsl::unread_live.eq(source == RowSource::Live && !new.from_me),
             dsl::unread_backfill.eq(source.starts_as_backfill() && !new.from_me),
+            dsl::scheduled_at_ms.eq(new.scheduled_at_ms),
         ))
         .on_conflict_do_nothing()
         .execute(conn)?

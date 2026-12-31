@@ -511,17 +511,20 @@ pub(super) fn apply_history_message(
     }
     if let Some(message) = wmi.message.as_option() {
         // Own-device history carries the reveal key inline for a scheduled
-        // message, so its envelope opens here instead of sitting pending
-        // for a recipient notification this device will never receive.
-        let opened =
-            wacore::scheduled::ScheduledMessageMetadata::from_history(wmi).and_then(|metadata| {
-                metadata.reveal_key.as_ref().and_then(|key| {
-                    super::scheduled::opened_inner(message, metadata.reveal_key_id.as_str(), key)
-                })
-            });
-        let message = opened.as_ref().unwrap_or(message);
+        // message. The row still sits pending — the envelope is stored and
+        // only the reveal posts it — with the key supplying the sender's
+        // display projection (inner text, reveal time).
+        let projection = wacore::scheduled::ScheduledMessageMetadata::from_history(wmi)
+            .and_then(|metadata| super::scheduled::scheduled_projection(message, &metadata));
         match classify(message) {
             MessageOp::Store { kind, text } => {
+                let (text, scheduled_at_ms) = match &projection {
+                    Some(projection) if kind == crate::materialize::KIND_SCHEDULED_MESSAGE => (
+                        crate::materialize::storage_projection(&projection.inner).1,
+                        projection.scheduled_at_ms,
+                    ),
+                    _ => (text, None),
+                };
                 if kind == "history_notice"
                     && !super::shared_history::notice_visible(conn, device_id, message, from_me)?
                 {
@@ -560,6 +563,7 @@ pub(super) fn apply_history_message(
                         starred: wmi.starred.unwrap_or(false),
                         // History is the stale copy: live rows win.
                         overwrite: false,
+                        scheduled_at_ms,
                     },
                     cs,
                     source,
@@ -736,6 +740,7 @@ pub(super) fn apply_history_message(
                 history_status: wmi.status.map(|status| status as i32),
                 starred: wmi.starred.unwrap_or(false),
                 overwrite: false,
+                scheduled_at_ms: None,
             },
             cs,
             source,

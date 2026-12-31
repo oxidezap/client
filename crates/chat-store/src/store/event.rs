@@ -91,6 +91,7 @@ pub(super) fn apply_event(
                     history_status: None,
                     starred: false,
                     overwrite: false,
+                    scheduled_at_ms: None,
                 },
                 cs,
             )?;
@@ -882,6 +883,7 @@ fn apply_call_log_record(
             history_status: None,
             starred: false,
             overwrite: true,
+            scheduled_at_ms: None,
         },
         cs,
         super::message_rows::RowSource::ReadHistory,

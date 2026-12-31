@@ -17,30 +17,39 @@ use crate::store::chat_rows::{ChatBump, bump_chat, recompute_chat_preview};
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
-/// The store and live session must classify the same content on arrival.
-/// The SDK only supplies an inline key for an own-device envelope.
-pub fn opened_inbound(inbound: &wacore::types::events::InboundMessage) -> Option<wa::Message> {
-    let metadata = inbound.scheduled_metadata()?;
-    opened_inner(
-        &inbound.message,
-        &metadata.reveal_key_id,
-        metadata.reveal_key.as_ref()?,
-    )
+/// What an own pending envelope will post, opened with the inline key only
+/// own-device metadata carries. The envelope stays the stored proto and the
+/// row stays pending until the reveal; this is only the sender's display
+/// projection of it (inner text and reveal time), so a queued schedule can
+/// be shown and cancelled without pretending it already posted.
+pub struct ScheduledProjection {
+    pub inner: wa::Message,
+    pub scheduled_at_ms: Option<i64>,
 }
 
-/// Open `message` when it is the scheduled envelope whose reveal key id is
-/// `reveal_key_id`. Used where the key already rides along with the message
-/// (own-device live metadata and own-device history), so those rows never
-/// sit pending waiting for a notification addressed to the recipient.
-pub(super) fn opened_inner(
+/// The projection for a live own-device envelope, if its inline key opens it.
+pub fn scheduled_projection_inbound(
+    inbound: &wacore::types::events::InboundMessage,
+) -> Option<ScheduledProjection> {
+    let metadata = inbound.scheduled_metadata()?;
+    scheduled_projection(&inbound.message, metadata)
+}
+
+/// Open `message` when it is the scheduled envelope `metadata` names.
+pub(super) fn scheduled_projection(
     message: &wa::Message,
-    reveal_key_id: &str,
-    key: &ScheduledRevealKey,
-) -> Option<wa::Message> {
+    metadata: &wacore::scheduled::ScheduledMessageMetadata,
+) -> Option<ScheduledProjection> {
+    let key: &ScheduledRevealKey = metadata.reveal_key.as_ref()?;
     let envelope = ScheduledMessage::from_message(message)?;
-    (envelope.reveal_key_id() == reveal_key_id)
-        .then(|| envelope.open(key).ok())
-        .flatten()
+    if envelope.reveal_key_id() != metadata.reveal_key_id.as_str() {
+        return None;
+    }
+    Some(ScheduledProjection {
+        inner: envelope.open(key).ok()?,
+        scheduled_at_ms: (metadata.scheduled_at > 0)
+            .then(|| crate::types::wire_secs_to_ms(metadata.scheduled_at)),
+    })
 }
 
 type PendingRow = (
@@ -157,6 +166,7 @@ pub(super) fn apply_reveal(
             dsl::unread_backfill.eq(false),
             dsl::unread_live.eq(!from_me && !shared),
             dsl::rendition_parent_id.eq(rendition_parent_id),
+            dsl::scheduled_at_ms.eq(None::<i64>),
         ))
         .execute(conn)?;
         if updated == 0 {
@@ -254,6 +264,7 @@ pub(super) fn apply_unschedule(
             dsl::text_content.eq(None::<String>),
             dsl::proto.eq(None::<Vec<u8>>),
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
+            dsl::scheduled_at_ms.eq(None::<i64>),
         ))
         .execute(conn)?;
         if updated == 0 {

@@ -681,9 +681,48 @@ pub fn render_message_bubble(
     let icon_sm = Pixels::from(f32::from(metrics.icon_small()).round());
     let micro_sz = Pixels::from(f32::from(metrics.icon_micro()).round());
 
+    // A pending scheduled message has not been sent, so it carries no
+    // ticks, no star, and no reactions: the clock and its reveal time in
+    // the header are the whole of its status. Only our own pending rows
+    // reach a bubble — a peer's are filtered out of the timeline — and
+    // the projected text is the body.
+    let pending_scheduled = msg.scheduled.is_some() && !msg.revoked;
+    let starred_shown = msg.starred && !pending_scheduled;
+    let scheduled_header = pending_scheduled.then(|| {
+        let label = msg
+            .scheduled
+            .as_ref()
+            .and_then(|s| s.scheduled_at_ms)
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|at| {
+                crate::tr!(
+                    scheduled_for,
+                    at.with_timezone(&Local)
+                        .format("%d/%m/%Y %H:%M")
+                        .to_string()
+                )
+            })
+            .unwrap_or_else(|| crate::tr!(ScheduledMessage).to_string());
+        div()
+            .flex()
+            .items_center()
+            .gap(metrics.space_xs())
+            .text_size(metrics.text_micro())
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(meta_fg)
+            .child(
+                svg()
+                    .path(IconName::Clock.path())
+                    .size(micro_sz)
+                    .flex_shrink_0()
+                    .text_color(meta_fg),
+            )
+            .child(label)
+    });
+
     let time_str = format_msg_time(msg.timestamp);
     let make_tick = || {
-        (from_me && !msg.revoked).then(|| match msg.status {
+        (from_me && !msg.revoked && !pending_scheduled).then(|| match msg.status {
             MessageStatus::Read | MessageStatus::Played => svg()
                 .path(IconName::CheckCheck.path())
                 .size(micro_sz)
@@ -719,6 +758,7 @@ pub fn render_message_bubble(
             .is_some_and(|m| m.media_type == MediaType::Sticker);
 
     let emoji_only = (msg.view_once.is_none()
+        && !pending_scheduled
         && !msg.revoked
         && msg.quoted.is_none()
         && msg.media.is_none()
@@ -746,7 +786,7 @@ pub fn render_message_bubble(
         .take(3)
         .any(|(k, _)| k.starts_with("webp:") || msg.reaction_stickers.contains_key(*k));
 
-    let reaction_pill = (total_reactions > 0 && !msg.revoked).then(|| {
+    let reaction_pill = (total_reactions > 0 && !msg.revoked && !pending_scheduled).then(|| {
         let on_details = cb.on_reaction_details.clone();
         let on_details_press = cb.on_reaction_details.clone();
         let mid_press = msg_id.clone();
@@ -821,38 +861,39 @@ pub fn render_message_bubble(
     let mid_sel = msg_id.clone();
 
     let hover_actions =
-        (!props.select_mode && msg.view_once.is_none_or(|m| m.available)).then(|| {
-            div()
-                .opacity(0.0)
-                .group_hover(group_id.clone(), |s| s.opacity(1.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("msg-react-btn-{}", msg.id)))
-                        .size(metrics.icon_media() + metrics.space_xs())
-                        .rounded_full()
-                        .bg(theme.elevated)
-                        .border_1()
-                        .border_color(theme.border_subtle)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.list_hover))
-                        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
-                            cx.stop_propagation();
-                            on_react(mid_r.clone(), ev.position, w, cx);
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            svg()
-                                .path(IconName::Smile.path())
-                                .size(micro_sz)
-                                .text_color(theme.muted_foreground),
-                        ),
-                )
-        });
+        (!props.select_mode && !pending_scheduled && msg.view_once.is_none_or(|m| m.available))
+            .then(|| {
+                div()
+                    .opacity(0.0)
+                    .group_hover(group_id.clone(), |s| s.opacity(1.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("msg-react-btn-{}", msg.id)))
+                            .size(metrics.icon_media() + metrics.space_xs())
+                            .rounded_full()
+                            .bg(theme.elevated)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                                cx.stop_propagation();
+                                on_react(mid_r.clone(), ev.position, w, cx);
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path(IconName::Smile.path())
+                                    .size(micro_sz)
+                                    .text_color(theme.muted_foreground),
+                            ),
+                    )
+            });
 
     let make_top_right_chevron = |bg: gpui::Hsla| {
         let on_menu = on_menu_btn.clone();
@@ -897,9 +938,9 @@ pub fn render_message_bubble(
     let channel = msg
         .forwarded_channel
         .as_ref()
-        .filter(|_| !msg.revoked && msg.view_once.is_none());
-    let show_forwarded =
-        channel.is_some() || (!msg.revoked && !is_borderless_sticker && msg.is_forwarded);
+        .filter(|_| !msg.revoked && !pending_scheduled && msg.view_once.is_none());
+    let show_forwarded = channel.is_some()
+        || (!msg.revoked && !pending_scheduled && !is_borderless_sticker && msg.is_forwarded);
     let forwarded_el = show_forwarded.then(|| {
         div()
             .flex()
@@ -1072,7 +1113,7 @@ pub fn render_message_bubble(
             )
             .child(render_meta_row(
                 time_str,
-                msg.starred,
+                starred_shown,
                 make_tick(),
                 meta_fg,
                 cx,
@@ -1106,7 +1147,7 @@ pub fn render_message_bubble(
                 props.media_image,
                 dl,
                 time_str,
-                msg.starred,
+                starred_shown,
                 make_tick(),
                 cb.on_download_media.clone(),
                 cb.on_open_media.clone(),
@@ -1150,7 +1191,7 @@ pub fn render_message_bubble(
                     .bg(theme.elevated.opacity(0.85))
                     .child(render_meta_row(
                         time_str,
-                        msg.starred,
+                        starred_shown,
                         make_tick(),
                         theme.muted_foreground,
                         cx,
@@ -1516,7 +1557,7 @@ pub fn render_message_bubble(
                             bubble_fg,
                             meta_fg,
                             time_str.clone(),
-                            msg.starred,
+                            starred_shown,
                             make_tick(),
                             cb.on_voice_toggle.clone(),
                             cb.on_voice_cycle_speed.clone(),
@@ -2134,6 +2175,7 @@ pub fn render_message_bubble(
             .flex()
             .flex_col()
             .gap(metrics.space_xxs())
+            .when_some(scheduled_header, |el, h| el.child(h))
             .when_some(forwarded_el, |el, f| el.child(f))
             .when_some(channel_name_el, |el, c| el.child(c))
             .when(props.is_group && !from_me && props.is_first_in_run, |el| {
@@ -2188,10 +2230,12 @@ pub fn render_message_bubble(
             .when_some(special_body, |el, s| el.child(s))
             .when_some(media_el, |el, m| el.child(m))
             .when_some(text_el, |el, t| el.child(t))
-            .when(!is_voice, |el| {
+            // The header already carries the reveal time; the envelope's
+            // own timestamp under the text would read as a send time.
+            .when(!is_voice && !pending_scheduled, |el| {
                 el.child(render_meta_row(
                     time_str,
-                    msg.starred,
+                    starred_shown,
                     make_tick(),
                     meta_fg,
                     cx,
@@ -2268,7 +2312,9 @@ pub fn render_message_bubble(
             el.pb(metrics.space_xs())
         })
         .when(props.selected, |el| el.bg(theme.primary_soft))
-        .when(select_mode, |el| {
+        // A pending scheduled message is cancelled, never bulk-deleted,
+        // so select mode does not take it.
+        .when(select_mode && !pending_scheduled, |el| {
             el.cursor_pointer()
                 .on_click(move |_, w, cx| on_sel(mid_sel.clone(), w, cx))
         })
@@ -2277,7 +2323,7 @@ pub fn render_message_bubble(
         .when(from_me, |el| el.justify_end())
         .when(!from_me, |el| el.justify_start())
         .gap(metrics.space_md())
-        .when(select_mode, |el| {
+        .when(select_mode && !pending_scheduled, |el| {
             el.child(
                 div()
                     .mt(metrics.space_xs())

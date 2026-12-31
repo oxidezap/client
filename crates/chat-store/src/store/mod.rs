@@ -33,7 +33,7 @@ pub(crate) mod retirement;
 mod revoke;
 mod saved_packs;
 mod scheduled;
-pub use scheduled::opened_inbound;
+pub use scheduled::{ScheduledProjection, scheduled_projection_inbound};
 pub(crate) mod shared_history;
 pub(crate) mod status_posts;
 mod writer;
@@ -223,6 +223,7 @@ pub(crate) enum WriterMsg {
         kind: &'static str,
         text: Option<String>,
         timestamp_ms: i64,
+        scheduled_at_ms: Option<i64>,
     },
     Edit {
         chat: Jid,
@@ -873,6 +874,37 @@ impl ChatStore {
                 kind,
                 text,
                 timestamp_ms: timestamp.timestamp_millis(),
+                scheduled_at_ms: None,
+            })
+            .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
+    }
+
+    /// Record an own scheduled envelope before publishing it, with the
+    /// inner text and reveal time as its display projection. The row is
+    /// pending (`scheduled_message`) until the reveal rewrites it as the
+    /// posted message or a cancellation retires it; the projection is what
+    /// lets the sender see and cancel the queue, and previews/search
+    /// exclude the pending kind so it never reads as posted content.
+    /// Same durability contract as [`record_outgoing`](Self::record_outgoing):
+    /// [`flush`](Self::flush) before publishing.
+    pub fn record_scheduled_outgoing(
+        &self,
+        chat: &Jid,
+        msg_id: impl Into<String>,
+        envelope: &wa::Message,
+        text: &str,
+        scheduled_at_ms: i64,
+        timestamp: DateTime<Utc>,
+    ) -> Result<()> {
+        self.tx
+            .send(WriterMsg::Outgoing {
+                chat: chat.clone(),
+                msg_id: msg_id.into(),
+                proto: waproto::codec::message_to_vec(envelope),
+                kind: crate::materialize::KIND_SCHEDULED_MESSAGE,
+                text: Some(text.to_owned()),
+                timestamp_ms: timestamp.timestamp_millis(),
+                scheduled_at_ms: Some(scheduled_at_ms),
             })
             .map_err(|error| ChatStoreError::Store(StoreError::Validation(error.to_string())))
     }

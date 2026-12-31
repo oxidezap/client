@@ -574,6 +574,82 @@ impl Bridge {
                 });
                 None
             }
+            Action::ScheduleMessage {
+                id,
+                request,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.schedule_message(request.jid, request.text, request.send_at_secs);
+                spawn_reply(async move {
+                    let result = match task.await {
+                        Ok(Ok((msg_id, reveal_key_id, _scheduled_at, acknowledgement))) => {
+                            // Only an accepted schedule is a success; the
+                            // ids ride in the refusal because an
+                            // indeterminate publish may still deliver, and
+                            // its reveal key is the cancel handle.
+                            match scheduled_ack_protocol_error(
+                                &acknowledgement,
+                                &format!("scheduled message {msg_id} (reveal key {reveal_key_id})"),
+                            ) {
+                                Some(error) => Err(error),
+                                None => Ok(DaemonMessage::Accepted { id: Some(id) }),
+                            }
+                        }
+                        Ok(Err(detail)) => Err(ProtocolError::Refused { detail }),
+                        Err(error) => Err(ProtocolError::NoSession {
+                            detail: format!(
+                                "session stopped before the schedule finished: {error}"
+                            ),
+                        }),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
+            Action::UnscheduleMessage {
+                id,
+                request,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.unschedule_message(
+                    request.jid,
+                    request.message_id,
+                    request.reveal_key_id,
+                );
+                spawn_reply(async move {
+                    let result = match task.await {
+                        Ok(Ok((sent_id, acknowledgement))) => {
+                            match scheduled_ack_protocol_error(
+                                &acknowledgement,
+                                &format!("unschedule {sent_id}"),
+                            ) {
+                                Some(error) => Err(error),
+                                None => Ok(DaemonMessage::Accepted { id: Some(id) }),
+                            }
+                        }
+                        Ok(Err(detail)) => Err(ProtocolError::Refused { detail }),
+                        Err(error) => Err(ProtocolError::NoSession {
+                            detail: format!(
+                                "session stopped before the unschedule finished: {error}"
+                            ),
+                        }),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    let _ = reply.send(CommandOutcome::Accepted);
+                    drop(permit);
+                });
+                None
+            }
             Action::MarkStatusWatched(oxidezap_ipc::MarkStatusWatched { message_ids }) => {
                 // The other actions are finished when the session has taken
                 // them and what the network makes of them arrives later; this
@@ -3655,6 +3731,8 @@ impl Bridge {
             Action::Wire { .. }
             | Action::EditMessage { .. }
             | Action::RevokeMessage { .. }
+            | Action::ScheduleMessage { .. }
+            | Action::UnscheduleMessage { .. }
             | Action::ForwardMessages { .. }
             | Action::PublishStatus { .. }
             | Action::ReshareStatus { .. }
@@ -4579,18 +4657,48 @@ fn refuse_wire(
 /// spelling; anything that is not plainly `Accepted` — a rejection, an
 /// indeterminate publish, or a spelling this side does not know — must not
 /// be reported as success.
-fn scheduled_ack_error(acknowledgement: &str, what: &str) -> Option<ApiError> {
+enum ScheduledAckRefusal {
+    Indeterminate(String),
+    Rejected(String),
+    Unrecognised(String),
+}
+
+fn scheduled_ack_refusal(acknowledgement: &str, what: &str) -> Option<ScheduledAckRefusal> {
     match acknowledgement {
         "Accepted" => None,
-        "Indeterminate" => Some(ApiError::timeout(format!(
+        "Indeterminate" => Some(ScheduledAckRefusal::Indeterminate(format!(
             "{what}: WhatsApp gave no conclusive acknowledgement; it may still take effect"
         ))),
-        rejected if rejected.starts_with("Rejected") => Some(ApiError::invalid_argument(format!(
-            "{what}: WhatsApp rejected it ({rejected})"
-        ))),
-        other => Some(ApiError::internal(format!(
+        rejected if rejected.starts_with("Rejected") => Some(ScheduledAckRefusal::Rejected(
+            format!("{what}: WhatsApp rejected it ({rejected})"),
+        )),
+        other => Some(ScheduledAckRefusal::Unrecognised(format!(
             "{what}: unrecognised acknowledgement {other:?}"
         ))),
+    }
+}
+
+fn scheduled_ack_error(acknowledgement: &str, what: &str) -> Option<ApiError> {
+    match scheduled_ack_refusal(acknowledgement, what)? {
+        ScheduledAckRefusal::Indeterminate(detail) => Some(ApiError::timeout(detail)),
+        ScheduledAckRefusal::Rejected(detail) => Some(ApiError::invalid_argument(detail)),
+        ScheduledAckRefusal::Unrecognised(detail) => Some(ApiError::internal(detail)),
+    }
+}
+
+/// The same refusal on the front-end protocol: a rejection is the client's
+/// to fix, an indeterminate publish may still take effect (retrying would
+/// schedule a second copy, so it is not retryable), and an unrecognised
+/// spelling is neither.
+fn scheduled_ack_protocol_error(acknowledgement: &str, what: &str) -> Option<ProtocolError> {
+    match scheduled_ack_refusal(acknowledgement, what)? {
+        ScheduledAckRefusal::Rejected(detail) => Some(ProtocolError::Refused { detail }),
+        ScheduledAckRefusal::Indeterminate(detail) | ScheduledAckRefusal::Unrecognised(detail) => {
+            Some(ProtocolError::Failed {
+                detail,
+                retryable: false,
+            })
+        }
     }
 }
 

@@ -65,9 +65,9 @@ pub use protocol::{
     LoadSharedMediaRequest, LoadStarredRequest, MAX_FORWARD_MESSAGES, MarkAudioPlayed, MarkRead,
     MarkStatusWatched, MessagePreview, PageCursor, PairingCode, PinMessageRequest,
     PinnedMessagesResult, ProtocolError, PublishStatusMedia, Request, RequestId, RevokeMessage,
-    SendAudio, SendMedia, SendReaction, SendText, SharedMediaResult, StarMessageRequest,
-    StarredMessage, StarredMessagesResult, StateSnapshot, StateVersion, StickerReactionPayload,
-    Typing, UnpinMessageRequest, VotePoll,
+    ScheduleMessage, SendAudio, SendMedia, SendReaction, SendText, SharedMediaResult,
+    StarMessageRequest, StarredMessage, StarredMessagesResult, StateSnapshot, StateVersion,
+    StickerReactionPayload, Typing, UnpinMessageRequest, UnscheduleMessage, VotePoll,
 };
 pub use transport::{
     ACCOUNT_STAGED_INFIX, DEFAULT_WEB_PORT, MAX_STAGED_BYTES, PROTOCOL_VERSION, STAGED_PREFIX,

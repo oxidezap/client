@@ -434,6 +434,55 @@ pub fn send_text(
     }
 }
 
+/// The window WhatsApp accepts a schedule in, from the moment of asking:
+/// at least ten minutes out, at most fourteen days.
+pub(crate) const SCHEDULE_MIN_AHEAD_SECS: u64 = 10 * 60;
+pub(crate) const SCHEDULE_MAX_AHEAD_SECS: u64 = 14 * 24 * 60 * 60;
+
+/// Whether a chat can take a scheduled message at all: a direct chat or a
+/// group, never a channel, a broadcast list, or status. Posting rights are
+/// [`stores::ChatsStore::can_post`]'s question, asked beside this one.
+pub(crate) fn schedulable_jid(jid: &str) -> bool {
+    jid.ends_with("@s.whatsapp.net") || jid.ends_with("@lid") || jid.ends_with("@g.us")
+}
+
+/// Schedule a text message for later delivery.
+///
+/// No optimistic bubble and no chat-list preview: nothing has been sent, and
+/// the pending row the daemon announces on acceptance is the first thing
+/// drawn. The returned receiver resolves with the daemon's answer, which is
+/// what decides whether the composer may drop its draft; `None` means the
+/// request was never made (ineligible chat, empty text, no daemon).
+pub fn schedule_text(
+    chat_jid: String,
+    text: String,
+    send_at_secs: u64,
+    cx: &mut App,
+) -> Option<tokio::sync::oneshot::Receiver<Result<(), crate::session::Failure>>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || !schedulable_jid(&chat_jid)
+        || !stores::chats(cx).read(cx).can_post(&chat_jid)
+    {
+        return None;
+    }
+    let client = stores::session(cx).read(cx).client_arc()?;
+    Some(client.schedule_message(chat_jid, trimmed.to_string(), send_at_secs))
+}
+
+/// Cancel a pending scheduled message. The pending row stays drawn until
+/// the daemon accepts and announces its retirement; the receiver carries
+/// that answer so a refusal can be said out loud.
+pub fn unschedule_message(
+    chat_jid: String,
+    message_id: String,
+    reveal_key_id: String,
+    cx: &mut App,
+) -> Option<tokio::sync::oneshot::Receiver<Result<(), crate::session::Failure>>> {
+    let client = stores::session(cx).read(cx).client_arc()?;
+    Some(client.unschedule_message(chat_jid, message_id, reveal_key_id))
+}
+
 /// Send one or more picked or drag-and-dropped files to `chat_jid`.
 pub fn send_picked_files(
     chat_jid: String,

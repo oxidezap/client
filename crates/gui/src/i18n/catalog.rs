@@ -618,6 +618,21 @@ catalog! {
     NewCallLink => ("New call link", "Novo link de chamada", "Nuevo enlace de llamada");
     CallANumber => ("Call a number", "Ligar para um número", "Llamar a un número");
     ScheduleCall => ("Schedule call", "Agendar chamada", "Programar llamada");
+    // Scheduled messages
+    ScheduleMessage => ("Schedule message", "Agendar mensagem", "Programar mensaje");
+    ScheduledMessage => ("Scheduled message", "Mensagem agendada", "Mensaje programado");
+    CancelScheduledMessage => ("Cancel scheduled message", "Cancelar mensagem agendada", "Cancelar mensaje programado");
+    MessageScheduled => ("Message scheduled", "Mensagem agendada", "Mensaje programado");
+    ScheduledMessageCancelled => ("Scheduled message cancelled", "Mensagem agendada cancelada", "Mensaje programado cancelado");
+    ScheduleMessageFailed => ("Could not schedule that message", "Não foi possível agendar a mensagem", "No se pudo programar el mensaje");
+    CancelScheduledMessageFailed => ("Could not cancel that scheduled message", "Não foi possível cancelar a mensagem agendada", "No se pudo cancelar el mensaje programado");
+    Scheduling => ("Scheduling…", "Agendando…", "Programando…");
+    ScheduleDate => ("Date", "Data", "Fecha");
+    ScheduleTime => ("Time", "Horário", "Hora");
+    ScheduleWindowHint => ("Between 10 minutes and 14 days from now.", "Entre 10 minutos e 14 dias a partir de agora.", "Entre 10 minutos y 14 días a partir de ahora.");
+    ScheduleInvalidDateTime => ("Enter a valid date and time.", "Informe uma data e um horário válidos.", "Ingresa una fecha y hora válidas.");
+    ScheduleTooSoon => ("Choose a time at least 10 minutes from now.", "Escolha um horário pelo menos 10 minutos a partir de agora.", "Elige una hora al menos 10 minutos a partir de ahora.");
+    ScheduleTooFar => ("Choose a time within the next 14 days.", "Escolha um horário dentro dos próximos 14 dias.", "Elige una hora dentro de los próximos 14 días.");
     PersonalCallsEncrypted => ("Your personal calls are end-to-end encrypted", "Suas chamadas pessoais são criptografadas de ponta a ponta", "Tus llamadas personales están cifradas de extremo a extremo");
     NoRecentCalls => ("No recent calls yet", "Nenhuma chamada recente", "Aún no hay llamadas recientes");
     // Status

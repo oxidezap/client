@@ -478,6 +478,7 @@ fn apply_writer_msg(
             kind,
             text,
             timestamp_ms,
+            scheduled_at_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
             let is_status_post = chat_str == oxidezap_core::STATUS_BROADCAST_JID
@@ -512,6 +513,7 @@ fn apply_writer_msg(
                     history_status: None,
                     starred: false,
                     overwrite: true,
+                    scheduled_at_ms: *scheduled_at_ms,
                 },
                 cs,
             )?;
