@@ -946,7 +946,7 @@ fn is_pending(pending: &Pending, id: RequestId) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|waiting| !waiting.is_abandoned())
+        .is_some_and(|reservation| !reservation.waiting.is_abandoned())
 }
 
 pub(super) fn take_pending(pending: &Pending, id: RequestId) -> Option<Awaiting> {
