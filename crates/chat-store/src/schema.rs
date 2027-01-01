@@ -56,6 +56,7 @@ diesel::table! {
         unread_live -> Bool,
         seed_revoke_ms -> Nullable<BigInt>,
         viewport_read -> Bool,
+        scheduled_at_ms -> Nullable<BigInt>,
     }
 }
 

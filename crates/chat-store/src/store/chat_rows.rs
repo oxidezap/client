@@ -89,6 +89,13 @@ fn refresh_preview(
     }
     let since = message_activity(conn, device_id, chat, kind, ts)?.unwrap_or(i64::MIN);
     let reaction = super::reaction::latest_preview(conn, device_id, chat, since)?;
+    // A pending scheduled row's text is the sender's projection of a
+    // message that has not posted; the list preview must not quote it.
+    let preview = if kind == Some(crate::materialize::KIND_SCHEDULED_MESSAGE) {
+        None
+    } else {
+        preview
+    };
     let (preview, kind) = match reaction.as_deref() {
         Some(text) => (Some(text), Some("reaction")),
         None => (preview, kind),
@@ -145,6 +152,8 @@ fn newest_chat_head(
         (Some(text), Some("reaction".into()))
     } else if revoked {
         (None, None)
+    } else if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+        (None, Some(kind))
     } else if kind == "group_membership" {
         let preview = membership
             .as_deref()

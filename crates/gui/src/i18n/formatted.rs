@@ -49,4 +49,5 @@ formatted_catalog! {
     status_privacy_excluded_pill(count) => ("Status ({count} excluded)", "Status ({count} excluídos)", "Estado ({count} excluidos)");
     status_privacy_included_pill(count) => ("Status ({count} included)", "Status ({count} incluídos)", "Estado ({count} incluidos)");
     viewed_by_count(count) => ("Viewed by {count}", "Visto por {count}", "Visto por {count}");
+    scheduled_for(time) => ("Scheduled for {time}", "Agendada para {time}", "Programado para {time}");
 }

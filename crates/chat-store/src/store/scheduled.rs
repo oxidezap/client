@@ -7,7 +7,7 @@
 use diesel::prelude::*;
 use log::warn;
 use wacore::scheduled::{ScheduledMessage, ScheduledRevealKey};
-use wacore::types::events::ScheduledMessageRevealed;
+use wacore::types::events::{ScheduledMessagePosted, ScheduledMessageRevealed};
 use wacore_binary::JidExt as _;
 use waproto::whatsapp as wa;
 
@@ -17,31 +17,42 @@ use crate::store::chat_rows::{ChatBump, bump_chat, recompute_chat_preview};
 use crate::store::message_identity::{resolve_target, stored_sender};
 use crate::store::writer::ChangeSet;
 
-/// The store and live session must classify the same content on arrival.
-/// The SDK only supplies an inline key for an own-device envelope.
-pub fn opened_inbound(inbound: &wacore::types::events::InboundMessage) -> Option<wa::Message> {
-    let metadata = inbound.scheduled_metadata()?;
-    opened_inner(
-        &inbound.message,
-        &metadata.reveal_key_id,
-        metadata.reveal_key.as_ref()?,
-    )
+/// What an own pending envelope will post, opened with the inline key only
+/// own-device metadata carries. The envelope stays the stored proto and the
+/// row stays pending until the reveal; this is only the sender's display
+/// projection of it (inner text and reveal time), so a queued schedule can
+/// be shown and cancelled without pretending it already posted.
+pub struct ScheduledProjection {
+    pub inner: wa::Message,
+    pub scheduled_at_ms: Option<i64>,
 }
 
-/// Open `message` when it is the scheduled envelope whose reveal key id is
-/// `reveal_key_id`. Used where the key already rides along with the message
-/// (own-device live metadata and own-device history), so those rows never
-/// sit pending waiting for a notification addressed to the recipient.
-pub(super) fn opened_inner(
-    message: &wa::Message,
-    reveal_key_id: &str,
-    key: &ScheduledRevealKey,
-) -> Option<wa::Message> {
-    let envelope = ScheduledMessage::from_message(message)?;
-    (envelope.reveal_key_id() == reveal_key_id)
-        .then(|| envelope.open(key).ok())
-        .flatten()
+/// The projection for a live own-device envelope, if its inline key opens it.
+pub fn scheduled_projection_inbound(
+    inbound: &wacore::types::events::InboundMessage,
+) -> Option<ScheduledProjection> {
+    let metadata = inbound.scheduled_metadata()?;
+    scheduled_projection(&inbound.message, metadata)
 }
+
+/// Open `message` when it is the scheduled envelope `metadata` names.
+pub(super) fn scheduled_projection(
+    message: &wa::Message,
+    metadata: &wacore::scheduled::ScheduledMessageMetadata,
+) -> Option<ScheduledProjection> {
+    let key: &ScheduledRevealKey = metadata.reveal_key.as_ref()?;
+    let envelope = ScheduledMessage::from_message(message)?;
+    if envelope.reveal_key_id() != metadata.reveal_key_id.as_str() {
+        return None;
+    }
+    Some(ScheduledProjection {
+        inner: envelope.open(key).ok()?,
+        scheduled_at_ms: (metadata.scheduled_at > 0)
+            .then(|| crate::types::wire_secs_to_ms(metadata.scheduled_at)),
+    })
+}
+
+type PostedRow = (i64, String, String, Option<Vec<u8>>, i32);
 
 type PendingRow = (
     i64,
@@ -157,11 +168,21 @@ pub(super) fn apply_reveal(
             dsl::unread_backfill.eq(false),
             dsl::unread_live.eq(!from_me && !shared),
             dsl::rendition_parent_id.eq(rendition_parent_id),
+            dsl::scheduled_at_ms.eq(None::<i64>),
         ))
         .execute(conn)?;
         if updated == 0 {
             continue;
         }
+        // The reveal is authoritative posted content: it outranks a
+        // failed-post verdict that left the row `Error`.
+        diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(row_id))
+                .filter(dsl::status.eq(crate::types::MessageStatus::Error as i32)),
+        )
+        .set(dsl::status.eq(crate::types::MessageStatus::ServerAck as i32))
+        .execute(conn)?;
         // The message becomes visible now, at its scheduled time: bump the
         // chat like its first arrival would have, badging a peer's message
         // the read state has not covered. The pending weeks it spent sealed
@@ -188,6 +209,79 @@ pub(super) fn apply_reveal(
             )?;
             cs.chats = true;
         }
+        cs.message_rows.insert((chat.clone(), msg_id));
+        cs.message_chats.insert(chat);
+    }
+    Ok(())
+}
+
+/// Record the server's verdict on an own scheduled post. A non-SUCCESS
+/// outcome means the message will never post: the row leaves the pending
+/// state for the failed one every other undelivered own message wears, so
+/// it stops offering a cancel for a schedule that no longer exists and
+/// says it was not delivered. The kind and envelope stay — the text is
+/// the sender's own projection, and a later posted history copy can still
+/// replace the row in place. SUCCESS changes nothing here: completing the
+/// row is the reveal's (or that history copy's) work, and this event
+/// carries no key to open the envelope with.
+pub(super) fn apply_posted(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    posted: &ScheduledMessagePosted,
+    cs: &mut ChangeSet,
+) -> QueryResult<()> {
+    use schema::messages::dsl;
+    if posted.was_posted() {
+        return Ok(());
+    }
+    let rows: Vec<PostedRow> = dsl::messages
+        .filter(
+            dsl::device_id
+                .eq(device_id)
+                .and(dsl::kind.eq(KIND_SCHEDULED_MESSAGE))
+                .and(dsl::from_me.eq(true))
+                .and(dsl::revoked.eq(false))
+                .and(dsl::proto.is_not_null()),
+        )
+        .order(dsl::id.asc())
+        .select((
+            dsl::id,
+            dsl::chat_jid,
+            dsl::msg_id,
+            dsl::proto,
+            dsl::proto_codec,
+        ))
+        .load(conn)?;
+    for (row_id, chat, msg_id, proto, codec) in rows {
+        let Some(proto) = proto else {
+            continue;
+        };
+        let Ok(decoded) = crate::storage_proto::decode_storage_proto(&proto, codec) else {
+            continue;
+        };
+        let Some(envelope) = ScheduledMessage::from_message(&decoded) else {
+            continue;
+        };
+        if envelope.reveal_key_id() != posted.reveal_key_id.as_str() {
+            continue;
+        }
+        let updated = diesel::update(
+            dsl::messages
+                .filter(dsl::id.eq(row_id))
+                .filter(dsl::revoked.eq(false))
+                .filter(dsl::kind.eq(KIND_SCHEDULED_MESSAGE)),
+        )
+        .set((
+            dsl::status.eq(crate::types::MessageStatus::Error as i32),
+            dsl::scheduled_at_ms.eq(None::<i64>),
+        ))
+        .execute(conn)?;
+        if updated == 0 {
+            continue;
+        }
+        recompute_chat_preview(conn, device_id, &chat)?;
+        cs.chats = true;
+        cs.message_rows.insert((chat.clone(), msg_id));
         cs.message_chats.insert(chat);
     }
     Ok(())
@@ -254,6 +348,7 @@ pub(super) fn apply_unschedule(
             dsl::text_content.eq(None::<String>),
             dsl::proto.eq(None::<Vec<u8>>),
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
+            dsl::scheduled_at_ms.eq(None::<i64>),
         ))
         .execute(conn)?;
         if updated == 0 {
@@ -262,6 +357,9 @@ pub(super) fn apply_unschedule(
         // The envelope never badged and may have been the preview head:
         // re-derive the preview from whatever row precedes it now.
         recompute_chat_preview(conn, device_id, chat)?;
+        changes
+            .message_rows
+            .insert((chat.to_owned(), target_id.to_owned()));
         return Ok(true);
     }
 

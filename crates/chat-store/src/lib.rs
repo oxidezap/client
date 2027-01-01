@@ -56,7 +56,7 @@ pub use materialize::{
 pub use queries::{ChatMediaStats, MessageReadState};
 pub use store::retirement::AccountRetirement;
 pub use store::shared_history::PendingHistoryBundle;
-pub use store::{ChatStore, opened_inbound};
+pub use store::{ChatStore, ScheduledProjection, scheduled_projection_inbound};
 pub use types::{
     ArrivalCursor, AvatarDescriptor, ChannelFollowSnapshot, ChannelMuteSnapshot, ChatArchiveFilter,
     ChatCursor, ChatEntry, ChatNameExpected, ChatNameWrite, ChatNotificationMetadata, ContactEntry,

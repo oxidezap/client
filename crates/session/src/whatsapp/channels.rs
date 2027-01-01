@@ -378,6 +378,7 @@ pub(super) async fn fetch_and_store_channel_messages(
                 channel_server_id: Some(msg.server_id),
                 views_count: msg.views_count,
                 pinned_until_ms: None,
+                scheduled_at_ms: None,
             });
         converted.reactions = reactions;
         converted.is_read = true;

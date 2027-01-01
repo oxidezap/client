@@ -22,6 +22,25 @@ use crate::exec::Task;
 /// enough that an unreachable one costs a wait and not a hung command.
 const HISTORY_SYNC_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// Why a schedule did not come back accepted, split by the one fact a
+/// caller must not guess: whether the publish may already have reached
+/// WhatsApp. A refusal never left (or was conclusively rejected), so
+/// asking again is safe; an unknown outcome may still deliver, and a
+/// second ask would schedule a duplicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleFailure {
+    Refused(String),
+    Unknown(String),
+}
+
+impl ScheduleFailure {
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Refused(detail) | Self::Unknown(detail) => detail,
+        }
+    }
+}
+
 struct StatusAudio {
     mime: String,
     seconds: Option<u32>,
@@ -2047,16 +2066,20 @@ impl WhatsAppClient {
         to: String,
         text: String,
         send_at: u64,
-    ) -> Task<Result<(String, String, u64, String), String>> {
+    ) -> Task<Result<(String, String, u64, String), ScheduleFailure>> {
         let session = self.session.clone();
         self.exec.spawn(async move {
-            let chat: Jid = to.parse().map_err(|_| "not a chat address".to_string())?;
+            let chat: Jid = to
+                .parse()
+                .map_err(|_| ScheduleFailure::Refused("not a chat address".to_string()))?;
             let body = text.trim();
             if body.is_empty() {
-                return Err("scheduled message text must not be empty".to_string());
+                return Err(ScheduleFailure::Refused(
+                    "scheduled message text must not be empty".to_string(),
+                ));
             }
             let Some(live) = session.lock().await.clone() else {
-                return Err("no session yet".to_string());
+                return Err(ScheduleFailure::Refused("no session yet".to_string()));
             };
             let mut msg = wa::Message::default();
             msg.conversation = Some(body.to_string());
@@ -2064,12 +2087,12 @@ impl WhatsAppClient {
                 .client
                 .scheduled()
                 .prepare(&chat, msg, send_at)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ScheduleFailure::Refused(e.to_string()))?;
             let reveal_key_id = prepared.reveal_key_id().to_string();
             let envelope = prepared.envelope().clone();
             let msg_id = prepared
                 .message_ref()
-                .map_err(|e| e.to_string())?
+                .map_err(|e| ScheduleFailure::Refused(e.to_string()))?
                 .id()
                 .to_string();
             // Persist the envelope (its proto carries the reveal key id)
@@ -2078,13 +2101,22 @@ impl WhatsAppClient {
             // reveal opens and the cancel names. If it cannot be made
             // durable, do not publish an unrecoverable schedule.
             let now = oxidezap_core::time::now_utc();
+            let scheduled_at_ms = i64::try_from(send_at)
+                .ok()
+                .and_then(|secs| secs.checked_mul(1000))
+                .ok_or_else(|| {
+                    ScheduleFailure::Refused("scheduled time is out of range".to_string())
+                })?;
             live.chat_store
-                .record_outgoing(&chat, &msg_id, &envelope, now)
-                .map_err(|e| format!("scheduled envelope could not be persisted: {e}"))?;
-            live.chat_store
-                .flush()
-                .await
-                .map_err(|e| format!("scheduled envelope could not be persisted: {e}"))?;
+                .record_scheduled_outgoing(&chat, &msg_id, &envelope, body, scheduled_at_ms, now)
+                .map_err(|e| {
+                    ScheduleFailure::Refused(format!(
+                        "scheduled envelope could not be persisted: {e}"
+                    ))
+                })?;
+            live.chat_store.flush().await.map_err(|e| {
+                ScheduleFailure::Refused(format!("scheduled envelope could not be persisted: {e}"))
+            })?;
             let res = match prepared.publish().await {
                 Ok(res) => res,
                 Err(err) => {
@@ -2092,7 +2124,8 @@ impl WhatsAppClient {
                     // pending row retires; a transport error may still
                     // have delivered, so its row stays for the reveal.
                     use whatsapp_rust::features::ScheduledError;
-                    if !matches!(err, ScheduledError::Send(_)) {
+                    let may_have_delivered = matches!(err, ScheduledError::Send(_));
+                    if !may_have_delivered {
                         let _ = live.chat_store.record_unschedule(
                             &chat,
                             &msg_id,
@@ -2100,7 +2133,16 @@ impl WhatsAppClient {
                         );
                         let _ = live.chat_store.flush().await;
                     }
-                    return Err(err.to_string());
+                    if may_have_delivered {
+                        // The retained row is possibly live: publish it
+                        // so the open conversation can show and cancel
+                        // it, exactly as an accepted schedule would.
+                        live.emit_outgoing_live_message(&chat, &msg_id).await;
+                        return Err(ScheduleFailure::Unknown(format!(
+                            "{err}; it may still take effect"
+                        )));
+                    }
+                    return Err(ScheduleFailure::Refused(err.to_string()));
                 }
             };
             let ack = format!("{:?}", res.acknowledgement);

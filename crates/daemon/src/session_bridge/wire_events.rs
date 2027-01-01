@@ -288,6 +288,7 @@ pub(crate) fn chat_message_to_dto(chat_jid: &str, mut msg: ChatMessage) -> Messa
             .scheduled
             .map(|s| oxidezap_wire::dto::MessageScheduledDto {
                 reveal_key_id: s.reveal_key_id,
+                scheduled_at_ms: s.scheduled_at_ms,
             }),
         album: msg.album.map(|a| {
             Box::new(oxidezap_wire::dto::MessageAlbumDto {

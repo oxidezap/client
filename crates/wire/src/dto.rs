@@ -160,6 +160,9 @@ pub struct MessageEventDto {
 pub struct MessageScheduledDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_key_id: Option<String>,
+    /// When WhatsApp will reveal it, unix milliseconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at_ms: Option<i64>,
 }
 
 /// Media attachment metadata.

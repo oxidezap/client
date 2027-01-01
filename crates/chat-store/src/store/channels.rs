@@ -287,6 +287,7 @@ pub(super) fn store_channel_messages(
                 history_status: None,
                 starred: false,
                 overwrite: true,
+                scheduled_at_ms: None,
             },
             cs,
         )?;

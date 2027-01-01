@@ -957,6 +957,27 @@ pub struct EditMessage {
     pub new_text: String,
 }
 
+/// Schedule a text message for later delivery. See
+/// [`ClientRequest::ScheduleMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleMessage {
+    pub jid: String,
+    pub text: String,
+    /// When WhatsApp should reveal it, unix seconds.
+    pub send_at_secs: u64,
+}
+
+/// Cancel a pending scheduled message. See
+/// [`ClientRequest::UnscheduleMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnscheduleMessage {
+    pub jid: String,
+    pub message_id: String,
+    /// The envelope's reveal key id, from the pending row's
+    /// `scheduled.reveal_key_id`.
+    pub reveal_key_id: String,
+}
+
 /// React to a message with an emoji. See [`ClientRequest::SendReaction`].
 ///
 /// Small enough for the socket, unlike the sends above it: an emoji is a
@@ -1421,6 +1442,15 @@ pub enum ClientRequest {
     /// test pins the bytes.
     SendReaction(Box<SendReaction>),
     EditMessage(EditMessage),
+    /// Schedule a text message for later delivery, answered under the
+    /// request's id once WhatsApp accepts or refuses the envelope: an
+    /// accepted schedule is a pending row, not a sent message, and a
+    /// refusal the front end never hears would leave it drawing one.
+    ScheduleMessage(ScheduleMessage),
+    /// Cancel a pending scheduled message before its reveal, answered
+    /// under the request's id the same way: only an accepted cancel
+    /// retires the pending row.
+    UnscheduleMessage(UnscheduleMessage),
     /// Tell the peer whether we are typing. One request rather than two,
     /// because it is one piece of state with two values.
     Typing(Typing),
@@ -2909,6 +2939,22 @@ view_once:false,
                     new_text: "corrigido".into(),
                 }),
                 r#"{"request":"edit_message","jid":"559900000001@s.whatsapp.net","message_id":"MSG-E","new_text":"corrigido"}"#.to_string(),
+            ),
+            (
+                ClientRequest::ScheduleMessage(ScheduleMessage {
+                    jid: "559900000001@s.whatsapp.net".into(),
+                    text: "depois".into(),
+                    send_at_secs: 1_700_003_600,
+                }),
+                r#"{"request":"schedule_message","jid":"559900000001@s.whatsapp.net","text":"depois","send_at_secs":1700003600}"#.to_string(),
+            ),
+            (
+                ClientRequest::UnscheduleMessage(UnscheduleMessage {
+                    jid: "559900000001@s.whatsapp.net".into(),
+                    message_id: "MSG-S".into(),
+                    reveal_key_id: "key-1".into(),
+                }),
+                r#"{"request":"unschedule_message","jid":"559900000001@s.whatsapp.net","message_id":"MSG-S","reveal_key_id":"key-1"}"#.to_string(),
             ),
             (
                 ClientRequest::RevokeMessage(RevokeMessage {

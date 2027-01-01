@@ -60,9 +60,11 @@ pub enum MessageKind {
     Bot,
     /// A scheduled message's sealed envelope, waiting for the server to
     /// release its reveal key. The row keeps the envelope proto; the reveal
-    /// rewrites the row as the inner message it was hiding. Until then it
-    /// has no content to show and never badges — WhatsApp shows nothing
-    /// until the scheduled time either.
+    /// rewrites the row as the inner message it was hiding. An own pending
+    /// row also carries the inner text as a display projection and its
+    /// reveal time, so the sender can see and cancel what is queued; that
+    /// projection is not posted content — previews and search exclude this
+    /// kind, and it never badges.
     ScheduledMessage,
     /// Real content this crate version doesn't classify.
     Unknown,
@@ -377,6 +379,11 @@ pub struct StoredMessage {
     pub views_count: Option<u64>,
     /// Pin expiry timestamp in unix milliseconds (`i64::MAX` = no expiry) when pinned.
     pub pinned_until_ms: Option<i64>,
+    /// When a pending scheduled message will reveal, unix milliseconds.
+    /// Only set while `kind` is [`MessageKind::ScheduledMessage`] and the
+    /// time is known (own schedules and own-device metadata); the reveal
+    /// and a cancellation clear it with the pending kind.
+    pub scheduled_at_ms: Option<i64>,
 }
 
 impl StoredMessage {
@@ -780,6 +787,11 @@ pub enum StoreChange {
     /// scoped load that fetches the chat by JID, so it reaches one that has
     /// fallen past the first page.
     Messages { chat: Jid },
+    /// One named row changed in a way a front end holding it must see even
+    /// when it has fallen outside the reload's newest page — a scheduled
+    /// message's outcome, which lands weeks after the row was drawn. The
+    /// reloader carries that row by id alongside the page.
+    Message { chat: Jid, id: String },
     /// Contact naming changed.
     Contacts,
 }

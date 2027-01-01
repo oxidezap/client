@@ -29,10 +29,11 @@ pub use daemon_sync::{
     pin_message, preview_channel, publish_media_status, publish_text_status,
     reload_status_messages, reply_to_status, request_pair_code, reshare_status,
     resolve_avatar_image, retry_connection, revoke_channel_admin_invite, revoke_message,
-    save_status_privacy, select_chat, send_picked_files, send_picker_sticker, send_reaction,
-    send_text, send_voice_note, set_channel_mute, set_chat_list_member, set_chat_unread,
-    star_message, sync_contact_avatars, sync_sender_avatars, sync_status_data,
-    sync_unresolved_lids, sync_visible_chat_avatars, toggle_favorite, update_channel, vote_poll,
+    save_status_privacy, schedule_text, select_chat, send_picked_files, send_picker_sticker,
+    send_reaction, send_text, send_voice_note, set_channel_mute, set_chat_list_member,
+    set_chat_unread, star_message, sync_contact_avatars, sync_sender_avatars, sync_status_data,
+    sync_unresolved_lids, sync_visible_chat_avatars, toggle_favorite, unschedule_message,
+    update_channel, vote_poll,
 };
 #[allow(unused_imports)]
 pub use media_queue::{enqueue_priority as enqueue_media_priority, ensure_video_poster};

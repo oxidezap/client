@@ -365,6 +365,7 @@ pub(crate) struct MessageRow {
     _unread_live: bool,
     _seed_revoke_ms: Option<i64>,
     viewport_read: bool,
+    scheduled_at_ms: Option<i64>,
 }
 
 #[diesel::dsl::auto_type(no_type_alias)]
@@ -450,6 +451,7 @@ fn fold_read_duplicate(
         survivor.kind = content.kind.clone();
     }
     survivor.text_content = content.and_then(|row| row.text_content.clone());
+    survivor.scheduled_at_ms = content.and_then(|row| row.scheduled_at_ms);
     survivor.proto = content.and_then(|row| row.proto.clone());
     survivor.proto_codec = if revoked {
         crate::storage_proto::CODEC_RAW
@@ -654,6 +656,7 @@ impl From<MessageRow> for StoredMessage {
             channel_server_id: None,
             views_count: None,
             pinned_until_ms: None,
+            scheduled_at_ms: row.scheduled_at_ms,
         }
     }
 }
@@ -2671,6 +2674,10 @@ fn load_pinned_messages_batch(
                     };
                     let preview = if *revoked {
                         "[Message deleted]".to_string()
+                    } else if kind == "scheduled_message" {
+                        // The stored text is the sender's pending projection,
+                        // not a posted message a pin banner may quote.
+                        "Scheduled message".to_string()
                     } else if let Some(t) = text.as_deref().filter(|s| !s.trim().is_empty()) {
                         t.to_string()
                     } else {
@@ -4247,7 +4254,11 @@ impl ChatStore {
                                     dsl::device_id
                                         .eq(device_id)
                                         .and(dsl::chat_jid.eq_any(keys.to_vec()))
-                                        .and(dsl::text_content.is_not_null())
+                                        .and(
+                                            dsl::kind
+                                                .ne("scheduled_message")
+                                                .and(dsl::text_content.is_not_null()),
+                                        )
                                         .and(
                                             dsl::text_content
                                                 .like("%http://%")
@@ -4431,6 +4442,7 @@ impl ChatStore {
                                         .or(dsl::chat_jid.like("%@lid"))
                                         .or(dsl::chat_jid.like("%@g.us")),
                                 )
+                                .filter(dsl::kind.ne("scheduled_message"))
                                 .filter(dsl::text_content.is_not_null())
                                 .filter(
                                     dsl::text_content

@@ -83,6 +83,9 @@ pub(super) struct ReloadScope {
     everything: bool,
     /// Chats named by per-chat changes in the window, kept even when it widens.
     chats: HashSet<String>,
+    /// Rows named by per-row changes: carried by id alongside the page,
+    /// because the page is only the newest rows and these may be older.
+    rows: HashSet<(String, String)>,
 }
 
 impl ReloadScope {
@@ -102,6 +105,10 @@ impl ReloadScope {
             }
             Some(StoreChange::Messages { chat }) => {
                 self.chats.insert(chat.to_non_ad_string());
+            }
+            Some(StoreChange::Message { chat, id }) => {
+                self.chats.insert(chat.to_non_ad_string());
+                self.rows.insert((chat.to_non_ad_string(), id.clone()));
             }
         }
     }
@@ -479,6 +486,80 @@ impl WhatsAppClient {
                         warn!("failed to reload named chats after a coalesced invalidation: {e}")
                     }
                 }
+            }
+        }
+        // Rows the store named individually ride along even when the page
+        // above stopped short of them: a scheduled outcome lands on a row
+        // drawn weeks ago, and a front end still holding that bubble has
+        // no other way to learn it failed, revealed, or was cancelled.
+        // A named chat the page excluded — an archived conversation the
+        // scoped load must not restore to the inbox — still owes its
+        // row: hydrate its entry with no page, archived flag and all, so
+        // the row reaches the open conversation without unarchiving it.
+        {
+            let mut missing: Vec<ChatEntry> = Vec::new();
+            for (chat, _) in &scope.rows {
+                let Ok(parsed) = chat.parse::<Jid>() else {
+                    continue;
+                };
+                let canonical = names.identity(client, &parsed).await.canonical_jid.clone();
+                if loaded.chats.iter().any(|c| c.jid == canonical)
+                    || missing
+                        .iter()
+                        .any(|e| e.jid.to_non_ad_string() == parsed.to_non_ad_string())
+                {
+                    continue;
+                }
+                match chat_store.chat(&parsed).await {
+                    Ok(Some(entry)) => missing.push(entry),
+                    Ok(None) => {}
+                    Err(e) => warn!("failed to look up named row's chat: {e}"),
+                }
+            }
+            if !missing.is_empty() {
+                match Self::hydrate_entries(chat_store, client, names, missing, |_| 0).await {
+                    Ok(extra) => loaded.chats.extend(extra),
+                    Err(e) => warn!("failed to hydrate named rows' chats: {e}"),
+                }
+            }
+        }
+        for (chat, id) in &scope.rows {
+            let Ok(parsed) = chat.parse::<Jid>() else {
+                continue;
+            };
+            let canonical = names.identity(client, &parsed).await.canonical_jid.clone();
+            let Some(target) = loaded.chats.iter_mut().find(|c| c.jid == canonical) else {
+                continue;
+            };
+            if target.messages.iter().any(|m| &m.id == id) {
+                continue;
+            }
+            match chat_store.message(&parsed, id).await {
+                Ok(Some(row)) => {
+                    if let Some(mut message) = stored_with_unread_tail(vec![row], 0).pop() {
+                        // The same sender canonicalization page hydration
+                        // applies, or a group row's author would not match
+                        // the loaded bubble it is meant to update.
+                        if target.is_group || target.is_status {
+                            Self::hydrate_sender_names(
+                                chat_store,
+                                client,
+                                std::slice::from_mut(&mut message),
+                                names,
+                                true,
+                            )
+                            .await;
+                        }
+                        // In timestamp order, never appended: the last
+                        // row is what previews are read from.
+                        let at = target.messages.partition_point(|m| {
+                            (m.timestamp, m.id.as_str()) < (message.timestamp, message.id.as_str())
+                        });
+                        target.messages.insert(at, message);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => warn!("failed to reload named row {id}: {e}"),
             }
         }
         Ok(loaded)

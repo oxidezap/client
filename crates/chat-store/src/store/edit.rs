@@ -44,6 +44,9 @@ pub(super) fn apply_edit(
                 // A tombstone absorbs edits too: revoked content must not resurface.
                 .filter(dsl::revoked.eq(false))
                 .filter(dsl::kind.ne("view_once"))
+                // An edit must not replace a pending envelope (and its
+                // reveal) with posted content before its time.
+                .filter(dsl::kind.ne(crate::materialize::KIND_SCHEDULED_MESSAGE))
                 .filter(dsl::edited_at_ms.is_null().or(dsl::edited_at_ms.le(ts_ms))),
         )
         .set((

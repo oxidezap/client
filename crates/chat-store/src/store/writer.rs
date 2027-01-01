@@ -42,6 +42,7 @@ pub(crate) struct ChangeSet {
     pub(crate) chats: bool,
     pub(crate) contacts: bool,
     pub(crate) message_chats: BTreeSet<String>,
+    pub(crate) message_rows: BTreeSet<(String, String)>,
     pub(crate) retained_offline_receipts: bool,
     pub(crate) pending_receipt_chats: BTreeSet<String>,
     pub(crate) pending_audio_chats: BTreeSet<String>,
@@ -410,6 +411,11 @@ fn emit_changes(changes: &broadcast::Sender<StoreChange>, cs: ChangeSet) {
             let _ = changes.send(StoreChange::Messages { chat: jid });
         }
     }
+    for (chat, id) in cs.message_rows {
+        if let Ok(jid) = Jid::from_str(&chat) {
+            let _ = changes.send(StoreChange::Message { chat: jid, id });
+        }
+    }
 }
 
 fn apply_writer_msg(
@@ -478,6 +484,7 @@ fn apply_writer_msg(
             kind,
             text,
             timestamp_ms,
+            scheduled_at_ms,
         } => {
             let chat_str = route_chat(conn, device_id, chat.to_string(), cs)?;
             let is_status_post = chat_str == oxidezap_core::STATUS_BROADCAST_JID
@@ -512,6 +519,7 @@ fn apply_writer_msg(
                     history_status: None,
                     starred: false,
                     overwrite: true,
+                    scheduled_at_ms: *scheduled_at_ms,
                 },
                 cs,
             )?;

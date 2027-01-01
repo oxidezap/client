@@ -25,8 +25,10 @@ pub(super) fn apply_inbound(
 ) -> QueryResult<()> {
     let info = &inbound.info;
     let sender = info.source.sender.to_string();
-    let opened = super::scheduled::opened_inbound(inbound);
-    let message = opened.as_ref().unwrap_or(&inbound.message);
+    // An own envelope stays pending: the envelope is what is stored, and
+    // the inline key only supplies its display projection.
+    let projection = super::scheduled::scheduled_projection_inbound(inbound);
+    let message = &inbound.message;
     let op = classify(message);
     let status_post = info.is_status_stanza && !info.source.chat.is_status_broadcast();
     let chat = if status_post {
@@ -75,6 +77,13 @@ pub(super) fn apply_inbound(
 
     match op {
         MessageOp::Store { kind, text } => {
+            let (text, scheduled_at_ms) = match &projection {
+                Some(projection) if kind == crate::materialize::KIND_SCHEDULED_MESSAGE => (
+                    crate::materialize::storage_projection(&projection.inner).1,
+                    projection.scheduled_at_ms,
+                ),
+                _ => (text, None),
+            };
             if kind == "history_notice"
                 && !super::shared_history::notice_visible(
                     conn,
@@ -126,6 +135,7 @@ pub(super) fn apply_inbound(
                     history_status: None,
                     starred: false,
                     overwrite: true,
+                    scheduled_at_ms,
                 },
                 cs,
             )?;

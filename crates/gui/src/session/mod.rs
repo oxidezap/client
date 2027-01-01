@@ -102,7 +102,8 @@ use oxidezap_ipc::{CallAction, ClientRequest, Link, PageCursor, Request, Request
 // request's own payload, built here and moved onto the wire unchanged.
 use oxidezap_ipc::{
     Download, EditMessage, LoadChats, LoadMessages, MarkRead, MarkStatusWatched, RevokeMessage,
-    SendAudio, SendMedia, SendReaction, SendText, Typing, VotePoll,
+    ScheduleMessage, SendAudio, SendMedia, SendReaction, SendText, Typing, UnscheduleMessage,
+    VotePoll,
 };
 use portable_atomic::AtomicU64;
 use tokio::sync::oneshot;
@@ -277,6 +278,11 @@ pub struct Failure {
     /// Whether the same request, sent again, could succeed.
     pub retryable: bool,
     pub partial_forwarded: Option<usize>,
+    /// The request may already have taken effect — its answer was lost
+    /// after transmission, or the daemon reported an indeterminate
+    /// outcome. Distinct from a refusal: asking again could duplicate
+    /// the effect, so a schedule picker must not offer resubmission.
+    pub outcome_unknown: bool,
 }
 
 impl Failure {
@@ -287,6 +293,7 @@ impl Failure {
             detail: detail.into(),
             retryable: true,
             partial_forwarded: None,
+            outcome_unknown: false,
         }
     }
 
@@ -296,6 +303,18 @@ impl Failure {
             detail: detail.into(),
             retryable: false,
             partial_forwarded: None,
+            outcome_unknown: false,
+        }
+    }
+
+    /// The request left and its answer never came back, so it may have
+    /// taken effect. Never retryable: a second ask could duplicate it.
+    pub fn unknown_outcome(detail: impl Into<String>) -> Self {
+        Self {
+            detail: detail.into(),
+            retryable: false,
+            partial_forwarded: None,
+            outcome_unknown: true,
         }
     }
 }
@@ -335,6 +354,7 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
                     detail: detail.clone(),
                     retryable: true,
                     partial_forwarded: Some(*sent),
+                    outcome_unknown: false,
                 };
             }
             E::TooManyClients { .. } | E::AccountUnavailable { .. } => (error.to_string(), true),
@@ -344,6 +364,7 @@ impl From<&oxidezap_ipc::ProtocolError> for Failure {
             detail,
             retryable,
             partial_forwarded: None,
+            outcome_unknown: false,
         }
     }
 }
@@ -397,6 +418,11 @@ enum Awaiting {
     Account(oneshot::Sender<Result<oxidezap_core::AccountId, String>>),
     /// A message mutation whose result must reach the action that opened it.
     Mutation(oneshot::Sender<Result<(), Failure>>),
+    /// A schedule, kept apart from [`Awaiting::Mutation`]: it is not
+    /// idempotent, so an answer lost after transmission is an unknown
+    /// outcome, never a retryable failure. A request that never left
+    /// still fails retryable through `fail_reserved`.
+    Schedule(oneshot::Sender<Result<(), Failure>>),
     /// A mutation whose payload was staged through the media cache: a photo
     /// or video status. Carries the key for the reason a send does, since a
     /// request that never runs would otherwise leave the bytes behind.
@@ -478,7 +504,7 @@ impl Awaiting {
     fn is_abandoned(&self) -> bool {
         match self {
             Self::Account(tx) => tx.is_closed(),
-            Self::Mutation(tx) => tx.is_closed(),
+            Self::Mutation(tx) | Self::Schedule(tx) => tx.is_closed(),
             Self::StagedMutation { tx, .. } => tx.is_closed(),
             Self::SavedStickerPacks(tx) => tx.is_closed(),
             Self::SyncedStickers(tx) => tx.is_closed(),
@@ -576,7 +602,7 @@ impl Awaiting {
             Self::SharedMedia(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
-            Self::Mutation(tx) => {
+            Self::Mutation(tx) | Self::Schedule(tx) => {
                 let _ = tx.send(Err(failure.clone()));
             }
             Self::StagedMutation { tx, .. } => {
@@ -734,7 +760,28 @@ impl Wire {
     }
 }
 
-type Pending = Arc<Mutex<HashMap<RequestId, Awaiting>>>;
+/// One reserved request and whether its frame was claimed for the wire.
+///
+/// The claim is the point of no return a schedule's outcome hangs on:
+/// claimed, it may already be accepted and must not be asked again;
+/// unclaimed, it never left and asking again is safe. Claiming and the
+/// connection-end drain take the pending lock, so the two cannot split
+/// the difference.
+struct Reservation {
+    waiting: Awaiting,
+    transmitted: bool,
+}
+
+impl From<Awaiting> for Reservation {
+    fn from(waiting: Awaiting) -> Self {
+        Self {
+            waiting,
+            transmitted: false,
+        }
+    }
+}
+
+type Pending = Arc<Mutex<HashMap<RequestId, Reservation>>>;
 
 /// Frames waiting for a staged payload ahead of them.
 ///
@@ -1177,6 +1224,13 @@ impl Session {
     }
 }
 
+/// A request's debug spelling, cut for a log line. The cut lands on a
+/// character boundary: a fixed byte offset panics when it splits a
+/// multi-byte character in somebody's message text.
+fn debug_summary(summary: &str) -> &str {
+    &summary[..summary.floor_char_boundary(summary.len().min(240))]
+}
+
 impl SessionHandle {
     /// The newest decoded picture of each direction of the live call.
     ///
@@ -1207,12 +1261,7 @@ impl SessionHandle {
     /// per-action recovery for the caller to perform.
     fn tell(&self, request: ClientRequest) {
         let summary = format!("{request:?}");
-        let summary = if summary.len() > 240 {
-            &summary[..240]
-        } else {
-            &summary
-        };
-        log::debug!("ipc tell -> {summary}");
+        log::debug!("ipc tell -> {}", debug_summary(&summary));
         if let Err(e) = self.send(request) {
             error!("could not reach the daemon: {e}");
         }
@@ -1222,12 +1271,7 @@ impl SessionHandle {
     fn ask(&self, request: ClientRequest, waiting: Awaiting) -> RequestId {
         let id = self.reserve(waiting);
         let summary = format!("{request:?}");
-        let summary = if summary.len() > 240 {
-            &summary[..240]
-        } else {
-            &summary
-        };
-        log::debug!("ipc ask #{id} -> {summary}");
+        log::debug!("ipc ask #{id} -> {}", debug_summary(&summary));
         deliver(&self.conn, id, request, Delivery::Ordinary);
         id
     }
@@ -1256,7 +1300,8 @@ impl SessionHandle {
             // thirty-two megabyte module would have sat until the account was
             // wiped.
             let mut abandoned = Vec::new();
-            pending.retain(|_, waiting| {
+            pending.retain(|_, reservation| {
+                let waiting = &reservation.waiting;
                 if !waiting.is_abandoned() {
                     return true;
                 }
@@ -1265,7 +1310,7 @@ impl SessionHandle {
                 }
                 false
             });
-            pending.insert(id, waiting);
+            pending.insert(id, waiting.into());
             abandoned
         };
         // Outside the lock: a discard is a file removal on one transport and
@@ -2344,6 +2389,50 @@ impl SessionHandle {
         rx
     }
 
+    /// Schedule a text message for later delivery and await the daemon's
+    /// answer under the request's id. An accepted schedule is a pending row
+    /// the daemon announces as an event, not a sent message, so there is no
+    /// optimistic bubble to rename: the caller keeps its draft until this
+    /// resolves `Ok`, and a refusal leaves the draft where it was.
+    pub fn schedule_message(
+        &self,
+        jid: String,
+        text: String,
+        send_at_secs: u64,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::ScheduleMessage(ScheduleMessage {
+                jid,
+                text,
+                send_at_secs,
+            }),
+            Awaiting::Schedule(tx),
+        );
+        rx
+    }
+
+    /// Cancel a pending scheduled message before its reveal, awaited the
+    /// same way: only an accepted cancel retires the pending row, and the
+    /// row's disappearance arrives as the daemon's event.
+    pub fn unschedule_message(
+        &self,
+        jid: String,
+        message_id: String,
+        reveal_key_id: String,
+    ) -> oneshot::Receiver<Result<(), Failure>> {
+        let (tx, rx) = oneshot::channel();
+        self.ask(
+            ClientRequest::UnscheduleMessage(UnscheduleMessage {
+                jid,
+                message_id,
+                reveal_key_id,
+            }),
+            Awaiting::Mutation(tx),
+        );
+        rx
+    }
+
     /// React to a message, or remove our reaction with an empty emoji.
     ///
     /// Fire-and-forget like typing, not tracked like a send: there is no
@@ -2925,10 +3014,19 @@ fn write_or_queue(conn: &Conn, id: Option<RequestId>, frame: Vec<u8>) -> Result<
     };
     match ready {
         Some(ready) => write_ready(&conn.wire, ready, &conn.pending),
-        None => conn.wire.send_line(&frame).map_err(|e| Unwritten {
-            lost: id.into_iter().collect(),
-            reason: e,
-        }),
+        None => {
+            if let Some(id) = id
+                && !claim_write(&conn.pending, id)
+            {
+                // Already answered by the connection's end: writing now
+                // would act on a request the window reported retryable.
+                return Ok(());
+            }
+            conn.wire.send_line(&frame).map_err(|e| Unwritten {
+                lost: id.into_iter().collect(),
+                reason: e,
+            })
+        }
     }
 }
 
@@ -2952,7 +3050,9 @@ fn write_ready(
 ) -> Result<(), Unwritten> {
     let mut ready = ready.into_iter();
     while let Some((id, frame)) = ready.next() {
-        if !worth_writing(id, pending) {
+        if let Some(id) = id
+            && !claim_write(pending, id)
+        {
             continue;
         }
         if let Err(e) = wire.send_line(&frame) {
@@ -2978,18 +3078,25 @@ struct Unwritten {
     reason: std::io::Error,
 }
 
-/// Whether a queued frame is still worth writing.
+/// Claim a frame for the wire, if its reservation is still ours to write.
 ///
-/// A frame with no id is fire-and-forget and nothing is waiting on it. One
-/// naming a reservation that has gone is a send the window has already drawn
-/// as failed, and writing it would have the daemon act on it anyway.
-fn worth_writing(id: Option<RequestId>, pending: &Pending) -> bool {
-    id.is_none_or(|id| {
-        pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&id)
-    })
+/// A reservation that has gone is a send the window has already drawn as
+/// failed, and writing it would have the daemon act on it anyway. The
+/// claim and `Frames::finish`'s drain take the same lock: claimed first,
+/// the frame is written and its outcome is the daemon's; drained first,
+/// the claim fails and the frame is dropped unwritten.
+fn claim_write(pending: &Pending, id: RequestId) -> bool {
+    match pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(&id)
+    {
+        Some(reservation) => {
+            reservation.transmitted = true;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Fill a staged send's place in the outbox, and write what that unblocks.
@@ -3081,6 +3188,7 @@ fn fail_reserved(conn: &Conn, id: RequestId, detail: String) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
+        .map(|reservation| reservation.waiting)
     else {
         return;
     };
@@ -3164,6 +3272,18 @@ fn sanitize(id: &str) -> String {
 mod tests {
     use super::*;
     use oxidezap_core::MediaContent;
+
+    #[test]
+    fn a_debug_summary_cut_never_splits_a_character() {
+        // Byte 240 falls inside an emoji here; the old fixed slice
+        // panicked before the request was even delivered.
+        let summary = format!("x{}", "🙂".repeat(100));
+        let cut = debug_summary(&summary);
+        assert!(cut.len() <= 240);
+        assert!(summary.starts_with(cut));
+        assert_eq!(debug_summary("short"), "short");
+        assert_eq!(debug_summary(&"a".repeat(300)).len(), 240);
+    }
 
     /// What a flush would write, in order. The reservation ids the slots
     /// carry are how a flush drops what has already been failed; the order is
@@ -3285,7 +3405,8 @@ mod tests {
                 chat_jid: "someone@s.whatsapp.net".to_string(),
                 local_id: "local-7".to_string(),
                 staged: None,
-            },
+            }
+            .into(),
         );
 
         let mut outbox = Outbox::default();
@@ -3300,7 +3421,7 @@ mod tests {
         let kept: Vec<Vec<u8>> = outbox
             .drain_ready()
             .into_iter()
-            .filter(|(id, _)| worth_writing(*id, &pending))
+            .filter(|(id, _)| id.is_none_or(|id| claim_write(&pending, id)))
             .map(|(_, frame)| frame)
             .collect();
         assert_eq!(
@@ -3308,6 +3429,74 @@ mod tests {
             vec![b"kept".to_vec(), b"bare".to_vec()],
             "the reservation that was failed is the only one dropped"
         );
+    }
+
+    /// The claim and the connection-end drain cannot split a schedule.
+    ///
+    /// A schedule released from the outbox as the connection ends is
+    /// either claimed before the drain — written, outcome unknown — or
+    /// drained first, when the claim fails and the frame is dropped
+    /// unwritten, so the retryable answer `finish` gave stands.
+    #[test]
+    fn a_schedule_claim_and_the_connection_end_drain_are_atomic() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let pending: Pending = Pending::default();
+        pending
+            .lock()
+            .expect("fresh lock")
+            .insert(1, Awaiting::Schedule(tx).into());
+        // Drained first: the released frame's claim fails.
+        let drained: Vec<_> = pending.lock().expect("fresh lock").drain().collect();
+        assert!(!drained[0].1.transmitted);
+        assert!(!claim_write(&pending, 1));
+
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        pending
+            .lock()
+            .expect("fresh lock")
+            .insert(2, Awaiting::Schedule(tx).into());
+        // Claimed first: the drain sees the claim.
+        assert!(claim_write(&pending, 2));
+        let drained: Vec<_> = pending.lock().expect("fresh lock").drain().collect();
+        assert!(drained[0].1.transmitted);
+    }
+
+    /// A direct frame whose reservation the connection's end already
+    /// drained is dropped, not written: the window answered it
+    /// retryable, and writing would act on it anyway. The empty wire
+    /// distinguishes the paths — a claimed frame reaches it and fails,
+    /// a dropped one returns `Ok` without touching it.
+    #[test]
+    fn a_direct_frame_whose_reservation_was_drained_is_not_written() {
+        struct NoMedia;
+        impl MediaCache for NoMedia {
+            fn read(&self, _: &str) -> Result<std::sync::Arc<Vec<u8>>, String> {
+                panic!("no media in this test")
+            }
+            fn stage(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                panic!("no media in this test")
+            }
+            fn discard(&self, _: &str) {}
+        }
+        let (sink, _events) = super::sink::channel();
+        let conn = Conn {
+            account: AccountId::LEGACY,
+            wire: Wire::default(),
+            pending: Pending::default(),
+            outbox: Sending::default(),
+            next_id: Arc::new(AtomicU64::new(0)),
+            media: Arc::new(NoMedia),
+            events: sink.ui(),
+        };
+        // No reservation: drained by `Frames::finish`, so dropped.
+        assert!(write_or_queue(&conn, Some(1), b"{}".to_vec()).is_ok());
+        // A live reservation is claimed and reaches the (empty) wire.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        conn.pending
+            .lock()
+            .expect("fresh lock")
+            .insert(2, Awaiting::Schedule(tx).into());
+        assert!(write_or_queue(&conn, Some(2), b"{}".to_vec()).is_err());
     }
 
     /// The recording's key is a local id, which the front end composes; it

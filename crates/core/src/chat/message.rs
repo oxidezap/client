@@ -283,6 +283,11 @@ pub struct EventContent {
 pub struct ScheduledContent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_key_id: Option<String>,
+    /// When WhatsApp will reveal it, unix milliseconds. `None` when the
+    /// envelope arrived without its own-device metadata (a peer's pending
+    /// message, whose time only the server and sender know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_at_ms: Option<i64>,
 }
 
 /// What a failed message can be sent again as.
@@ -533,6 +538,7 @@ impl ChatMessage {
         !self.is_from_me
             && !self.is_read
             && !self.revoked
+            && self.scheduled.is_none()
             && match &self.system {
                 None => true,
                 Some(SystemNotice::Call(call)) => call.is_missed_inbound(),
@@ -595,6 +601,12 @@ impl ChatMessage {
     }
 
     pub fn public_content(&self) -> String {
+        // A pending scheduled message's content is the sender's own
+        // projection of what will post later; surfaces that quote a message
+        // to somebody else must not carry it before its time.
+        if self.scheduled.is_some() {
+            return "Scheduled message".into();
+        }
         self.view_once
             .map_or_else(|| self.content.clone(), |once| once.kind.preview())
     }
@@ -605,6 +617,9 @@ impl ChatMessage {
     /// - For text-only messages: the message content
     /// - For media messages: "[MediaType] caption" or just "[MediaType]"
     pub fn preview_text(&self) -> String {
+        if self.scheduled.is_some() {
+            return "Scheduled message".into();
+        }
         if let Some(once) = self.view_once {
             return once.kind.preview();
         }
@@ -783,6 +798,23 @@ mod tests {
         let mut text = ChatMessage::new_outgoing("m".into(), "hi".into());
         text.status = MessageStatus::Failed;
         assert!(matches!(text.resend(), Some(Resend::Text("hi"))));
+    }
+
+    #[test]
+    fn a_pending_scheduled_message_previews_without_its_text() {
+        let mut message = ChatMessage::new_outgoing("s".into(), "later".into());
+        message.scheduled = Some(ScheduledContent {
+            reveal_key_id: Some("key".into()),
+            scheduled_at_ms: Some(1_700_003_600_000),
+        });
+        assert_eq!(message.preview_text(), "Scheduled message");
+        assert_eq!(message.public_content(), "Scheduled message");
+        let json = serde_json::to_string(&message).expect("serialize");
+        assert!(json.contains("scheduled_at_ms"));
+        // A frame from before the field existed still parses.
+        let old: ScheduledContent =
+            serde_json::from_str(r#"{"reveal_key_id":"key"}"#).expect("old frame");
+        assert_eq!(old.scheduled_at_ms, None);
     }
 
     #[test]

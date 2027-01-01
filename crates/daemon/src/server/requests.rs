@@ -361,6 +361,40 @@ pub(super) async fn handle_request(
             )
             .await
         }
+        ClientRequest::ScheduleMessage(request) => {
+            let id = match addressed(id, "a schedule needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::ScheduleMessage {
+                    id,
+                    request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
+        ClientRequest::UnscheduleMessage(request) => {
+            let id = match addressed(id, "an unschedule needs an id to answer under") {
+                Ok(id) => id,
+                Err(refusal) => return refusal,
+            };
+            out_of_band(
+                hub,
+                commands,
+                id,
+                Action::UnscheduleMessage {
+                    id,
+                    request,
+                    answer_to: outbox.clone(),
+                },
+            )
+            .await
+        }
         ClientRequest::SendAudio(request) => {
             acted(dispatch(hub, commands, Action::SendAudio(*request)).await)
         }

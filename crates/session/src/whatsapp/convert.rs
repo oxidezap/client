@@ -107,10 +107,13 @@ pub(super) fn stored_to_chat_message(stored: oxidezap_chat_store::StoredMessage)
     let contacts = base_message.and_then(oxidezap_chat_store::shared_contacts_text);
     let parsed_contacts = base_message.map(contacts_of).unwrap_or_default();
     let event = base_message.and_then(event_of);
-    let scheduled = (!stored.revoked)
+    // A scheduled post the server reported as failed keeps its envelope
+    // proto and kind in the store, but it is not pending any more: no
+    // scheduled header, no cancel — the failed status is its whole story.
+    let scheduled = (!stored.revoked && stored.status != oxidezap_chat_store::MessageStatus::Error)
         .then_some(stored.message.as_deref())
         .flatten()
-        .and_then(scheduled_of);
+        .and_then(|proto| scheduled_of(proto, stored.scheduled_at_ms));
     let album = (!stored.revoked)
         .then_some(stored.message.as_deref())
         .flatten()
@@ -438,11 +441,15 @@ pub(super) fn event_of(base: &wa::Message) -> Option<oxidezap_core::EventContent
 }
 
 /// Extract metadata from a sealed scheduled message envelope.
-pub(super) fn scheduled_of(proto: &wa::Message) -> Option<oxidezap_core::ScheduledContent> {
+pub(super) fn scheduled_of(
+    proto: &wa::Message,
+    scheduled_at_ms: Option<i64>,
+) -> Option<oxidezap_core::ScheduledContent> {
     let sched = wacore::scheduled::ScheduledMessage::from_message(proto)?;
     let reveal_key_id = sched.reveal_key_id().to_owned();
     Some(oxidezap_core::ScheduledContent {
         reveal_key_id: (!reveal_key_id.is_empty()).then_some(reveal_key_id),
+        scheduled_at_ms,
     })
 }
 
@@ -1084,6 +1091,7 @@ mod tests {
             channel_server_id: None,
             views_count: None,
             pinned_until_ms: None,
+            scheduled_at_ms: None,
         }
     }
 

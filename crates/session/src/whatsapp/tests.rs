@@ -701,6 +701,7 @@ async fn replay_of_a_revoked_message_never_publishes_a_fresh_bubble() {
             &names,
             eager,
             (!eager).then_some(Some(false)),
+            None,
         )
         .await;
         assert!(rx.try_recv().is_err());
@@ -3077,6 +3078,7 @@ fn a_message_cursor_survives_the_round_trip() {
         channel_server_id: None,
         views_count: None,
         pinned_until_ms: None,
+        scheduled_at_ms: None,
     };
     let token = message_cursor(&row);
     assert_eq!(token, "m1:1700000000123:4242");
@@ -3128,6 +3130,7 @@ fn stored_edit_state_reaches_own_and_peer_bubbles_in_direct_and_group_chats() {
                 channel_server_id: None,
                 views_count: None,
                 pinned_until_ms: None,
+                scheduled_at_ms: None,
             };
             let mut plain = stored.clone();
             plain.edited_at = None;
@@ -3568,7 +3571,7 @@ async fn phone_read_live_replay_does_not_notify_but_new_message_does() {
 }
 
 #[tokio::test]
-async fn inline_scheduled_content_is_published_only_with_the_matching_key() {
+async fn inline_scheduled_projection_is_pending_only_with_the_matching_key() {
     use wacore::scheduled::{ScheduledMessageMetadata, ScheduledRevealKey};
     use wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
     // Same synthetic envelope as the store's scheduled delivery tests.
@@ -3639,10 +3642,15 @@ async fn inline_scheduled_content_is_published_only_with_the_matching_key() {
         ..
     }) = rx.try_recv()
     else {
-        panic!("missing opened scheduled message");
+        panic!("missing pending scheduled message");
     };
     assert_eq!(message.content, "hey");
     assert!(message.is_from_me);
+    assert!(!message.is_text, "pending is not a posted text");
+    let scheduled = message.scheduled.as_ref().expect("pending metadata");
+    assert_eq!(scheduled.reveal_key_id.as_deref(), Some("vector-key"));
+    assert_eq!(scheduled.scheduled_at_ms, Some(1_700_000_200_000));
+    assert_eq!(message.preview_text(), "Scheduled message");
     assert!(!notification_allowed);
 }
 
@@ -4504,6 +4512,71 @@ async fn offline_phone_delivery_hydrates_two_ticks_in_a_scoped_reload() {
 }
 
 #[tokio::test]
+async fn a_named_row_rides_the_reload_even_outside_the_newest_page() {
+    use whatsapp_rust::wacore::types::events::{BatchOrigin, InboundMessage, MessageBatch};
+    use whatsapp_rust::wacore::types::message::{MessageInfo, MessageSource};
+
+    let (store, client) = test_session("named-row-outside-page").await;
+    let chat: Jid = TEST_PEER.parse().unwrap();
+    let handler = store.handler();
+    // An old row and a newer one; the reload page below holds only the
+    // newest, as an attach page does when a scheduled outcome lands on
+    // a row drawn long before the rest of the conversation.
+    for (id, secs) in [("OLD-SCHEDULED", 1_700_000_000), ("NEWEST", 1_700_100_000)] {
+        handler.handle_event(Arc::new(Event::Messages(
+            MessageBatch::builder()
+                .messages(Arc::from([InboundMessage::builder()
+                    .message(Arc::new(wa::Message::text("synthetic")))
+                    .info(Arc::new(MessageInfo {
+                        source: MessageSource {
+                            chat: chat.clone(),
+                            sender: chat.clone(),
+                            is_from_me: true,
+                            ..Default::default()
+                        },
+                        id: id.into(),
+                        timestamp: whatsapp_rust::wacore::time::from_secs(secs).unwrap(),
+                        ..Default::default()
+                    }))
+                    .build()]))
+                .origin(BatchOrigin::Live)
+                .build(),
+        )));
+    }
+    store.flush().await.unwrap();
+    let mut scope = ReloadScope::empty();
+    scope.widen(Some(&StoreChange::Message {
+        chat: chat.clone(),
+        id: "OLD-SCHEDULED".into(),
+    }));
+    let loaded = WhatsAppClient::load_history_for_scope(
+        &store,
+        &client,
+        &scope,
+        &NameBook::new(Some(store.clone())),
+        100,
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(loaded.chats.len(), 1);
+    let ids: Vec<&str> = loaded.chats[0]
+        .messages
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    assert!(
+        ids.contains(&"OLD-SCHEDULED"),
+        "named row missing from reload: {ids:?}"
+    );
+    assert_eq!(
+        ids.last(),
+        Some(&"NEWEST"),
+        "the named row must not displace the newest: {ids:?}"
+    );
+}
+
+#[tokio::test]
 /// A blocked handler cannot prevent control-lane overflow recovery.
 async fn a_saturated_control_lane_triggers_recovery_without_waiting_for_its_handler() {
     let (store, client) = test_session("saturated-control-lane").await;
@@ -4917,6 +4990,7 @@ fn stored_to_chat_message_preserves_starred_and_pinned_until_ms() {
         channel_server_id: None,
         views_count: None,
         pinned_until_ms: Some(1_700_086_400_000),
+        scheduled_at_ms: None,
     };
     let msg = stored_to_chat_message(stored);
     assert!(msg.starred);

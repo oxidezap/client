@@ -29,6 +29,6 @@ pub use whatsapp::{
     GroupDetails, GroupListEntry, GroupParticipantView, HistoryCoverage, JoinGroupView,
     JoinRequestView, MessageReceiptView, MessageReceiptsView, OutgoingFile, ParticipantChange,
     PollTallyView, PollView, PrivacySettingsView, ProfileView, ReactionView, ReadBoundary,
-    StatusItemView, StatusMusicView, UiEventReceiver, UiEventTryRecvError, WhatsAppClient,
-    channel_view_to_chat, prepare_store, resolve_database_path, wipe_local_state,
+    ScheduleFailure, StatusItemView, StatusMusicView, UiEventReceiver, UiEventTryRecvError,
+    WhatsAppClient, channel_view_to_chat, prepare_store, resolve_database_path, wipe_local_state,
 };

@@ -70,6 +70,7 @@ pub(super) fn apply_revoke(
             // No bytes left to decode; reset the representation so a `NULL`
             // tombstone never claims a codec.
             dsl::proto_codec.eq(crate::storage_proto::CODEC_RAW),
+            dsl::scheduled_at_ms.eq(None::<i64>),
         ))
         .execute(conn)?;
         if updated == 0 {

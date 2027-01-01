@@ -748,6 +748,9 @@ fn reaction_preview_text(
 }
 
 fn snippet_for_target(text: Option<&str>, kind: &str) -> String {
+    if kind == crate::materialize::KIND_SCHEDULED_MESSAGE {
+        return "Scheduled message".to_string();
+    }
     if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty()) {
         return t.to_string();
     }

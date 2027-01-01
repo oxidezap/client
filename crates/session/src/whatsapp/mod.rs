@@ -107,7 +107,7 @@ pub use groups::{
 pub use ops::{
     BackfillFile, BackfillReport, BotEntryView, ChannelView, ChatListLabelView, ContactCheckView,
     ContactView, HistoryCoverage, MessageReceiptView, MessageReceiptsView, PollTallyView, PollView,
-    PrivacySettingsView, ReactionView, StatusItemView, StatusMusicView,
+    PrivacySettingsView, ReactionView, ScheduleFailure, StatusItemView, StatusMusicView,
 };
 pub use outgoing::OutgoingFile;
 pub use paging::ReadBoundary;
@@ -2180,6 +2180,7 @@ impl WhatsAppClient {
                     &names,
                     false,
                     None,
+                    None,
                 )
                 .await;
             }
@@ -2253,15 +2254,25 @@ impl WhatsAppClient {
                                 )
                             })
                         });
-                    let opened = oxidezap_chat_store::opened_inbound(inbound);
+                    // An own envelope is pending, not posted: the inner
+                    // message supplies the bubble's text, and the scheduled
+                    // metadata is what marks it queued (and cancellable).
+                    let projection = oxidezap_chat_store::scheduled_projection_inbound(inbound);
+                    let scheduled = projection.as_ref().and_then(|projection| {
+                        convert::scheduled_of(&inbound.message, projection.scheduled_at_ms)
+                    });
                     Self::handle_inbound_message_with_read(
-                        opened.as_ref().unwrap_or(&inbound.message),
+                        projection
+                            .as_ref()
+                            .map(|projection| &projection.inner)
+                            .unwrap_or(&inbound.message),
                         &inbound.info,
                         &client,
                         &ui_tx,
                         &names,
                         eager,
                         cached_read,
+                        scheduled,
                     )
                     .await;
                 }
@@ -2523,10 +2534,12 @@ impl WhatsAppClient {
         names: &NameBook,
         eager: bool,
     ) {
-        Self::handle_inbound_message_with_read(msg, info, client, ui_tx, names, eager, None).await;
+        Self::handle_inbound_message_with_read(msg, info, client, ui_tx, names, eager, None, None)
+            .await;
     }
 
     /// One decrypted inbound message -> UiEvent (reaction or chat message).
+    #[allow(clippy::too_many_arguments)]
     async fn handle_inbound_message_with_read(
         msg: &wa::Message,
         info: &whatsapp_rust::wacore::types::message::MessageInfo,
@@ -2535,6 +2548,7 @@ impl WhatsAppClient {
         names: &NameBook,
         eager: bool,
         cached_read: Option<Option<bool>>,
+        scheduled: Option<oxidezap_core::ScheduledContent>,
     ) {
         // The committed status row invalidates the feed. Hydration supplies
         // its watched mark, including on redelivery after a restart.
@@ -2939,7 +2953,9 @@ impl WhatsAppClient {
             sender: info.source.sender.to_string(),
             sender_name: None, // Will be set in handle_message_received for groups
             content,
-            is_text: business.is_none() && oxidezap_chat_store::message_kind(base_msg) == "text",
+            is_text: business.is_none()
+                && scheduled.is_none()
+                && oxidezap_chat_store::message_kind(base_msg) == "text",
             timestamp: oxidezap_core::time::from_sdk(info.timestamp),
             is_from_me: info.source.is_from_me,
             is_read: false,
@@ -2966,7 +2982,7 @@ impl WhatsAppClient {
             pinned_until_ms: None,
             contacts: convert::contacts_of(base_msg),
             event,
-            scheduled: convert::scheduled_of(msg),
+            scheduled: scheduled.or_else(|| convert::scheduled_of(msg, None)),
             album: convert::album_of(msg),
             view_once: convert::view_once_of(Some(msg), false, media_result.as_ref()),
             sticker_pack: convert::sticker_pack_of(base_msg),
@@ -3071,6 +3087,7 @@ impl WhatsAppClient {
                     // its message before hydration must not recreate it in
                     // the inbox.
                     let allowed = eager
+                        && chat_message.scheduled.is_none()
                         && allows_desktop_notification(
                             info.source.is_from_me,
                             metadata.muted,
@@ -3169,6 +3186,7 @@ impl WhatsAppClient {
                     notification_archived = Some(metadata.archived);
                     chat_muted_until_ms = metadata.muted_until_ms;
                     notification_allowed = eager
+                        && chat_message.scheduled.is_none()
                         && allows_desktop_notification(
                             info.source.is_from_me,
                             metadata.muted,

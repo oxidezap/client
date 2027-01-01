@@ -574,6 +574,98 @@ impl Bridge {
                 });
                 None
             }
+            Action::ScheduleMessage {
+                id,
+                request,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.schedule_message(request.jid, request.text, request.send_at_secs);
+                // Accepted now, answered later: the connection that asked
+                // is held in `handle_request` until this reply, and the
+                // correlated answer below is the one the picker waits on.
+                let _ = reply.send(CommandOutcome::Accepted);
+                spawn_reply(async move {
+                    let result = match task.await {
+                        Ok(Ok((msg_id, reveal_key_id, _scheduled_at, acknowledgement))) => {
+                            // Only an accepted schedule is a success; the
+                            // ids ride in the refusal because an
+                            // indeterminate publish may still deliver, and
+                            // its reveal key is the cancel handle.
+                            match scheduled_ack_protocol_error(
+                                &acknowledgement,
+                                &format!("scheduled message {msg_id} (reveal key {reveal_key_id})"),
+                            ) {
+                                Some(error) => Err(error),
+                                None => Ok(DaemonMessage::Accepted { id: Some(id) }),
+                            }
+                        }
+                        Ok(Err(oxidezap_session::ScheduleFailure::Refused(detail))) => {
+                            Err(ProtocolError::Refused { detail })
+                        }
+                        Ok(Err(oxidezap_session::ScheduleFailure::Unknown(detail))) => {
+                            Err(ProtocolError::Failed {
+                                detail,
+                                retryable: false,
+                            })
+                        }
+                        // Not NoSession: the publish may already have
+                        // reached WhatsApp, so the outcome is unknown and
+                        // asking again could schedule a second copy.
+                        Err(error) => Err(ProtocolError::Failed {
+                            detail: format!(
+                                "session stopped before the schedule finished: {error}; \
+                                 it may still take effect"
+                            ),
+                            retryable: false,
+                        }),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
+            Action::UnscheduleMessage {
+                id,
+                request,
+                answer_to,
+            } => {
+                let Some(permit) = self.permit() else {
+                    let _ = reply.send(too_busy());
+                    return None;
+                };
+                let task = client.unschedule_message(
+                    request.jid,
+                    request.message_id,
+                    request.reveal_key_id,
+                );
+                let _ = reply.send(CommandOutcome::Accepted);
+                spawn_reply(async move {
+                    let result = match task.await {
+                        Ok(Ok((sent_id, acknowledgement))) => {
+                            match scheduled_ack_protocol_error(
+                                &acknowledgement,
+                                &format!("unschedule {sent_id}"),
+                            ) {
+                                Some(error) => Err(error),
+                                None => Ok(DaemonMessage::Accepted { id: Some(id) }),
+                            }
+                        }
+                        Ok(Err(detail)) => Err(ProtocolError::Refused { detail }),
+                        Err(error) => Err(ProtocolError::NoSession {
+                            detail: format!(
+                                "session stopped before the unschedule finished: {error}"
+                            ),
+                        }),
+                    };
+                    answer_now(&answer_to, answered(id, result));
+                    drop(permit);
+                });
+                None
+            }
             Action::MarkStatusWatched(oxidezap_ipc::MarkStatusWatched { message_ids }) => {
                 // The other actions are finished when the session has taken
                 // them and what the network makes of them arrives later; this
@@ -2472,6 +2564,21 @@ impl Bridge {
             WireRequest::ScheduleMessage { to, text, send_at } => {
                 let chat_jid = to.clone();
                 let task = client.schedule_message(to, text, send_at);
+                // An unknown outcome is a timeout, not an internal error:
+                // the publish may still deliver, and a caller told
+                // otherwise could schedule a second copy.
+                let task = async move {
+                    match task.await {
+                        Ok(Ok(value)) => Ok(Ok(value)),
+                        Ok(Err(oxidezap_session::ScheduleFailure::Unknown(detail))) => {
+                            Ok(Err(ApiError::timeout(detail)))
+                        }
+                        Ok(Err(oxidezap_session::ScheduleFailure::Refused(detail))) => {
+                            Ok(Err(ApiError::invalid_argument(detail)))
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
                 run_wire_checked(
                     answer_to.clone(),
                     id,
@@ -2497,6 +2604,7 @@ impl Bridge {
                             acknowledgement,
                         })
                     },
+                    |error| error,
                 );
             }
             WireRequest::UnscheduleMessage {
@@ -2523,6 +2631,7 @@ impl Bridge {
                             enqueued: false,
                         })
                     },
+                    ApiError::internal,
                 );
             }
             WireRequest::SendStatus {
@@ -3655,6 +3764,8 @@ impl Bridge {
             Action::Wire { .. }
             | Action::EditMessage { .. }
             | Action::RevokeMessage { .. }
+            | Action::ScheduleMessage { .. }
+            | Action::UnscheduleMessage { .. }
             | Action::ForwardMessages { .. }
             | Action::PublishStatus { .. }
             | Action::ReshareStatus { .. }
@@ -4533,25 +4644,34 @@ fn run_wire<T>(
     + 'static,
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
 ) {
-    run_wire_checked(answer_to, id, reply, permit, task, |value| Ok(ok(value)));
+    run_wire_checked(
+        answer_to,
+        id,
+        reply,
+        permit,
+        task,
+        |value| Ok(ok(value)),
+        ApiError::internal,
+    );
 }
 
 /// [`run_wire`], for answers the value itself can refuse: a session call
 /// that returns `Ok` carrying a rejection is not a success to report.
-fn run_wire_checked<T>(
+fn run_wire_checked<T, E>(
     answer_to: Outbox,
     id: u64,
     reply: tokio::sync::oneshot::Sender<CommandOutcome>,
     permit: OwnedSemaphorePermit,
-    task: impl std::future::Future<Output = Result<Result<T, String>, impl std::fmt::Display>>
+    task: impl std::future::Future<Output = Result<Result<T, E>, impl std::fmt::Display>>
     + Send
     + 'static,
     ok: impl FnOnce(T) -> Result<DaemonResponse, ApiError> + Send + 'static,
+    err: impl FnOnce(E) -> ApiError + Send + 'static,
 ) {
     spawn_reply(async move {
         let result = match task.await {
             Ok(Ok(value)) => ok(value),
-            Ok(Err(e)) => Err(ApiError::internal(e)),
+            Ok(Err(e)) => Err(err(e)),
             Err(e) => Err(ApiError::not_connected(e.to_string())),
         };
         send_wire_result(&answer_to, id, result);
@@ -4579,18 +4699,48 @@ fn refuse_wire(
 /// spelling; anything that is not plainly `Accepted` — a rejection, an
 /// indeterminate publish, or a spelling this side does not know — must not
 /// be reported as success.
-fn scheduled_ack_error(acknowledgement: &str, what: &str) -> Option<ApiError> {
+enum ScheduledAckRefusal {
+    Indeterminate(String),
+    Rejected(String),
+    Unrecognised(String),
+}
+
+fn scheduled_ack_refusal(acknowledgement: &str, what: &str) -> Option<ScheduledAckRefusal> {
     match acknowledgement {
         "Accepted" => None,
-        "Indeterminate" => Some(ApiError::timeout(format!(
+        "Indeterminate" => Some(ScheduledAckRefusal::Indeterminate(format!(
             "{what}: WhatsApp gave no conclusive acknowledgement; it may still take effect"
         ))),
-        rejected if rejected.starts_with("Rejected") => Some(ApiError::invalid_argument(format!(
-            "{what}: WhatsApp rejected it ({rejected})"
-        ))),
-        other => Some(ApiError::internal(format!(
+        rejected if rejected.starts_with("Rejected") => Some(ScheduledAckRefusal::Rejected(
+            format!("{what}: WhatsApp rejected it ({rejected})"),
+        )),
+        other => Some(ScheduledAckRefusal::Unrecognised(format!(
             "{what}: unrecognised acknowledgement {other:?}"
         ))),
+    }
+}
+
+fn scheduled_ack_error(acknowledgement: &str, what: &str) -> Option<ApiError> {
+    match scheduled_ack_refusal(acknowledgement, what)? {
+        ScheduledAckRefusal::Indeterminate(detail) => Some(ApiError::timeout(detail)),
+        ScheduledAckRefusal::Rejected(detail) => Some(ApiError::invalid_argument(detail)),
+        ScheduledAckRefusal::Unrecognised(detail) => Some(ApiError::internal(detail)),
+    }
+}
+
+/// The same refusal on the front-end protocol: a rejection is the client's
+/// to fix, an indeterminate publish may still take effect (retrying would
+/// schedule a second copy, so it is not retryable), and an unrecognised
+/// spelling is neither.
+fn scheduled_ack_protocol_error(acknowledgement: &str, what: &str) -> Option<ProtocolError> {
+    match scheduled_ack_refusal(acknowledgement, what)? {
+        ScheduledAckRefusal::Rejected(detail) => Some(ProtocolError::Refused { detail }),
+        ScheduledAckRefusal::Indeterminate(detail) | ScheduledAckRefusal::Unrecognised(detail) => {
+            Some(ProtocolError::Failed {
+                detail,
+                retryable: false,
+            })
+        }
     }
 }
 
@@ -4683,9 +4833,15 @@ fn run_wire_opt<T>(
     ok: impl FnOnce(T) -> DaemonResponse + Send + 'static,
     missing: &'static str,
 ) {
-    run_wire_checked(answer_to, id, reply, permit, task, move |value| {
-        value.map(ok).ok_or_else(|| ApiError::not_found(missing))
-    });
+    run_wire_checked(
+        answer_to,
+        id,
+        reply,
+        permit,
+        task,
+        move |value| value.map(ok).ok_or_else(|| ApiError::not_found(missing)),
+        ApiError::internal,
+    );
 }
 
 /// A session contact view as the protocol's contact.

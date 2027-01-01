@@ -23,7 +23,7 @@ use oxidezap_ipc::{
 
 use super::media::MediaCache;
 use super::sink::ReaderSink;
-use super::{Awaiting, Failure, Fault, FromDaemon, Pending, StorageUsage};
+use super::{Awaiting, Failure, Fault, FromDaemon, Pending, Reservation, StorageUsage};
 
 /// The reader's state, between frames.
 pub(super) struct Frames<'a> {
@@ -314,7 +314,9 @@ impl<'a> Frames<'a> {
                 // For most requests this only releases the entry. For the few
                 // whose whole answer is that they were done, it is the answer.
                 match take_pending(self.pending, id) {
-                    Some(Awaiting::Mutation(tx)) | Some(Awaiting::StagedMutation { tx, .. }) => {
+                    Some(Awaiting::Mutation(tx))
+                    | Some(Awaiting::Schedule(tx))
+                    | Some(Awaiting::StagedMutation { tx, .. }) => {
                         let _ = tx.send(Ok(()));
                     }
                     Some(Awaiting::Acted(tx)) => {
@@ -341,7 +343,25 @@ impl<'a> Frames<'a> {
             }
             DaemonMessage::Error { id, error } => {
                 match id.and_then(|id| take_pending(self.pending, id)) {
-                    Some(waiting) => self.fail(waiting, &Failure::from(&error)),
+                    Some(waiting) => {
+                        let mut failure = Failure::from(&error);
+                        // For a schedule, the daemon's non-retryable
+                        // failure is its indeterminate verdict: the
+                        // publish may still take effect, which is an
+                        // unknown outcome, not a refusal to retry past.
+                        if matches!(waiting, Awaiting::Schedule(_))
+                            && matches!(
+                                error,
+                                oxidezap_ipc::ProtocolError::Failed {
+                                    retryable: false,
+                                    ..
+                                }
+                            )
+                        {
+                            failure.outcome_unknown = true;
+                        }
+                        self.fail(waiting, &failure)
+                    }
                     // A refusal for nothing in particular: a malformed frame,
                     // or a request sent without an id. Two of them end the
                     // connection that follows, and the daemon closes right
@@ -749,20 +769,34 @@ impl<'a> Frames<'a> {
     pub(super) fn finish(mut self) {
         self.retire_video();
         info!("daemon connection closed");
-        let abandoned: Vec<Awaiting> = self
+        let abandoned: Vec<(RequestId, Reservation)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
-            .map(|(_, waiting)| waiting)
             .collect();
-        for waiting in abandoned {
+        for (_id, reservation) in abandoned {
             // The connection, not the request: the app reconnects, and
-            // what was asked for here can be asked for again.
-            self.fail(
-                waiting,
-                &Failure::worth_retrying("the daemon connection closed"),
-            );
+            // what was asked for here can be asked for again — except a
+            // schedule whose frame was claimed for the wire: it may
+            // already be accepted, and asking again would post a second
+            // copy. A schedule still queued behind a staged send was
+            // never claimed, so it stays retryable. The claim and this
+            // drain take the same lock, so a frame released from the
+            // outbox in between is either claimed before the drain
+            // (unknown, and written) or skipped after it (retryable,
+            // and never written).
+            let failure = if matches!(reservation.waiting, Awaiting::Schedule(_))
+                && reservation.transmitted
+            {
+                Failure::unknown_outcome(
+                    "the daemon connection closed before the schedule was answered; \
+                     it may still take effect",
+                )
+            } else {
+                Failure::worth_retrying("the daemon connection closed")
+            };
+            self.fail(reservation.waiting, &failure);
         }
         let _ =
             self.events
@@ -912,7 +946,7 @@ fn is_pending(pending: &Pending, id: RequestId) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&id)
-        .is_some_and(|waiting| !waiting.is_abandoned())
+        .is_some_and(|reservation| !reservation.waiting.is_abandoned())
 }
 
 pub(super) fn take_pending(pending: &Pending, id: RequestId) -> Option<Awaiting> {
@@ -920,6 +954,7 @@ pub(super) fn take_pending(pending: &Pending, id: RequestId) -> Option<Awaiting>
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&id)
+        .map(|reservation| reservation.waiting)
 }
 
 /// Turn the state a client attaches to into the events it would have seen.
@@ -1076,6 +1111,14 @@ fn placeholder_chat(summary: &ChatSummary) -> Chat {
         }
     });
     chat.group_hierarchy = summary.group_hierarchy.clone();
+    // The archived flag travels in the summary; dropping it here put an
+    // archived conversation back in the inbox on the next attachment.
+    chat.archived = summary.archived;
+    chat.is_saved_contact = summary.is_saved_contact;
+    chat.is_favorite = summary.is_favorite;
+    chat.label_ids = summary.label_ids.clone();
+    chat.ephemeral_expiration = summary.ephemeral_expiration;
+    chat.channel_info = summary.channel_info.clone();
     if let Some(preview) = &summary.last_message {
         chat.preview_kind = preview.kind;
         chat.last_message = Some(preview.text.clone());
@@ -1512,7 +1555,10 @@ mod tests {
         let mut frames = Frames::new(&sink, &pending, &Cache, &pictures, Arc::new(|_, _| true));
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        pending.lock().unwrap().insert(7, Awaiting::SharedMedia(tx));
+        pending
+            .lock()
+            .unwrap()
+            .insert(7, Awaiting::SharedMedia(tx).into());
         let item = oxidezap_core::SharedMediaItem {
             is_from_me: false,
             message_id: "m1".into(),
@@ -1560,7 +1606,10 @@ mod tests {
         );
 
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        pending.lock().unwrap().insert(8, Awaiting::Starred(tx));
+        pending
+            .lock()
+            .unwrap()
+            .insert(8, Awaiting::Starred(tx).into());
         let mut message = oxidezap_core::ChatMessage::new_incoming(
             "m2".into(),
             "peer@example.invalid".into(),
@@ -1700,6 +1749,37 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_queued_behind_a_staged_send_stays_retryable_when_the_connection_ends() {
+        let (sink, _events) = super::super::sink::channel();
+        let pending = Pending::default();
+        let pictures = crate::video::LatestFrames::default();
+        let frames = Frames::new(&sink, &pending, &NoMedia, &pictures, Arc::new(|_, _| false));
+        let (queued_tx, mut queued_rx) = tokio::sync::oneshot::channel();
+        let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel();
+        // Request 1 is still queued behind a staged send: never claimed
+        // for the wire. Request 2 was claimed before the connection ended.
+        pending.lock().unwrap().insert(
+            1,
+            Reservation {
+                waiting: Awaiting::Schedule(queued_tx),
+                transmitted: false,
+            },
+        );
+        pending.lock().unwrap().insert(
+            2,
+            Reservation {
+                waiting: Awaiting::Schedule(sent_tx),
+                transmitted: true,
+            },
+        );
+        frames.finish();
+        let queued = queued_rx.try_recv().unwrap().unwrap_err();
+        assert!(queued.retryable && !queued.outcome_unknown, "{queued:?}");
+        let sent = sent_rx.try_recv().unwrap().unwrap_err();
+        assert!(!sent.retryable && sent.outcome_unknown, "{sent:?}");
+    }
+
+    #[test]
     fn edit_confirmation_is_correlated_and_refusals_and_disconnects_release_waiters() {
         use oxidezap_ipc::ProtocolError;
         let (sink, _events) = super::super::sink::channel();
@@ -1712,12 +1792,15 @@ mod tests {
         pending
             .lock()
             .unwrap()
-            .insert(1, Awaiting::Mutation(accepted));
+            .insert(1, Awaiting::Mutation(accepted).into());
         pending
             .lock()
             .unwrap()
-            .insert(2, Awaiting::Mutation(refused));
-        pending.lock().unwrap().insert(3, Awaiting::Mutation(lost));
+            .insert(2, Awaiting::Mutation(refused).into());
+        pending
+            .lock()
+            .unwrap()
+            .insert(3, Awaiting::Mutation(lost).into());
         let _ = frames.apply(DaemonMessage::Accepted { id: Some(99) });
         assert!(matches!(
             accepted_rx.try_recv(),
@@ -2694,6 +2777,13 @@ mod tests {
             Ok(FromDaemon::AvatarFailed { jid, retryable: false }) if jid == "missing@s.whatsapp.net"
         ));
     }
+    #[test]
+    fn snapshot_placeholder_keeps_an_archived_chat_archived() {
+        let mut entry = summary("559900000001@s.whatsapp.net", "Alguém", 0);
+        entry.archived = true;
+        assert!(placeholder_chat(&entry).archived);
+    }
+
     #[test]
     fn snapshot_placeholder_keeps_an_indefinite_mute_and_unread_count() {
         let mut entry = summary("120363000000000002@newsletter", "Example", 4);

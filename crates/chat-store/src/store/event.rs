@@ -91,6 +91,7 @@ pub(super) fn apply_event(
                     history_status: None,
                     starred: false,
                     overwrite: false,
+                    scheduled_at_ms: None,
                 },
                 cs,
             )?;
@@ -117,6 +118,9 @@ pub(super) fn apply_event(
         Event::HistorySync(lazy) => apply_history_sync(conn, device_id, lazy, cs),
         Event::ScheduledMessageRevealed(revealed) => {
             super::scheduled::apply_reveal(conn, device_id, revealed, cs)
+        }
+        Event::ScheduledMessagePosted(posted) => {
+            super::scheduled::apply_posted(conn, device_id, posted, cs)
         }
         Event::ContactUpdate(update) => {
             clear_contact_removal_tombstones(conn, device_id, &update.jid.to_string())?;
@@ -882,6 +886,7 @@ fn apply_call_log_record(
             history_status: None,
             starred: false,
             overwrite: true,
+            scheduled_at_ms: None,
         },
         cs,
         super::message_rows::RowSource::ReadHistory,

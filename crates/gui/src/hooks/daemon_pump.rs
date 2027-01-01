@@ -524,6 +524,10 @@ fn handle_messaging_event(event: UiEvent, cx: &mut App) {
             let has_chats = !chats.is_empty();
             let should_page = !complete && has_chats && next.is_some();
             seed_status_from_chats(&chats, cx);
+            // Rows already on screen take the reload's state too: a
+            // scheduled post that failed in the store must stop reading
+            // "Scheduled for" in the open conversation.
+            stores::timeline(cx).update(cx, |t, cx| t.apply_history_refresh(&chats, cx));
             stores::chats(cx).update(cx, |c, cx| {
                 c.apply_history_loaded(chats, complete, next, cx);
             });

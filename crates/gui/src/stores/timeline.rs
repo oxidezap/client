@@ -219,14 +219,36 @@ impl TimelineStore {
     }
 
     pub fn messages_for(&self, jid: &str) -> Vec<Arc<ChatMessage>> {
-        self.messages.get(jid).cloned().unwrap_or_default()
+        // A peer's pending scheduled envelope is not a message yet: its
+        // content is sealed, its reveal time is the sender's and the
+        // server's to know, and nothing about it is this side's to draw,
+        // search, or export. Our own pending rows stay — showing and
+        // cancelling them is the point of keeping them. The row itself
+        // remains stored either way, so the reveal finds it in place.
+        self.messages
+            .get(jid)
+            .map(|rows| {
+                rows.iter()
+                    .filter(|m| m.is_from_me || m.scheduled.is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Return all loaded messages across every chat, sorted newest first.
     pub fn all_messages_snapshot(&self) -> Vec<MediaHubEntry> {
         let mut all = Vec::new();
         for (chat_jid, list) in &self.messages {
-            for message in list.iter().filter(|m| m.view_once.is_none()) {
+            for message in list
+                .iter()
+                // Pending scheduled rows stay out whoever sent them: the
+                // media hub copies raw content into searchable link and
+                // caption text, which would quote a message that has not
+                // posted. `messages_for` keeps own pending rows, where
+                // cancelling them is the point.
+                .filter(|m| m.view_once.is_none() && m.scheduled.is_none())
+            {
                 all.push(MediaHubEntry {
                     chat_jid: chat_jid.clone(),
                     message: message.clone(),
@@ -1145,6 +1167,47 @@ impl TimelineStore {
         cx.notify();
     }
 
+    /// Fold a history reload's rows into timelines already loaded.
+    ///
+    /// A store change (a scheduled post failing, a reveal, a cancel)
+    /// reaches the front end as a reload carrying each chat's newest
+    /// rows; without this, a bubble already on screen keeps the state
+    /// it was drawn with until the chat is reopened. Only rows already
+    /// loaded are merged — the reload's attach floor is not a page,
+    /// and inserting it would invent timeline the person never asked
+    /// for and disturb its cursor.
+    pub fn apply_history_refresh(&mut self, chats: &[oxidezap_core::Chat], cx: &mut Context<Self>) {
+        let mut changed = false;
+        for chat in chats {
+            let Some(bucket) = self.messages.get_mut(&chat.jid) else {
+                continue;
+            };
+            if bucket.is_empty() {
+                continue;
+            }
+            let scoped = RowKey::scoped(&chat.jid);
+            let mut bucket_changed = false;
+            for message in &chat.messages {
+                if let Some(existing) = bucket.iter_mut().find(|m| {
+                    m.id == message.id
+                        && RowKey::author(scoped, m) == RowKey::author(scoped, message)
+                }) {
+                    merge_row(existing, message.clone(), &mut self.videos);
+                    bucket_changed = true;
+                }
+            }
+            if bucket_changed {
+                // A reveal moves its row to the reveal time; the bucket
+                // keeps the order every other path maintains.
+                bucket.sort_by(|a, b| a.timestamp.cmp(&b.timestamp).then_with(|| a.id.cmp(&b.id)));
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn apply_message_received(
         &mut self,
         chat_jid: String,
@@ -1445,6 +1508,88 @@ impl Default for TimelineStore {
 mod tests {
     use super::*;
     use oxidezap_core::fixtures;
+
+    #[gpui::test]
+    fn the_media_hub_snapshot_excludes_own_pending_scheduled_rows(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            let mut pending = fixtures::message("sched", jid, "https://example.com later");
+            pending.is_from_me = true;
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            let posted = fixtures::message("posted", jid, "https://example.com now");
+            tl.set_test_messages(jid, vec![pending, posted], cx);
+            // Own pending rows stay in the conversation, where they can
+            // be cancelled…
+            assert_eq!(tl.messages_for(jid).len(), 2);
+            // …but the media hub must not copy their text into its
+            // searchable links before they post.
+            let snapshot = tl.all_messages_snapshot();
+            assert_eq!(snapshot.len(), 1);
+            assert_eq!(snapshot[0].message.id, "posted");
+        });
+    }
+
+    #[gpui::test]
+    fn a_history_refresh_updates_loaded_rows_without_inserting_new_ones(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            let mut pending = fixtures::outgoing("sched", "later");
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            tl.set_test_messages(jid, vec![pending], cx);
+
+            // The store's verdict arrives as a reload row: failed, no
+            // longer scheduled. The loaded bubble must take it, and
+            // the reload's other rows must not join the timeline.
+            let mut failed = fixtures::outgoing("sched", "later");
+            failed.status = MessageStatus::Failed;
+            let mut chat = oxidezap_core::Chat::new(jid.into());
+            chat.messages = vec![failed, fixtures::message("other", jid, "hi")];
+            tl.apply_history_refresh(&[chat], cx);
+
+            let rows = tl.messages_for(jid);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].scheduled.is_none());
+            assert_eq!(rows[0].status, MessageStatus::Failed);
+        });
+    }
+
+    #[gpui::test]
+    fn a_repaired_peer_scheduled_row_becomes_visible(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |tl, cx| {
+            let jid = fixtures::PEER;
+            // A peer's pending envelope: sealed, so not drawn.
+            let mut pending = fixtures::message("sched", jid, "");
+            pending.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("key".into()),
+                scheduled_at_ms: None,
+            });
+            tl.set_test_messages(jid, vec![pending], cx);
+            assert!(tl.messages_for(jid).is_empty());
+
+            // The posted history copy repairs the row in the store; the
+            // reload carries it back with its text and no schedule.
+            let posted = fixtures::message("sched", jid, "hey");
+            let mut chat = oxidezap_core::Chat::new(jid.into());
+            chat.messages = vec![posted];
+            tl.apply_history_refresh(&[chat], cx);
+
+            let rows = tl.messages_for(jid);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].content, "hey");
+            assert!(rows[0].scheduled.is_none());
+        });
+    }
 
     #[gpui::test]
     fn delayed_revocations_invalidate_video_work_but_keep_surviving_rows(
@@ -1873,6 +2018,31 @@ mod tests {
             );
             assert!(!t.open_chat(jid.into(), cx));
             assert_eq!(t.messages_for(jid).len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn a_peers_pending_scheduled_message_is_not_drawn_but_ours_is(cx: &mut gpui::TestAppContext) {
+        let store = cx.new(|_| TimelineStore::new());
+        store.update(cx, |t, cx| {
+            let jid = fixtures::PEER;
+            let mut peer = fixtures::message("peer-pending", jid, "");
+            peer.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("peer-key".into()),
+                scheduled_at_ms: None,
+            });
+            let mut own = fixtures::outgoing("own-pending", "later");
+            own.scheduled = Some(oxidezap_core::ScheduledContent {
+                reveal_key_id: Some("own-key".into()),
+                scheduled_at_ms: Some(1_700_003_600_000),
+            });
+            t.set_test_messages(
+                jid,
+                vec![fixtures::message("plain", jid, "hello"), peer, own],
+                cx,
+            );
+            let ids: Vec<_> = t.messages_for(jid).iter().map(|m| m.id.clone()).collect();
+            assert_eq!(ids, ["plain", "own-pending"]);
         });
     }
 
